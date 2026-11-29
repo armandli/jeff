@@ -47,9 +47,12 @@ opt<str> find_sourced(const str& name, bool cwd_first, ExecContext& ctx) {
 int source_common(vec<str>& args, ExecContext& ctx, bool cwd_first) {
   strv cmd = args[0];
   if (args.size() < 2) return builtin_error(cmd, "not enough arguments");
+  // Under POSIX_BUILTINS a missing file is zsh's zerrnam, which makes
+  // the shell exit (unless after `command`), else just a warning.
   auto path = find_sourced(args[1], cwd_first, ctx);
   if (not path) {
     builtin_error(cmd, "no such file or directory: " + args[1]);
+    ctx.special_error = ctx.opts.get(OPT_POSIXBUILTINS);
     return 127;
   }
   vec<str> rest(args.begin() + 2, args.end());
@@ -60,6 +63,7 @@ int source_common(vec<str>& args, ExecContext& ctx, bool cwd_first) {
     if (why.size() > 1 and not s::isupper(static_cast<unsigned char>(why[1])))
       why[0] = static_cast<char>(s::tolower(static_cast<unsigned char>(why[0])));
     builtin_error(cmd, why + ": " + args[1]);
+    ctx.special_error = ctx.opts.get(OPT_POSIXBUILTINS);
     return 127;
   }
   return rc;
@@ -102,10 +106,17 @@ int builtin_eval(vec<str>& args, ExecContext& ctx) {
     text += args[i];
   }
   if (text.find_first_not_of(" \t\n") == str::npos) return 0;
-  FuncFrame frame{ctx, "(eval)", FuncFrame::Frame::Eval};
+  // A trap's `return` in its words: nothing runs (zsh's retflag), the
+  // status is $? as it stands, and the return goes on.
+  if (ctx.returning) return ctx.last_exit;
+  // An eval frame ($funcstack, its own line numbers) only under
+  // EVAL_LINENO (zsh's eval()).
+  EvalContextScope context{ctx, "eval"};
+  opt<FuncFrame> frame;
+  if (ctx.opts.get(OPT_EVALLINENO)) frame.emplace(ctx, "(eval)", FuncFrame::Frame::Eval);
   ++ctx.code_runs;
   bool hard = s::exchange(ctx.hard_error, false);
-  int rc = ctx.executor->exec_string(text);
+  int rc = frame ? ctx.executor->exec_string(text) : ctx.executor->exec_string_same_line(text);
   // As zsh's eval, an error ends just the evaluated text; an interrupt,
   // an exit and `${x?}` go on.  A TRAPxxx's failure is an error too, but
   // its return (zsh's retflag) stays: the function the eval is in returns
@@ -166,8 +177,17 @@ int builtin_logout(vec<str>& args, ExecContext& ctx) {
 int builtin_return(vec<str>& args, ExecContext& ctx) {
   auto n = status_arg(args, ctx);
   if (not n) return 1;
+  // Outside a function and a sourced file, but at an interactive prompt,
+  // it is `exit` (zsh's bin_break: zexit), at once.
+  if (ctx.func_depth == 0 and ctx.source_depth == 0
+      and not (ctx.opts.interactive() and ctx.opts.get(OPT_SHINSTDIN))) {
+    ctx.exiting  = ctx.exit_now = true;
+    ctx.exit_val = *n & 0xff;
+    return *n;
+  }
   ctx.returning  = true;
   ctx.return_val = *n;
+  ctx.return_forced = args.size() > 1 or not ctx.opts.get(OPT_POSIXTRAPS);
   return ctx.return_val;
 }
 
@@ -214,17 +234,38 @@ int builtin_autoload(vec<str>& args, ExecContext& ctx) {
     // where it was defined.
     if (o.next < args.size()) ctx.function_files[name] = args[o.next] + "/" + name;
     else                      ctx.function_files.erase(name);
-    // The flags are the ones given here (zsh: `shf->node.flags = on`).
-    ctx.autoloads[name] = on;
+    // The flags are the ones given here (zsh: `shf->node.flags = on`); its
+    // sticky emulation stays.
+    auto& mark = ctx.autoloads[name];
+    mark.flags = on;
+    auto f = ctx.functions.find(name);
+    mark.sticky = f != ctx.functions.end() ? f->second->sticky : nullptr;
     vec<str> fargs{name};
     fargs.insert(fargs.end(), ctx.positional.begin(), ctx.positional.end());
+    // A trap's `return` in this command's words stops that eval before the
+    // call (zsh's retflag): the function is left undefined, not loaded.
+    if (ctx.returning) {
+      ctx.functions.erase(name);
+      return ctx.last_exit;
+    }
     if (not ctx.executor->load_autoload(name)) {
       // As zsh's: the function is left undefined, to be looked for again.
       ctx.functions.erase(name);
       return 1;
     }
+    // zsh's eval_autoload runs it through `eval '"$@"'`: an eval context
+    // (and frame, under EVAL_LINENO, at its line 1) around the call.
+    EvalContextScope context{ctx, "eval"};
+    opt<FuncFrame> frame;
+    s::uint32_t lineno = ctx.lineno;
+    if (ctx.opts.get(OPT_EVALLINENO)) {
+      frame.emplace(ctx, "(eval)", FuncFrame::Frame::Eval);
+      ctx.lineno = 1;
+    }
     ProgRef body = ctx.functions[name];
-    return ctx.executor->call_function(body, fargs);
+    int rc = ctx.executor->call_function(body, fargs);
+    if (not (ctx.exiting and ctx.exit_now)) ctx.lineno = lineno;
+    return rc;
   }
   if (o.next >= args.size()) {
     vec<str> names;
@@ -242,14 +283,22 @@ int builtin_autoload(vec<str>& args, ExecContext& ctx) {
       name = name.substr(slash + 1);
     }
     if (name.empty() or ctx.functions.contains(name)) continue;
-    str& flags = ctx.autoloads[name];
+    // A new one keeps the sticky emulation it is marked in (zsh's
+    // shfunc_set_sticky).
+    if (not ctx.autoloads.contains(name)) ctx.autoloads[name].sticky = ctx.sticky;
+    str& flags = ctx.autoloads[name].flags;
     str merged;
     for (char c : strv("UtTkzc"))
       if ((flags.find(c) != str::npos or on.find(c) != str::npos) and off.find(c) == str::npos)
         merged += c;
     flags = s::move(merged);
     if (not path.empty()) ctx.function_files[name] = path;
-    if (o.has_plus('X') and not ctx.executor->load_autoload(name)) rc = 1;
+    if (o.has_plus('X')) {
+      // Loaded, not run: its first call is an ordinary one.
+      if (not ctx.executor->load_autoload(name)) rc = 1;
+      else if (auto f = ctx.functions.find(name); f != ctx.functions.end())
+        f->second->fresh_autoload = false;
+    }
   }
   return rc;
 }

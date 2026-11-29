@@ -1,5 +1,36 @@
 // Option and positional-parameter builtins: set, setopt, unsetopt,
 // emulate, shift.
+//
+// dosetopt, emulate and the option listings in this file are derived from
+// zsh 5.9's Src/options.c, bin_emulate from Src/builtin.c and the option
+// parsing of `emulate` from parseopts in Src/init.c.  zsh's copyright and
+// licence:
+//
+// The Z Shell is copyright (c) 1992-2017 Paul Falstad, Richard Coleman,
+// Zoltán Hidvégi, Andrew Main, Peter Stephenson, Sven Wischnowsky, and
+// others.  All rights reserved.  Individual authors, whether or not
+// specifically named, retain copyright in all changes; in what follows, they
+// are referred to as `the Zsh Development Group'.  This is for convenience
+// only and this body has no legal status.  The Z shell is distributed under
+// the following licence; any provisions made in individual files take
+// precedence.
+//
+// Permission is hereby granted, without written agreement and without
+// licence or royalty fees, to use, copy, modify, and distribute this
+// software and to distribute modified versions of this software for any
+// purpose, provided that the above copyright notice and the following
+// two paragraphs appear in all copies of this software.
+//
+// In no event shall the Zsh Development Group be liable to any party for
+// direct, indirect, special, incidental, or consequential damages arising out
+// of the use of this software and its documentation, even if the Zsh
+// Development Group have been advised of the possibility of such damage.
+//
+// The Zsh Development Group specifically disclaim any warranties, including,
+// but not limited to, the implied warranties of merchantability and fitness
+// for a particular purpose.  The software provided hereunder is on an "as is"
+// basis, and the Zsh Development Group have no obligation to provide
+// maintenance, support, updates, enhancements, or modifications.
 
 #include <cstdio>
 
@@ -9,25 +40,13 @@
 #include <jfsh/builtins/math.h>
 #include <jfsh/builtins/util.h>
 #include <jfsh/core/aliases.h>
+#include <jfsh/editor/zle.h>
 #include <jfsh/exec/executor.h>
 #include <jfsh/glob/glob.h>
 
 namespace jfsh {
 
 namespace {
-
-// Options the shell's invocation decides.  Monitor and ZLE can change
-// only in an interactive shell.
-bool can_change(const OptionInfo& info, const OptionState& opts) {
-  switch (info.index) {
-    case OPT_INTERACTIVE: case OPT_SHINSTDIN: case OPT_SINGLECOMMAND:
-      return false;
-    case OPT_MONITOR: case OPT_ZLE:
-      return opts.interactive();
-    default:
-      return true;
-  }
-}
 
 // The name an option is listed under: `noX` when X is on by default.
 str display_name(const OptionInfo& info, const OptionState& opts) {
@@ -51,35 +70,62 @@ void print_restorable(const OptionState& opts) {
   }
 }
 
-// Sets option `info` to `on` (already accounting for a `no` prefix).
-bool set_option(strv cmd, const OptionInfo& info, bool on, OptionState& opts,
-                strv shown) {
-  if (opts.get(info.index) == on) return true;
-  // An interactive shell can't be made NO_EXEC (zsh's dosetopt).
-  if (not can_change(info, opts) or (info.index == OPT_EXEC and not on and opts.interactive())) {
-    s::fprintf(stderr, "jfsh: %.*s: can't change option: %.*s\n",
-               static_cast<int>(cmd.size()), cmd.data(),
-               static_cast<int>(shown.size()), shown.data());
-    return false;
+// zsh's dosetopt: sets option `idx` to `value` in `new_opts` (the live
+// options or a copy of them).  False when it can't be changed: INTERACTIVE,
+// SHINSTDIN and SINGLECOMMAND are the invocation's, MONITOR and ZLE need
+// an interactive shell to be turned on, an interactive shell can't be made
+// NO_EXEC nor a restricted one unrestricted, and EMACS and VI can't be set
+// under a sticky emulation.  Setting one of those two unsets the other and
+// picks its keymap.
+bool dosetopt(OptIndex idx, bool value, OptionState& new_opts, ExecContext& ctx) {
+  switch (idx) {
+    case OPT_RESTRICTED:
+      if (ctx.opts.get(OPT_RESTRICTED)) return value;
+      break;
+    case OPT_EXEC:
+      if (not value and ctx.opts.interactive()) return false;
+      break;
+    case OPT_INTERACTIVE: case OPT_SHINSTDIN: case OPT_SINGLECOMMAND:
+      return new_opts.get(idx) == value;
+    case OPT_ZLE: case OPT_MONITOR:
+      if (value and new_opts.get(idx) != value and not ctx.opts.interactive()) return false;
+      break;
+    case OPT_EMACS: case OPT_VI:
+      if (not value) break;
+      if (ctx.sticky) return false;
+      if (ctx.zle) ctx.zle->select_main(idx == OPT_VI);
+      new_opts.unset(idx == OPT_EMACS ? OPT_VI : OPT_EMACS);
+      break;
+    default:
+      break;
   }
-  opts.assign(info.index, on);
+  new_opts.assign(idx, value);
   return true;
 }
 
+// Sets option `info` to `on` (already accounting for a `no` prefix).
+bool set_option(strv cmd, const OptionInfo& info, bool on, ExecContext& ctx, strv shown) {
+  if (dosetopt(info.index, on, ctx.opts, ctx)) return true;
+  s::fprintf(stderr, "jfsh: %.*s: can't change option: %.*s\n",
+             static_cast<int>(cmd.size()), cmd.data(),
+             static_cast<int>(shown.size()), shown.data());
+  return false;
+}
+
 // A single-letter option: `set -e`, `setopt -x`.
-bool set_letter(strv cmd, char c, bool on, OptionState& opts) {
-  auto l = opts.letter(c);
+bool set_letter(strv cmd, char c, bool on, ExecContext& ctx) {
+  auto l = ctx.opts.letter(c);
   if (not l) {
-    s::fprintf(stderr, "jfsh: %.*s: bad option: %c%c\n", static_cast<int>(cmd.size()),
-               cmd.data(), on ? '-' : '+', c);
+    s::fprintf(stderr, "jfsh: %.*s: bad option: -%c\n", static_cast<int>(cmd.size()),
+               cmd.data(), c);
     return false;
   }
-  char shown[3] = {on ? '-' : '+', c, '\0'};
-  return set_option(cmd, OPTION_INFO[l->index], on != l->negated, opts, shown);
+  char shown[3] = {'-', c, '\0'};
+  return set_option(cmd, OPTION_INFO[l->index], on != l->negated, ctx, shown);
 }
 
 // A named option: `extendedglob`, `NO_EXTENDED_GLOB`.
-bool set_named(strv cmd, strv name, bool on, OptionState& opts) {
+bool set_named(strv cmd, strv name, bool on, ExecContext& ctx) {
   bool negated = false;
   auto info = OptionState::find(name, &negated);
   if (not info) {
@@ -87,21 +133,20 @@ bool set_named(strv cmd, strv name, bool on, OptionState& opts) {
                cmd.data(), static_cast<int>(name.size()), name.data());
     return false;
   }
-  return set_option(cmd, info->get(), on != negated, opts, name);
+  return set_option(cmd, info->get(), on != negated, ctx, name);
 }
 
 // Every option whose name matches `pattern` (`setopt -m 'hist*'`), with
 // zsh's normalization: case and underscores don't matter.
-bool set_matching(strv cmd, strv pattern, bool on, OptionState& opts) {
+bool set_matching(strv cmd, strv pattern, bool on, ExecContext& ctx) {
   str pat;
   for (char c : pattern)
     if (c != '_') pat += static_cast<char>(s::tolower(static_cast<unsigned char>(c)));
   auto compiled = CompiledPattern::compile(pat);
-  bool ok = true;
+  // As zsh's setoption, the ones that can't be changed are passed over.
   for (const auto& info : OPTION_INFO)
-    if (compiled.matches(info.name) and can_change(info, opts))
-      ok = set_option(cmd, info, on, opts, info.name) and ok;
-  return ok;
+    if (compiled.matches(info.name)) (void)dosetopt(info.index, on, ctx.opts, ctx);
+  return true;
 }
 
 // setopt/unsetopt: `on` is what a plain name does.
@@ -134,14 +179,14 @@ int setopt_common(vec<str>& args, ExecContext& ctx, bool on) {
         if (c == 'o') {
           if (i + 1 >= args.size())
             return builtin_error(cmd, "string expected after -o");
-          if (not set_named(cmd, args[++i], flag_on, ctx.opts)) rc = 1;
+          if (not set_named(cmd, args[++i], flag_on, ctx)) rc = 1;
           break;
         }
-        if (not set_letter(cmd, c, flag_on, ctx.opts)) rc = 1;
+        if (not set_letter(cmd, c, flag_on, ctx)) rc = 1;
       }
       continue;
     }
-    bool ok = match ? set_matching(cmd, a, on, ctx.opts) : set_named(cmd, a, on, ctx.opts);
+    bool ok = match ? set_matching(cmd, a, on, ctx) : set_named(cmd, a, on, ctx);
     if (not ok) rc = 1;
   }
   return rc;
@@ -203,7 +248,7 @@ int builtin_set(vec<str>& args, ExecContext& ctx) {
           }
           name = args[++i];
         }
-        if (not set_named(cmd, name, on, ctx.opts)) failed = true;
+        if (not set_named(cmd, name, on, ctx)) failed = true;
         break;
       }
       if (c == 'A') {
@@ -227,7 +272,7 @@ int builtin_set(vec<str>& args, ExecContext& ctx) {
         break;
       }
       if (c == 's') { sort = true; reverse = not on; continue; }
-      if (not set_letter(cmd, c, on, ctx.opts)) failed = true;
+      if (not set_letter(cmd, c, on, ctx)) failed = true;
     }
   }
   // As zsh's bin_set, whose errors are zerrnam's: the command line ends
@@ -265,123 +310,193 @@ int builtin_set(vec<str>& args, ExecContext& ctx) {
   return 0;
 }
 
-// emulate [-lLR] [zsh|sh|ksh|csh|bash] [-c cmd]: with no mode prints the
-// current one, or (-l) a sourceable restoration script.  -L makes the
-// change local to the calling function; -R resets every non-special
-// option; -c runs `cmd` under the emulation and puts the options back.
-int builtin_emulate(vec<str>& args, ExecContext& ctx) {
-  strv cmd = args[0];
-  bool local = false;
-  bool full  = false;
-  bool list  = false;
-  s::size_t i = 1;
-  for (; i < args.size() and args[i].size() > 1 and args[i][0] == '-'; ++i) {
-    bool done = false;
-    for (char c : strv(args[i]).substr(1)) {
-      if      (c == 'L') local = true;
-      else if (c == 'R') full  = true;
-      else if (c == 'l') list  = true;
-      else if (c == 'c') { done = true; break; }
-      else {
-        s::fprintf(stderr, "jfsh: emulate: bad option: -%c\n", c);
-        return 1;
+namespace {
+
+// What parse_emulate_options read: each option set, in option order (zsh's
+// optlist), the command of `-c`, and the index of the first argument after.
+struct EmulateArgs {
+  vec<OptIndex> changed;
+  opt<str>      cmd;
+  s::size_t     next = 0;
+};
+
+// zsh's parseopts for a command's own options (`emulate MODE -o name -c
+// cmd`): from args[first] on, the words that start with `-` or `+` set
+// options in `new_opts`, single letters as the current options read them;
+// `-c` takes the word after the options as the command.  A lone `-` or
+// `+`, or `--`, ends the options.  Errors are reported; none for one that
+// ends the command.
+opt<EmulateArgs> parse_emulate_options(strv nam, const vec<str>& args, s::size_t first,
+                                       OptionState& new_opts, ExecContext& ctx) {
+  EmulateArgs res;
+  s::size_t& i       = res.next;
+  auto&      changed = res.changed;
+  i = first;
+  auto warn = [&](const str& msg) { builtin_error(nam, msg); };
+  auto note = [&](OptIndex idx) {
+    changed.insert(s::upper_bound(changed.begin(), changed.end(), idx), idx);
+  };
+  bool option_break = false;
+  opt<str> cflag;   // the word from its `c` on, for the message
+  while (not option_break and i < args.size()
+         and (args[i].starts_with('-') or args[i].starts_with('+'))) {
+    const str& word = args[i];
+    str  a      = word.size() == 1 ? str("--") : word;
+    bool action = word[0] == '-';
+    for (s::size_t j = 1; j < a.size(); ++j) {
+      char c = a[j];
+      if (c == '-') {
+        if (j + 1 == a.size()) {   // `--` (and `+-`, `-x-`): the end
+          ++i;
+          goto done;
+        }
+        warn("bad option string: '" + word + "'");
+        return s::nullopt;
       }
-    }
-    if (done) break;
-  }
-  static const char* const NAMES[] = {"zsh", "sh", "ksh", "csh"};
-  if (i >= args.size()) {
-    if (list) {
-      // Print a sourceable `emulate -R MODE\nsetopt …\nunsetopt …` that
-      // restores the current emulation + option state.
-      s::printf("emulate -R %s\n", NAMES[static_cast<int>(ctx.opts.emulation())]);
-      for (const auto& info : OPTION_INFO) {
-        if (info.special) continue;
-        bool now = ctx.opts.get(info.index);
-        bool def = ctx.opts.default_of(info);
-        if (now == def) continue;
-        s::printf("%s %s\n", now ? "setopt" : "unsetopt", info.name);
-      }
-    } else {
-      s::printf("%s\n", NAMES[static_cast<int>(ctx.opts.emulation())]);
-    }
-    return 0;
-  }
-  const str& mode = args[i++];
-  OptionState::Emulation e;
-  if (mode == "zsh")                       e = OptionState::Emulation::ZSH;
-  else if (mode == "sh" or mode == "bash") e = OptionState::Emulation::SH;
-  else if (mode == "ksh")                  e = OptionState::Emulation::KSH;
-  else if (mode == "csh")                  e = OptionState::Emulation::CSH;
-  else return builtin_error(cmd, "unknown emulation: " + mode);
-  // After the mode: options set on top of it (`-o name`, `+o name`, `-x`)
-  // and `-c cmd`, which must come last.
-  opt<str> run;
-  struct Change { bool on; bool named; str name; };
-  vec<Change> changes;
-  for (; i < args.size(); ++i) {
-    const str& a = args[i];
-    if (run or a.size() < 2 or (a[0] != '-' and a[0] != '+'))
-      return builtin_error(cmd, "unknown argument " + a);
-    bool on = a[0] == '-';
-    for (s::size_t k = 1; k < a.size(); ++k) {
-      char c = a[k];
-      if (c == 'c' and on) {
-        if (k + 1 < a.size() or i + 1 >= args.size())
-          return builtin_error(cmd, "argument expected: -c");
-        run = args[++i];
+      if (c == 'b' and not ctx.opts.get(OPT_SHOPTIONLETTERS)) {
+        option_break = true;   // the options end with this word
+      } else if (c == 'c') {
+        cflag = a.substr(j);
       } else if (c == 'o') {
-        if (k + 1 < a.size()) {
-          changes.push_back({on, true, a.substr(k + 1)});
-        } else if (i + 1 < args.size()) {
-          changes.push_back({on, true, args[++i]});
-        } else {
-          return builtin_error(cmd, str("argument expected: ") + a[0] + "o");
+        str name = a.substr(j + 1);
+        if (name.empty()) {
+          if (++i >= args.size()) {
+            warn("string expected after -o");
+            return s::nullopt;
+          }
+          name = args[i];
+        }
+        bool negated = false;
+        auto info = OptionState::find(name, &negated);
+        if (not info) {
+          warn("no such option: " + name);
+          return s::nullopt;
+        }
+        OptIndex idx = info->get().index;
+        bool keymap = idx == OPT_EMACS or idx == OPT_VI;
+        if (keymap or not dosetopt(idx, action != negated, new_opts, ctx))
+          warn("can't change option: " + name);
+        else
+          note(idx);
+        break;
+      } else if (s::isspace(static_cast<unsigned char>(c))) {
+        if (a.find_first_not_of(" \t\n\v\f\r", j) != str::npos) {
+          warn("bad option string: '" + word + "'");
+          return s::nullopt;
         }
         break;
       } else {
-        changes.push_back({on, false, str(1, c)});
+        auto l = ctx.opts.letter(c);
+        if (not l) {
+          warn(str("bad option: -") + c);
+          return s::nullopt;
+        }
+        if (not dosetopt(l->index, action != l->negated, new_opts, ctx))
+          warn(str("can't change option: -") + c);
+        else
+          note(l->index);
       }
     }
+    ++i;
   }
+done:
+  if (cflag) {
+    if (i >= args.size()) {
+      warn("string expected after -" + *cflag);
+      return s::nullopt;
+    }
+    res.cmd = args[i++];
+  }
+  return res;
+}
 
-  // `emulate -l MODE` lists what `-R MODE` would do, without changing
-  // the live state.
-  if (list and not run) {
-    OptionState probe = ctx.opts;
-    probe.apply_emulation(e, full);
-    s::printf("emulate -R %s\n", NAMES[static_cast<int>(e)]);
-    for (const auto& info : OPTION_INFO) {
-      if (info.special) continue;
-      bool target = probe.get(info.index);
-      bool here   = ctx.opts.get(info.index);
-      if (target == here) continue;
-      s::printf("%s %s\n", target ? "setopt" : "unsetopt", info.name);
+// zsh's list_emulate_options: each option an emulation sets (with -R every
+// one but the special ones), on or `no`, as `opts` has it.
+void list_emulate_options(const OptionState& opts, bool fully) {
+  for (const auto& info : OPTION_INFO)
+    if ((fully and not info.special) or info.emulate)
+      s::printf("%s%s\n", opts.get(info.index) ? "" : "no", info.name);
+}
+
+const char* emulation_name(OptionState::Emulation e) {
+  static const char* const NAMES[] = {"zsh", "sh", "ksh", "csh"};
+  return NAMES[static_cast<int>(e)];
+}
+
+}  // namespace
+
+// emulate [-lLR] [MODE [{+|-}flags …] [-c cmd]], as zsh's bin_emulate.  With
+// no mode it prints the current one.  MODE alone switches to it (its
+// emulation options, with -R every option but the special ones; -L makes
+// that local to the function); -l lists those instead.  Options after the
+// mode are set on top of it; with -c the command runs under all that, as
+// `eval` runs it, which then goes back, and functions defined in it keep
+// it (sticky emulation).
+int builtin_emulate(vec<str>& args, ExecContext& ctx) {
+  strv nam = args[0];
+  ZOps ops;
+  int first = zsh_options(args, "lLR", 0, -1, ops);
+  if (first < 0) return 1;
+  bool opt_L = ops.isset('L'), opt_R = ops.isset('R'), opt_l = ops.isset('l');
+  auto i = static_cast<s::size_t>(first);
+  if (i >= args.size()) {
+    if (opt_L or opt_R) return builtin_error(nam, "not enough arguments");
+    s::printf("%s\n", emulation_name(ctx.opts.emulation()));
+    return 0;
+  }
+  auto e = OptionState::emulation_named(args[i++]);
+
+  if (i >= args.size()) {
+    // As zsh's, -l lists what the emulation would set, but the emulation
+    // is switched all the same.
+    OptionState listed = ctx.opts;
+    OptionState& target = opt_l ? listed : ctx.opts;
+    target.apply_emulation(e, opt_R);
+    if (opt_L) {
+      target.set(OPT_LOCALOPTIONS);
+      target.set(OPT_LOCALTRAPS);
+      target.set(OPT_LOCALPATTERNS);
+    }
+    if (opt_l) {
+      ctx.opts.set_emulation(e);
+      list_emulate_options(listed, opt_R);
     }
     return 0;
   }
+  if (opt_l) return builtin_error(nam, "too many arguments for -l");
 
-  OptionState saved = ctx.opts;
-  ctx.opts.apply_emulation(e, full);
-  for (const auto& c : changes) {
-    bool ok = c.named ? set_named(cmd, c.name, c.on, ctx.opts)
-                      : set_letter(cmd, c.name[0], c.on, ctx.opts);
-    if (not ok) {
-      ctx.opts = s::move(saved);
-      return 1;
+  OptionState new_opts = ctx.opts;
+  new_opts.apply_emulation(e, opt_R);
+  auto parsed = parse_emulate_options(nam, args, i, new_opts, ctx);
+  if (not parsed) return 1;
+  if (parsed->next < args.size())
+    return builtin_error(nam, "unknown argument " + args[parsed->next]);
+  const opt<str>& cmd = parsed->cmd;
+  if (not cmd) {
+    ctx.opts = s::move(new_opts);
+    if (opt_L) {
+      ctx.opts.set(OPT_LOCALOPTIONS);
+      ctx.opts.set(OPT_LOCALTRAPS);
+      ctx.opts.set(OPT_LOCALPATTERNS);
     }
+    return 0;
   }
-  if (run) {
-    int rc = ctx.executor->exec_string(*run);
-    ctx.opts = s::move(saved);
-    return rc;
-  }
-  if (local) {
-    ctx.opts.set(OPT_LOCALOPTIONS);
-    ctx.opts.set(OPT_LOCALTRAPS);
-    ctx.opts.set(OPT_LOCALPATTERNS);
-  }
-  return 0;
+  if (opt_L) return builtin_error(nam, "option -L incompatible with -c");
+
+  // The command runs with the new options and, for the functions it
+  // defines, the sticky emulation: the mode, -R and the options set here.
+  auto sticky = s::make_shared<StickyEmulation>();
+  sticky->emulation = e;
+  sticky->fully     = opt_R;
+  for (OptIndex idx : parsed->changed)
+    (new_opts.get(idx) ? sticky->on : sticky->off).push_back(idx);
+  OptionState saved_opts   = s::exchange(ctx.opts, s::move(new_opts));
+  auto        saved_sticky = s::exchange(ctx.sticky, s::move(sticky));
+  vec<str> eval_args{"eval", *cmd};
+  int rc = builtin_eval(eval_args, ctx);
+  ctx.sticky = s::move(saved_sticky);
+  ctx.opts   = s::move(saved_opts);
+  return rc;
 }
 
 // getopts optstring name [arg …]: the next option of the args (or the
@@ -433,14 +548,21 @@ int builtin_getopts(vec<str>& args, ExecContext& ctx) {
     }
   };
   auto fail = [&](char kind) {
+    // Under POSIX_BUILTINS $OPTIND moves on to the next word, should the
+    // caller go on (zsh's bin_getopts).
+    if (ctx.opts.get(OPT_POSIXBUILTINS)) {
+      ctx.optcind = 0;
+      ++ctx.optind;
+    }
     set(quiet ? str(1, kind) : str("?"));
     if (set_failed) return 0;   // the line ends; the builtin's status stands
     if (quiet) {
       ctx.optarg = opt;
     } else {
+      // zsh's zwarn: not named by the builtin.
       str shown{(*word)[0] == '+' ? '+' : '-', ch};
-      builtin_error(cmd, kind == '?' ? "bad option: " + shown
-                                     : "argument expected after " + shown + " option");
+      s::fprintf(stderr, "jfsh: %s\n", kind == '?' ? ("bad option: " + shown).c_str()
+                         : ("argument expected after " + shown + " option").c_str());
       ctx.optarg.clear();
     }
     return 0;

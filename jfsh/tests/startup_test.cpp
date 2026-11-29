@@ -126,7 +126,8 @@ TEST(Invocation, JfshLongOptions) {
   EXPECT_EQ(inv.llm_model, "m");
   EXPECT_TRUE(inv.zsh_compat_rc);
   EXPECT_TRUE(parse({"jfsh", "--help"}).help);
-  EXPECT_TRUE(parse({"jfsh", "-h"}).help);
+  // -h is HIST_IGNORE_DUPS, as zsh's letter (sh's has none).
+  EXPECT_FALSE(parse({"jfsh", "-h"}).help);
   EXPECT_TRUE(parse({"jfsh", "--version"}).version);
 }
 

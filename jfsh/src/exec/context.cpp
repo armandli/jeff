@@ -192,11 +192,11 @@ void install_special_params(ExecContext& ctx) {
     });
   }
 
-  special(params, "status", s::int64_t{0}, PM_INTEGER | PM_READONLY, {
+  if (ctx.zsh_params) special(params, "status", s::int64_t{0}, PM_INTEGER | PM_READONLY, {
     .get_scalar = [&ctx] { return s::to_string(ctx.last_exit); },
   });
 
-  special(params, "pipestatus", vec<str>{}, PM_ARRAY, {
+  if (ctx.zsh_params) special(params, "pipestatus", vec<str>{}, PM_ARRAY, {
     .get_array = [&ctx] {
       vec<str> out;
       for (int rc : ctx.pipestatus) out.push_back(s::to_string(rc));
@@ -229,8 +229,24 @@ void install_special_params(ExecContext& ctx) {
     .set_scalar = [&ctx](str v) { ctx.underscore = s::move(v); },
   }, /*import=*/false);
 
+  // $ZSH_EVAL_CONTEXT (and in zsh's emulation its tied $zsh_eval_context):
+  // read-only, what runs the code being run.
+  special(params, "ZSH_EVAL_CONTEXT", str{}, PM_SCALAR | PM_READONLY, {
+    .get_scalar = [&ctx] {
+      str out;
+      for (strv c : ctx.eval_context) {
+        if (not out.empty()) out += ':';
+        out += c;
+      }
+      return out;
+    },
+  }, /*import=*/false);
+  if (ctx.zsh_params) special(params, "zsh_eval_context", vec<str>{}, PM_ARRAY | PM_READONLY, {
+    .get_array = [&ctx] { return vec<str>(ctx.eval_context.begin(), ctx.eval_context.end()); },
+  }, /*import=*/false);
+
   // $argv is the positional parameters.
-  special(params, "argv", vec<str>{}, PM_ARRAY, {
+  if (ctx.zsh_params) special(params, "argv", vec<str>{}, PM_ARRAY, {
     .get_array = [&ctx] { return ctx.positional; },
     .set_array = [&ctx](vec<str> v) { ctx.positional = s::move(v); },
   });
@@ -310,6 +326,9 @@ void install_special_params(ExecContext& ctx) {
   if (not params.lookup("PS1")) params.assign("PS1", ps1);
   if (not params.lookup("PS2")) params.assign("PS2", ps2);
   if (not params.lookup("PS4")) params.assign("PS4", str(sh_like ? "+ " : "+%N:%i> "));
+  // $IFS isn't taken from the environment: zsh's has a NUL too, sh's and
+  // ksh's not (setupvals).
+  params.assign("IFS", sh_like ? str(" \t\n") : str(" \t\n\0", 4), PM_SCALAR);
   // select's prompt and the spelling correction's, as zsh's setupvals.
   if (not params.lookup("PS3"))     params.assign("PS3", str("?# "));
   if (not params.lookup("SPROMPT"))
@@ -320,11 +339,14 @@ void install_special_params(ExecContext& ctx) {
     if (not params.lookup(name)) params.assign(name, str{}, PM_SCALAR | PM_UNSET);
   for (const char* name : {"PS1", "PS2", "PS3", "PS4", "SPROMPT", "RPS1", "RPS2"})
     if (auto p = params.lookup(name)) p->get().flags |= PM_SPECIAL;
-  // $PROMPT, $PROMPT2, … are other names for $PS1, $PS2, …
-  for (auto [alias, name] : {s::pair{"PROMPT", "PS1"}, s::pair{"prompt", "PS1"},
-                             s::pair{"PROMPT2", "PS2"}, s::pair{"PROMPT3", "PS3"},
-                             s::pair{"PROMPT4", "PS4"}, s::pair{"RPROMPT", "RPS1"},
-                             s::pair{"RPROMPT2", "RPS2"}}) {
+  // $PROMPT, $PROMPT2, … are other names for $PS1, $PS2, … (all but the
+  // right prompts' only in zsh's emulation).
+  static constexpr s::pair<const char*, const char*> PROMPT_NAMES[] = {
+    {"RPROMPT", "RPS1"}, {"RPROMPT2", "RPS2"}, {"PROMPT", "PS1"}, {"prompt", "PS1"},
+    {"PROMPT2", "PS2"}, {"PROMPT3", "PS3"}, {"PROMPT4", "PS4"},
+  };
+  for (s::size_t k = 0; k < (ctx.zsh_params ? s::size(PROMPT_NAMES) : 2); ++k) {
+    auto [alias, name] = PROMPT_NAMES[k];
     str target = name;
     // The names share one string (zsh's IPDEF7), each with its own unset
     // flag: writing through PROMPT leaves an unset PS1 unset.  (The other
@@ -362,10 +384,12 @@ void install_special_params(ExecContext& ctx) {
       p->get().flags |= PM_UNSET;
     };
   }
-  params.share_string({"PS1", "PROMPT", "prompt"}, "PS1");
-  params.share_string({"PS2", "PROMPT2"}, "PS2");
-  params.share_string({"PS3", "PROMPT3"}, "PS3");
-  params.share_string({"PS4", "PROMPT4"}, "PS4");
+  if (ctx.zsh_params) {
+    params.share_string({"PS1", "PROMPT", "prompt"}, "PS1");
+    params.share_string({"PS2", "PROMPT2"}, "PS2");
+    params.share_string({"PS3", "PROMPT3"}, "PS3");
+    params.share_string({"PS4", "PROMPT4"}, "PS4");
+  }
   params.share_string({"RPS1", "RPROMPT"}, "RPS1");
   params.share_string({"RPS2", "RPROMPT2"}, "RPS2");
   // The history characters, under either name (zsh's histchars and
@@ -393,6 +417,7 @@ void install_special_params(ExecContext& ctx) {
       return q ? q->get().scalar() : str("!^#");
     };
     for (const char* name : {"histchars", "HISTCHARS"}) {
+      if (not ctx.zsh_params and name == strv("HISTCHARS")) continue;
       str self = name;
       special(params, self, str(name == strv("histchars") ? initial : str{}), PM_SCALAR, {
         .get_scalar = value,

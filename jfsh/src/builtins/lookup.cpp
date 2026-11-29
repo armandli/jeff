@@ -29,7 +29,8 @@ constexpr strv RESERVED[] = {
 };
 
 bool is_reserved(strv name) {
-  return s::find(s::begin(RESERVED), s::end(RESERVED), name) != s::end(RESERVED);
+  return s::find(s::begin(RESERVED), s::end(RESERVED), name) != s::end(RESERVED)
+     and not Lexer::reserved_word_disabled(name);
 }
 
 bool is_executable(const str& path) {

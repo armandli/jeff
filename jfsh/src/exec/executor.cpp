@@ -1,3 +1,34 @@
+// Parts of this file are derived from zsh 5.9's Src/exec.c: the option and
+// sticky emulation handling of doshfunc, the POSIX_BUILTINS `fatal` rule
+// of execcmd_exec, and execlist's ERR_EXIT and ZERR (donetrap).  zsh's
+// copyright and licence:
+//
+// The Z Shell is copyright (c) 1992-2017 Paul Falstad, Richard Coleman,
+// Zoltán Hidvégi, Andrew Main, Peter Stephenson, Sven Wischnowsky, and
+// others.  All rights reserved.  Individual authors, whether or not
+// specifically named, retain copyright in all changes; in what follows, they
+// are referred to as `the Zsh Development Group'.  This is for convenience
+// only and this body has no legal status.  The Z shell is distributed under
+// the following licence; any provisions made in individual files take
+// precedence.
+//
+// Permission is hereby granted, without written agreement and without
+// licence or royalty fees, to use, copy, modify, and distribute this
+// software and to distribute modified versions of this software for any
+// purpose, provided that the above copyright notice and the following
+// two paragraphs appear in all copies of this software.
+//
+// In no event shall the Zsh Development Group be liable to any party for
+// direct, indirect, special, incidental, or consequential damages arising out
+// of the use of this software and its documentation, even if the Zsh
+// Development Group have been advised of the possibility of such damage.
+//
+// The Zsh Development Group specifically disclaim any warranties, including,
+// but not limited to, the implied warranties of merchantability and fitness
+// for a particular purpose.  The software provided hereunder is on an "as is"
+// basis, and the Zsh Development Group have no obligation to provide
+// maintenance, support, updates, enhancements, or modifications.
+
 #include <jfsh/exec/executor.h>
 
 #include <cctype>
@@ -59,10 +90,16 @@ Executor::Executor(ExecContext& ctx) : mCtx(ctx) {
     mCtx.zle = mOwnZle.get();
   }
   install_zle_hooks(*this);
+  // LOCAL_TRAPS and POSIX_TRAPS decide what a trap set in a function
+  // saves; SH_GLOB how patterns read.
+  mCtx.signals.traps().attach_options(&mCtx.opts);
+  set_pattern_options(&mCtx.opts);
 }
 
 Executor::~Executor() {
   if (mCtx.zle == mOwnZle.get()) mCtx.zle = nullptr;
+  mCtx.signals.traps().attach_options(nullptr);
+  set_pattern_options(nullptr);
 }
 
 int Executor::exec(const CompiledProgram& prog) {
@@ -74,8 +111,10 @@ int Executor::exec(const CompiledProgram& prog) {
 }
 
 // Comments are always recognized in scripts and -c strings, but
-// interactively only with INTERACTIVE_COMMENTS.
+// interactively only with INTERACTIVE_COMMENTS.  The lexer and parser read
+// the options as they go.
 static void set_comments(Lexer& lex, const OptionState& opts) {
+  lex.set_options(&opts);
   if (not opts.interactive() or opts.get(OPT_INTERACTIVECOMMENTS))
     lex.push_state(LEX_SKIPCOMMENTS);
 }
@@ -165,8 +204,10 @@ int Executor::exec_parsed(const CompiledProgram& prog) {
 int Executor::end_string(int rc) {
   // `return` outside a function ends the script or -c string, as in zsh;
   // one in an `eval` there goes on to end it (or the sourced file).
-  bool in_eval = mStringDepth > 1 and not mCtx.funcstack.empty()
-                 and mCtx.funcstack.back().name == "(eval)";
+  // (An eval without EVAL_LINENO has no frame: its string's depth says.)
+  bool in_eval = mStringDepth > 1
+                 and ((not mCtx.funcstack.empty() and mCtx.funcstack.back().name == "(eval)")
+                      or mStringDepth == mBareEvalDepth);
   if (mCtx.returning and mCtx.func_depth == 0 and not in_eval) {
     if (mStringDepth == 1) mTopReturn = true;
     mCtx.returning = mCtx.return_line = false;
@@ -411,6 +452,17 @@ static bool posix_special(const BuiltinDef& def) {
   return def.flags & (BINF_SPECIAL | BINF_TYPESET);
 }
 
+// Under POSIX_BUILTINS an error in a special builtin or `exec`, or in their
+// redirections, not run through `command` (`special`), exits a shell that
+// isn't interactive, with 1 (zsh's execcmd_exec, its `fatal`).  Returns 1.
+int Executor::exec_failed(bool special) {
+  if (special and mCtx.opts.get(OPT_POSIXBUILTINS) and not mCtx.opts.interactive()) {
+    mCtx.exiting  = mCtx.exit_now = true;
+    mCtx.exit_val = mCtx.last_exit = 1;
+  }
+  return 1;
+}
+
 int Executor::exec_simple(vec<str> args,
                           vec<Assignment>  assigns,
                           vec<Redirection> redirs,
@@ -470,21 +522,28 @@ int Executor::exec_simple(vec<str> args,
     if (fatal) mCtx.aborting = mCtx.abort_line = true;
     return 1;
   }
-  // A trap's `return` during the expansion (`$(kill -USR1 $$)`): at the
-  // top the command doesn't run; in a function it runs, and the function
-  // returns its status, as zsh's retflag.
-  if (mCtx.returning and s::exchange(mTrapReturned, false)) {
-    if (mCtx.func_depth == 0) return mCtx.last_exit;
-    mReturnAfterCommand = true;
-  }
-  // A trap that ended the line during the expansion (a TRAPxxx that failed
-  // in `$( … )`): the command doesn't run, as zsh's errflag.
-  if (mCtx.aborting) {
-    if (mCtx.trap_status >= 0) mCtx.last_exit = 1;
-    // A failed autoload in a word: zsh's execcmd_exec makes a 0 status 1.
-    if (mCtx.lookup_failing() and mCtx.last_exit == 0) mCtx.last_exit = 1;
-    return mCtx.last_exit;
-  }
+  // What a trap did during an expansion (`$(kill -USR1 $$)`), checked after
+  // the words and again after the assignments in front of a builtin or
+  // function (expanded later).  A `return`: at the top the command doesn't
+  // run; in a function or a sourced file it runs, and the function (or
+  // file) returns its status, as zsh's retflag.  An `exit` (or a top-level
+  // `return`, which is one): the command doesn't run.  One that ended the
+  // line (a TRAPxxx that failed): the command doesn't run, as zsh's errflag.
+  auto trap_stops = [&]() -> opt<int> {
+    if (mCtx.returning and s::exchange(mTrapReturned, false)) {
+      if (not in_function_or_file()) return mCtx.last_exit;
+      mReturnAfterCommand = true;
+    }
+    if (mCtx.exiting and mCtx.exit_now) return mCtx.exit_val;
+    if (mCtx.aborting) {
+      if (mCtx.trap_status >= 0) mCtx.last_exit = 1;
+      // A failed autoload in a word: zsh's execcmd_exec makes a 0 status 1.
+      if (mCtx.lookup_failing() and mCtx.last_exit == 0) mCtx.last_exit = 1;
+      return mCtx.last_exit;
+    }
+    return s::nullopt;
+  };
+  if (auto stop = trap_stops()) return *stop;
   // The prefix scope of a builtin or function, popped when the command is
   // done.
   struct ScopeGuard {
@@ -548,7 +607,8 @@ int Executor::exec_simple(vec<str> args,
   args.erase(args.begin(), args.begin() + static_cast<s::ptrdiff_t>(pc.first));
   if (not pc.error.empty()) {
     s::fprintf(stderr, "jfsh: %s\n", pc.error.c_str());
-    return 1;
+    mCtx.aborting = true;
+    return pc.error_fatal ? exec_failed(not pc.via_command) : 1;
   }
   using Only = Precommands::Only;
   Only  only        = pc.only;
@@ -632,7 +692,8 @@ int Executor::exec_simple(vec<str> args,
     SavedFds saved;
     if (not redirs.empty()) {
       s::fflush(nullptr);
-      if (not apply_redirects(redirs, saved, flags)) return 1;
+      if (not apply_redirects(redirs, saved, flags))
+        return exec_failed(replace and not via_command);
     }
     // PS4 is expanded before the assignments, which may change it.
     str ps4 = tracing ? trace_prompt() : str{};
@@ -671,7 +732,8 @@ int Executor::exec_simple(vec<str> args,
   if (replace) {
     s::fflush(nullptr);
     SavedFds saved;
-    if (not redirs.empty() and not apply_redirects(redirs, saved, flags)) return 1;
+    if (not redirs.empty() and not apply_redirects(redirs, saved, flags))
+      return exec_failed(not via_command);
     if (not finish_typeset(trace_fd(saved))) return typeset_failed;
     int rc = exec_replace(args, s::move(assigns), argv0, clear_env, child_trace,
                           trace_fd(saved));
@@ -684,9 +746,10 @@ int Executor::exec_simple(vec<str> args,
   }
 
   // Functions come before builtins; an autoloaded one is loaded on its
-  // first call.  Aliases were expanded by the parser.
+  // first call.  Aliases were expanded by the parser.  After `command`
+  // (POSIX_BUILTINS) functions aren't looked for.
   auto fn = mCtx.functions.end();
-  if (only == Only::Any and not mCtx.disabled_functions.contains(args[0])) {
+  if (only == Only::Any and not via_command and not mCtx.disabled_functions.contains(args[0])) {
     fn = mCtx.functions.find(args[0]);
     if (fn == mCtx.functions.end() and mCtx.autoloads.contains(args[0])) {
       if (not load_autoload(args[0])) return 1;
@@ -714,21 +777,28 @@ int Executor::exec_simple(vec<str> args,
     return run_external(args, assigns, redirs, flags, child_trace);
   }
 
+  auto posix_fatal = [&] {
+    (void)exec_failed(fn == mCtx.functions.end() and defp and posix_special(*defp)
+                      and not via_command);
+  };
   SavedFds saved;
   if (not redirs.empty()) {
     // Push pending buffered output through the ORIGINAL fds before we
     // rewire them; otherwise the output lands in the wrong place after
     // SavedFds restores (bug: stdio buffers survive dup2).
     s::fflush(nullptr);
-    if (not apply_redirects(redirs, saved, flags)) return 1;
+    if (not apply_redirects(redirs, saved, flags)) {
+      posix_fatal();
+      return 1;
+    }
   }
   // Assignments in front of a function are exported to what it runs.  zsh
-  // keeps those in front of a special builtin (or a typeset variant) only
-  // under POSIX_BUILTINS; otherwise they last while the builtin runs.
-  // Without any, no scope is pushed, so `local` declares in the caller's
-  // scope.
+  // keeps those in front of a special builtin (or a typeset variant) or a
+  // function (exported) only under POSIX_BUILTINS, without `command`;
+  // otherwise they last while the command runs.  Without any, no scope is
+  // pushed, so `local` declares in the caller's scope.
   bool is_fn  = fn != mCtx.functions.end();
-  bool global = not is_fn and not via_command and posix_special(*defp)
+  bool global = not via_command and (is_fn or posix_special(*defp))
             and mCtx.opts.get(OPT_POSIXBUILTINS);
   if (not assigns.empty() and not global) {
     mCtx.params.push_scope(/*prefix=*/true);
@@ -739,7 +809,7 @@ int Executor::exec_simple(vec<str> args,
     str ps4 = tracing ? trace_prompt() : str{};
     opt<int> assign_status;
     rc = apply_assigns(assigns,
-        global ? AssignTo::Shell : is_fn ? AssignTo::Exported : AssignTo::Prefix,
+        is_fn ? AssignTo::Exported : global ? AssignTo::Shell : AssignTo::Prefix,
         assign_status);
     // A failed autoload in them: the builtin or function doesn't run, 1.
     if (rc == 0 and mCtx.lookup_failing()) rc = 1;
@@ -750,6 +820,7 @@ int Executor::exec_simple(vec<str> args,
       mCtx.aborting = true;
       return rc;
     }
+    if (auto stop = trap_stops()) return *stop;
     if (not finish_typeset(trace_fd(saved))) return typeset_failed;
     // As zsh: PS4 and the assignments, then PS4 again before the words.
     if (tracing)
@@ -758,12 +829,16 @@ int Executor::exec_simple(vec<str> args,
   } else if (not finish_typeset(trace_fd(saved))) {
     return typeset_failed;
   }
+  // A trap's `return` while typeset's assignments were expanded: in a
+  // function the builtin's status is the function's (zsh's retflag).
+  if (take_trap_return()) mReturnAfterCommand = true;
   if (rc == 0) {
     if (is_fn and s::exchange(mReturnAfterCommand, false)) {
       // A trap's `return` came during its words: as zsh's doshfunc clears
       // retflag, the function doesn't run and the caller goes on, with the
-      // substitution's status.
+      // substitution's status; the loops around it end.
       mCtx.returning = false;
+      end_loops(mCtx.loop_depth);
       rc = mCtx.last_exit;
     } else if (is_fn) {
       ProgRef body = fn->second;  // the function may redefine itself
@@ -807,7 +882,8 @@ int Executor::exec_simple(vec<str> args,
       // makes a 0 of it 1, see exec_string).
       // (At an interactive shell's top the line ends with it too.)
       bool top_line = mCtx.opts.interactive() and mStringDepth == 1;
-      if (mTrapReturned and (mCtx.func_depth > 0 or top_line)) mCtx.return_val = rc;
+      if (mTrapReturned and (in_function_or_file() or top_line))
+        mCtx.return_val = rc;
       if (mTrapAbort) {
         // As zsh: when the trap ran inside the builtin, the builtin's status
         // comes after the trap's (`kill -USR1 $$` 0, `read` 1, `wait`
@@ -823,6 +899,13 @@ int Executor::exec_simple(vec<str> args,
         // `kill -INT $$`: no ^C was echoed, so no newline is owed.
         if (own) mCtx.intr_echoed = false;
       }
+      bool special_error = s::exchange(mCtx.special_error, false);
+      bool erred = mCtx.aborting and not was_aborting and not mCtx.interrupt;
+      if (special_error or erred) posix_fatal();
+      // After `command` (POSIX_BUILTINS) the builtin's error doesn't end
+      // the line (zsh's execcmd_exec clears ERRFLAG_ERROR), a hard one
+      // (`${x?}`) aside.
+      if (via_command and erred and not mCtx.hard_error) mCtx.aborting = mCtx.abort_line = false;
       mTrapReturned = false;
       mTrapAbort.reset();
       for (s::size_t k = 0; k < typeset_arrays.size() and rc == 0; ++k) {
@@ -978,8 +1061,7 @@ int Executor::exec_list(ExecState& es, ExecFlags flags) {
 }
 
 bool Executor::trap_returned_in_words() noexcept {
-  if (not (mCtx.returning and mCtx.func_depth > 0 and s::exchange(mTrapReturned, false)))
-    return false;
+  if (not take_trap_return()) return false;
   mCtx.return_val = 0;
   return true;
 }
@@ -997,8 +1079,9 @@ bool Executor::loop_done() noexcept {
 // is skipped and `b` runs.
 // Whether a failure of the pipeline at `pc` (a WC_PIPE) is one ZERR and
 // ERR_EXIT act on.  As in zsh: simple commands (function calls included),
-// pipelines, `( … )`, `[[ … ]]` and `(( … ))` are; `{ … }`, if, loops and
-// case are not, since the failing command inside them already was.
+// pipelines, `( … )`, `[[ … ]]`, `(( … ))` and `{ … } always { … }` are
+// (zsh's exectry doesn't set this_noerrexit); `{ … }`, if, loops and case
+// are not, since the failing command inside them already was.
 static bool failure_counts(const CompiledProgram& prog, s::size_t pc) {
   WordCode pipe = prog.prog[pc];
   if (wc_pipe_count(pipe) != 1) return true;
@@ -1007,7 +1090,7 @@ static bool failure_counts(const CompiledProgram& prog, s::size_t pc) {
   if (i >= prog.prog.size()) return true;
   switch (wc_code(prog.prog[i])) {
     case WC_IF: case WC_WHILE: case WC_FOR: case WC_FOR_COND: case WC_CASE:
-    case WC_SELECT: case WC_REPEAT: case WC_CURSH: case WC_TRY:
+    case WC_SELECT: case WC_REPEAT: case WC_CURSH:
       return false;
     default:
       return true;
@@ -1016,23 +1099,40 @@ static bool failure_counts(const CompiledProgram& prog, s::size_t pc) {
 
 void Executor::on_command_error(int rc) {
   // ZERR and ERR_EXIT are off anywhere inside a condition or a && / ||
-  // chain, and act once per failure (a function whose last command failed
-  // already set them off).  ERR_RETURN only minds the command's own place
-  // and acts at every level, so a failure returns through each caller.
-  bool exempt = mCtx.noerrexit > 0 or mCtx.err_reported or mCtx.in_startup;
-  mCtx.err_reported = true;
+  // chain; ERR_RETURN only minds the command's own place, so without a
+  // ZERR trap a failure returns through each caller.  Once a ZERR trap has
+  // run for the failure (zsh's donetrap), none of the three acts again for
+  // it in the callers; ERR_EXIT still acts after a function whose options
+  // had it off.
+  bool done   = mCtx.err_reported;
+  bool exempt = mCtx.noerrexit > 0 or done or mCtx.in_startup;
   // Neither ZERR nor DEBUG runs inside another trap.
-  if (not exempt and mTrapDepth == 0 and mCtx.signals.traps().trapped(SIGZERR))
+  if (not exempt and mTrapDepth == 0 and mCtx.signals.traps().trapped(SIGZERR)) {
+    mCtx.err_reported = true;
+    // A `return N` in hand waits while the trap runs (zsh's dotrapargs
+    // saves retflag).
+    bool held     = s::exchange(mCtx.returning, false);
+    int  held_val = mCtx.return_val;
     run_trap(SIGZERR);
+    if (mCtx.returning) {
+      // The trap's `return N`: N is the status from now on (zsh's lastval
+      // after dotrap), for ERR_EXIT too.
+      rc = mCtx.return_val;
+    } else if (held) {
+      mCtx.returning  = true;
+      mCtx.return_val = held_val;
+    }
+  }
   if (mCtx.exiting) return;
   if (not exempt and mCtx.opts.errexit()) {
+    if (rc == 0) return;
     mCtx.exiting  = true;
     mCtx.exit_now = true;
     mCtx.exit_val = rc;
-  } else if (mCtx.opts.get(OPT_ERRRETURN) and mCtx.noerrreturn == 0
+  } else if (mCtx.opts.get(OPT_ERRRETURN) and mCtx.noerrreturn == 0 and not done
              and not (mCtx.in_startup and mCtx.func_depth == 0)) {
-    mCtx.returning  = true;
-    mCtx.return_val = rc;
+    if (not mCtx.returning) mCtx.return_val = rc;
+    mCtx.returning = true;
   }
 }
 
@@ -1064,13 +1164,19 @@ int Executor::exec_sublist(ExecState& es, ExecFlags flags) {
       if (mCtx.aborting and mCtx.trap_status >= 0) rc = mCtx.last_exit;
       // zsh inverts only without an error pending (`! [[ -n $x ]]` after a
       // failed autoload is 1).
-      if ((f & WC_SUBLIST_NOT) and not mCtx.lookup_failing()) rc = (rc == 0) ? 1 : 0;
+      if ((f & WC_SUBLIST_NOT) and not mCtx.lookup_failing()) {
+        rc = (rc == 0) ? 1 : 0;
+        // `! return 3` returns 0 (zsh's execpline inverts lastval).
+        if (mCtx.returning) mCtx.return_val = rc;
+      }
       // zsh 5.9 forgets the `!` of `! f` once the function (or eval, or
       // sourced file) has run commands of its own.
       if (type == WC_SUBLIST_END and mCtx.code_runs != runs) exempt = false;
       mCtx.last_exit = rc;
-      if (rc != 0 and not exempt and counts and not interrupted()
-          and not (flags & EF_NOERRCHECK))
+      // A `return N` is a failure too, at the function's own level (zsh's
+      // execlist looks at lastval after it).
+      bool stopped = mCtx.exiting or mCtx.aborting or mCtx.break_level > 0;
+      if (rc != 0 and not exempt and counts and not stopped and not (flags & EF_NOERRCHECK))
         on_command_error(rc);
     }
     es.pc = end;
@@ -1167,7 +1273,10 @@ int Executor::exec_pline(ExecState& es, ExecFlags flags) {
     wfds[i]     = p[1];
   }
 
-  s::uint32_t forked = async ? n : n - 1;
+  // Under sh emulation the last stage forks too (zsh's execcmd_exec,
+  // last1 == 2): `echo x | read v` leaves v alone.
+  bool fork_last = not async and mCtx.opts.emulation() == OptionState::Emulation::SH;
+  s::uint32_t forked = async or fork_last ? n : n - 1;
   vec<pid_t> pids;
   pid_t pgid = 0;
   for (s::uint32_t i = 0; i < forked; ++i) {
@@ -1214,7 +1323,7 @@ int Executor::exec_pline(ExecState& es, ExecFlags flags) {
   }
   for (s::uint32_t i = 0; i < n; ++i) {
     if (wfds[i] >= 0) ::close(wfds[i]);
-    if (rfds[i] >= 0 and (async or i + 1 < n)) ::close(rfds[i]);
+    if (rfds[i] >= 0 and (async or fork_last or i + 1 < n)) ::close(rfds[i]);
   }
 
   // The forked stages make a job, so their statuses are recorded however
@@ -1257,7 +1366,7 @@ int Executor::exec_pline(ExecState& es, ExecFlags flags) {
   // The last stage, in the shell with its stdin from the last pipe.
   PipeLast last;
   int last_rc = 0;
-  {
+  if (not fork_last) {
     SavedFds in;
     in.save(0);
     ::dup2(rfds[n - 1], 0);
@@ -1277,8 +1386,8 @@ int Executor::exec_pline(ExecState& es, ExecFlags flags) {
     mCtx.jobs.remove(jid);
     return last_rc;
   }
-  bool in_shell = last.pid < 0;
-  if (not in_shell) add_process(jid, n - 1, last.pid);
+  bool in_shell = last.pid < 0 and not fork_last;
+  if (not in_shell and not fork_last) add_process(jid, n - 1, last.pid);
   struct Unlink {
     ~Unlink() { for (const auto& f : files) ::unlink(f.c_str()); }
 
@@ -1302,6 +1411,8 @@ int Executor::exec_pline(ExecState& es, ExecFlags flags) {
         } else if (errno != EINTR) {
           // Reaped already, as the job's record says.
           if (not p.done()) p.status = ProcStatus::Done;
+        } else if (mCtx.opts.get(OPT_TRAPSASYNC) and mCtx.signals.pending_trapped()) {
+          handle_signals();   // TRAPS_ASYNC: the trap runs while waiting
         }
       }
     }
@@ -1436,8 +1547,7 @@ int Executor::exec_simple_cmd(ExecState& es, ExecFlags flags, bool simple) {
                        flags, s::move(typeset_args), simple);
   // A trap returned during its expansion: the function returns its status
   // (an assignment's too).
-  bool assign_only = mCtx.returning and mCtx.func_depth > 0
-                     and s::exchange(mTrapReturned, false);
+  bool assign_only = take_trap_return();
   if (s::exchange(mReturnAfterCommand, false) or assign_only) {
     mCtx.returning  = true;
     mCtx.return_val = rc;
@@ -1626,13 +1736,33 @@ int Executor::exec_for_cond(ExecState& es, WordCode head) {
 // call.
 const CompiledPattern& Executor::cached_pattern(const str& pat) {
   bool ext = mCtx.opts.extended_glob(), mb = mCtx.opts.multibyte();
-  str  key = str{ext ? 'e' : '-', mb ? 'm' : '-'} + pat;
+  str  key = str{ext ? 'e' : '-', mb ? 'm' : '-', mCtx.opts.get(OPT_SHGLOB) ? 's' : '-'} + pat;
   auto found = mPatterns.find(key);
   if (found == mPatterns.end()) {
     if (mPatterns.size() >= 4096) mPatterns.clear();
     found = mPatterns.emplace(s::move(key), CompiledPattern::compile(pat, false, ext, mb)).first;
   }
   return found->second;
+}
+
+// A pattern of `prog` at position `at`, written `raw`, expanded `pat`: in
+// a function's body one with nothing to expand is compiled the first time
+// and kept (zsh's prog->pats); any other is compiled as cached_pattern does.
+const CompiledPattern& Executor::kept_pattern(const CompiledProgram& prog, s::size_t at,
+                                              strv raw, const str& pat) {
+  if (not prog.keeps_patterns or at >= prog.prog.size()) return cached_pattern(pat);
+  // What a position that has expansions holds, so it is looked at once.
+  static const auto Expands = s::make_shared<const CompiledPattern>();
+  auto key = static_cast<s::uint32_t>(at);
+  auto it  = s::lower_bound(prog.patterns.begin(), prog.patterns.end(), key,
+                            [](const auto& e, s::uint32_t k) { return e.first < k; });
+  if (it == prog.patterns.end() or it->first != key) {
+    bool plain = raw.find_first_of("$`'\"\\") == strv::npos and not raw.starts_with('~')
+                 and not raw.starts_with('=');
+    it = prog.patterns.insert(
+        it, {key, plain ? s::make_shared<const CompiledPattern>(cached_pattern(pat)) : Expands});
+  }
+  return it->second == Expands ? cached_pattern(pat) : *it->second;
 }
 
 // case := WC_CASE(HEAD, skip) WC_STRING(subject) arm*.  After a matching
@@ -1668,11 +1798,14 @@ int Executor::exec_case(ExecState& es, WordCode head) {
     WordCode arm = es.fetch();
     s::size_t next = es.pc + wc_cmd_skip(arm);
     bool match = fall;
+    s::size_t words_at = es.pc;
+    s::size_t k = 0;
     for (const auto& word : fetch_words(es)) {
+      s::size_t at = words_at + 1 + k++;
       if (match) break;
       auto pat = ex.pattern(word);
       if (not pat) return fail(pat.error());
-      const CompiledPattern& cp = cached_pattern(*pat);
+      const CompiledPattern& cp = kept_pattern(*es.prog, at, word, *pat);
       if (cp.bad()) {
         // As in zsh: the command line ends, with status 0.
         s::fprintf(stderr, "jfsh: bad pattern: %s\n", glob_unescape(*pat).c_str());
@@ -1732,19 +1865,14 @@ int Executor::exec_select(ExecState& es, WordCode head) {
     es.pc = end;
     return mCtx.last_exit = 1;
   }
-  // A trap's `return` in the words: zsh still runs the menu, and the
-  // function returns 0 after it.
-  bool return_after = trap_returned_in_words();
-  if (return_after) mCtx.returning = false;
-  struct ReturnAfter {
-    ExecContext& ctx;
-    bool         on;
-    ~ReturnAfter() {
-      if (not on) return;
-      ctx.returning  = true;
-      ctx.return_val = 0;
-    }
-  } return_after_guard{mCtx, return_after};
+  // A trap's `return` in the words: zsh still shows the menu and reads one
+  // choice, but runs no body (retflag), and the function returns 0.
+  bool returned = trap_returned_in_words();
+  // (At the top, where it is an `exit`, nothing is shown.)
+  if ((mCtx.returning and not returned) or (mCtx.exiting and mCtx.exit_now)) {
+    es.pc = end;
+    return mCtx.last_exit;
+  }
   s::size_t body = es.pc;
   int rc = 0;
   if (values.empty()) {
@@ -1787,7 +1915,7 @@ int Executor::exec_select(ExecState& es, WordCode head) {
                   and static_cast<s::size_t>(n) <= values.size())
                        ? values[static_cast<s::size_t>(n) - 1] : str{};
     // A failed assignment is zsh's zerr: the line ends, the status stays.
-    if (not assign_var(names[0], s::move(choice))) break;
+    if (not assign_var(names[0], s::move(choice)) or returned) break;
     es.pc = body;
     rc = exec_list(es, EF_NONE);
     if (loop_done()) break;
@@ -1857,6 +1985,7 @@ int Executor::exec_funcdef(ExecState& es, WordCode head) {
     es.pc = body_end(*es.prog, begin);
     ProgRef body = extract_body(*es.prog, begin, es.pc);
     body->line_base = def_line;
+    body->sticky    = mCtx.sticky;
     auto raw = fetch_words(es);
     es.pc = end;
     Expander ex{*this, mCtx};
@@ -1864,6 +1993,13 @@ int Executor::exec_funcdef(ExecState& es, WordCode head) {
     if (not args) {
       s::fprintf(stderr, "jfsh: %s\n", args.error().message.c_str());
       return 1;
+    }
+    // A trap's `return` in its arguments: as for a named function, it
+    // doesn't run and the caller goes on, the loops around it ending.
+    if (take_trap_return()) {
+      mCtx.returning = false;
+      end_loops(mCtx.loop_depth);
+      return mCtx.last_exit;
     }
     // $_ is its last argument, as for any command.
     mCtx.underscore = args->empty() ? str{} : args->back();
@@ -1883,6 +2019,8 @@ int Executor::exec_funcdef(ExecState& es, WordCode head) {
   }
   ProgRef body = extract_body(*es.prog, es.pc, end);
   body->line_base = def_line;
+  body->sticky    = mCtx.sticky;   // zsh's shfunc_set_sticky
+  body->keeps_patterns = true;
   for (auto& name : *names) {
     // TRAPINT() { … } is the trap for SIGINT, and so on.
     if (name.starts_with("TRAP"))
@@ -1922,7 +2060,7 @@ int Executor::exec_cond(ExecState& es, WordCode head) {
   // substitution expanding to nothing, as zsh's.  A trap's `return` there:
   // the function returns the test's status.
   if (mCtx.aborting and mCtx.trap_failed) mCtx.last_exit = rc;
-  if (mCtx.returning and mCtx.func_depth > 0 and s::exchange(mTrapReturned, false))
+  if (take_trap_return())
     mCtx.return_val = rc;
   return rc;
 }
@@ -2012,6 +2150,7 @@ static str pattern_as_written(strv w) {
 // A primary of `[[ ]]`: a string, a unary or binary test, or a module's
 // condition.
 int Executor::exec_cond_leaf(ExecState& es, WordCode head) {
+  s::size_t leaf_at = es.pc;
   s::size_t end = es.pc + wc_cmd_skip(head);
   Expander ex{*this, mCtx};
   // After a failed TRAPxxx zsh's prefork expands nothing, so the rest of
@@ -2125,7 +2264,7 @@ int Executor::exec_cond_leaf(ExecState& es, WordCode head) {
                    and glob_unescape(*pat) == *lhs;
       return finish(equal == (op != "!=") ? 0 : 1);
     }
-    const CompiledPattern& cp = cached_pattern(*pat);
+    const CompiledPattern& cp = kept_pattern(*es.prog, leaf_at, rhs_word, *pat);
     if (cp.bad()) {
       s::fprintf(stderr, "jfsh: bad pattern: %s\n", glob_unescape(*pat).c_str());
       mCtx.aborting = mCtx.abort_line = true;
@@ -2200,7 +2339,7 @@ int Executor::exec_arith(ExecState& es, WordCode) {
   }
   if (mCtx.aborting and mCtx.trap_status >= 0) return mCtx.last_exit = 2;
   // A trap's `return` there: the function returns the test's status.
-  if (mCtx.returning and mCtx.func_depth > 0 and s::exchange(mTrapReturned, false))
+  if (take_trap_return())
     mCtx.return_val = v ? (v->truthy() ? 0 : 1) : 2;
   if (not v) {
     s::fprintf(stderr, "jfsh: %s\n", v.error().message.c_str());
@@ -2452,6 +2591,7 @@ int Executor::procsubst_in(strv src) {
     ::dup2(pfd[1], 1);
     ::close(pfd[1]);
     if (not jc) stdin_from_null();
+    mCtx.eval_context.emplace_back("outsubst");   // $ZSH_EVAL_CONTEXT
     exit_child(exec_string(src));
   }
   ::close(pfd[1]);
@@ -2478,6 +2618,7 @@ int Executor::procsubst_out(strv src) {
     ::close(pfd[1]);
     ::dup2(pfd[0], 0);
     ::close(pfd[0]);
+    mCtx.eval_context.emplace_back("insubst");   // $ZSH_EVAL_CONTEXT
     exit_child(exec_string(src));
   }
   ::close(pfd[0]);
@@ -2502,6 +2643,7 @@ str Executor::procsubst_eq(strv src) {
     ::dup2(fd, 1);
     ::close(fd);
     if (not jc) stdin_from_null();
+    mCtx.eval_context.emplace_back("equalsubst");   // $ZSH_EVAL_CONTEXT
     exit_child(exec_string(src));
   }
   int status = 0;
@@ -3062,32 +3204,43 @@ Executor::Precommands Executor::parse_precommands(const vec<str>& args, bool nog
     // After `command` (but under POSIX_BUILTINS), `exec` is a command
     // name, as in zsh.
     if (w == "exec" and not pc.replace and pc.only != Only::External) {
+      // As zsh's execcmd_exec: each option word needs a word after it,
+      // and -a's value one after that.  Those errors are zerr's, fatal
+      // under POSIX_BUILTINS; an unknown flag is too, but never fatal.
       s::size_t i = at + 1;
-      for (; i < args.size() and args[i].size() > 1 and args[i][0] == '-'; ++i) {
+      bool dash = false;   // -l: the name with a `-`, unless -a gives one
+      while (i < args.size() and args[i].size() > 1 and args[i][0] == '-') {
+        if (i + 1 >= args.size()) {
+          pc.error = "exec requires a command to execute";
+          pc.error_fatal = true;
+          return pc;
+        }
         if (args[i] == "--") { ++i; break; }
-        strv letters = strv(args[i]).substr(1);
-        for (s::size_t k = 0; k < letters.size(); ++k) {
+        strv letters = strv(args[i++]);
+        for (s::size_t k = 1; k < letters.size(); ++k) {
           char f = letters[k];
           if (f == 'c') {
             pc.clear_env = true;
           } else if (f == 'l') {
-            pc.argv0 = "-";
+            dash = true;
           } else if (f == 'a') {
             if (k + 1 < letters.size()) {
               pc.argv0 = str(letters.substr(k + 1));
-            } else if (i + 1 < args.size()) {
-              pc.argv0 = args[++i];
-            } else {
-              pc.error = "exec: argument expected: -a";
+              break;
+            }
+            if (i + 1 >= args.size()) {
+              pc.error = "exec flag -a requires a parameter";
+              pc.error_fatal = true;
               return pc;
             }
-            break;
+            pc.argv0 = args[i++];
           } else {
-            pc.error = str("exec: bad option: -") + f;
+            pc.error = str("unknown exec flag -") + f;
             return pc;
           }
         }
       }
+      if (dash and pc.argv0.empty()) pc.argv0 = "-";
       at = i;
       pc.replace = true;
       continue;
@@ -3835,27 +3988,52 @@ int Executor::call_function(const ProgRef& body,
   str file;
   if (auto f = mCtx.function_files.find(args[0]); f != mCtx.function_files.end()) file = f->second;
   FuncFrame frame{mCtx, args[0], FuncFrame::Frame::Function, s::move(file), body->line_base};
+  opt<EvalContextScope> context;
+  context.emplace(mCtx, "shfunc");
   auto saved_positional = s::exchange(
       mCtx.positional, vec<str>(args.begin() + 1, args.end()));
   str saved_arg0 = mCtx.arg0;
-  if (mCtx.opts.get(OPT_FUNCTIONARGZERO)) mCtx.arg0 = args[0];
   str saved_script = s::exchange(mCtx.script_name, args[0]);
   // $_ is put back once the function is done (zsh's doshfunc).
   str saved_underscore = mCtx.underscore;
-  OptionState saved_opts  = mCtx.opts;
-  mCtx.signals.push_trap_frame();
-  int saved_noerrreturn = s::exchange(mCtx.noerrreturn, 0);
-  // getopts starts again in the function, as zsh's does.
+  // getopts starts again in the function, as zsh's does (as the caller's
+  // POSIX_BUILTINS says).
   bool own_optind = not mCtx.opts.get(OPT_POSIXBUILTINS);
   auto saved_optind  = own_optind ? s::exchange(mCtx.optind, 1) : mCtx.optind;
   auto saved_optcind = own_optind ? s::exchange(mCtx.optcind, 0) : mCtx.optcind;
+  OptionState saved_opts  = mCtx.opts;
+  // A function defined in another sticky emulation runs in it, and passes
+  // it on to those it calls; it gets all the options back after (zsh's
+  // doshfunc).
+  auto saved_sticky   = mCtx.sticky;
+  bool restore_sticky = body->sticky and (not mCtx.sticky or *mCtx.sticky != *body->sticky);
+  if (restore_sticky) {
+    mCtx.sticky = body->sticky;
+    mCtx.opts.apply_sticky(*body->sticky);
+  }
+  mCtx.opts.unset(OPT_PRINTEXITVALUE);
+  if (mCtx.opts.get(OPT_FUNCTIONARGZERO)) mCtx.arg0 = args[0];
+  // Outside a trap, an EXIT trap set before the call is put away for it.
+  bool in_trap = mTrapDepth > 0;
+  bool hid_exit_fn = not in_trap
+      and mCtx.signals.traps().get(SIGEXIT).action == TrapAction::Function;
+  mCtx.signals.push_trap_frame(in_trap);
+  if (hid_exit_fn and not mCtx.signals.traps().trapped(SIGEXIT))
+    mCtx.functions.erase("TRAPEXIT");
+  int saved_noerrreturn = s::exchange(mCtx.noerrreturn, 0);
   ++mCtx.func_depth;
   mCtx.params.push_scope();
   for (const auto& [_, hook] : mCtx.hooks.function) hook(args[0], true);
 
   // An empty body runs no commands.
   if (not body->empty() and wc_code(body->prog[0]) != WC_END) ++mCtx.code_runs;
+  // An autoload's first run is zsh's loadautofunc (a file in ksh style,
+  // run as the body, its evalautofunc).
+  opt<EvalContextScope> load_context;
+  if (body->run_after)                               load_context.emplace(mCtx, "evalautofunc");
+  else if (s::exchange(body->fresh_autoload, false)) load_context.emplace(mCtx, "loadautofunc");
   int rc = exec(*body);
+  load_context.reset();
   // A ksh-style autoload body, as zsh's execautofn: the file has run in
   // this frame; the function it defined runs next, in it too, unless the
   // file returned or the line is ending.  A file that didn't define it
@@ -3866,6 +4044,7 @@ int Executor::call_function(const ProgRef& body,
       mCtx.autoloads.erase(args[0]);
       if (not mCtx.returning and not interrupted() and not mCtx.exiting) {
         ProgRef next = f->second;
+        EvalContextScope loaded{mCtx, "loadautofunc"};
         rc = exec(*next);
       }
     } else {
@@ -3884,13 +4063,30 @@ int Executor::call_function(const ProgRef& body,
     rc = mCtx.return_val;
   }
 
-  // LOCAL_TRAPS as it stands when the function returns decides, as does
-  // LOCAL_OPTIONS.  An EXIT trap set in the function runs now.  Under
-  // POSIX_TRAPS (M12 Phase 12c), the frame is always isolated: traps set
-  // in the function stay in the function, matching POSIX.
+  // The options go back (zsh's doshfunc): all of them after a sticky
+  // emulation or under LOCAL_OPTIONS (but PRIVILEGED and RESTRICTED),
+  // else just those a function always keeps to itself.
+  if (restore_sticky) {
+    mCtx.opts   = saved_opts;
+    mCtx.sticky = s::move(saved_sticky);
+  } else if (mCtx.opts.get(OPT_LOCALOPTIONS)) {
+    saved_opts.assign(OPT_PRIVILEGED, mCtx.opts.get(OPT_PRIVILEGED));
+    saved_opts.assign(OPT_RESTRICTED, mCtx.opts.get(OPT_RESTRICTED));
+    mCtx.opts = saved_opts;
+  } else {
+    for (OptIndex o : {OPT_XTRACE, OPT_PRINTEXITVALUE, OPT_LOCALOPTIONS, OPT_LOCALLOOPS,
+                       OPT_WARNNESTEDVAR})
+      mCtx.opts.assign(o, saved_opts.get(o));
+  }
+
+  // The traps the function saved go back (those it set under LOCAL_TRAPS,
+  // and an EXIT trap from before it); outside a trap, an EXIT trap it left
+  // that isn't POSIX_TRAPS's runs now (zsh's endtrapscope).
   vec<s::pair<int, TrapAction>> restored;
-  auto exit_trap = mCtx.signals.pop_trap_frame(
-      mCtx.opts.get(OPT_LOCALTRAPS) or mCtx.opts.get(OPT_POSIXTRAPS), &restored);
+  // The function's own context ends before its EXIT trap runs (zsh's
+  // execode for the body is done by then).
+  context.reset();
+  auto exit_trap = mCtx.signals.pop_trap_frame(in_trap, &restored);
   // The TRAPxxx functions follow the traps put back, as in zsh: one the
   // function hid (`trap - EXIT`) comes back, one it defined goes
   // (`TRAPEXIT() {…}` in a function is that function's EXIT trap).
@@ -3902,8 +4098,7 @@ int Executor::call_function(const ProgRef& body,
   }
   // It runs on an `exit` in the function too, which then goes on; there,
   // as in zsh, the trap sees $? 0.
-  // Not inside a trap, though: zsh runs no EXIT trap there.
-  if (exit_trap and mTrapDepth == 0
+  if (exit_trap
       and (exit_trap->action == TrapAction::Command
            or (exit_trap->action == TrapAction::Function and exit_trap->prog))) {
     int  saved = mCtx.last_exit;
@@ -3917,6 +4112,7 @@ int Executor::call_function(const ProgRef& body,
       TrapErrorScope scope{mCtx};
       ++mTrapDepth;   // a function it calls runs no EXIT trap of its own
       if (exit_trap->action == TrapAction::Command) {
+        EvalContextScope trap_context{mCtx, "trap"};
         run_trap_command(*exit_trap);
       } else {
         // A TRAPEXIT that ends with `return N` acts as `return N` in the
@@ -3954,7 +4150,6 @@ int Executor::call_function(const ProgRef& body,
     mCtx.optind  = saved_optind;
     mCtx.optcind = saved_optcind;
   }
-  if (mCtx.opts.get(OPT_LOCALOPTIONS)) mCtx.opts = saved_opts;
   mCtx.arg0       = s::move(saved_arg0);
   mCtx.script_name = s::move(saved_script);
   mCtx.underscore  = s::move(saved_underscore);
@@ -4182,6 +4377,9 @@ int Executor::wait_command(pid_t pid) {
     if (mCtx.signals.pending(SIGHUP) and not mCtx.signals.traps().trapped(SIGHUP)
         and mCtx.signals.traps().get(SIGHUP).action != TrapAction::Ignore)
       return 128 + SIGHUP;
+    // TRAPS_ASYNC: a trap runs while the command is waited for, not after
+    // (zsh's handler, signals.c).
+    if (mCtx.opts.get(OPT_TRAPSASYNC) and mCtx.signals.pending_trapped()) handle_signals();
   }
   drop_trap_signals();
   if (WIFEXITED(status))   return WEXITSTATUS(status);
@@ -4285,6 +4483,7 @@ int Executor::source_file(const str& path, const vec<str>& args, const str& name
   // One that can't be opened is zsh's SOURCE_NOT_FOUND: a startup file is
   // skipped, `.` says why (errno is left for it).
   if (not text) return startup ? 0 : SOURCE_NOT_FOUND;
+  EvalContextScope context{mCtx, "file"};
   vec<str> saved_positional;
   bool     set_args = not args.empty();
   if (set_args) saved_positional = s::exchange(mCtx.positional, args);
@@ -4308,8 +4507,12 @@ int Executor::source_file(const str& path, const vec<str>& args, const str& name
   mParseFailed   = false;
   ++mCtx.source_depth;
   ++mCtx.code_runs;
-  int rc;
-  {
+  // A trap's `return` in the words of `.` (`. file $(kill -USR1 $$)`):
+  // nothing in the file runs, as zsh's retflag, and the status is $? as it
+  // stands.
+  bool returned_before = mCtx.returning;
+  int rc = mCtx.last_exit;
+  if (not returned_before) {
     // A file read with no command around it (a startup file) is still not
     // the shell's top level: an error ends the file, not the shell.
     opt<StringDepth> outer;
@@ -4325,11 +4528,15 @@ int Executor::source_file(const str& path, const vec<str>& args, const str& name
   mCtx.loop_depth = saved_loops;
   // (Not after an `exit` that leaves at once: the EXIT trap sees its line.)
   if (not (mCtx.exiting and mCtx.exit_now)) mCtx.lineno = saved_lineno;
-  // `return` in the file ends the file.
+  // `return` in the file ends the file.  zsh's source() clears retflag, so
+  // one from a trap in the words of `.` ends with it too: the caller goes on.
   if (mCtx.returning) {
     mCtx.returning = false;
-    rc = mCtx.return_val;
+    if (not returned_before) rc = mCtx.return_val;
   }
+  // (zsh's source() clears only retflag: the loops around `.` end.)
+  if (returned_before) end_loops(saved_loops);
+  if (not mCtx.exiting) mReturnAfterCommand = false;
   // An error ends the file but not the caller, which sees status 126, as
   // in zsh.  An interrupt goes on unwinding, and under ERR_EXIT so does
   // the error (the shell exits with its status, 1).
@@ -4373,10 +4580,15 @@ bool Executor::load_autoload(const str& name) {
     // The flags autoload gave it (zsh's loadautofn): -U parses without
     // aliases, -k and -z pick ksh or zsh style over KSH_AUTOLOAD.
     str flags;
-    if (auto f = mCtx.autoloads.find(name); f != mCtx.autoloads.end()) flags = f->second;
+    sptr<const StickyEmulation> stub_sticky;
+    if (auto f = mCtx.autoloads.find(name); f != mCtx.autoloads.end()) {
+      flags       = f->second.flags;
+      stub_sticky = f->second.sticky;
+    }
     auto has = [&](char c) { return flags.find(c) != str::npos; };
     StringInputSource in{*text};
     Lexer lex{in};
+    lex.set_options(&mCtx.opts);
     lex.push_state(LEX_SKIPCOMMENTS);
     Parser parser{lex};
     if (not has('U') and mCtx.opts.get(OPT_ALIASES)) parser.set_aliases(&mCtx.aliases);
@@ -4388,7 +4600,16 @@ bool Executor::load_autoload(const str& name) {
     // A file that is just `name() { … }` defines the function when run, as
     // does any file in ksh style; any other file is the function's body.
     const auto& code = (*prog)->prog;
-    bool ksh_style = has('k') or (mCtx.opts.get(OPT_KSH_AUTOLOAD) and not has('z'));
+    // KSH_AUTOLOAD as the call will have it: under the sticky emulation
+    // the function was marked in, if that is another (zsh's loadautofn runs
+    // inside the call).
+    bool ksh_autoload = mCtx.opts.get(OPT_KSH_AUTOLOAD);
+    if (stub_sticky and (not mCtx.sticky or *mCtx.sticky != *stub_sticky)) {
+      OptionState o = mCtx.opts;
+      o.apply_sticky(*stub_sticky);
+      ksh_autoload = o.get(OPT_KSH_AUTOLOAD);
+    }
+    bool ksh_style = has('k') or (ksh_autoload and not has('z'));
     if (not ksh_style and code.size() > 4 and wc_code(code[3]) == WC_FUNCDEF
         and wc_cmd_type(code[3]) == WC_FUNCDEF_NAMED) {
       s::size_t after = 4 + wc_cmd_skip(code[3]);
@@ -4400,6 +4621,10 @@ bool Executor::load_autoload(const str& name) {
     // Ksh style: the file is the body, run in the call's frame, which then
     // runs what it defined (call_function); the autoload stays until it
     // has (zsh's execautofn).
+    // It keeps the sticky emulation it was marked in.
+    (*prog)->sticky = stub_sticky;
+    (*prog)->keeps_patterns = true;
+    (*prog)->fresh_autoload = true;
     mCtx.functions[name] = *prog;
     if (ksh_style) {
       (*prog)->run_after = true;
@@ -4731,7 +4956,11 @@ void Executor::run_trap(int sig) {
       if (returned and rc != 0) errexit_status = rc;
     }
   } else {
+    mCtx.return_forced = false;
+    EvalContextScope context{mCtx, "trap"};
     run_trap_command(trap);
+    if (mCtx.returning and not was_returning and not mCtx.return_forced)
+      mCtx.returning = mCtx.return_line = false;
     if (mCtx.returning and not was_returning and mCtx.return_val != 0)
       errexit_status = mCtx.return_val;
   }
@@ -4808,6 +5037,15 @@ void Executor::run_trap(int sig) {
   }
 }
 
+int Executor::exec_string_same_line(strv src) {
+  int saved_depth = s::exchange(mEvalTrapFuncDepth, mCtx.func_depth);
+  int saved_eval  = s::exchange(mBareEvalDepth, mStringDepth + 1);
+  int rc = exec_string(src);
+  mEvalTrapFuncDepth = saved_depth;
+  mBareEvalDepth     = saved_eval;
+  return rc;
+}
+
 int Executor::run_trap_command(const Trap& trap) {
   // Its commands leave $LINENO at the line the trap came in on, unless a
   // function they call sets it (zsh's IN_EVAL_TRAP).
@@ -4861,6 +5099,7 @@ int Executor::run_exit_trap(int status, bool ran_off) {
   mExitTrapFuncDepth = mCtx.func_depth;
   mCtx.lookup_error = false;
   if (trap.action == TrapAction::Command) {
+    EvalContextScope context{mCtx, "trap"};
     run_trap_command(trap);
     // `return N` in it gives the shell's exit status.
     if (mCtx.returning) {

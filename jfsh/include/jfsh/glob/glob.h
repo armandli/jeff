@@ -44,6 +44,10 @@ struct GlobHooks {
   func<opt<vec<str>>(strv code, bool is_func, const str& file)> eval;
   // Applies `modifiers` (`:t:r`, with the colons) to `file`.
   func<Result<str>(strv modifiers, const str& file)> modify;
+  // zsh's badcshglob, for the word list being expanded: 2 is or'ed in
+  // when a pattern matched, 1 when one failed under CSH_NULL_GLOB (and was
+  // dropped).
+  int* bad_csh_glob = nullptr;
 };
 
 struct GlobPattern {
@@ -169,9 +173,9 @@ void set_match_params(ParamTable& params, const CompiledPattern& pat, strv text,
 // Expands `pat` against the file system.  `pat.raw` is in the escaped form
 // described above; zsh's glob qualifiers at the end (`(.)`, `(N-/)`,
 // `(#qf:g+w:)`, `(e:code:)`, `(:t)`, …) are honoured, those that run code
-// or modify through `hooks`.  Returns the sorted matches; with none, an
-// error under NOMATCH, nothing under NULL_GLOB, and otherwise the pattern
-// itself with escapes removed.
+// or modify through `hooks`.  Returns the sorted matches; with none,
+// nothing under NULL_GLOB or CSH_NULL_GLOB, an error under NOMATCH, and
+// otherwise the pattern itself with escapes removed.
 Result<vec<str>> glob_expand(
   const GlobPattern& pat,
   const OptionState& opts,
@@ -203,6 +207,11 @@ str collate_key(const str& s);
 
 // True when `s` contains an unescaped pattern character.
 bool has_glob_chars(strv s, bool extended = false) noexcept;
+
+// The shell's options, which patterns read as they are compiled, as zsh's
+// patcompile reads them: under SH_GLOB `(` doesn't group and `<…>` is no
+// numeric range (zsh's zpc_special).  Without them, zsh's defaults.
+void set_pattern_options(const OptionState* opts) noexcept;
 
 // Removes the `\` escapes of a pattern, leaving its literal text.
 str glob_unescape(strv s);

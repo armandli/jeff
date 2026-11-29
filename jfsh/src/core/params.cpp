@@ -786,4 +786,20 @@ vec<const s::pair<const str, str>*> sorted_entries(const umap<str, str>& h) {
   return items;
 }
 
+vec<str> colon_list(const ParamTable& params, strv array, strv scalar) {
+  if (auto p = params.lookup(array); p and p->get().is_set() and p->get().is_array())
+    return p->get().array();
+  vec<str> out;
+  auto q = params.lookup(scalar);
+  if (not q or not q->get().is_set()) return out;
+  str all = q->get().scalar();
+  for (s::size_t start = 0;;) {
+    s::size_t end = all.find(':', start);
+    if (end == str::npos) end = all.size();
+    out.push_back(all.substr(start, end - start));
+    if (end == all.size()) return out;
+    start = end + 1;
+  }
+}
+
 }  // namespace jfsh

@@ -545,7 +545,14 @@ tests in `tests/subst_test.cpp`, `GlobPatternMatch.LongSubjectsAndPatterns`,
 `Emulate.KshArraysLengthStillArraySize` (now `KshArraysNameAloneIsFirstElement`).
 
 **Left**
-- `CSH_NULL_GLOB` is not honoured (zsh: "no match" only when every pattern fails).
+- (`CSH_NULL_GLOB` came in M12's review.)
+- A quote the input ends inside doesn't stop a `-c` string or an `eval`: `echo 1; echo 2
+  "abc` runs both (zsh: `unmatched "`, status 1, nothing runs); `eval 'echo "abc'`
+  likewise.  Reason: the lexer only marks the word incomplete (for the line editor).
+- `${x:=~/b}` assigns `~/b`; zsh expands the operand's `~` first (`$HOME/b`).
+- A case pattern's `~` and `=cmd` aren't expanded (`case $1 in ~)`, `=ls)`; zsh: `$HOME`, `/bin/ls`).
+- `"${=x:-a b c}"` doesn't split inside double quotes; `local status=1` and `local
+  ZSH_EVAL_CONTEXT=1` aren't refused as read-only; `coproc { … }` is a parse error.
 - Locale: jfsh sets `LC_CTYPE` and `LC_COLLATE` once at startup; assigning `LANG` or
   `LC_*` in the shell does not call setlocale again as zsh does. MULTIBYTE patterns in
   builtins without the shell's options (`print -m`, `zstyle`, …) follow the locale only.
@@ -732,6 +739,9 @@ are read-only, also as locals (zsh's other read-only specials may be made local)
 - Fixed in the review: deeply nested `[[ ( ( … ) ) ]]` crashed the condition parser
   (found in the M3 review); the parser no longer recurses. The short forms, function
   redirections and `EF_NOFORK` items that were here were done in M14.
+- A parse error in an autoloaded file (`echo body ${`) makes jfsh say "bad
+  substitution" and exit 1; zsh says "closing brace expected", the call fails with 1
+  and the shell goes on. Found in M12's review, as on main.
 - zsh's job and process text for a multi-process job lists each process on its own line
   (`sleep 1 2>&1 |` / `cat`); jfsh prints the pipeline on one line.
 - `$TRY_BLOCK_INTERRUPT` is set for Ctrl-C and failed signal traps only (`interrupt`);
@@ -1269,8 +1279,9 @@ zsh's matheval gives 0 for every operand while errflag is set (math.c): `-eq` 0,
 `TrapsM6Review.TrapFailuresQueueingAndExitTrapsAsZshC`.
 
 **Left**
-- Done elsewhere: POSIX_TRAPS (M12c); the editor re-laying out on SIGWINCH (M9, B27).
-  Planned elsewhere: `suspend`, `time`/JOB_TIMED and `$ZSH_SUBSHELL` (M17); TRAPS_ASYNC,
+- Done elsewhere: POSIX_TRAPS and TRAPS_ASYNC (M12's review); the editor re-laying out on
+  SIGWINCH (M9, B27).
+  Planned elsewhere: `suspend`, `time`/JOB_TIMED and `$ZSH_SUBSHELL` (M17);
   POSIX_JOBS, AUTO_CONTINUE, AUTO_RESUME and the rest of a suspended loop becoming a job
   of its own (M19; jfsh ends the command line instead).
 - A CHLD trap runs for the stages of a foreground pipeline (`trap … CHLD; (sleep
@@ -1310,6 +1321,22 @@ zsh's matheval gives 0 for every operand while errflag is set (math.c): `-eq` 0,
   deliberate, a zsh bug; jfsh resets it as any other.
 - `TRAPEXIT() { return 3 }` at the top gives zsh -c status 3 (a script 0); jfsh 0.
   Reason: a -c-only quirk of zsh's exit path.
+- A TRAPUSR1 that returns 5 while `$(kill -USR1 $$; exit 3)` is expanded in a function
+  (`: $(…)`, `. ./s $(…)`) makes zsh exit with 3 or 1 (it varies between runs); jfsh
+  always 1. Found in M12's review, as on main.
+- At EOF `select` sets `$REPLY` to "" in zsh (loop.c); jfsh keeps the old value
+  (`REPLY=old; select x in a b; do :; done </dev/null; echo "<$REPLY>"`). Found in
+  M12's review, as on main.
+- Nested `select`s on one stdin: zsh reads through a buffered `fdopen(dup(0))`, so the
+  outer one uses up a here-string and the inner one gets EOF; jfsh reads a line at a
+  time, so the inner one reads the next line. Found in M12's review, as on main.
+- A function's EXIT trap still sees the function in `$funcstack` (zsh's is empty by
+  then). Reason: the frame is popped after the trap; found in M12's review, as on main.
+- `trap "return 3" USR1` fired inside a sourced file leaves `$?` 3 after `source`
+  (zsh 0). Reason: how source ends on a trap's return; found in M12's review, as on main.
+- An autoloaded TRAPUSR1 (`autoload TRAPUSR1`, its body in $fpath) kills the shell on
+  the signal (zsh loads and runs it): `autoload` doesn't set the trap up. Found in
+  M12's review, as on main.
 - In a function, `${x?}` runs the function's own EXIT trap in zsh (other errors don't);
   jfsh doesn't. (Neither runs the shell's.) Reason: zsh's hard-error flag escapes its
   "no trap after an error" check; a distinction jfsh's error flags don't make.
@@ -1564,15 +1591,17 @@ with its `name "$@"` line. Neither autoload path touches `$0`'s script name any 
 trap.
 
 **Left**
+- `exec . ./s` (or another builtin after `exec`): zsh runs the builtin (`.: no such file
+  or directory`, 127); jfsh execs a program of that name (`permission denied: .`, 126).
+  Found in M12's review, as on main.
 - Done elsewhere: `f() {}` and `< <(cmd)` (M14); `bindkey`/`zle`/`vared` (M9); `fc -p/-P`
   and the default aliases `run-help` and `which-command` (M9's review).
   Planned elsewhere (M17): `typeset -Z/-L/-R` padding and `-t` (and `functions -t/-T`);
-  `autoload -w`; `read -z -c -l -n -p`; `print -z`; `hash -d`; special-builtin errors under
-  POSIX_BUILTINS; a forked stage's HASH_CMDS; zsh's line numbers and `(eval)` in
-  messages, and no `zsh:` prefix in an interactive shell. `emulate -l` (M12 chose a
-  sourceable listing; zsh lists every option), `emulate nosuch` (zsh: zsh) and its
-  `-c` messages, and sticky emulation (`$0` in a function defined by `emulate sh -c`)
-  are M12's. Coprocesses (`print -p`, `coproc` in a function) are M19's.
+  `autoload -w`; `read -z -c -l -n -p`; `print -z`; `hash -d`; a forked stage's
+  HASH_CMDS; zsh's line numbers and `(eval)` in messages, and no `zsh:` prefix in an
+  interactive shell. Coprocesses (`print -p`, `coproc` in a function) are M19's.
+  (Special-builtin errors under POSIX_BUILTINS, `emulate -l`, `emulate nosuch`, its `-c`
+  messages and sticky emulation came in M12's review.)
 - `typeset -u`/`-l` fold the value when it is assigned; zsh keeps it as given and
   folds it when read, so only `typeset -p` shows the difference. Reason: needs a
   raw-value path through `Param` (core/params).
@@ -1908,12 +1937,12 @@ logout file, zshexit and HISTFILE in
   change (M2's lone-command path).
 - RESTRICTED (`-r`, `-o restricted`) is accepted and does nothing; zsh's restrictions
   (cd, PATH, redirections, …) aren't implemented anywhere.
-- Single-letter options under `--emulate sh` or an `sh` `$0` are zsh's, as M12 chose;
-  zsh switches to the sh letters (`sh -f` is NOGLOB). Startup files under sh/ksh
-  emulation (`/etc/profile`, `~/.profile`, `$ENV`) are M12's.
+- (Single-letter options under `--emulate sh` or an `sh` `$0`, and the startup files
+  under sh/ksh emulation, came in M12's review.)
 - Error messages name the shell (`jfsh:`), not the file or function zsh names
-  (`~/.zshenv:3:`, `f:`), and interactive builtin errors keep the prefix zsh drops.
-  Reason: M17's error-message prefixes.
+  (`~/.zshenv:3:`, `f:`, `f:emulate:`, `./s:2:`), and interactive builtin errors keep
+  the prefix zsh drops; `$funcfiletrace` at the top names `jfsh`, zsh `zsh` (its
+  `$0`). Reason: M17's error-message prefixes.
 - `local LINENO` is "read-only variable" with status 1 in a `-c` string where zsh
   leaves 0 (and `local LINENO` without a value gives zsh a local 0); `local SECONDS`
   set back the shell's clock on return. Reason: local specials are M17's.
@@ -3539,33 +3568,219 @@ Already in place: zsh's full option table (M7) with each emulation's defaults.
   and the invocation-name path (the real binary copied under
   `sh`/`ksh`/`csh`/`bash`/`jfsh` basenames via `/tmp/<mktemp>/NAME`).
 
+**Review fixes** (branch `jfsh-m12-review`), against zsh 5.9 (862 probes in six
+corpora, each run with `zsh -f`, main's jfsh and the branch's; script files where
+an option changes how later lines are read; invocation probes through links named `sh`,
+`ksh`, `rzsh`, `su`, … and `exec -a -sh`).  The phase blocks above overstated some
+things; what they claimed is now as zsh has it:
+- `emulate` is zsh's bin_emulate, with its own option parsing ported from parseopts:
+  the mode is read by its first letter (after an `r`: c, k, s or b, else zsh, so
+  `emulate rksh`, `emulate bourne` and `emulate perl` are no errors); `-l` lists the
+  options the emulation sets (with `-R` all but the special ones, `-L` adds the local
+  three) as `name`/`noname` in name order, and switches the emulation but no option;
+  `-L` with `-c` is refused; options after the mode take letters as the current
+  emulation reads them (`-y`, `-9`, `-k` …), `-o name`, `+o`, `-b`, `--`, and `-c cmd`
+  runs as `eval`; a can't-change option (`-i`, `-m`, `vi`) warns and the command still
+  runs; zsh's messages throughout (not enough arguments, bad option string, unknown
+  argument, string expected after -c, too many arguments for -l).
+- The option table: EMACS, EXEC, VERBOSE and XTRACE aren't emulation options (a plain
+  `emulate` leaves them), RCS and HASH_DIRS aren't special (`emulate -R` resets them).
+  zsh's dosetopt: setting VI or EMACS unsets the other and picks its keymap, and is
+  refused under a sticky emulation; MONITOR and ZLE can always be turned off.  `bad
+  option: -x` always with `-` (zsh's message for `set +j`).
+- Sticky emulation (zsh's Emulation_options): a function defined inside `emulate …
+  -c` keeps the emulation, -R and the options given with it (also anonymous ones,
+  `$functions[f]=…`, and autoload marks, whose file is then read in ksh or zsh style as
+  KSH_AUTOLOAD is under that emulation); calling it from another (or no) sticky
+  emulation switches to it and puts every option back after (doshfunc).  A function
+  now keeps XTRACE, PRINT_EXIT_VALUE, LOCAL_OPTIONS, LOCAL_LOOPS and WARN_NESTED_VAR to
+  itself, runs with PRINT_EXIT_VALUE off, and under LOCAL_OPTIONS keeps PRIVILEGED and
+  RESTRICTED as they became; FUNCTION_ARGZERO is read after the sticky switch.
+- Traps follow zsh's model (signals.c removetrap, starttrapscope, endtrapscope): a trap
+  set in a function is saved for its end when LOCAL_TRAPS is on as it is set (for EXIT:
+  unless POSIX_TRAPS) and it was set outside the function; the caller's EXIT trap is put
+  away for the call; an EXIT trap the function left runs when it returns, unless it is
+  POSIX_TRAPS's, which is the shell's (Phase 12c had POSIX_TRAPS make every trap
+  function-local, which is wrong).  Under POSIX_TRAPS a bare `return` in a trap ends
+  only the trap.  TRAPS_ASYNC runs a trap while a foreground command is waited for.
+- Invocation (zsh_main, parseargs, setupvals, init_misc): the emulation from the first
+  letter of argv[0]'s last element without a login `-` (`ssh` is sh, `jfsh` zsh, `su`
+  stands for $SHELL), `r` first makes the shell restricted (the flag only: no
+  restrictions exist yet), as does `-r` once the startup files are read; single letters
+  are the emulation's (`sh -f` is NO_GLOB, `-b` ends the options only before the first
+  option is read); an sh or ksh reads `$sysconfdir/profile` and `~/.profile` when a
+  login shell, the file `$ENV` names (expanded) when interactive, `suid_profile` when
+  privileged, whatever NO_RCS says, and none of jfsh's own; `$ZDOTDIR` isn't looked at
+  there.  $IFS is set (with a NUL in zsh's emulation, not taken from the environment).
+  An sh or ksh has none of zsh's own specials ($argv, $ARGC, $status, $pipestatus,
+  $HISTCHARS, $prompt and $PROMPT…, $MANPATH, the arrays tied to $PATH, $FPATH, …; the
+  scalars are plain colon lists, `colon_list` reads either), $HOME only from the
+  environment (zsh's emulation sets it from the password file), and `repeat` is no
+  reserved word.
+- Emulation-specific paths: under sh the last stage of a pipeline forks (`echo x | read
+  v` leaves v), NaN and Inf are names in arithmetic; under ksh `${!name}` is (k).
+- Lexer and parser read the live options (`Lexer::set_options`): CSH_JUNKIE_QUOTES (a
+  quote doesn't run over a newline unless escaped: `unmatched '`), CSH_JUNKIE_LOOPS
+  (`for …; body; end`), SHORT_LOOPS/SHORT_REPEAT (without them a loop body needs `do`),
+  SH_GLOB (a `(` ends a word, an argument can't start with one, only `name()` defines a
+  function), POSIX_ALIASES (only plain unquoted words that aren't reserved words).
+- SH_GLOB in patterns (`set_pattern_options`): `(` doesn't group, `<…>` is no range,
+  and a GLOB_SUBST value's ( ) | < don't glob.  CSH_NULL_GLOB: a pattern that matches
+  nothing is dropped, and a list where none matched is `no match` (over NO_NOMATCH).
+  SH_FILE_EXPANSION: `~` and `=cmd` starting a word are expanded as written, before
+  parameters and braces.  KSH_ARRAYS: an unbraced `$a[1]` or `$x:h` is no subscript or
+  modifier; `unset 'a[0]'` counts from 0.  Without NOMATCH `~nosuchuser` stays.
+- POSIX_BUILTINS: `command` skips functions; assignments before a function (not after
+  `command`) stay, exported; an error in a special builtin or `exec` or their
+  redirections exits a shell that isn't interactive with 1 (`.` and `source` of a
+  missing file too; `source` is special now), but after `command` it doesn't even end
+  the line; `export`/`readonly` ignore -p with names and leave an unset name unset;
+  `unset -f` of nothing is no error; `jobs`/`wait`/`kill` say nothing of a missing job;
+  getopts moves past a bad option.  `getopts`'s messages aren't named by the builtin.
+- POSIX_CD: `cd ±N` and `pushd ±N` are directory names; CDPATH comes before the current
+  directory and its entries print, an empty one not (and without it a `.` or empty
+  entry in CDPATH puts the name as given in CDPATH's order, as zsh's cd_do_chdir).
+  POSIX_STRINGS: a NUL from `\0`, `\x00` or `\C-@` ends `$'…'` (one from `\u` doesn't).
+  POSIX_IDENTIFIERS: `$#name`, `$#1`, `$#*`, `$#?` … are lengths only without it (they
+  weren't recognised at all for digits and specials).
+- Tests in `tests/emulate_m12_review_test.cpp` (`EmulateM12Review.*`); the Phase 12a/12b/12c
+  tests that encoded jfsh's own choices (`emulate bogus` an error, a sourceable `-l`,
+  POSIX_TRAPS confining traps, `$a[0]` a subscript under KSH_ARRAYS) now expect zsh's.
+  Probe corpora and runner: `run.py` in the review's scratch directory (`c_*.txt`).
+
+**Review fixes, round 1.** `=cmd` and `~` under SH_FILE_EXPANSION are zsh's filesub on
+the word as written (`Expander::sh_file_expansion`): `=` runs to the end of the word (or
+`(`, or `:` when assign-like), its name looked up as written (`=ls/x`, `=$x`, `=ls"x"`
+not found), not found an error only under NOMATCH (in the normal path too: `setopt
+nonomatch; echo =nosuch` stays); a `~` with no user name after it is left alone; with
+MAGIC_EQUAL_SUBST after the `=` and each `:`.  ERR_EXIT acted only once per failure
+however the failure was handled: as zsh's donetrap, only a ZERR trap that ran keeps the
+caller's check off, so `f` failing with ERR_EXIT off inside (a sticky emulation, or
+LOCAL_OPTIONS) still exits.  `eval` (and so `emulate -c`) has a frame in $funcstack and
+lines of its own only under EVAL_LINENO; without it its commands keep $LINENO (zsh's
+ineval).  SH_GLOB in `[[ ]]` (`(a|b)` is the condition's own `(`, a `(` in a word ends
+it) and in case patterns (no leading group).  `export -p`/`readonly -p` under
+POSIX_BUILTINS (not in ksh emulation) list as zsh's PRINT_POSIX_EXPORT/READONLY:
+`export NAME=value`, a name alone when unset, no arrays.  Under KSH_ARRAYS a hash named
+without a subscript is one value whatever (k)/(v) say (in ksh emulation the key `0`'s).
+A `[[ = ]]` pattern with nothing to expand is compiled once per position in a function's
+body (zsh's prog->pats), so a later `setopt shglob` doesn't change it.  In a trap's
+command only a `return` builtin (not a bare one under POSIX_TRAPS) returns from what the
+trap interrupted; ERR_RETURN there ends just the trap.  exec's own errors are zsh's
+(`exec requires a command to execute`, `exec flag -a requires a parameter`, `unknown
+exec flag -q`), end the line, and the first two are fatal under POSIX_BUILTINS.  `unmatched
+'` names the line the quote began on.  `-h` on the command line is the emulation's
+letter (HIST_IGNORE_DUPS; none for sh), help only `--help`.  A `$ENV` that fails to
+expand leaves its error: the `-c` string doesn't run, status 1.  Autoload marks hold
+their sticky emulation (`AutoloadMark`); zsh's licence notice added to the files with
+code ported this review (signals.cpp, executor.cpp, loop.cpp, subst.cpp, dirs.cpp,
+lexer.cpp).  Tests: the `Round 1` block of `EmulateM12Review`.
+
+**Review fixes, round 2.** `su` stands for $SHELL once (zsh's `arg0 != sh`), so a
+$SHELL that is `su` again no longer loops.  Patterns kept per position now cover case
+arms too, and the bodies of `$functions[f]=…` and autoloaded functions; the cache is a
+vector the size of the program, made on first use, each slot either the compiled pattern
+or a mark that the word has expansions (so it is looked at once).  Once a ZERR trap has
+run for a failure (zsh's donetrap) ERR_RETURN doesn't act for it in the callers either.
+`exec -a NAME` wins over `-l` in either order.  `type`/`whence` honour a reserved word
+turned off (`repeat` in an `sh`), and `${(t)PATH}` has no `-tied` there.  Under
+SH_FILE_EXPANSION the operands of `${x:-word}` and the like get `~` and `=cmd` as written
+too (zsh's prefork on multsub's words).  Tests: the `Round 2` block of
+`EmulateM12Review`.  Two non-M12 gaps found on the way are in M3's Left (a quote the
+input ends inside, `${x:=~/b}`).
+
+**Review fixes, round 3.** A trap's command keeps its patterns as a function's body does
+(zsh's dupeprog in bin_trap).  The pattern cache is sparse: a sorted vector of
+(position, pattern) entries, only for the positions used.  Under SH_FILE_EXPANSION an
+operand that will be split (`${=x:-…}`, SH_WORD_SPLIT) gets `~`/`=cmd` in each of its
+words as written (multsub's PREFORK_SPLIT; new `written_words`).  An `sh`'s $CDPATH,
+$FIGNORE, $PSVAR and $MAILPATH exist, empty; there `${(t)}` of zsh's own specials
+(MANPATH, path, argv, …) is that of a plain parameter.  `return N` fails at the
+function's own level for ZERR and ERR_RETURN (a return in hand waits while ZERR runs, as
+dotrapargs saves retflag); `{ … } always { … }` that fails counts (zsh's exectry).  Under
+SH_GLOB a `((` at a case pattern is arithmetic, `parse error near `a|b'`.
+$ZSH_EVAL_CONTEXT (and in zsh's emulation $zsh_eval_context), which jfsh didn't have:
+read-only, from zsh's execode contexts toplevel, cmdarg, shfunc, eval, file, trap,
+cmdsubst, outsubst, insubst, equalsubst, globqual and sched (zle widgets' aren't
+pushed).  Tests: the `Round 3` block of `EmulateM12Review`.
+
+**Review fixes, round 4.** `return` outside a function and a sourced file (but at an
+interactive prompt) is `exit` at once, as zsh's bin_break calls zexit: no ZERR, no
+`always` block (round 3 had made it run ZERR).  A trap's `exit` (or such a `return`)
+during a command's expansion (`$(kill -USR1 $$)`) stops the command.  A ZERR trap's own
+`return N` gives the status: the function returns N, and ERR_EXIT acts only when N isn't
+0.  `! return 3` returns 0.  $ZSH_EVAL_CONTEXT: `trap` for the shell's EXIT trap and a
+function's (whose `shfunc` has gone by then), `loadautofunc` for an autoloaded function's
+first run (also the one a ksh-style file defines) and `evalautofunc` for a ksh-style
+file's body; `autoload +X` loads without that.  Tests: the `Round 4` block of
+`EmulateM12Review`.
+
+**Review fixes, round 5.** A trap that runs while the assignments in front of a builtin
+or function are expanded (`x=$(kill -USR1 $$) echo cmd`) is acted on as one in its
+words, by the same check (`trap_stops` in exec_simple): an `exit` or a top-level
+`return` stops the command, a failed TRAPxxx ends the line with 1, and in a function a
+`return` lets the builtin run and the function return its status.  `autoload -X` runs
+the function in an eval context (and an `(eval)` frame under EVAL_LINENO), as zsh's
+eval_autoload goes through `eval '"$@"'`.  Tests: the `Round 5` block of
+`EmulateM12Review`, and `autoload +X` in `EvalContextOfExitTrapsAndAutoloads`.
+
+**Review fixes, round 6.** A trap's `return` during a command's expansion at the top of a
+sourced file is as in a function (round 5 had stopped the command): the command runs and
+the file returns its status; one inside a builtin there gives the builtin's status too.
+`.` and `source` end such a return with their file (zsh's source() clears retflag), so
+`x=$(kill -USR1 $$) . file` and `. file $(kill -USR1 $$)` in a function go on with it.
+One during typeset's assignments (`local y=$(kill -USR1 $$)`) makes the function return
+typeset's status, not the trap's.  `autoload -X`'s `(eval)` frame is at line 1; with a
+trap's return in its words it doesn't load, leaving the function undefined (zsh's eval
+stops before the call).  Tests: `AutoloadMinusXEvalFrameLine` and
+`TrapReturnsInSourcedFilesAndTypeset` in `EmulateM12Review`.
+
+**Review fixes, round 7.** A trap's `return` in the words or prefix assignments of `.`,
+`source` or `eval` runs nothing (zsh's retflag is already set) and leaves `$?` as it
+stood, the substitution's: `source_file` then clears the return (and the pending
+"return after this command"), as zsh's source() clears retflag, so the caller goes on;
+`eval` keeps it, so the function returns the substitution's status.  The name test for
+`.`/`source` after every builtin call is gone (source_file does it).  A trap's return in
+the words of `for`, `select`, `case`, `[[ ]]` and `(( ))` at the top of a sourced file
+is handled as in a function.  Tests: more rows in `TrapReturnsInSourcedFilesAndTypeset`.
+
+**Review fixes, round 8.** A trap's `return` that is dropped without anything running (a
+function or `.` in whose words it came) still ends the loops around it, as zsh's
+bin_return sets `breaks = loops` and only retflag is cleared (`end_loops`): `for`,
+`while`, `repeat` and nested loops end with the command's status.  An anonymous
+function with one in its arguments is as a named one: it doesn't run and the caller
+goes on with `$?`.  select with one in its words shows its menu and takes one choice
+(REPLY and the name are set) but runs no body, then the function returns 0; at the top,
+where the return is an `exit`, it shows nothing.  The repeated "trap return in a
+function or sourced file" test is `take_trap_return()` / `in_function_or_file()`.
+Tests: more rows in `TrapReturnsInSourcedFilesAndTypeset`.
+
 **Remaining**
-- `emulate [-LR] sh|ksh|zsh [-c cmd]`: switch the option set, special-parameter
-  semantics, keyword rules and reserved words for the duration of the script,
-  the function (`-L`) or the `-c` command. On function return under `-L`,
-  restore the option set the function saw.
-- `emulate -l`: list in a sourceable form the options that differ from the
-  emulation's defaults.
-- Invocation-name behavior: when `argv[0]` is `sh`, `ksh`, `csh` or starts with
-  `-` followed by any of those (login shell), pick the matching emulation at
-  startup, read the right rc files (`/etc/profile`, `~/.profile`, `$ENV`, …),
-  and skip zsh's.
-- Every option below gets its code path wired through, not just the flag:
-  `POSIX_BUILTINS`, `POSIX_IDENTIFIERS`, `POSIX_STRINGS`, `POSIX_ALIASES`,
-  `POSIX_CD`, `POSIX_JOBS`, `POSIX_TRAPS`, `KSH_ARRAYS` (0-based indexing,
-  `$a` means `$a[0]`, `${a[*]}` needed for all elements), `KSH_AUTOLOAD`,
-  `KSH_GLOB` (M13), `KSH_OPTION_PRINT`, `KSH_TYPESET`, `KSH_ZERO_SUBSCRIPT`,
-  `SH_FILE_EXPANSION`, `SH_GLOB`, `SH_NULLCMD`, `SH_OPTION_LETTERS`,
-  `SH_WORD_SPLIT`, `BSD_ECHO`, `BASH_REMATCH` (M14), `TRAPS_ASYNC`,
-  `CSH_JUNKIE_HISTORY`/`LOOPS`/`QUOTES`, `CSH_NULL_GLOB`, `CSH_NULLCMD`.
-- `sh` and `ksh` entry: set emulation + option set + rc-file paths + prompt
-  defaults (`$` for `sh`) up front, before reading the rc files.
+- Function tracing (`functions -t`/`-T`, PM_TAGGED) doesn't exist, so `emulate` in a
+  traced function doesn't turn XTRACE on (M17's `functions -t`).
+- Pattern disables (`disable -p`, LOCAL_PATTERNS) don't exist (planned with `disable
+  -p/-a/-r`); `emulate -L` sets LOCAL_PATTERNS for nothing.
+- RESTRICTED is only a flag (see M8's Left).
+- Non-ASCII identifiers (`é=1`), which zsh allows unless POSIX_IDENTIFIERS, aren't
+  recognised anywhere (lexer, expansion, typeset).
+- POSIX_JOBS: fg and bg print just the job text in an interactive shell with job
+  control (not probed; `jobs` in subshells and `$(jobs)` match zsh).
+- CSH_JUNKIE_HISTORY (`!` alone is the previous command): the history expansion's.
+- A hash of several elements under KSH_ARRAYS named without `[@]` gives the first value
+  in zsh's hash table order, jfsh's first by key.
+- A function loaded by `autoload -X` keeps its stub's definition place in zsh
+  (`$funcsourcetrace` `zsh:1`); jfsh gives its file's (`…/af:0`), as on main.
+- Under NO_EVAL_LINENO a function's first run through `autoload -X` counts no lines in
+  zsh (`$LINENO` 0 on every line); jfsh counts its file's lines, as on main.
+- KSH_GLOB is M13's, BASH_REMATCH M14's; RC_QUOTES and IGNORE_CLOSE_BRACES aren't
+  read by the lexer yet (outside M12).
 
 **Tests**
 - `tests/emulate_test.cpp`: under each emulation, `[[ -o option ]]` reports the
   right defaults; `KSH_ARRAYS` indexing switches base; `SH_WORD_SPLIT` splits
   scalars; `POSIX_BUILTINS` keeps assignments after special builtins;
-  `POSIX_TRAPS` resets EXIT between functions; `sh -c` reads `/etc/profile`.
+  `POSIX_TRAPS` keeps an EXIT trap set in a function for the shell; a login `sh` reads
+  `/etc/profile`.
 
 ### M13. Expansion and glob completeness [exec/expand], [glob/*]
 
@@ -4775,8 +4990,6 @@ superseded: compsys is zsh's shell-function library, run as is.
   (`typeset -T` and `-h`/`-H` came in M15c.)
 - `typeset -n ref=name`: nameref semantics (M19 implements the lookup; this
   milestone wires the flag through the typeset builtin).
-- `emulate -l` listing (M12 adds the full behavior; this is the output
-  format).
 - `autoload -X` (mark as "file is a function body, parse as body on first
   call"; current `-U` is already there).
 - `read -z` (one `NUL`-terminated record), `-c`, `-l`, `-n`, `-p`

@@ -644,6 +644,10 @@ Result<vec<str>> glob_expand(
       return s::unexpected(qual_error("bad pattern: " + glob_unescape(pat.raw)));
     }
   }
+  // Under SH_GLOB a word whose only pattern character is a `(` is no
+  // pattern, qualifiers or not (zsh's haswilds).
+  if (opts.get(OPT_SHGLOB) and not has_glob_chars(raw, extended))
+    return vec<str>{glob_unescape(raw)};
   auto split = split_qualifiers(s::move(raw), opts, extended);
   if (not split) return s::unexpected(split.error());
   raw = s::move(split->pattern);
@@ -867,11 +871,16 @@ Result<vec<str>> glob_expand(
 
   if (cur.empty()) {
     if (q.nullglob or opts.nullglob()) return vec<str>{};
+    if (opts.get(OPT_CSHNULLGLOB)) {
+      if (hooks and hooks->bad_csh_glob) *hooks->bad_csh_glob |= 1;
+      return vec<str>{};
+    }
     if (opts.nomatch())
       return s::unexpected(ShellError{ErrorKind::BadPattern,
           "no matches found: " + glob_unescape(pat.raw)});
     return vec<str>{glob_unescape(pat.raw)};
   }
+  if (hooks and hooks->bad_csh_glob) *hooks->bad_csh_glob |= 2;
   return cur;
 }
 

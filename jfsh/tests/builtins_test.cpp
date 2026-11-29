@@ -143,7 +143,8 @@ TEST(Emulate, ChangesTheEmulationOptions) {
   EXPECT_EQ(out(sh, "emulate -R zsh; setopt"), "");
   // -L: local to the function.
   EXPECT_EQ(out(sh, "f() { emulate -L sh; emulate; }; f; emulate"), "sh\nzsh\n");
-  EXPECT_EQ(sh.run("emulate bogus").err, "jfsh: emulate: unknown emulation: bogus\n");
+  // Any other name is zsh, as zsh's emulate() reads only the first letter.
+  EXPECT_EQ(out(sh, "emulate perl; emulate"), "zsh\n");
 }
 
 TEST(Shift, DropsPositionalsAndArrayElements) {

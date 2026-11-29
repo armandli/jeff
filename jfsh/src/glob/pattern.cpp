@@ -450,8 +450,8 @@ struct PatternParser {
           bad = true;
           break;
         }
-      } else if (c == '(' and parse_group(n, fl)) {
-      } else if (c == '<' and parse_range(n)) {
+      } else if (c == '(' and not sh_glob and parse_group(n, fl)) {
+      } else if (c == '<' and not sh_glob and parse_range(n)) {
       } else {
         if (failed()) break;
         n = literal(i);
@@ -500,6 +500,7 @@ struct PatternParser {
   CompiledPattern::Impl& impl;
   s::size_t i  = 0;
   bool      mb = false;
+  bool      sh_glob = false;   // SH_GLOB: `(` and `<…>` are literal
   bool      too_deep = false;
   bool      bad = false;
   int       epoch = 0;   // see Node::epoch
@@ -850,12 +851,23 @@ using pattern::vm_prefix;
 
 bool locale_multibyte() noexcept { return MB_CUR_MAX > 1; }
 
+namespace {
+
+const OptionState* PatternOpts = nullptr;
+
+bool sh_glob() noexcept { return PatternOpts and PatternOpts->get(OPT_SHGLOB); }
+
+}  // namespace
+
+void set_pattern_options(const OptionState* opts) noexcept { PatternOpts = opts; }
+
 CompiledPattern CompiledPattern::compile(strv pattern, bool case_insensitive,
                                          bool extended, bool multibyte) {
   auto impl = s::make_shared<Impl>();
   impl->multibyte = multibyte;
   PatternParser pp{pattern, extended, *impl};
-  pp.mb = multibyte;
+  pp.mb      = multibyte;
+  pp.sh_glob = sh_glob();
   PatFlags fl;
   fl.nocase = case_insensitive;
   Node top;
@@ -1073,7 +1085,7 @@ bool has_glob_chars(strv s, bool extended) noexcept {
       Node n;
       if (pp.parse_class(n)) return true;
     }
-    if (c == '(' and s.find(')', i + 1) != strv::npos) return true;
+    if (c == '(' and not sh_glob() and s.find(')', i + 1) != strv::npos) return true;
     if (c == '<') {
       CompiledPattern::Impl impl;
       PatternParser pp{s, false, impl, i};

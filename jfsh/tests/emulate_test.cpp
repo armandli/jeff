@@ -41,11 +41,13 @@ TEST(Emulate, SwitchToCsh) {
   EXPECT_EQ(sh.run("emulate csh; emulate").out, "csh\n");
 }
 
-TEST(Emulate, UnknownModeFails) {
+TEST(Emulate, ModeIsReadFromItsFirstLetter) {
   Shell sh;
-  auto r = sh.run("emulate perl");
-  EXPECT_NE(r.rc, 0);
-  EXPECT_NE(r.err.find("unknown emulation"), std::string::npos);
+  // zsh's emulate(): c, k, s or b (after an `r`), else zsh; no error.
+  auto r = sh.run("emulate perl; emulate; emulate rksh; emulate; emulate bourne; emulate");
+  EXPECT_EQ(r.rc, 0);
+  EXPECT_EQ(r.err, "");
+  EXPECT_EQ(r.out, "zsh\nksh\nsh\n");
 }
 
 TEST(Emulate, BadOptionFails) {
@@ -77,22 +79,21 @@ TEST(Emulate, DashRFullReset) {
   EXPECT_EQ(r.out, "off\n");
 }
 
-TEST(Emulate, DashLListsRestoreScript) {
+TEST(Emulate, DashLAloneNamesTheMode) {
   Shell sh;
   auto r = sh.run("emulate -l");
   EXPECT_EQ(r.rc, 0);
-  // Starts with the `emulate -R MODE` line.
-  EXPECT_EQ(r.out.substr(0, 10), "emulate -R");
-  EXPECT_NE(r.out.find("zsh"), std::string::npos);
+  EXPECT_EQ(r.out, "zsh\n");
 }
 
-TEST(Emulate, DashLWithModeDescribesDelta) {
+TEST(Emulate, DashLWithModeListsItsOptions) {
   Shell sh;
-  // From zsh to sh, SHWORDSPLIT flips on.
+  // zsh's list_emulate_options: each emulation option, `no` when sh has it
+  // off.
   auto r = sh.run("emulate -l sh");
   EXPECT_EQ(r.rc, 0);
-  EXPECT_NE(r.out.find("emulate -R sh"), std::string::npos);
-  EXPECT_NE(r.out.find("setopt shwordsplit"), std::string::npos);
+  EXPECT_NE(r.out.find("\nshwordsplit\n"), std::string::npos);
+  EXPECT_NE(r.out.find("\nnoshortloops\n"), std::string::npos);
 }
 
 // ---------------------------------------------------------------------------
@@ -299,28 +300,30 @@ TEST(Emulate, ZshIndexZeroIsEmpty) {
 
 TEST(Emulate, ZshNegativeIndexesFromTheEnd) {
   Shell sh;
-  auto r = sh.run("a=(x y z); echo \"$a[-1]/$a[-2]/$a[-3]\"");
+  auto r = sh.run("a=(x y z); echo \"${a[-1]}/${a[-2]}/${a[-3]}\"");
   EXPECT_EQ(r.rc, 0);
   EXPECT_EQ(r.out, "z/y/x\n");
 }
 
 TEST(Emulate, KshArraysAreZeroBased) {
   Shell sh;
-  auto r = sh.run("setopt ksharrays; a=(x y z); echo \"$a[0]/$a[1]/$a[2]\"");
+  auto r = sh.run("setopt ksharrays; a=(x y z); echo \"${a[0]}/${a[1]}/${a[2]}\"");
   EXPECT_EQ(r.rc, 0);
   EXPECT_EQ(r.out, "x/y/z\n");
+  // Without braces it is no subscript (zsh's getvalue): $a then `[0]`.
+  EXPECT_EQ(sh.run("setopt ksharrays; a=(x y z); echo \"$a[0]/$a[1]\"").out, "x[0]/x[1]\n");
 }
 
 TEST(Emulate, KshNegativeIndexesFromTheEnd) {
   Shell sh;
-  auto r = sh.run("setopt ksharrays; a=(x y z); echo \"$a[-1]/$a[-2]/$a[-3]\"");
+  auto r = sh.run("setopt ksharrays; a=(x y z); echo \"${a[-1]}/${a[-2]}/${a[-3]}\"");
   EXPECT_EQ(r.rc, 0);
   EXPECT_EQ(r.out, "z/y/x\n");
 }
 
 TEST(Emulate, KshIndexOutOfRangeIsEmpty) {
   Shell sh;
-  auto r = sh.run("setopt ksharrays; a=(x y z); echo \"[$a[3]]\"");
+  auto r = sh.run("setopt ksharrays; a=(x y z); echo \"[${a[3]}]\"");
   EXPECT_EQ(r.rc, 0);
   EXPECT_EQ(r.out, "[]\n");
 }
@@ -373,7 +376,7 @@ TEST(Emulate, KshArraysScalarIndexAssignment) {
   Shell sh;
   // `(( a[i] = v ))` through the arithmetic evaluator honours KSH_ARRAYS.
   auto r = sh.run(
-      "setopt ksharrays; a=(x y z); (( a[0] = 99 )); echo \"$a[0]\"");
+      "setopt ksharrays; a=(x y z); (( a[0] = 99 )); echo \"${a[0]}\"");
   EXPECT_EQ(r.rc, 0);
   EXPECT_EQ(r.out, "99\n");
 }
@@ -381,7 +384,7 @@ TEST(Emulate, KshArraysScalarIndexAssignment) {
 TEST(Emulate, EmulateKshSwitchesIndexingAutomatically) {
   Shell sh;
   // ksh emulation turns KSH_ARRAYS on by default.
-  auto r = sh.run("emulate ksh; a=(x y z); echo \"$a[0]/$a[1]/$a[2]\"");
+  auto r = sh.run("emulate ksh; a=(x y z); echo \"${a[0]}/${a[1]}/${a[2]}\"");
   EXPECT_EQ(r.rc, 0);
   EXPECT_EQ(r.out, "x/y/z\n");
 }
@@ -412,22 +415,23 @@ TEST(Emulate, ZshTrapSetInFunctionSurvivesReturn) {
   EXPECT_NE(r.out.find("USR1"), std::string::npos);
 }
 
-TEST(Emulate, PosixTrapsConfinesTrapToFunction) {
+TEST(Emulate, PosixTrapsKeepsAnExitTrapForTheShell) {
   Shell sh;
-  // Under POSIX_TRAPS the trap goes out of scope when `f` returns.
+  // Under POSIX_TRAPS an EXIT trap set in a function is the shell's: it
+  // runs when the shell exits, not when `f` returns (zsh's settrap).
   auto r = sh.run(
       "setopt posixtraps\n"
-      "f() { trap 'echo hit' USR1; }\n"
+      "f() { trap 'echo hit' USR1; trap 'echo bye' EXIT; echo in; }\n"
       "f\n"
+      "echo after\n"
       "trap");
   EXPECT_EQ(r.rc, 0);
-  EXPECT_EQ(r.out.find("USR1"), std::string::npos);
+  EXPECT_EQ(r.out, "in\nafter\ntrap -- 'echo bye' EXIT\ntrap -- 'echo hit' USR1\n");
 }
 
 TEST(Emulate, LocalTrapsAlsoConfinesTrap) {
   Shell sh;
-  // The existing LOCAL_TRAPS path still does what POSIX_TRAPS now also
-  // gets you — verify they agree.
+  // LOCAL_TRAPS on as the trap is set: it goes when the function returns.
   auto r = sh.run(
       "f() { setopt localoptions localtraps; trap 'echo hit' USR1; }\n"
       "f\n"

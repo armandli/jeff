@@ -75,7 +75,7 @@ void BuiltinTable::register_all() {
   add({"unhash",   builtin_unhash,     BINF_NONE});
   add({"builtin",  builtin_builtin,    BINF_NONE});
   add({"command",  builtin_command,    BINF_NONE});
-  add({"source",   builtin_source,     BINF_NONE, 1});
+  add({"source",   builtin_source,     BINF_SPECIAL, 1});
   add({"hash",     builtin_hash,       BINF_NONE});
   add({"rehash",   builtin_rehash,     BINF_NONE});
   add({"true",     builtin_true,       BINF_NONE});

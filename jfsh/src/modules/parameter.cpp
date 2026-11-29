@@ -211,6 +211,8 @@ void set_function(ExecContext& ctx, const str& name, const str& text, bool disab
     return;
   }
   ctx.autoloads.erase(name);
+  (*body)->sticky = ctx.sticky;   // zsh's shfunc_set_sticky
+  (*body)->keeps_patterns = true;
   ctx.functions[name] = *body;
   if (disabled) ctx.disabled_functions.insert(name);
   else          ctx.disabled_functions.erase(name);

@@ -57,7 +57,10 @@ void init_shell_params(ExecContext& ctx);
 // file, so a file can turn them off for the ones after it.  With
 // zsh_compat, each $ZDOTDIR file is followed by zsh's own (.zshenv,
 // .zprofile, .zshrc, .zlogin).  Stops early when a file exits the shell.
-void run_startup_files(Executor& ex, const StartupConfig& cfg);
+// Under sh or ksh emulation the files are zsh's run_init_scripts's
+// (SYSCONFDIR/profile, ~/.profile, $ENV, SYSCONFDIR/suid_profile).  True
+// when $ENV failed to expand, an error still pending for the command.
+bool run_startup_files(Executor& ex, const StartupConfig& cfg);
 
 // A login shell's logout files: $ZDOTDIR/.jfsh_logout (and .zlogout with
 // zsh_compat), then SYSCONFDIR/jfsh_logout.

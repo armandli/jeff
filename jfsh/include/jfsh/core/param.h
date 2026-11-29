@@ -318,6 +318,11 @@ str param_type_text(const Param& p);
 // ${(kv)h} give them.  The pointers are into `h`.
 vec<const s::pair<const str, str>*> sorted_entries(const umap<str, str>& h);
 
+// The elements of one of zsh's colon lists: the array (`fpath`) when the
+// shell has one, else the scalar (`FPATH`) split at its colons, as a shell
+// started as `sh` has only that.  None when neither is set.
+vec<str> colon_list(const ParamTable& params, strv array, strv scalar);
+
 }  // namespace jfsh
 
 #endif  // JFSH_CORE_PARAM_H

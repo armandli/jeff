@@ -444,9 +444,7 @@ void ModuleManager::finish_module(Module& m) {
 // was tried.
 void* ModuleManager::try_load_module(const str& name, str& err) const {
   if (not mCtx) return nullptr;
-  auto mp = mCtx->params.lookup("module_path");
-  if (not mp) return nullptr;
-  for (const auto& dir : mp->get().array()) {
+  for (const auto& dir : colon_list(mCtx->params, "module_path", "MODULE_PATH")) {
     str path = (dir.empty() ? str(".") : dir) + "/" + name + ".so";
     if (void* handle = ::dlopen(path.c_str(), RTLD_LAZY | RTLD_GLOBAL)) return handle;
     if (const char* e = ::dlerror()) err = e;

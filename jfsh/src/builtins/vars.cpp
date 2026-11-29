@@ -32,6 +32,9 @@ struct TypesetAttrs {
   bool        pattern = false;     // -m
   bool        functions = false;   // -f
   bool        tie    = false;      // -T
+  // `export -p` / `readonly -p` under POSIX_BUILTINS (but in ksh
+  // emulation): zsh's PRINT_POSIX_EXPORT / PRINT_POSIX_READONLY.
+  char        posix_list = 0;      // 'x' or 'r'
 };
 
 str fold_case(str value, s::uint32_t flags) {
@@ -151,6 +154,10 @@ int typeset_one(strv cmd, strv arg, const TypesetAttrs& attrs, ExecContext& ctx)
     return 1;
   }
   Param* p = existing ? &existing->get() : nullptr;
+  // Under POSIX_BUILTINS `export x` or `readonly x` of a name not set
+  // leaves it unset (zsh's typeset_single).
+  bool posix_unset = ctx.opts.get(OPT_POSIXBUILTINS) and not has_value
+                     and (attrs.on & (PM_READONLY | PM_EXPORTED)) and (not p or not p->is_set());
   // A special keeps its type (zsh's typeset_single): no special becomes an
   // array, and a string one ($PS1, $histchars) no number either.
   if (attrs.type) {
@@ -302,6 +309,7 @@ int typeset_one(strv cmd, strv arg, const TypesetAttrs& attrs, ExecContext& ctx)
   // (`typeset -i x=16#ff` is 16#FF).
   if (has_value and p->is_integer() and p->base == 0 and last_base >= 2) p->base = last_base;
   if ((p->flags & PM_UNIQUE) and p->is_array()) p->set(unique(p->array()));
+  if (posix_unset) p->flags |= PM_UNSET;
   return 0;
 }
 
@@ -401,10 +409,13 @@ bool has_attrs(const Param& p, const TypesetAttrs& a) {
 int typeset_list(const TypesetAttrs& attrs, const vec<str>& patterns, ExecContext& ctx) {
   vec<CompiledPattern> pats;
   for (const auto& pat : patterns) pats.push_back(CompiledPattern::compile(pat));
+  s::uint32_t posix_flag = attrs.posix_list == 'x' ? +PM_EXPORTED
+                          : attrs.posix_list == 'r' ? +PM_READONLY : 0u;
   auto params = sorted_params(ctx.params, [&](const Param& p) {
-    // As printparamnode: an unset parameter isn't shown, nor with -p a
-    // special that is read-only by design.
-    if (not p.is_set()) return false;
+    // As printparamnode: an unset parameter isn't shown (but in a POSIX
+    // listing one with the attribute), nor with -p a special that is
+    // read-only by design.
+    if (not p.is_set() and not (p.flags & posix_flag)) return false;
     // (makeprivate gives a private parameter PM_RO_BY_DESIGN.)
     if (attrs.print and (ro_by_design(p) or (p.flags & (PM_AUTOLOAD | PM_PRIVATE))))
       return false;
@@ -415,7 +426,14 @@ int typeset_list(const TypesetAttrs& attrs, const vec<str>& patterns, ExecContex
   });
   bool plain = attrs.on or attrs.type or attrs.pattern;
   for (const Param* p : params) {
-    if (attrs.print)
+    if (posix_flag) {
+      // `export NAME=value`, no other attributes, no arrays; NAME alone
+      // when unset.
+      if (p->is_array() or p->is_hash()) continue;
+      str line = (attrs.posix_list == 'x' ? "export " : "readonly ") + shell_quote(p->name);
+      if (p->is_set()) line += "=" + shell_quote(p->scalar());
+      s::printf("%s\n", line.c_str());
+    } else if (attrs.print)
       s::printf("%s\n", typeset_line(*p, ctx.params.local_scope(), attrs.lines).c_str());
     else if (attrs.names_only or (p->flags & PM_AUTOLOAD)
              or ((p->flags & PM_HIDEVAL) and not attrs.pattern))
@@ -558,6 +576,14 @@ int typeset_common(vec<str>& args, ExecContext& ctx, strv implied) {
                                   + s::to_string(*attrs.base));
   if (cmd == "local") attrs.global = false;
   vec<str> names(args.begin() + static_cast<s::ptrdiff_t>(i), args.end());
+  // Under POSIX_BUILTINS `export` and `readonly` ignore -p with names, as
+  // bash and ksh do (zsh's bin_typeset).
+  if ((cmd == "export" or cmd == "readonly") and ctx.opts.get(OPT_POSIXBUILTINS)
+      and not names.empty())
+    attrs.print = false;
+  if ((cmd == "export" or cmd == "readonly") and attrs.print and names.empty()
+      and ctx.opts.get(OPT_POSIXBUILTINS) and ctx.opts.emulation() != OptionState::Emulation::KSH)
+    attrs.posix_list = cmd == "export" ? 'x' : 'r';
 
   if (attrs.functions) {
     vec<str> fargs{"functions"};
@@ -708,7 +734,8 @@ int builtin_unset(vec<str>& args, ExecContext& ctx) {
         matched = matched or not victims.empty();
       } else if (ctx.functions.contains(name) or ctx.autoloads.contains(name)) {
         victims.push_back(name);
-      } else {
+      } else if (not ctx.opts.get(OPT_POSIXBUILTINS)) {
+        // (POSIX: unsetting what isn't there is no error.)
         s::fprintf(stderr, "jfsh: %s: no such hash table element: %s\n", args[0].c_str(),
                    name.c_str());
         rc = 1;
@@ -795,6 +822,8 @@ int builtin_unset(vec<str>& args, ExecContext& ctx) {
         }
         auto a = prm.array();
         s::int64_t n = v->as_int();
+        // KSH_ARRAYS counts from 0.
+        if (n >= 0 and ctx.opts.get(OPT_KSH_ARRAYS)) ++n;
         if (n < 0) n += static_cast<s::int64_t>(a.size()) + 1;
         if (n >= 1 and static_cast<s::size_t>(n) <= a.size()) a[static_cast<s::size_t>(n - 1)].clear();
         prm.set(s::move(a));

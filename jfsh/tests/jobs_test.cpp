@@ -239,45 +239,70 @@ TEST(SignalTable, NumbersAndAliases) {
   EXPECT_STREQ(SignalTable::sig_message(SIGTTOU), "suspended (tty output)");
 }
 
-TEST(SignalTable, FramesRestoreOnlyWhenAsked) {
+TEST(SignalTable, FramesRestoreWhatLocalTrapsSaved) {
   SignalTable t;
+  OptionState opts;
+  t.attach_options(&opts);
   opt<Trap> exit_trap;
-  t.push_frame();
+  t.push_frame(false);
   t.set(SIGUSR1, TrapAction::Command, "x");
   t.pop_frame(false, exit_trap);
   EXPECT_EQ(t.get(SIGUSR1).command, "x");          // kept without LOCAL_TRAPS
 
-  t.push_frame();
+  // A trap set outside every function, replaced under LOCAL_TRAPS.  (One
+  // the first frame set stays at that level, so the next frame doesn't
+  // save it, as zsh's removetrap.)
+  t.set(SIGUSR1, TrapAction::Command, "x");
+  opts.set(OPT_LOCALTRAPS);
+  t.push_frame(false);
   t.set(SIGUSR1, TrapAction::Ignore);
-  auto changed = t.pop_frame(true, exit_trap);
+  auto changed = t.pop_frame(false, exit_trap);
   EXPECT_EQ(t.get(SIGUSR1).command, "x");          // restored
   ASSERT_EQ(changed.size(), 1u);
   EXPECT_EQ(changed[0].first, SIGUSR1);
   EXPECT_EQ(changed[0].second, TrapAction::Ignore);   // what the function had
 }
 
-TEST(SignalTable, AnOuterLocalTrapsFrameRestoresWhatAnInnerOneKept) {
+TEST(SignalTable, LocalTrapsCountsWhenTheTrapIsSet) {
+  // zsh's removetrap: an inner function's trap set without LOCAL_TRAPS
+  // isn't saved, so the outer function's end leaves it too.
   SignalTable t;
+  OptionState opts;
+  t.attach_options(&opts);
   opt<Trap> exit_trap;
-  t.push_frame();                                  // outer, LOCAL_TRAPS
-  t.push_frame();                                  // inner, not
+  t.push_frame(false);                             // outer
+  t.push_frame(false);                             // inner
   t.set(SIGUSR2, TrapAction::Command, "inner");
   t.pop_frame(false, exit_trap);
+  opts.set(OPT_LOCALTRAPS);
+  t.pop_frame(false, exit_trap);
   EXPECT_EQ(t.get(SIGUSR2).command, "inner");
-  t.pop_frame(true, exit_trap);
-  EXPECT_EQ(t.get(SIGUSR2).action, TrapAction::Default);
 }
 
 TEST(SignalTable, AnExitTrapSetInAFunctionIsHandedBack) {
   SignalTable t;
   t.set(SIGEXIT, TrapAction::Command, "outer");
   opt<Trap> exit_trap;
-  t.push_frame();
+  t.push_frame(false);
+  EXPECT_EQ(t.get(SIGEXIT).action, TrapAction::Default);   // put away for the call
   t.set(SIGEXIT, TrapAction::Command, "inner");
   t.pop_frame(false, exit_trap);
   ASSERT_TRUE(exit_trap.has_value());
   EXPECT_EQ(exit_trap->command, "inner");
   EXPECT_EQ(t.get(SIGEXIT).command, "outer");
+}
+
+TEST(SignalTable, APosixTrapsExitTrapIsTheShells) {
+  SignalTable t;
+  OptionState opts;
+  opts.set(OPT_POSIXTRAPS);
+  t.attach_options(&opts);
+  opt<Trap> exit_trap;
+  t.push_frame(false);
+  t.set(SIGEXIT, TrapAction::Command, "bye");
+  t.pop_frame(false, exit_trap);
+  EXPECT_FALSE(exit_trap.has_value());
+  EXPECT_EQ(t.get(SIGEXIT).command, "bye");
 }
 
 TEST(SignalTable, ChildrenResetTrapsByKind) {

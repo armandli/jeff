@@ -669,9 +669,8 @@ struct PromptExpander {
 
   vec<str> psvar() const {
     auto p = r.mParams.lookup("psvar");
-    if (not p or not p->get().is_set()) return {};
-    if (p->get().is_array()) return p->get().array();
-    return {p->get().scalar()};
+    if (p and p->get().is_set() and not p->get().is_array()) return {p->get().scalar()};
+    return colon_list(r.mParams, "psvar", "PSVAR");
   }
 
   // zsh's %(x.true.false) tests: 1 true, 0 false, -1 not a test (neither

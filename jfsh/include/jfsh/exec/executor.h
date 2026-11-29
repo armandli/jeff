@@ -107,6 +107,14 @@ struct HistStackParams {
   s::uint32_t hist_line = 0;
 };
 
+// A function marked with `autoload`, not loaded yet.
+struct AutoloadMark {
+  // An autoload marked inside a sticky emulation keeps it for the function
+  // it loads (zsh's shfunc_set_sticky).
+  sptr<const StickyEmulation> sticky{};
+  str flags;   // zsh's "UtTkzc" letters, in that order
+};
+
 struct ExecContext {
   // Clears trap_failed and trap_status (below); wherever `aborting` is
   // cleared.
@@ -190,6 +198,14 @@ struct ExecContext {
   // With `returning`: a return that at the top of a script ends just the
   // current line (the trap's return an `eval` keeps, zsh's retflag).
   bool return_line = false;
+  // A `return` ran that forces a trap's command to return from what the
+  // trap interrupted (zsh's TRAP_STATE_FORCE_RETURN): not a bare one
+  // under POSIX_TRAPS, nor ERR_RETURN, which end just the trap.  Cleared
+  // before each trap's command.
+  bool return_forced = false;
+  // A special builtin's error that is fatal under POSIX_BUILTINS without
+  // ending the command line otherwise (`.` of a missing file).
+  bool special_error = false;
   // The builtin running took a signal itself: `kill` sent one to the
   // shell, or `wait` was cut short by one.
   bool signal_in_builtin = false;
@@ -213,14 +229,27 @@ struct ExecContext {
   // f ran commands is not exempt from ERR_EXIT and ZERR, as in zsh 5.9.
   s::uint64_t code_runs = 0;
   bool ran_jobs    = false; // `jobs` ran (lets exit go on with stopped jobs)
+  // The parameters only a shell started in zsh's emulation has (zsh's
+  // special_params after its sh ones): $argv, $ARGC, $status, $pipestatus,
+  // $HISTCHARS, $prompt and $PROMPT…, $MANPATH, and the arrays tied to
+  // $PATH, $FPATH, $CDPATH, …; an `sh` or `ksh` has those as plain colon
+  // lists.  Set by main() before the parameters are made.
+  bool zsh_params  = true;
 
   HashTable<ProgRef> functions{};  // shell functions: name → body
   // Where each function was defined: the script or sourced file, or the
   // shell's name ($0) for one typed in (`whence -v`).
   HashTable<str>     function_files{};
   // `autoload name`: loaded from $fpath when first called; name → the
-  // flags it was marked with (zsh's "UtTkzc" letters, in that order).
-  HashTable<str>     autoloads{};
+  // flags it was marked with and the sticky emulation it was marked in.
+  HashTable<AutoloadMark> autoloads{};
+  // $ZSH_EVAL_CONTEXT: what runs the code being run, outermost first
+  // (zsh's execode contexts: toplevel, cmdarg, shfunc, eval, file, trap,
+  // cmdsubst, …).
+  vec<strv> eval_context{"toplevel"};
+  // The sticky emulation in effect (zsh's `sticky`): inside `emulate … -c`
+  // and the functions defined there; null elsewhere.
+  sptr<const StickyEmulation> sticky{};
   // `disable name`, `disable -f name`: skipped when commands are looked up.
   uset<str>          disabled_builtins{};
   uset<str>          disabled_functions{};
@@ -286,7 +315,7 @@ struct ExecContext {
 // `full` false).
 inline str autoload_stub_body(const ExecContext& ctx, const str& name, bool full = true) {
   str flags;
-  if (auto f = ctx.autoloads.find(name); f != ctx.autoloads.end()) flags = f->second;
+  if (auto f = ctx.autoloads.find(name); f != ctx.autoloads.end()) flags = f->second.flags;
   if (not full) {
     s::erase_if(flags, [](char c) { return c != 'U' and c != 't'; });
     return "builtin autoload -X" + flags;
@@ -297,6 +326,15 @@ inline str autoload_stub_body(const ExecContext& ctx, const str& name, bool full
     dir = " " + p->second.substr(0, p->second.rfind('/'));
   return "builtin autoload -X" + flags + dir;
 }
+
+// Adds `what` to $ZSH_EVAL_CONTEXT while it lasts.
+struct EvalContextScope {
+  EvalContextScope(ExecContext& c, strv what) : ctx(c) { ctx.eval_context.push_back(what); }
+  ~EvalContextScope() { ctx.eval_context.pop_back(); }
+  EvalContextScope(const EvalContextScope&) = delete;
+  EvalContextScope& operator=(const EvalContextScope&) = delete;
+  ExecContext& ctx;
+};
 
 // Pushes a $funcstack frame for `name` while it lives.
 struct FuncFrame {
@@ -408,6 +446,9 @@ struct Executor {
   // for scripts and sourced files, so an alias defined on one line is
   // used on the next; `first_line` numbers its first line ($LINENO).
   int exec_string(strv src, bool by_line = false, int first_line = 1);
+  // The same, its commands leaving $LINENO as it is (zsh's ineval: an
+  // eval without EVAL_LINENO), unless a function they call sets it.
+  int exec_string_same_line(strv src);
   // An fd the user opened through a builtin (sysopen, zsh's FDT_EXTERNAL):
   // not one of the shell's, so `exec {fd}<&-` may close it.
   static void note_user_fd(int fd);
@@ -546,6 +587,8 @@ protected:
   int exec_for_cond(ExecState& es, WordCode head);
   int exec_case    (ExecState& es, WordCode head);
   const CompiledPattern& cached_pattern(const str& pat);
+  const CompiledPattern& kept_pattern(const CompiledProgram& prog, s::size_t at, strv raw,
+                                      const str& pat);
   int exec_select  (ExecState& es, WordCode head);
   int exec_repeat  (ExecState& es, WordCode head);
   int exec_subsh   (ExecState& es, WordCode head, ExecFlags);
@@ -574,6 +617,23 @@ protected:
   // word was expanded in a function: the command doesn't run and the
   // function returns 0, as zsh's.
   bool trap_returned_in_words() noexcept;
+  // Whether a trap's `return` ends a function or a sourced file here (not
+  // the shell).
+  bool in_function_or_file() const noexcept {
+    return mCtx.func_depth > 0 or mCtx.source_depth > 0;
+  }
+  // Takes a trap's `return` that came while a command was expanded in a
+  // function or a sourced file.
+  bool take_trap_return() noexcept {
+    return mCtx.returning and in_function_or_file() and s::exchange(mTrapReturned, false);
+  }
+  // A trap's `return` dropped without anything running (a function, an
+  // anonymous one or `.` in whose words it came) still ends the `loops`
+  // around it, as zsh's bin_return sets `breaks = loops`.
+  void end_loops(int loops) noexcept {
+    mCtx.break_level = loops;
+    mCtx.continuing  = false;
+  }
 
   int  do_fork(ExecState& es, ExecFlags) { return 0; }
   // Forks.  With job control the child joins process group `pgid` (0: a
@@ -659,6 +719,7 @@ protected:
     bool prefixed    = false; // after a modifier other than exec
     bool bare_prefix = false; // `builtin` or `command` with nothing after it
     bool replace     = false; // exec
+    bool error_fatal = false; // the error is fatal under POSIX_BUILTINS
     bool clear_env   = false; // exec -c
     bool command_p   = false; // command -p
     bool via_command = false; // run through `command`: no longer special
@@ -678,6 +739,9 @@ protected:
   // Prints the error and returns 1 on a failed expansion or a readonly
   // name.  `subst_status` receives the last command substitution's status.
   int  apply_assigns(vec<Assignment>& assigns, AssignTo to, opt<int>& subst_status);
+  // An error in a special builtin or `exec` (`special`): fatal under
+  // POSIX_BUILTINS in a shell that isn't interactive.  Returns 1.
+  int  exec_failed(bool special);
 
 public:
   // Makes one assignment already expanded (`name=v`, `name[sub]=v`,
@@ -775,6 +839,9 @@ private:
   // The function depth a trap's command text runs at, while one does: its
   // commands don't set $LINENO there.  -1 otherwise.
   int            mEvalTrapFuncDepth = -1;
+  // The string depth of an eval run without EVAL_LINENO (it has no frame),
+  // while one runs; -1 otherwise.
+  int            mBareEvalDepth = -1;
   bool           mExitTrapRan = false;
   bool           mInExitTrap  = false;
   bool           mExitTrapRanOff = false;   // run_exit_trap's ran_off
