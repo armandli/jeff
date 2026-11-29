@@ -73,6 +73,8 @@ struct Shell {
     // The shipped modules as the jfsh binary has them: zsh/main loaded,
     // the rest autoloadable as in zsh, or loaded with zmodload.
     setup_shipped_modules(ctx);
+    // Named as a -c string is (zsh's scriptname "zsh", jfsh's "jfsh").
+    ctx.source_name = ctx.script_name = "jfsh";
   }
   // Traps live in the process-wide Signals: don't let one test's traps
   // reach the next.

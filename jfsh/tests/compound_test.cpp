@@ -107,10 +107,10 @@ TEST(Compound, BreakOutsideALoopIsAnError) {
   auto r = sh.run("break; echo after");
   EXPECT_EQ(r.rc, 1);
   EXPECT_EQ(r.out, "");
-  EXPECT_EQ(r.err, "jfsh: break: not in while, until, select, or repeat loop\n");
+  EXPECT_EQ(r.err, "jfsh:break:1: not in while, until, select, or repeat loop\n");
   r = sh.run("for i in 1 2; do continue 0; echo $i; done");
   EXPECT_EQ(r.out, "");
-  EXPECT_EQ(r.err, "jfsh: continue: argument is not positive: 0\n");
+  EXPECT_EQ(r.err, "jfsh:continue:1: argument is not positive: 0\n");
 }
 
 // zsh lets a function break out of its caller's loop.
@@ -262,7 +262,7 @@ TEST(Function, NestingIsLimitedByFuncnest) {
   Shell sh;
   auto r = sh.run("FUNCNEST=20; r() { r; }; r");
   EXPECT_EQ(r.rc, 1);
-  EXPECT_EQ(r.err, "jfsh: r: maximum nested function level reached; increase FUNCNEST?\n");
+  EXPECT_EQ(r.err, "r: maximum nested function level reached; increase FUNCNEST?\n");
   EXPECT_EQ(sh.ctx.func_depth, 0);
 }
 
@@ -319,10 +319,10 @@ TEST(Typeset, Attributes) {
   EXPECT_EQ(out(sh, "export EX=5; env | grep '^EX='"), "EX=5\n");
   auto r = sh.run("readonly RO=1; RO=2");
   EXPECT_EQ(r.rc, 1);
-  EXPECT_EQ(r.err, "jfsh: read-only variable: RO\n");
+  EXPECT_EQ(r.err, "jfsh:1: read-only variable: RO\n");
   EXPECT_EQ(sh.get("RO"), "1");
-  EXPECT_EQ(sh.run("typeset -Q x").err, "jfsh: typeset: bad option: -Q\n");
-  EXPECT_EQ(sh.run("local 1x=2").err, "jfsh: local: not an identifier: 1x\n");
+  EXPECT_EQ(sh.run("typeset -Q x").err, "jfsh:typeset:1: bad option: -Q\n");
+  EXPECT_EQ(sh.run("local 1x=2").err, "jfsh:local:1: not an identifier: 1x\n");
 }
 
 TEST(Typeset, GlobalFlagUpdatesTheOuterParameter) {
@@ -553,15 +553,15 @@ TEST(Compound15c, BraceGroupWordClosesTheGroup) {
 TEST(Compound15c, BangGroupIsOneWord) {
   Shell sh;
   // `(a*)` is a qualifier list there, as in zsh.
-  EXPECT_EQ(sh.run("echo !(a*)").err, "jfsh: number expected\n");
+  EXPECT_EQ(sh.run("echo !(a*)").err, "jfsh:1: number expected\n");
   EXPECT_EQ(out(sh, "! true; echo $?"), "1\n");
 }
 
 // An unclosed ( or [ is a bad pattern; a lone [ is a word.
 TEST(Compound15c, UnclosedGroupIsABadPattern) {
   Shell sh;
-  EXPECT_EQ(sh.run("echo a[b").err, "jfsh: bad pattern: a[b\n");
-  EXPECT_EQ(sh.run("echo a (b").err, "jfsh: bad pattern: (b\n");
+  EXPECT_EQ(sh.run("echo a[b").err, "jfsh:1: bad pattern: a[b\n");
+  EXPECT_EQ(sh.run("echo a (b").err, "jfsh:1: bad pattern: (b\n");
   EXPECT_EQ(out(sh, "echo ["), "[\n");
 }
 
@@ -581,7 +581,7 @@ TEST(CompoundM4Review, AlwaysRunsAfterAnError) {
   auto r = sh.run("{ echo $((1/0)); echo no } always { echo al $TRY_BLOCK_ERROR; "
                   "TRY_BLOCK_ERROR=0 }; echo after");
   EXPECT_EQ(r.out, "al 1\nafter\n");
-  EXPECT_EQ(r.err, "jfsh: division by zero\n");
+  EXPECT_EQ(r.err, "jfsh:1: division by zero\n");
   EXPECT_EQ(r.rc, 0);
   r = sh.run("{ echo $((1/0)); echo no } always { echo al $TRY_BLOCK_ERROR }; echo after");
   EXPECT_EQ(r.out, "al 1\n");
@@ -630,16 +630,16 @@ TEST(CompoundM4Review, FatalErrorsEndTheCommandLine) {
   Shell sh;
   auto r = sh.run("break; echo $?");
   EXPECT_EQ(r.out, "");
-  EXPECT_EQ(r.err, "jfsh: break: not in while, until, select, or repeat loop\n");
+  EXPECT_EQ(r.err, "jfsh:break:1: not in while, until, select, or repeat loop\n");
   EXPECT_EQ(r.rc, 1);
   EXPECT_EQ(out(sh, "continue; echo $?"), "");
   r = sh.run("for i in 1 2; do break x; echo $i; done");
   EXPECT_EQ(r.out, "");
-  EXPECT_EQ(r.err, "jfsh: break: argument is not positive: 0\n");
+  EXPECT_EQ(r.err, "jfsh:break:1: argument is not positive: 0\n");
   EXPECT_EQ(out(sh, "for i in 1 2; do break -1; echo $i; done"), "");
   r = sh.run("f() { f }; f; echo st $?");
   EXPECT_EQ(r.out, "");
-  EXPECT_EQ(r.err, "jfsh: f: maximum nested function level reached; increase FUNCNEST?\n");
+  EXPECT_EQ(r.err, "f: maximum nested function level reached; increase FUNCNEST?\n");
   // FUNCNEST is arithmetic: `abc` is 0.
   r = sh.run("FUNCNEST=abc; f() { echo in }; f; echo after");
   EXPECT_EQ(r.out, "");
@@ -652,10 +652,10 @@ TEST(CompoundM4Review, FatalErrorsEndTheCommandLine) {
   EXPECT_EQ(out(sh, "for i in ${x?u}; do :; done; echo $?"), "");
   r = sh.run("f() { local 1=x; echo $1 }; f a");
   EXPECT_EQ(r.out, "");
-  EXPECT_EQ(r.err, "jfsh: local: not an identifier: 1\n");
+  EXPECT_EQ(r.err, "f:local: not an identifier: 1\n");
   r = sh.run("f() { local a[1]=x; echo $? }; f");
   EXPECT_EQ(r.out, "");
-  EXPECT_EQ(r.err, "jfsh: local: a[1]: can't create local array elements\n");
+  EXPECT_EQ(r.err, "f:local: a[1]: can't create local array elements\n");
   EXPECT_EQ(out(sh, "f() { local a=(1 2); local a[1]=x; echo $? $a }; f"), "0 x 2\n");
   EXPECT_EQ(out(sh, "a=(1 2); typeset a[1]=x; echo $? $a"), "0 x 2\n");
   // typeset goes on with its other names first.
@@ -663,7 +663,7 @@ TEST(CompoundM4Review, FatalErrorsEndTheCommandLine) {
             "1 3\n");
   r = sh.run("readonly r; read r <<< a; echo $?");
   EXPECT_EQ(r.out, "");
-  EXPECT_EQ(r.err, "jfsh: read-only variable: r\n");
+  EXPECT_EQ(r.err, "jfsh:1: read-only variable: r\n");
   EXPECT_EQ(out(sh, "for r in a b; do echo $r; done; echo $?"), "");
 }
 
@@ -677,7 +677,7 @@ TEST(CompoundM4Review, LoopsAndReadAssignAsAssignmentsDo) {
   EXPECT_EQ(out(sh, "set -- p q; for 1 2 in a b c; do echo $1 $2; done; echo $#"),
             "a b\nc\n2\n");
   EXPECT_EQ(out(sh, "read 1 <<< a; echo $1"), "a\n");
-  EXPECT_EQ(sh.run("read 1x <<< a; echo $?").err, "jfsh: not an identifier: 1x\n");
+  EXPECT_EQ(sh.run("read 1x <<< a; echo $?").err, "jfsh:1: not an identifier: 1x\n");
   // A reply is read as atoi does.
   EXPECT_EQ(out(sh, "select x in a b c; do echo \"[$x]\"; break; done <<< 1x"), "[a]\n");
 }
@@ -700,10 +700,10 @@ TEST(CompoundM4Review, TypesetBaseAndDigits) {
   EXPECT_EQ(out(sh, "typeset -F 2 w=1.5; typeset -i w; typeset -p w"), "typeset -i w=1\n");
   EXPECT_EQ(out(sh, "typeset -F 2 v=1.5; typeset -E v; echo $v"), "1.5e+00\n");
   EXPECT_EQ(out(sh, "float -F 3 fl=1; typeset -p fl"), "typeset -F fl=1.000\n");
-  EXPECT_EQ(sh.run("integer 8 o=9").err, "jfsh: integer: not an identifier: 8\n");
+  EXPECT_EQ(sh.run("integer 8 o=9").err, "jfsh:integer:1: not an identifier: 8\n");
   auto r = sh.run("typeset -i 1 q=3; echo $?");
   EXPECT_EQ(r.out, "1\n");
-  EXPECT_EQ(r.err, "jfsh: typeset: invalid base (must be 2 to 36 inclusive): 1\n");
+  EXPECT_EQ(r.err, "jfsh:typeset:1: invalid base (must be 2 to 36 inclusive): 1\n");
 }
 
 // A sourced file is outside the caller's loops, and an error ends just the
@@ -715,8 +715,8 @@ TEST(CompoundM4Review, SourcedFileErrors) {
   auto err = dir.file("err", "echo $((1/0))\necho after\n", test::sf::perms::owner_all);
   auto r = sh.run("for i in 1 2; do . " + brk.string() + "; echo it$i; done");
   EXPECT_EQ(r.out, "in\nit1\nin\nit2\n");
-  EXPECT_EQ(r.err, "jfsh: break: not in while, until, select, or repeat loop\n"
-                   "jfsh: break: not in while, until, select, or repeat loop\n");
+  EXPECT_EQ(r.err, brk.string() + ":break:2: not in while, until, select, or repeat loop\n"
+                   + brk.string() + ":break:2: not in while, until, select, or repeat loop\n");
   EXPECT_EQ(out(sh, ". " + err.string() + "; echo st $?"), "st 126\n");
 }
 
@@ -726,7 +726,7 @@ TEST(CompoundM4Review, ReadonlyInAFunctionIsLocal) {
   EXPECT_EQ(out(sh, "z=0; f() { readonly z=1; echo $z }; f; echo $z; z=3; echo $z"),
             "1\n0\n3\n");
   EXPECT_EQ(sh.run("setopt posixbuiltins; g() { readonly w=1 }; g; w=2").err,
-            "jfsh: read-only variable: w\n");
+            "jfsh:1: read-only variable: w\n");
 }
 
 // A new local is not exported, whatever it hides.
@@ -748,7 +748,7 @@ TEST(CompoundM4Review, FunctionNamesAreExpanded) {
   EXPECT_EQ(out(sh, "function \"foo\" { echo fn }; foo"), "fn\n");
   TempDir dir;
   EXPECT_EQ(sh.run("(cd " + dir.path.string() + "; zq*() { echo star })").err,
-            "jfsh: no matches found: zq*\n");
+            "jfsh:1: no matches found: zq*\n");
 }
 
 // zsh 5.9 forgets the `!` of `! f` once f has run commands: ERR_EXIT and
@@ -793,11 +793,11 @@ TEST(CompoundM4Review, UnclosedBracketIsABadPattern) {
   Shell sh;
   auto r = sh.run("case x in [) echo br;; esac; echo after");
   EXPECT_EQ(r.out, "");
-  EXPECT_EQ(r.err, "jfsh: bad pattern: [\n");
+  EXPECT_EQ(r.err, "jfsh:1: bad pattern: [\n");
   r = sh.run("[[ x = a[ ]]; echo $?");
   EXPECT_EQ(r.out, "");
   EXPECT_EQ(r.rc, 2);
-  EXPECT_EQ(sh.run("x='[a'; echo ${x#[}").err, "jfsh: bad pattern: [\n");
+  EXPECT_EQ(sh.run("x='[a'; echo ${x#[}").err, "jfsh:1: bad pattern: [\n");
   EXPECT_EQ(out(sh, "echo ["), "[\n");
 }
 
@@ -831,7 +831,7 @@ TEST(CompoundM4Review, LongAndDeepConditions) {
     for (int i = 0; i < 300000; ++i) left += " ) || a == b";
     auto r = sh.run(left + " ]]; echo after");
     EXPECT_EQ(r.out, "");
-    EXPECT_EQ(r.err, "jfsh: condition nested too deeply\n");
+    EXPECT_EQ(r.err, "jfsh:1: condition nested too deeply\n");
   });
 }
 
@@ -901,13 +901,13 @@ str run_binary(strv src) {
 // An error in a trap ends the trap, not the code it interrupted.
 TEST(CompoundM4Review2, ErrorInATrapEndsJustTheTrap) {
   EXPECT_EQ(run_binary("trap 'break' USR1; kill -USR1 $$; echo after"),
-            "jfsh: break: not in while, until, select, or repeat loop\nafter\n");
+            "jfsh:break:1: not in while, until, select, or repeat loop\nafter\n");
   EXPECT_EQ(run_binary("trap 'local 1=x; echo t2' USR1; kill -USR1 $$; echo after"),
-            "jfsh: local: not an identifier: 1\nafter\n");
+            "jfsh:local:1: not an identifier: 1\nafter\n");
   EXPECT_EQ(run_binary("trap 'echo $((1/0)); echo t2' USR1; kill -USR1 $$; echo after $?"),
-            "jfsh: division by zero\nafter 0\n");
+            "jfsh:1: division by zero\nafter 0\n");
   EXPECT_EQ(run_binary("TRAPUSR1() { echo $((1/0)) }; kill -USR1 $$; echo after $?"),
-            "jfsh: division by zero\nafter 0\n");
+            "TRAPUSR1: division by zero\nafter 0\n");
   Shell sh;
   EXPECT_EQ(out(sh, "f() { trap 'echo $((1/0))' EXIT }; f; echo after"), "after\n");
   // A function's EXIT trap runs on an `exit` in it too.
@@ -947,9 +947,9 @@ TEST(CompoundM4Review3, LocalSpecials) {
   Shell sh;
   auto r = sh.run("f() { local LINENO=50; echo $LINENO }; f");
   EXPECT_EQ(r.out, "");
-  EXPECT_EQ(r.err, "jfsh: read-only variable: LINENO\n");
-  EXPECT_EQ(sh.run("f() { local HISTCMD=3 }; f").err, "jfsh: read-only variable: HISTCMD\n");
-  EXPECT_EQ(sh.run("LINENO=5").err, "jfsh: read-only variable: LINENO\n");
+  EXPECT_EQ(r.err, "f: read-only variable: LINENO\n");
+  EXPECT_EQ(sh.run("f() { local HISTCMD=3 }; f").err, "f: read-only variable: HISTCMD\n");
+  EXPECT_EQ(sh.run("LINENO=5").err, "jfsh:1: read-only variable: LINENO\n");
   EXPECT_EQ(out(sh, "f() { local status; echo x }; f"), "x\n");
   EXPECT_EQ(out(sh, "f() { local -i OPTIND=3; echo $OPTIND }; f; echo $OPTIND"), "3\n1\n");
 }
@@ -960,8 +960,8 @@ TEST(CompoundM4Review2, TypesetCorners) {
   EXPECT_EQ(out(sh, "typeset -i 16 -x h=255; printenv h"), "16#FF\n");
   auto r = sh.run("typeset -F 1.5 x=1; echo $? $x");
   EXPECT_EQ(r.out, "1\n");
-  EXPECT_EQ(r.err, "jfsh: typeset: bad precision value: 1.5\n");
-  EXPECT_EQ(sh.run("typeset -i 1x h").err, "jfsh: typeset: bad base value: 1x\n");
+  EXPECT_EQ(r.err, "jfsh:typeset:1: bad precision value: 1.5\n");
+  EXPECT_EQ(sh.run("typeset -i 1x h").err, "jfsh:typeset:1: bad base value: 1x\n");
   EXPECT_EQ(out(sh, "f() { local TRY_BLOCK_ERROR=3; echo $TRY_BLOCK_ERROR }; f; "
                     "echo $TRY_BLOCK_ERROR"),
             "3\n-1\n");

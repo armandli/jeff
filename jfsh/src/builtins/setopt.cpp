@@ -40,6 +40,7 @@
 #include <jfsh/builtins/math.h>
 #include <jfsh/builtins/util.h>
 #include <jfsh/core/aliases.h>
+#include <jfsh/core/warn.h>
 #include <jfsh/editor/zle.h>
 #include <jfsh/exec/executor.h>
 #include <jfsh/glob/glob.h>
@@ -106,9 +107,8 @@ bool dosetopt(OptIndex idx, bool value, OptionState& new_opts, ExecContext& ctx)
 // Sets option `info` to `on` (already accounting for a `no` prefix).
 bool set_option(strv cmd, const OptionInfo& info, bool on, ExecContext& ctx, strv shown) {
   if (dosetopt(info.index, on, ctx.opts, ctx)) return true;
-  s::fprintf(stderr, "jfsh: %.*s: can't change option: %.*s\n",
-             static_cast<int>(cmd.size()), cmd.data(),
-             static_cast<int>(shown.size()), shown.data());
+  zwarnnamf(cmd, "can't change option: %.*s",
+            static_cast<int>(shown.size()), shown.data());
   return false;
 }
 
@@ -116,8 +116,7 @@ bool set_option(strv cmd, const OptionInfo& info, bool on, ExecContext& ctx, str
 bool set_letter(strv cmd, char c, bool on, ExecContext& ctx) {
   auto l = ctx.opts.letter(c);
   if (not l) {
-    s::fprintf(stderr, "jfsh: %.*s: bad option: -%c\n", static_cast<int>(cmd.size()),
-               cmd.data(), c);
+    zwarnnamf(cmd, "bad option: -%c", c);
     return false;
   }
   char shown[3] = {'-', c, '\0'};
@@ -129,8 +128,7 @@ bool set_named(strv cmd, strv name, bool on, ExecContext& ctx) {
   bool negated = false;
   auto info = OptionState::find(name, &negated);
   if (not info) {
-    s::fprintf(stderr, "jfsh: %.*s: no such option: %.*s\n", static_cast<int>(cmd.size()),
-               cmd.data(), static_cast<int>(name.size()), name.data());
+    zwarnnamf(cmd, "no such option: %.*s", static_cast<int>(name.size()), name.data());
     return false;
   }
   return set_option(cmd, info->get(), on != negated, ctx, name);
@@ -301,7 +299,7 @@ int builtin_set(vec<str>& args, ExecContext& ctx) {
     // zsh's setaparam fails as an assignment does: no builtin's name, and
     // the command line ends, but bin_set still returns 0.
     if (auto r = ctx.params.set_array(*array_name, s::move(rest)); not r) {
-      s::fprintf(stderr, "jfsh: %s\n", r.error().message.c_str());
+      zwarn(r.error().message);
       ctx.aborting = true;
     }
     return 0;
@@ -542,7 +540,7 @@ int builtin_getopts(vec<str>& args, ExecContext& ctx) {
   bool set_failed = false;
   auto set = [&](str v) {
     if (auto r = ctx.params.set_scalar(var, s::move(v)); not r) {
-      s::fprintf(stderr, "jfsh: %s\n", r.error().message.c_str());
+      zwarn(r.error().message);
       ctx.aborting = ctx.abort_line = true;
       set_failed = true;
     }
@@ -561,8 +559,8 @@ int builtin_getopts(vec<str>& args, ExecContext& ctx) {
     } else {
       // zsh's zwarn: not named by the builtin.
       str shown{(*word)[0] == '+' ? '+' : '-', ch};
-      s::fprintf(stderr, "jfsh: %s\n", kind == '?' ? ("bad option: " + shown).c_str()
-                         : ("argument expected after " + shown + " option").c_str());
+      zwarn(kind == '?' ? "bad option: " + shown
+                        : "argument expected after " + shown + " option");
       ctx.optarg.clear();
     }
     return 0;

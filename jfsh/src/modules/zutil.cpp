@@ -37,6 +37,7 @@
 #include <jfsh/builtins/math.h>
 #include <jfsh/builtins/util.h>
 #include <jfsh/core/aliases.h>
+#include <jfsh/core/warn.h>
 #include <jfsh/exec/executor.h>
 #include <jfsh/glob/glob.h>
 #include <jfsh/modules/support.h>
@@ -52,7 +53,7 @@ bool set_scalar(ExecContext& ctx, const str& name, str value) {
 
 bool set_array(ExecContext& ctx, const str& name, vec<str> value) {
   if (auto r = ctx.params.set_array(name, s::move(value)); not r) {
-    s::fprintf(stderr, "jfsh: %s\n", r.error().message.c_str());
+    zwarn(r.error().message);
     ctx.aborting = ctx.abort_line = true;
     return false;
   }

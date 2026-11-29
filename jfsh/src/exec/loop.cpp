@@ -46,6 +46,7 @@
 #include <algorithm>
 
 #include <jfsh/core/aliases.h>
+#include <jfsh/core/warn.h>
 #include <jfsh/exec/subst.h>
 #include <jfsh/parser/parser.h>
 
@@ -169,12 +170,12 @@ void check_mail_files(Executor& ex, const vec<str>& entries) {
     auto q = entry.find('?');
     str file = entry.substr(0, q);
     if (file.empty()) {
-      s::fprintf(stderr, "jfsh: empty MAILPATH component: %s\n", entry.c_str());
+      zwarnf("empty MAILPATH component: %s", entry.c_str());
       continue;
     }
     struct stat st{};
     if (::stat(file.c_str(), &st) != 0) {
-      if (errno != ENOENT) s::fprintf(stderr, "jfsh: %s: %s\n", s::strerror(errno), file.c_str());
+      if (errno != ENOENT) zwarnf("%s: %s", s::strerror(errno), file.c_str());
       continue;
     }
     if (S_ISDIR(st.st_mode)) {

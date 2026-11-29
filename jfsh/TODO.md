@@ -546,13 +546,11 @@ tests in `tests/subst_test.cpp`, `GlobPatternMatch.LongSubjectsAndPatterns`,
 
 **Left**
 - (`CSH_NULL_GLOB` came in M12's review.)
-- A quote the input ends inside doesn't stop a `-c` string or an `eval`: `echo 1; echo 2
-  "abc` runs both (zsh: `unmatched "`, status 1, nothing runs); `eval 'echo "abc'`
-  likewise.  Reason: the lexer only marks the word incomplete (for the line editor).
-- `${x:=~/b}` assigns `~/b`; zsh expands the operand's `~` first (`$HOME/b`).
-- A case pattern's `~` and `=cmd` aren't expanded (`case $1 in ~)`, `=ls)`; zsh: `$HOME`, `/bin/ls`).
-- `"${=x:-a b c}"` doesn't split inside double quotes; `local status=1` and `local
-  ZSH_EVAL_CONTEXT=1` aren't refused as read-only; `coproc { … }` is a parse error.
+- (A quote, `${`, `$(` … the input ends inside; an operand's `~`, `=cmd` and braces;
+  a case pattern's `~` and `=cmd`; `"${=x:-a b c}"`; read-only special locals: done
+  in the follow-ups to M12's review.)
+- `coproc { … }` is a parse error, as is every `coproc` (`coproc cat` too): jfsh has no
+  coprocesses yet (no `coproc` parse, `print -p`, `read -p`, `>&p`). Reason: M19.
 - Locale: jfsh sets `LC_CTYPE` and `LC_COLLATE` once at startup; assigning `LANG` or
   `LC_*` in the shell does not call setlocale again as zsh does. MULTIBYTE patterns in
   builtins without the shell's options (`print -m`, `zstyle`, …) follow the locale only.
@@ -570,9 +568,6 @@ tests in `tests/subst_test.cpp`, `GlobPatternMatch.LongSubjectsAndPatterns`,
 - In double quotes an operand that makes several words keeps them apart in zsh:
   `"${x:-$@}"`, `"${x:+$@}"`, `"${x:-${a[@]}}"`, `"${x:-$a[@]}"`, `"${x:-${(@)a}}"`,
   `"${v+${(s:,:)c}}"` (`[1][2]`) and `"${x:-a$@b}"` (`[ap][q rb]`); jfsh joins them.
-- In a word that stays one word zsh brace- and tilde-expands an operand (multsub
-  runs prefork): `y=${t:+{1,2}}` gives `1 2`, `y=${t:+x{1,2}}` `x1 x2`,
-  `${z::=x{1,2}}` assigns `x1 x2`, and `y=${x:-~}`, `y=${x:-~/a}` expand the tilde.
 - zsh quirks not copied: in double quotes zsh ends an operand at its first `}`
   (`"${z:+{1,2}}"` gives `}`, jfsh an empty word), and it expands a here-string after
   forking, so `cat <<< ${z=Q}` (and a here-document's `${u:=…}`) leaves the
@@ -604,12 +599,11 @@ tests in `tests/subst_test.cpp`, `GlobPatternMatch.LongSubjectsAndPatterns`,
   zsh evaluates it as arithmetic.
 - `setopt [no]braceexpand` is unknown: jfsh has no option aliases (zsh's BRACE_EXPAND is
   NO_IGNORE_BRACES).
-- The lexer accepts an unterminated `$(`, `"` or nesting cut off by the stack at the
-  end of the input and leaves the text as it is, where zsh reports a parse error.
+- A word nested too deeply for the stack at the end of the input is left as it is
+  (the lexer's error scan gives up there), where zsh reports a parse error.
 - A word ending in an unmatched `}` (`print a}`, `{a,b\}`) is a parse error in zsh
   and accepted by jfsh; under IGNORE_BRACES zsh accepts `print -r -- }` where jfsh
   gives a parse error.
-- An unmatched `"` inside `${…}` gives "bad substitution" where zsh says `unmatched "`.
 - `(q+)`/`(q-)` follow zsh for the cases tested (control characters, quotes, `~`, `=`
   at the start), not every corner of zsh's quotestring.
 - `(t)` decorates only parameters that exist in jfsh (jfsh has no `$IFS`, `$path`,
@@ -739,9 +733,6 @@ are read-only, also as locals (zsh's other read-only specials may be made local)
 - Fixed in the review: deeply nested `[[ ( ( … ) ) ]]` crashed the condition parser
   (found in the M3 review); the parser no longer recurses. The short forms, function
   redirections and `EF_NOFORK` items that were here were done in M14.
-- A parse error in an autoloaded file (`echo body ${`) makes jfsh say "bad
-  substitution" and exit 1; zsh says "closing brace expected", the call fails with 1
-  and the shell goes on. Found in M12's review, as on main.
 - zsh's job and process text for a multi-process job lists each process on its own line
   (`sleep 1 2>&1 |` / `cat`); jfsh prints the pipeline on one line.
 - `$TRY_BLOCK_INTERRUPT` is set for Ctrl-C and failed signal traps only (`interrupt`);
@@ -749,9 +740,6 @@ are read-only, also as locals (zsh's other read-only specials may be made local)
 - `x=$(case a in a) echo c;; esac)`: the lexer's `$(…)` scan ends at the pattern's `)`
   (a parse error); zsh parses the command substitution.
 - `$é` and other multibyte parameter names don't expand (for-loop names accept them).
-- `-c 'x=(a⏎'` (an array assignment the input ends in) is accepted silently with status
-  0; zsh reports a parse error. jfsh's parse doesn't fail on input the lexer marks
-  incomplete (as for an unclosed `"`, see M3's Left list); doing so is a wider change.
 - `$functions[f]` (zsh/parameter) holds the whole `f () { … }` text; zsh's holds only
   the body.
 - Job texts lack zsh's `; }` and `do;` details as well as its per-process lines.
@@ -1310,12 +1298,8 @@ zsh's matheval gives 0 for every operand while errflag is set (math.c): `-eq` 0,
   job's modes as saved. Reason: unclear zsh rule for when it saves a job's tty modes.
 - `trap 'echo (' INT` is a parse error in jfsh; zsh parses `echo (` and fails at run time
   with "bad pattern". Reason: the parser's handling of a lone `(` (M3/M4).
-- An unterminated quote at the end of a string (`trap "'a" INT`, `eval "echo 'a"`) is
-  accepted by the lexer; zsh says "unmatched '". Reason: lexer (M3).
 - An exported special keeps updating in the environment (`export SECONDS`); zsh's
   environment copy changes only on assignment. Reason: parameters (M3/M17), as on main.
-- In an interactive shell zsh prints builtin errors without `zsh:` (`fg: no current
-  job`); jfsh always prefixes `jfsh:`. Reason: how all of jfsh's errors are reported.
 - zsh 5.9's entersubsh loop stops before the last signal (SIGUSR2 on macOS), so a trap
   on it survives into subshells (`trap 'echo x' USR2; (trap)` lists it). Reason:
   deliberate, a zsh bug; jfsh resets it as any other.
@@ -1324,19 +1308,9 @@ zsh's matheval gives 0 for every operand while errflag is set (math.c): `-eq` 0,
 - A TRAPUSR1 that returns 5 while `$(kill -USR1 $$; exit 3)` is expanded in a function
   (`: $(…)`, `. ./s $(…)`) makes zsh exit with 3 or 1 (it varies between runs); jfsh
   always 1. Found in M12's review, as on main.
-- At EOF `select` sets `$REPLY` to "" in zsh (loop.c); jfsh keeps the old value
-  (`REPLY=old; select x in a b; do :; done </dev/null; echo "<$REPLY>"`). Found in
-  M12's review, as on main.
-- Nested `select`s on one stdin: zsh reads through a buffered `fdopen(dup(0))`, so the
-  outer one uses up a here-string and the inner one gets EOF; jfsh reads a line at a
-  time, so the inner one reads the next line. Found in M12's review, as on main.
-- A function's EXIT trap still sees the function in `$funcstack` (zsh's is empty by
-  then). Reason: the frame is popped after the trap; found in M12's review, as on main.
-- `trap "return 3" USR1` fired inside a sourced file leaves `$?` 3 after `source`
-  (zsh 0). Reason: how source ends on a trap's return; found in M12's review, as on main.
-- An autoloaded TRAPUSR1 (`autoload TRAPUSR1`, its body in $fpath) kills the shell on
-  the signal (zsh loads and runs it): `autoload` doesn't set the trap up. Found in
-  M12's review, as on main.
+- (select's `$REPLY` at EOF and its buffered input, a function's EXIT trap after its
+  frame, and autoloaded TRAPxxx functions: done in the follow-ups to M12's review;
+  `trap "return 3" USR1` in a sourced file already gave zsh's 0.)
 - In a function, `${x?}` runs the function's own EXIT trap in zsh (other errors don't);
   jfsh doesn't. (Neither runs the shell's.) Reason: zsh's hard-error flag escapes its
   "no trap after an error" check; a distinction jfsh's error flags don't make.
@@ -1591,15 +1565,15 @@ with its `name "$@"` line. Neither autoload path touches `$0`'s script name any 
 trap.
 
 **Left**
-- `exec . ./s` (or another builtin after `exec`): zsh runs the builtin (`.: no such file
-  or directory`, 127); jfsh execs a program of that name (`permission denied: .`, 126).
-  Found in M12's review, as on main.
+- (`exec` of a builtin or a function, and `noglob` after `exec`, came in the
+  follow-ups to M12's review.)  `- noglob echo a*` and `x=noglob; exec $x echo a*`
+  still glob, where zsh doesn't: the precommand words are read before expansion.
 - Done elsewhere: `f() {}` and `< <(cmd)` (M14); `bindkey`/`zle`/`vared` (M9); `fc -p/-P`
   and the default aliases `run-help` and `which-command` (M9's review).
   Planned elsewhere (M17): `typeset -Z/-L/-R` padding and `-t` (and `functions -t/-T`);
   `autoload -w`; `read -z -c -l -n -p`; `print -z`; `hash -d`; a forked stage's
-  HASH_CMDS; zsh's line numbers and `(eval)` in messages, and no `zsh:` prefix in an
-  interactive shell. Coprocesses (`print -p`, `coproc` in a function) are M19's.
+  HASH_CMDS. (zsh's message prefixes came in the follow-ups to M12's review.)
+  Coprocesses (`print -p`, `coproc` in a function) are M19's.
   (Special-builtin errors under POSIX_BUILTINS, `emulate -l`, `emulate nosuch`, its `-c`
   messages and sticky emulation came in M12's review.)
 - `typeset -u`/`-l` fold the value when it is assigned; zsh keeps it as given and
@@ -1654,8 +1628,6 @@ trap.
   to replace a function being run; an edge case.
 - `whence -S` of a name hashed with `hash m=path` follows the link in jfsh; zsh shows
   the hashed path alone. Reason: an edge of zsh's hashed-command path.
-- An unterminated quote at the end of a script read from standard input runs; zsh
-  says "unmatched '" with status 1. Reason: the lexer (M3), as for `eval` (M6's Left).
 - `x=$(nocorrect)` is a parse error in zsh (its par_event in the substitution); jfsh
   runs nothing there. Reason: jfsh parses the substitution's text as a list.
 - `if true; then nocorrect; fi` is a parse error in both, near `fi` in zsh and near `;`
@@ -1939,13 +1911,9 @@ logout file, zshexit and HISTFILE in
   (cd, PATH, redirections, …) aren't implemented anywhere.
 - (Single-letter options under `--emulate sh` or an `sh` `$0`, and the startup files
   under sh/ksh emulation, came in M12's review.)
-- Error messages name the shell (`jfsh:`), not the file or function zsh names
-  (`~/.zshenv:3:`, `f:`, `f:emulate:`, `./s:2:`), and interactive builtin errors keep
-  the prefix zsh drops; `$funcfiletrace` at the top names `jfsh`, zsh `zsh` (its
-  `$0`). Reason: M17's error-message prefixes.
-- `local LINENO` is "read-only variable" with status 1 in a `-c` string where zsh
-  leaves 0 (and `local LINENO` without a value gives zsh a local 0); `local SECONDS`
-  set back the shell's clock on return. Reason: local specials are M17's.
+- (zsh's message prefixes, `$funcfiletrace` of a file sourced at the top, and `local
+  LINENO`: done in the follow-ups to M12's review.)  `local SECONDS` sets back the
+  shell's clock on return. Reason: local specials are M17's.
 - `$funcfiletrace` and the other missing specials are M17's; zsh/datetime's
   `$EPOCHSECONDS` is loaded at startup (M10's decision; `zsh -f` doesn't).
 - PRIVILEGED doesn't skip the user's startup files (M17).
@@ -2514,10 +2482,10 @@ widgets keep the region), the describe-key cases in the widget test.
   differ in places the history doesn't decide: a comment inside an array assignment
   (`a=(x #c)`: zsh's comment eats the `)`), `echo a&&#c`, a `$(…)` holding
   here-documents run in a word (`echo $(cat <<E …) x` fails with "no matches found"),
-  `case … a)` inside `"$(…)"`, glob qualifiers like `(#a)`, a quote left open at the
-  end of input (`echo a"b` runs; zsh says `unmatched "`, so `echo a!"b !!"` differs
-  though the history step matches), a glob group open at a line's end (zsh's word goes
-  on over the newline, `echo x(a⏎#!!)` expands there; jfsh's lexer ends the command),
+  `case … a)` inside `"$(…)"`, glob qualifiers like `(#a)` (a quote left open at the
+  end of input is zsh's `unmatched "` since the follow-ups to M12's review), a glob
+  group open at a line's end (zsh's word goes on over the newline, `echo x(a⏎#!!)`
+  expands there; jfsh's lexer ends the command),
   here-documents in backquotes and two here-documents on one command (multios).
   Reason: M2/M3.
 - isearch: a search starting with `^` isn't anchored, and the zle-isearch-update and
@@ -3754,6 +3722,308 @@ goes on with `$?`.  select with one in its words shows its menu and takes one ch
 where the return is an `exit`, it shows nothing.  The repeated "trap return in a
 function or sourced file" test is `take_trap_return()` / `in_function_or_file()`.
 Tests: more rows in `TrapReturnsInSourcedFilesAndTypeset`.
+
+**Follow-ups to M12's review** (branch `jfsh-m12-followups`): the gaps outside M12 the
+review recorded in the Left lists of M3, M4, M6, M7 and M8, against zsh 5.9 (probes in
+the scratchpad's `fu/c*.txt` and `fu/hd.txt`, 524 probes, run three ways by `fu/p.py`,
+which compares error prefixes as printed: 472 as zsh's, main 150; `fu/all.sh` runs
+those and every earlier corpus, M10's to M12's review's, with no regression).
+- Error-message prefixes (M8, M7, M6): zsh's zwarning and zerrmsg, ported in
+  `core/warn.{h,cpp}` (`zwarn`, `zwarnnam`, `warn_prefix`): the script, sourced file,
+  function, `(anon)` or `(eval)` running (zsh's scriptname), a builtin's name, and the
+  line when there is one (`./s:cd:2: `, `f: `, `(eval):1: `, `jfsh:1: ` for a -c
+  string); with commands from standard input (interactive or not) nothing is named at
+  the top (`cd: …`, `jfsh: command not found: …`).  Every `jfsh: ` message goes
+  through
+  them (`builtin_error`, `mod_error`, the modules' `warn`); each call was checked
+  against zsh's zerr/zwarnnam (math errors and `typeset -i x=1+` name no builtin,
+  `test`/`[` do).  An eval under EVAL_LINENO names `(eval)`, also for `%N`; parse errors
+  name the file (`~/.jfshenv:2: parse error …`); a load message of an autoload
+  function names its caller (zsh's loadautofn), its parse error the function and the
+  file's line.  `$funcfiletrace` of a file sourced at the top names `jfsh` (or the
+  script), as zsh's own name.  The test files' expectations were rewritten to zsh's
+  format (the line numbers and names checked by the probes).
+- Input that ends inside a word (M3, M4, M6, M7): the lexer gives zsh's error for it
+  (`WordError`, from lex.c's gettokstr, dquote_parse and skipcomm): `unmatched "`
+  (or `'`, `` ` ``), `closing brace expected` for `${`, "parse error near" the word
+  (yyerror's 20 characters) for `$(`, `$((`, `$[`, `<(`, a case pattern's group and
+  an array assignment (its last element), an error inside a command substitution
+  followed by its own; the parser returns it, so nothing of a -c string, an eval or
+  a trap's text runs.  The line is where the input ended, counted from a function
+  body's start inside one (zsh's par_funcdef; line 0 names none).  A backslash at
+  the end of the input is dropped.  The line editor still continues such lines
+  (`is_incomplete`).
+- An autoloaded file that doesn't parse (M4): `af:2: closing brace expected`, the call
+  fails with 1, the shell goes on.
+- An operand of `${x:-…}`, `${x:+…}`, `${x=…}`, `${x:=…}`, `${x::=…}` (M3):
+  prefork's
+  braces (not for the `=` operand of a split result: PREFORK_SINGLE) and `~` and
+  `=cmd` at the start of each word, also in a word that stays one word
+  (`y=${x:-~}`, `y=${t:+x{1,2}}`, `${z::=x{1,2}}`).  Scalars (assignments, the case
+  word, here-strings, `[[ ]]` operands) get `=cmd` at the start, and assignments after
+  each `:`, as zsh's filesub (`x==ls`, `x=a:=ls`).
+- A case pattern, each `|` alternative of it, and a `[[ = ]]` pattern get `~` and `=cmd`
+  at their start (zsh's singsub); an error in the case word or a pattern ends the line
+  with status 0, as no arm ran.
+- `"${=x:-a b c}"` (M3): the operand as written is split at `$IFS` outside quotes and
+  substitutions, each piece one double-quoted word; blanks at the start and separators
+  at the end leave an empty word.
+- Read-only special locals (M3, M8): a value for a local of `$status`, `$ARGC`,
+  `$zsh_eval_context` (zsh's emulation), `$ZSH_EVAL_CONTEXT`, `$PPID`, `$HISTCMD`,
+  `$LINENO`, `$ZSH_SUBSHELL` or `$TTYIDLE` is "read-only variable": the line ends, a
+  function with status 0; `+r` is "can't change type of a special parameter"; without
+  a value (or with -h) the local is made.
+- select (M6): at the end of input `$REPLY` is emptied; choices are read through a
+  buffer as zsh's fdopen(dup(0)) and fgets(…, 256) (`SelectInput`): a line of 255 bytes
+  or more comes in pieces, a select takes more of a pipe than its line (a nested select
+  or a `read` in its body finds it gone), and closing puts a seekable file's offset
+  back.  Here-documents and here-strings are now temp files named after `$TMPPREFIX`,
+  as zsh's getherestr (`can't create temp file for here document: …`), so that
+  holds for them too.
+- A function's EXIT trap (M6) runs once the function is gone: its `$funcstack` entry,
+  locals, positional parameters, `$0` and script name are the caller's again.
+- An autoloaded TRAPxxx (M6) is that signal's trap from `autoload` on (zsh's shfunctab
+  addnode), loaded when the signal comes (`trap_function`); `trap` lists its stub, and
+  `trap cmd SIG` or `trap - SIG` drop it.
+- `exec` of a builtin or a function (M7): it runs in the shell, which then exits with
+  its status without the EXIT trap or zshexit (zsh's fake exec; an interactive shell
+  saves its history); an `exit`, or a `return` at the top, in it ends the shell the
+  usual way; under POSIX_BUILTINS exec runs only external commands.
+- Already as zsh's on main (M6): `trap "return 3" USR1` fired in a sourced file leaves
+  `$?` 0.  Left: every `coproc` is a parse error (no coprocesses before M19), so
+  `coproc { … }` is too.
+- The scratchpad's runners (`m12rv1/p.py`, `m12/reg/reg7.py`, `reg10.py`, `drv8.py`)
+  read jfsh's new `jfsh:1:`/`jfsh:cd:1:` prefixes as zsh's (`zsh:…`) before their own
+  normalisation, so main's old `jfsh: cd:` and the branch's compare alike; `fu/p.py`
+  compares strictly (only zsh's own name read as `jfsh`, `-n` normalises), `-p` lists
+  the probes that differ only in a prefix.  Run the corpora one at a time.
+Tests: `FollowupsM12.*` in `tests/followups_m12_test.cpp`; the expected error texts of
+the other test files moved to zsh's format.
+
+Follow-ups, round 1.  `exec` of a builtin or function exits only once it has been
+called: a failed redirection leaves the shell going on with status 1 (zsh's execerr).
+select with no stdin to dup finds its end at once (zsh 5.9 crashes).  An operand in an
+assignment's value (a scalar, a typeset/export/local argument, an array element) gets
+`~` and `=cmd` after each `:` too (PREFORK_ASSIGN: `y=${x:-a:~}`, `a=(${x:-b:=ls})`), as
+do an array assignment's own elements (`a=(a:~ =ls:x)`); the operand pass runs only for
+a field with an unquoted `{`, `:`, or `~`/`=` at its start.  `echo a \` at the end of
+the input keeps an empty word.  `noglob` after `exec` (and its options) or `builtin`
+stops globbing.  The lexer's error scan keeps a command substitution's inner error
+before `unmatched "` or `closing brace expected`; `((` and `for ((` the input ends
+inside are "parse error near" their text (the last part for `for`), `(( 1 )` near `)`.
+A backquote's text is parsed before it runs: an error there is zsh's, then "parse error
+in command substitution", status 1.  A grouped case arm, `(a|~)`, is one pattern to zsh:
+`~` expands at its start only before a `/`, `=cmd` names `cmd|…`, the later alternatives
+get neither.  `local '#'=5` (and `?`, `!`, `$`, `*`, `@`) is "not an identifier"; a
+special array local takes a scalar as its one element (`local argv=1`); `$UID`, `$EUID`,
+`$GID` and `$EGID` change the process's IDs, "failed to change … ID" ending the line (a
+local keeps the value).  Messages print the shell's names and texts through zsh's
+nicezputs (`^[`, `\t`, `\n`, NUL as `^@`).  `fu/p.py` also counts regressions with
+prefixes normalised.  Still different: an array assignment cut off at the end of a
+script (jfsh's parse error names its last element, zsh's the newline); the `af:1:` line
+number after `autoload -X`; `%x` and `$funcsourcetrace` for functions defined from
+standard input; `${x:-$(echo}` (zsh's parse error of the substitution's `}` first);
+`${x:-=(cmd)}` isn't a process substitution; `EUID=1` in front of a command;
+`$ZSH_SUBSHELL` (M17).  Tests: `FollowupsM12.ReviewRound1AsZshC` and more rows in
+`ExecOfBuiltinsAndFunctions`.
+
+Follow-ups, round 2.  `$UID`, `$EUID`, `$GID`, `$EGID` and `histchars`/`HISTCHARS`
+aren't taken from the environment (zsh's PM_DONTIMPORT), so no setuid runs at startup
+and nothing is exported.  A failed ID setter is a zerr as a failed autoload's: the
+command (typeset, read, an assignment, `${UID::=…}`) fails with 1, a new local's with
+the function's 0, and `(( ))` takes it back with 2; an unset ID parameter stays special.
+A scalar for a special array is one element only for a new local (`typeset argv=q` is
+"inconsistent type for assignment").  An operand's own prefork has no PREFORK_ASSIGN
+(`x=(${y:-=ls:a})` is "ls:a not found"); in an assignment's value the operand's text
+then gets the assignment's `~` and `=cmd` after each `:` (joined in a scalar:
+`x=${y:-{a,b}:~}` gives `a:~ b:$HOME`).  `exec` of an autoload that can't be loaded
+leaves the shell with 1.  Messages print their arguments through a port of nicezputs
+with no exception for newlines (zsh's own trailing newlines, zftp's and sysopen's, are a
+raw tail of zwarnnam); in a multibyte locale a non-printing character is `\uXXXX` and a
+stray byte `\M-…`.  A backquote's text is parsed once, the child runs that program.
+`for ((` cut off names its last part with text, or `((`; WordError and read_arith share
+`parse_error_near`.  In double quotes a `\` in a `${=…}` operand quotes only `$`, `` `
+``, `"` and `\`.  MAGIC_EQUAL_SUBST does `=cmd` after `:`.  `fu/p.py` reads output bytes
+with backslashreplace and `-n` strips the old `jfsh: cmd:` form only for builtin names
+(`fu/builtins.list`).  Still different: `${x:-a:~}bc` (zsh sees `~bc` across the
+operand's end); `- noglob echo a*` and `x=noglob; exec $x echo a*` glob; `emulate sh -c
+'f() { cd /nx; }; f'` gives zsh `f:cd:1:` (jfsh `f:cd:`); `KEYBOARD_HACK` isn't special
+(imported); `EUID=1` in front of a command; under SH_FILE_EXPANSION an array element's
+`~` and `=cmd` after `:`; in a single-byte locale bytes above 127 print as they are.
+Tests: `FollowupsM12.ReviewRound2AsZshC` and `ProcessIdParameters`.
+
+Follow-ups, round 3.  (The gate on the operand pass this round added was too narrow and
+misdescribed zsh; round 4 replaces it.)  `UID=… cmd` (and EUID, GID, EGID) goes through
+the setter: a failure stops the command (a function's whole line), a success exports the
+value for it.  A failed setter halts `(( ))` at once (`x=1, UID=0, y=2` leaves y unset,
+status 2), and a subscript's (`a[UID=0]=1`) gives no second error.  A C1 control prints
+as `\M-^X`, also as a byte of a single-byte locale.  Loading an autoload for a call (or
+a trap) names $0 after the function under FUNCTION_ARGZERO, so a script's load error is
+`TRAPUSR1:1: …` (`load_autoload_as_call`); after a failed `autoload +X` the function is
+an empty body (zsh's dummy_eprog): calls run nothing with status 0, and it still lists
+as marked. Still different: `${(U)x:-a:~}` (zsh `A:$HOME`; main too); U+E0001 prints raw
+in zsh, `\U000e0001` in jfsh; `private UID` gives `UID=0` (zsh the getter's value);
+`TRAP1() {…}; kill -1 $$` zsh ignores, jfsh dies; `f() { readonly UID=0; }; f` zsh
+"read-only variable: UID", jfsh "failed to change user ID"; `y=${x:-a:~}${x:=b:~}` zsh
+"no such user or named directory: b"; under `emulate sh -c` a function's `$LINENO` is 0
+where zsh's is 1 (`af:1:` after `autoload -X`); a prefix `SECONDS=…`/`OPTIND=…` in front
+of a function (main too).  Tests: `FollowupsM12.ReviewRound3AsZshC`, more rows in
+`ProcessIdParameters` and `AutoloadedTrapFunctions`.  The test Shell is named as a -c
+string (`jfsh`), so four `BuiltinsM7Review.BuiltinsAsZshC` rows that had the function's
+name now have zsh's `jfsh:1:`.
+
+Follow-ups, round 4.  zsh's "tokens survive" model for an operand in an assignment's
+value: the operand's `~`, `=` and `:` as written (none quoted or from an expansion) stay
+active in the word (`Value::assign_tokens`, made unquoted again when the value goes into
+the field), so the assignment's own filesub (`Expander::scalar`, `words(…, true)`)
+expands them on the final value, after case, join and split flags and through nesting:
+`y=${${x:-a:~}}`, `${(L)x:-a:~}`, `${(U)x:-a:~}` (`A:$HOME`), `${=x:-a:=ls}`,
+`${x:-${z:-a:~}}`, and `y=${x:-a:~}bc` is zsh's "no such user or named directory: bc".
+(e), (V), (Q), (%), `#`, modifiers, pattern operations and the `=` family rebuild the
+text, which comes out literal (also for a plain operand nested in one).  After a failed
+`autoload +X` a call runs nothing (status 0) but no body is stored, so `whence`,
+`which`, `type` and `$functions` still show the autoload, and each `+X` tries the load
+again.  `.` of a missing file names $0 after it under FUNCTION_ARGZERO, so a script's
+message is `./nofile:.:1: …`.  Still different: `UID=0 true &` gives `wait` 1 (zsh 0);
+`%x` in an autoloaded function run from a script names the script (zsh the function's
+file); `setopt shfileexpansion globsubst; y=${x:-a:~}` and `emulate sh/ksh -c
+'y=${x:-a:~}'` give `a:$HOME` (zsh `a:~`, main too); `${+x:-${z:-a:~}}` is 0 (zsh's
+parse takes `+x:-…` otherwise); `typeset -i x=1+` status 1 (zsh 0) and `trap 'echo exit
+[$v]' EXIT` in a function, no-match status (main too).  Tests:
+`FollowupsM12.ReviewRound4AsZshC` and more rows in `AutoloadedTrapFunctions`.
+
+Follow-ups, round 5.  The operand's tokens are tracked per character
+(`Value::token_mask`: '1' at an `~` or `=` the operand wrote unquoted, '0' at another),
+so only those are made active again in the word (`reactivate`); text laid out
+differently (joined) gets them back only when all were tokens.  A value that (e), (Q),
+(V), (%), `#`, a modifier or a pattern operation rebuilt also loses them in the words it
+keeps (`drop_tokens`): `y=${x:-${(e):-a:~}}` is `a:~`, `y=${x:-${(e)x:-a:~}:~}`
+`a:~:$HOME`, and a substitution's or a parameter's `~` stays text (`${x:-a:~$(echo
+':~')}` is `a:$HOME:~`).  An assignment's `~` and `=cmd` after `:` follow any `:`,
+quoted or from an expansion, as zsh's strchr (`y="a:"~`, `v=a:; y=$v~`), only the `~` or
+`=` itself must be active.  After a failed `autoload +X` a call is one of a shared empty
+function, never stored: its redirections, prefix assignments, xtrace and `exec` work as
+for any function.  Still different: `${(b)x:-a:~}` (zsh `a:$HOME`),
+`${${x:-a:~}:s/a/b/}` (zsh `b:$HOME`), `${(pj:\::)x:-a:~}`, `${x:-${x:-a:~}[1,3]}` (zsh
+"no directory expansion: ~[1,3]"), `h=([k]=${x:-a:~})` (zsh "bad subscript for direct
+array assignment"); after a failed `autoload +X`, `autoload -R f` (zsh status 1, two
+messages), `autoload +X $PWD/d/f` (zsh 1, jfsh loads it) and `${(t)functions[f]}` (zsh
+empty).  Tests: `FollowupsM12.ReviewRound5AsZshC` and more rows in
+`AutoloadedTrapFunctions`.
+
+Follow-ups, round 6.  `~` and `=cmd` after the first `=` are PREFORK_TYPESET's, only a
+command word's under MAGIC_EQUAL_SUBST (there also `k==ls`, and after a `:` only past
+that `=`); an assignment's value and an array's elements, with or without the option,
+get PREFORK_ASSIGN's start and after-`:` ones (`y=a=~`, `y=${x:-a=~}`,
+`o=(--prefix=~/x)`, `typeset -A h=(k a:~ j a=~)` are `a=~` where they were `a=$HOME`;
+`o=(=~)` is "~ not found").  The operand's token mask has one place per character, so a
+case flag that changes a character's byte length keeps it aligned
+(`y=(${(L)x:-Ɐ:"~" İ:~})` is `ɐ:~ i:$HOME`).  Under SH_FILE_EXPANSION an assignment's
+value has them on the word as written, after each `:` outside its expansions, and none
+in what the parameters give (GLOB_SUBST's tokens neither: `emulate sh -c
+'y=${x:-a:~}'` is `a:~`); an array's elements after each `:` too (`a=(a:~)`), and
+never MAGIC_EQUAL_SUBST's (as on main before).  Still different, as on main: the flag
+`(a)` is "error in flags" (`${(Oa)x:-…}`), and `o=([1]=a:~)` globs (zsh 5.9 `a:~`, jfsh
+"no matches found").  Tests: `FollowupsM12.ReviewRound6AsZshC`.
+
+Follow-ups, round 7.  SH_FILE_EXPANSION's `~` and `=cmd` are those of the lexed word: an
+unquoted `~` in a `${…}` counts (`emulate sh -c 'y=${x:-a:~/b}'` is `a:$HOME/b`, `~}`
+stays), the text of a `$(…)` (nested parens counted) or `…` never does
+(`` y=`echo a:~/x` `` is `a:~/x`), and in an assignment any `:` starts one (also `\:`).
+Under PREFORK_TYPESET the start is done first, its error first (`echo =ls=~` is "ls=~
+not found"), and the first `=` is looked for in what it gave.  The words of a
+BINF_MAGICEQUALS builtin (typeset, declare, export, float, integer, local, private,
+readonly, alias, hash) not parsed as the reserved word are PREFORK_TYPESET's once the
+words so far name it past the precommand modifiers (`builtin typeset a=b:~`, `$t`,
+`\typeset`, `noglob typeset`, `alias x=~`, `hash foo==ls`); the reserved word's are never
+MAGIC_EQUAL_SUBST's (`typeset "a"=b:~` stays, as zsh's `type != WC_TYPESET`).  The words
+are expanded one at a time for it, CSH_NULL_GLOB's "no match" still for the whole list.
+Still different, as on main: `$(case a in a) echo b;; esac)` and `${x:-$(echo })}` are
+parse errors; `~éé` (a non-ASCII user name) stays literal (zsh "no such user or named
+directory: éé"), also `${(r.4..é.)x:-:~}`; `integer a=~` is status 1 (zsh 0); `builtin
+typeset -a a=b:~` assigns (zsh "inconsistent type for assignment"); `${(C)x:-éa}` with a
+combining accent is `ÉA` (zsh `Éa`); NO_MULTIBYTE `(L)` of a multibyte character; the
+order `typeset -A` lists elements in; `ǅ` title case (libc); `disable -r typeset`; `hash
+-d`.  Tests: `FollowupsM12.ReviewRound7AsZshC`.
+
+Follow-ups, round 8.  The search for a BINF_MAGICEQUALS builtin reads the precommand
+modifiers as zsh's execcmd_exec (`name_command`): `builtin`, `-` and `exec` (its options
+read there, never as the command) also after `builtin`, a function first unless after
+`builtin` or `command`; a word read as the command that gives no words or keeps a token
+(an active glob character, a literal `-`) ends it with none (`c=; $c export b=~/x`,
+`expor? b=~/x`, ` - typeset` stay `~/x`; `builtin builtin export`, `x=-; $x typeset`
+expand).  The words are expanded one at a time only until the command is named, then the
+rest at once (20 words, 300k runs: 1.18 s before, 0.90-0.92 s now, main 0.86 s; the rest
+of the gap predates this round).  PREFORK_TYPESET is every word's of such a command or
+under MAGIC_EQUAL_SUBST, with or without `=`: without one only the start, ended by a `:`
+(`echo ~:x =ls:x` is `$HOME:x /bin/ls:x`).  filesub goes left to right, the first error
+ending it: the start, after the first `=`, after each `:` (`a==nosuch:=nosuch2` is
+"nosuch not found").  Still different, as on main: a reserved word typeset whose value
+fails to expand leaves status 1 (zsh 0: `true; export a==nosuch; echo $?`, `local
+a==nosuch`, `export a=$((1/0))`, `export a=(=nosuch)`, `setopt cshnullglob; typeset b=1
+q*`, `integer a=1+`); zsh does all substitutions before any globbing (`echo * $(touch
+zz)` lists zz); the reserved word typeset goes before a function, an autoload or
+`disable` (`function export {…}; export a=1` runs the builtin, `autoload -Uz local`,
+`disable typeset`; `typeset() {…}` is a parse error in jfsh); `x=noglob; $x echo *`
+(zsh `*`); `typeset -Z`; `setopt nonomatch; x=export; $x =nosuch=a` (zsh "bad
+assignment", status 0).  Tests: `FollowupsM12.ReviewRound8AsZshC`.
+
+Follow-ups, round 9.  `name_command` checks each word it reads as the command or a
+modifier for tokens (a per-word flag from `Expander::words_into`), also after exec's and
+command's options (`command expor?`, `exec typese?`, `exec - export` stay); under
+POSIX_BUILTINS nothing after exec is looked at; exec's -a takes a word only when its
+value isn't in the same one (one helper with exec_simple_command: `-afoo`, `-al`, `-aa`);
+every modifier but `builtin` and `command` clears what those chose (`builtin exec hash`
+runs a function `hash`).  noglob drops a `builtin` before it (`builtin noglob f` runs
+the function), and `-` is read as a modifier there too (`- noglob echo a*`).  A
+value-less local of a read-only special is read-only with the special's value, type and
+base (`local PPID` is `typeset -i10 -r PPID=…`; LINENO's and HISTCMD's now listed).
+Simple commands: words appended in place (`words_into`), `~` and `=` checked inline,
+brace expansion skipped for words without `{`, exec_simple_command's arguments by
+reference.  Timings (hyperfine, `: a … t` 600k runs / `:` 2M / `: a … i` 300k): main
+1.71 / 1.10 / 0.50 s, round 8 about 1.84 / 1.25 / 0.55 s (scaled), now 1.28 / 1.08 /
+0.38 s.
+Still different, as on main: `fflush(nullptr)` after each builtin is about a fifth of a
+builtin loop; `local ZSH_SUBSHELL`/`TTYIDLE` are empty (not parameters here) and
+`typeset -p` of them, or of ERRNO, is "no such variable" (zsh prints nothing); functions
+named noglob, builtin or exec are never called; `disable builtin; builtin export …`
+still runs (zsh "command not found: builtin"); `setopt posixbuiltins; command -p export
+…` and `builtin command export …` are "command not found: export"; `setopt
+posixbuiltins; command noglob echo a*` globs; `set -x; (builtin exec echo hi)` and
+`(exec exec export …)` trace two lines (zsh one), `x=(exec -a); $x export b` traces
+`'b=~/x'` (zsh `export`); `disable export; export b=~/x` (zsh still runs the reserved
+word); `export -x` isn't "bad option"; `x=export; time $x b` is a parse error; `float
+b=~` is status 1 (zsh 0).  Tests: `FollowupsM12.ReviewRound9AsZshC`.
+
+Follow-ups, round 10.  A read-only special, and a function's local of one (now marked
+special too), keeps -r (`+r` is "can't change type of a special parameter", also at the
+top) and its type: an integer special but $SECONDS takes no -F or -E (`local -F LINENO`,
+`local -E PPID`, `local -F EUID`, `local -F RANDOM`), while `typeset -i8 PPID` only
+changes the base.  A nested local of one takes its caller's value, type and base (`local
+-i8 PPID` then `local PPID` in a callee is `typeset -i8 -r PPID=…`), and `local -i`
+alone gives no base (`typeset -ir PPID=…`).  After exec, a word that gave nothing
+following an option or -a's value is zsh's error ("exec requires a command to execute",
+"exec flag -a requires a parameter"); right after exec it ends the options.  Still
+different, as on main: after such an empty word zsh reads the next word as the command
+(`exec $x -l alias` is "command not found: -l"); disabled modifiers still act (`disable
+noglob; noglob typeset a=~`, zsh 127; `disable exec; (exec typeset a=~; echo y)`, zsh
+"command not found: exec" then `y`; `disable command; command typeset a=~`, zsh 0, jfsh
+127); a quoted or escaped noglob isn't one (`"noglob" echo /bin/z*`, `\noglob`, `builtin
+"noglob"`); `local zsh_eval_context` and `local ZSH_EVAL_CONTEXT` are listed without
+-T; `integer a=~`, like `float b=~`, is status 1 (zsh 0).  Tests:
+`FollowupsM12.ReviewRound10AsZshC`.
+
+Follow-ups, round 11 (review approved; still different, all as on main).  `typeset -T`
+on a special isn't refused (`typeset -T PPID ppid; ppid=(1 2)` changes $PPID; zsh "can't
+change type of a special parameter", status 1, and `typeset -T x status` goes on where
+zsh ends the line).  COLUMNS, LINES, SHLVL and ERRNO are held as scalars, so `typeset -F
+COLUMNS` is accepted and `local ERRNO` / `local SHLVL` list as `typeset ERRNO=''` (zsh
+`-i10 … =0`).  `local -x` of a special (status, RANDOM, PPID, LINENO) exports it; zsh
+doesn't.  `local ARGC`, like ZSH_SUBSHELL and TTYIDLE, gets an empty value (zsh
+`typeset -i10 -r ARGC=<count>`).  `${(t)}` of a `-h` local of a special reads the hidden
+special (`local -h status=4` gives `integer-local-readonly-special`; zsh
+`scalar-local-hide`).  The `exec $x -l` item above also holds after `builtin`:
+`x=; builtin $x exec -l echo hi` runs echo (zsh "command not found: -l", 127).
 
 **Remaining**
 - Function tracing (`functions -t`/`-T`, PM_TAGGED) doesn't exist, so `emulate` in a
@@ -5008,8 +5278,8 @@ superseded: compsys is zsh's shell-function library, run as is.
   item).
 - Functions added by `zsh -f` are defined (M7 left item; the function bodies are
   M18's problem; the default aliases `run-help` and `which-command` are M9's review's).
-- Error messages name the shell as `zsh:` under emulation; add zsh's line
-  numbers and `(eval)` where it uses them (M7 left item).
+- Error messages name the shell as `zsh:` under emulation (zsh's line numbers and
+  `(eval)` came in the follow-ups to M12's review).
 
 **Specials**
 - `$IFS` as a parameter with zsh's default ` \t\n\0` (`echo "[$IFS]"`); jfsh splits

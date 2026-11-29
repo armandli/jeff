@@ -15,6 +15,7 @@
 #include <jfsh/builtins/math.h>
 #include <jfsh/builtins/util.h>
 #include <jfsh/core/aliases.h>
+#include <jfsh/core/warn.h>
 #include <jfsh/exec/executor.h>
 #include <jfsh/glob/glob.h>
 #include <jfsh/parser/parser.h>
@@ -50,8 +51,16 @@ int source_common(vec<str>& args, ExecContext& ctx, bool cwd_first) {
   // Under POSIX_BUILTINS a missing file is zsh's zerrnam, which makes
   // the shell exit (unless after `command`), else just a warning.
   auto path = find_sourced(args[1], cwd_first, ctx);
+  // zsh's bin_dot names $0 after the file (FUNCTION_ARGZERO) before it
+  // opens it, so a script's message names the file.
+  auto named_error = [&](const str& msg) {
+    opt<str> saved;
+    if (ctx.opts.get(OPT_FUNCTIONARGZERO)) saved = s::exchange(ctx.arg0, args[1]);
+    builtin_error(cmd, msg);
+    if (saved) ctx.arg0 = s::move(*saved);
+  };
   if (not path) {
-    builtin_error(cmd, "no such file or directory: " + args[1]);
+    named_error("no such file or directory: " + args[1]);
     ctx.special_error = ctx.opts.get(OPT_POSIXBUILTINS);
     return 127;
   }
@@ -62,7 +71,7 @@ int source_common(vec<str>& args, ExecContext& ctx, bool cwd_first) {
     str why = s::strerror(errno);
     if (why.size() > 1 and not s::isupper(static_cast<unsigned char>(why[1])))
       why[0] = static_cast<char>(s::tolower(static_cast<unsigned char>(why[0])));
-    builtin_error(cmd, why + ": " + args[1]);
+    named_error(why + ": " + args[1]);
     ctx.special_error = ctx.opts.get(OPT_POSIXBUILTINS);
     return 127;
   }
@@ -113,7 +122,11 @@ int builtin_eval(vec<str>& args, ExecContext& ctx) {
   // EVAL_LINENO (zsh's eval()).
   EvalContextScope context{ctx, "eval"};
   opt<FuncFrame> frame;
-  if (ctx.opts.get(OPT_EVALLINENO)) frame.emplace(ctx, "(eval)", FuncFrame::Frame::Eval);
+  opt<ScriptNameScope> named;
+  if (ctx.opts.get(OPT_EVALLINENO)) {
+    frame.emplace(ctx, "(eval)", FuncFrame::Frame::Eval);
+    named.emplace(ctx, "(eval)");
+  }
   ++ctx.code_runs;
   bool hard = s::exchange(ctx.hard_error, false);
   int rc = frame ? ctx.executor->exec_string(text) : ctx.executor->exec_string_same_line(text);
@@ -248,7 +261,19 @@ int builtin_autoload(vec<str>& args, ExecContext& ctx) {
       ctx.functions.erase(name);
       return ctx.last_exit;
     }
-    if (not ctx.executor->load_autoload(name)) {
+    // It is loaded inside zsh's eval (its messages name `(eval)`, line 1).
+    bool loaded;
+    {
+      opt<ScriptNameScope> named;
+      s::uint32_t lineno = ctx.lineno;
+      if (ctx.opts.get(OPT_EVALLINENO)) {
+        named.emplace(ctx, "(eval)");
+        ctx.lineno = 1;
+      }
+      loaded = ctx.executor->load_autoload(name);
+      ctx.lineno = lineno;
+    }
+    if (not loaded) {
       // As zsh's: the function is left undefined, to be looked for again.
       ctx.functions.erase(name);
       return 1;
@@ -257,9 +282,11 @@ int builtin_autoload(vec<str>& args, ExecContext& ctx) {
     // (and frame, under EVAL_LINENO, at its line 1) around the call.
     EvalContextScope context{ctx, "eval"};
     opt<FuncFrame> frame;
+    opt<ScriptNameScope> named;
     s::uint32_t lineno = ctx.lineno;
     if (ctx.opts.get(OPT_EVALLINENO)) {
       frame.emplace(ctx, "(eval)", FuncFrame::Frame::Eval);
+      named.emplace(ctx, "(eval)");
       ctx.lineno = 1;
     }
     ProgRef body = ctx.functions[name];
@@ -293,10 +320,20 @@ int builtin_autoload(vec<str>& args, ExecContext& ctx) {
         merged += c;
     flags = s::move(merged);
     if (not path.empty()) ctx.function_files[name] = path;
+    // An autoloaded TRAPxxx is that signal's trap already (zsh's
+    // shfunctab addnode sets it), loaded when the signal comes.
+    if (name.starts_with("TRAP"))
+      if (auto sig = SignalTable::name_to_sig(strv(name).substr(4));
+          sig and not s::isdigit(static_cast<unsigned char>(name[4])))
+        ctx.signals.set_trap(*sig, TrapAction::Function);
     if (o.has_plus('X')) {
       // Loaded, not run: its first call is an ordinary one.
-      if (not ctx.executor->load_autoload(name)) rc = 1;
-      else if (auto f = ctx.functions.find(name); f != ctx.functions.end())
+      // Each `+X` tries again.
+      if (auto m = ctx.autoloads.find(name); m != ctx.autoloads.end()) m->second.failed = false;
+      if (not ctx.executor->load_autoload(name)) {
+        rc = 1;
+        if (auto m = ctx.autoloads.find(name); m != ctx.autoloads.end()) m->second.failed = true;
+      } else if (auto f = ctx.functions.find(name); f != ctx.functions.end())
         f->second->fresh_autoload = false;
     }
   }
@@ -427,8 +464,7 @@ static int enable_common(vec<str>& args, ExecContext& ctx, bool on) {
     } else if (s::binary_search(all.begin(), all.end(), name)) {
       hits.push_back(name);
     } else {
-      s::fprintf(stderr, "jfsh: %.*s: no such hash table element: %s\n",
-                 static_cast<int>(cmd.size()), cmd.data(), name.c_str());
+      zwarnnamf(cmd, "no such hash table element: %s", name.c_str());
       rc = 1;
     }
     for (const auto& h : hits) {

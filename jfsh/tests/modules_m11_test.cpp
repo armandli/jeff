@@ -107,7 +107,7 @@ TEST(ModulesM11, ZtcpCloseUnknownFdFails) {
   Shell sh;
   auto r = sh.run("zmodload zsh/net/tcp; ztcp -c 97");
   EXPECT_EQ(r.rc, 1);
-  EXPECT_EQ(r.err, "jfsh: ztcp: fd 97 not found in tcp table\n");
+  EXPECT_EQ(r.err, "jfsh:ztcp:1: fd 97 not found in tcp table\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -263,7 +263,7 @@ TEST(ModulesM11, ZftpRequiresConnection) {
   Shell sh;
   auto r = sh.run("zmodload zsh/zftp; zftp ls");
   EXPECT_EQ(r.rc, 1);
-  EXPECT_EQ(r.err, "jfsh: zftp ls: not connected.\n");
+  EXPECT_EQ(r.err, "jfsh:zftp ls:1: not connected.\n");
 }
 
 TEST(ModulesM11, ZftpParamsAndSessions) {
@@ -294,7 +294,7 @@ TEST(ModulesM11, EchotiUnknownCapability) {
   Shell sh;
   auto r = sh.run("TERM=xterm; zmodload zsh/terminfo; echoti nosuchcap");
   EXPECT_EQ(r.rc, 1);
-  EXPECT_EQ(r.err, "jfsh: echoti: no such terminfo capability: nosuchcap\n");
+  EXPECT_EQ(r.err, "jfsh:echoti:1: no such terminfo capability: nosuchcap\n");
 }
 
 TEST(ModulesM11, EchotiWithParameters) {
@@ -322,14 +322,14 @@ TEST(ModulesM11, EchotcAndTermcapHash) {
   EXPECT_EQ(r.rc, 1);
   // cm's first argument is the row, as zsh's bin_echotc gives tgoto.
   EXPECT_EQ(r.out, "80\nyes\n8\n033[10;5H\n");
-  EXPECT_EQ(r.err, "jfsh: echotc: no such capability: zz\n");
+  EXPECT_EQ(r.err, "jfsh:echotc:4: no such capability: zz\n");
 }
 
 TEST(ModulesM11, ZcursesNeedsInit) {
   Shell sh;
   auto r = sh.run("zmodload zsh/curses; zcurses addwin w 1 1 0 0");
   EXPECT_EQ(r.rc, 1);
-  EXPECT_EQ(r.err, "jfsh: zcurses: command `addwin' can't be used before `zcurses init'\n");
+  EXPECT_EQ(r.err, "jfsh:zcurses:1: command `addwin' can't be used before `zcurses init'\n");
 }
 
 TEST(ModulesM11, ZcursesWindowsAndPosition) {
@@ -419,7 +419,7 @@ TEST(ModulesM11, ZtieRejectsOtherTypes) {
   Shell sh;
   auto r = sh.run("zmodload zsh/db/gdbm; ztie -d db/other -f x P");
   EXPECT_EQ(r.rc, 1);
-  EXPECT_EQ(r.err, "jfsh: ztie: unsupported backend type `db/other'\n");
+  EXPECT_EQ(r.err, "jfsh:ztie:1: unsupported backend type `db/other'\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -478,7 +478,7 @@ TEST(ModulesM11, ZptyTestAndUnknownName) {
       "zpty Q 'sleep 1; :'; zpty -t Q; print running:$?\n"
       "zpty -d Q; zpty -w Q x");
   EXPECT_EQ(r.out, "running:0\n");
-  EXPECT_EQ(r.err, "jfsh: zpty: no such pty command: Q\n");
+  EXPECT_EQ(r.err, "jfsh:zpty:3: no such pty command: Q\n");
 }
 
 TEST(ModulesM11, ZptyNotABuiltinWithoutModule) {
@@ -538,7 +538,7 @@ TEST(ModulesM11, CapBuiltinsExist) {
 #ifndef JFSH_HAVE_LIBCAP
   auto c = sh.run("cap");
   EXPECT_EQ(c.rc, 1);
-  EXPECT_EQ(c.err, "jfsh: cap: not available on this system\n");
+  EXPECT_EQ(c.err, "jfsh:cap:1: not available on this system\n");
 #endif
 }
 
@@ -565,7 +565,7 @@ TEST(ModulesM11, CompctlListsAndDeletes) {
             "compctl -D -f -tn\n"
             "compctl -T\n"
             "compctl -f/ baz\n");
-  EXPECT_EQ(r.err, "jfsh: compctl: no compctl defined for bar\n");
+  EXPECT_EQ(r.err, "jfsh:compctl:5: no compctl defined for bar\n");
 }
 
 TEST(ModulesM11, CompctlExtendedIsKept) {

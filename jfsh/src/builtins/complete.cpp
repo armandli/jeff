@@ -17,6 +17,7 @@
 #include <jfsh/core/aliases.h>
 #include <jfsh/core/options.h>
 #include <jfsh/core/utf8.h>
+#include <jfsh/core/warn.h>
 #include <jfsh/editor/completion.h>
 #include <jfsh/editor/zle.h>
 #include <jfsh/exec/executor.h>
@@ -269,7 +270,7 @@ int builtin_compadd(vec<str>& args, ExecContext& ctx) {
     Expander ex(*ctx.executor, ctx);
     vec<str> expanded;
     for (const auto& n : words) {
-      auto got = ex.words({"\"${(@" + str(has('k') ? "k" : "") + ")" + n + "}\""});
+      auto got = ex.words(vec<str>{"\"${(@" + str(has('k') ? "k" : "") + ")" + n + "}\""});
       if (not got) continue;
       for (auto& w : *got) expanded.push_back(s::move(w));
     }
@@ -575,7 +576,7 @@ int cond_completion(strv op, const vec<str>& args, ExecContext& ctx) {
   if (args.size() < least or args.size() > most) return -1;
   CompState* st = state_of(ctx);
   if (not st) {
-    s::fprintf(stderr, "jfsh: condition can only be used in completion function\n");
+    zwarnf("condition can only be used in completion function");
     ctx.aborting = ctx.abort_line = true;
     return 1;
   }
@@ -618,7 +619,7 @@ int cond_completion(strv op, const vec<str>& args, ExecContext& ctx) {
   if (args.size() > 1) {
     auto n = Expander(*ctx.executor, ctx).arith(args[0]);
     if (not n) {
-      s::fprintf(stderr, "jfsh: %s\n", n.error().message.c_str());
+      zwarn(n.error().message);
       ctx.aborting = true;
       return 1;
     }

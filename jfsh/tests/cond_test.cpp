@@ -143,11 +143,11 @@ TEST(Cond, UnknownConditionsAndOptions) {
   Shell sh;
   auto r = sh.run("[[ -q x ]]");
   EXPECT_EQ(r.rc, 2);
-  EXPECT_EQ(r.err, "jfsh: unknown condition: -q\n");
+  EXPECT_EQ(r.err, "jfsh:1: unknown condition: -q\n");
   EXPECT_EQ(sh.run("[[ a -foo b ]]").rc, 2);
   r = sh.run("[[ -o nosuch ]]");
   EXPECT_EQ(r.rc, 3);
-  EXPECT_EQ(r.err, "jfsh: no such option: nosuch\n");
+  EXPECT_EQ(r.err, "jfsh:1: no such option: nosuch\n");
   sh.opts.set(OPT_PIPEFAIL);
   sh.opts.unset(OPT_NOMATCH);
   EXPECT_EQ(truth(sh, {"[[ -o pipefail ]]", "[[ -o PIPE_FAIL ]]", "[[ -o nomatch ]]",
@@ -211,15 +211,15 @@ TEST(Test, Errors) {
   Shell sh;
   auto r = sh.run("test 1 -eq x");
   EXPECT_EQ(r.rc, 2);
-  EXPECT_EQ(r.err, "jfsh: test: integer expression expected: x\n");
+  EXPECT_EQ(r.err, "jfsh:test:1: integer expression expected: x\n");
   EXPECT_EQ(sh.run("test 1+1 -eq 2").rc, 2);
   EXPECT_EQ(sh.run("test 2.5 -lt 3").rc, 2);
   r = sh.run("[ a = a");
   EXPECT_EQ(r.rc, 2);
-  EXPECT_EQ(r.err, "jfsh: [: ']' expected\n");
+  EXPECT_EQ(r.err, "jfsh:[:1: ']' expected\n");
   r = sh.run("test -q x");
   EXPECT_EQ(r.rc, 2);
-  EXPECT_EQ(r.err, "jfsh: test: unknown condition: -q\n");
+  EXPECT_EQ(r.err, "jfsh:test:1: unknown condition: -q\n");
   EXPECT_EQ(sh.run("test a b").rc, 2);
   // Bug B19: test used to succeed whatever it was given.
   EXPECT_EQ(out(sh, "[ -f /no/such/file ] && echo wrong || echo right"), "right\n");
@@ -322,12 +322,12 @@ TEST(CondM5Review, WordCountsAsZshParsesThem) {
   EXPECT_EQ(all(sh, "[[ 1 -eq 1 -eq 1 ]]"), "1||jfsh:1: condition expected: 1\n");
   EXPECT_EQ(all(sh, "[[ a = a -o b = b ]]"), "1||jfsh:1: condition expected: a\n");
   // `-x a b…` is a module's condition: unknown when run.
-  EXPECT_EQ(all(sh, "[[ -n x -a -n y ]]"), "2||jfsh: unknown condition: -n\n");
-  EXPECT_EQ(all(sh, "[[ -n x y ]]"), "2||jfsh: unknown condition: -n\n");
+  EXPECT_EQ(all(sh, "[[ -n x -a -n y ]]"), "2||jfsh:1: unknown condition: -n\n");
+  EXPECT_EQ(all(sh, "[[ -n x y ]]"), "2||jfsh:1: unknown condition: -n\n");
   EXPECT_EQ(all(sh, "[[ -n = ]] && echo t"), "0|t\n|");
   // Only a two-character `-x` alone is a condition missing its operand.
   EXPECT_EQ(all(sh, "[[ -foo ]] && echo t"), "0|t\n|");
-  EXPECT_EQ(all(sh, "[[ -1 ]]"), "2||jfsh: unknown condition: -1\n");
+  EXPECT_EQ(all(sh, "[[ -1 ]]"), "2||jfsh:1: unknown condition: -1\n");
   // Newlines may come between any of the words.
   EXPECT_EQ(out(sh, "[[ 3 -eq\n3 ]] && [[ a ==\nb || -n\nx ]] && echo t"), "t\n");
 }
@@ -335,13 +335,13 @@ TEST(CondM5Review, WordCountsAsZshParsesThem) {
 TEST(CondM5Review, ErrorsEndTheCommandLine) {
   Shell sh;
   // Status 2 is a shell error, as in zsh's execcond.
-  EXPECT_EQ(all(sh, "echo a; [[ -q x ]]; echo $?"), "2|a\n|jfsh: unknown condition: -q\n");
-  EXPECT_EQ(all(sh, "[[ -q x ]] || echo no"), "2||jfsh: unknown condition: -q\n");
-  EXPECT_EQ(all(sh, "[[ a -pcre-match b ]]"), "2||jfsh: unknown condition: -pcre-match\n");
-  EXPECT_EQ(all(sh, "[[ -o nosuch ]]; echo $?"), "0|3\n|jfsh: no such option: nosuch\n");
+  EXPECT_EQ(all(sh, "echo a; [[ -q x ]]; echo $?"), "2|a\n|jfsh:1: unknown condition: -q\n");
+  EXPECT_EQ(all(sh, "[[ -q x ]] || echo no"), "2||jfsh:1: unknown condition: -q\n");
+  EXPECT_EQ(all(sh, "[[ a -pcre-match b ]]"), "2||jfsh:1: unknown condition: -pcre-match\n");
+  EXPECT_EQ(all(sh, "[[ -o nosuch ]]; echo $?"), "0|3\n|jfsh:1: no such option: nosuch\n");
   // An arithmetic error too, the failed side counting as 0.
-  EXPECT_EQ(all(sh, "[[ x -eq 1/0 ]] || echo no"), "0||jfsh: division by zero\n");
-  EXPECT_EQ(all(sh, "[[ 1 -eq 1/0 ]] || echo no"), "1||jfsh: division by zero\n");
+  EXPECT_EQ(all(sh, "[[ x -eq 1/0 ]] || echo no"), "0||jfsh:1: division by zero\n");
+  EXPECT_EQ(all(sh, "[[ 1 -eq 1/0 ]] || echo no"), "1||jfsh:1: division by zero\n");
 }
 
 TEST(CondM5Review, NumericOperandsAreExpandedWords) {
@@ -349,7 +349,7 @@ TEST(CondM5Review, NumericOperandsAreExpandedWords) {
   EXPECT_EQ(truth(sh, {"[[ 3 -eq '1 + 2' ]]", "[[ \"1+1\" -lt 3 ]]", "x=' 3 '; [[ $x -eq 3 ]]"}),
             "TTT");
   EXPECT_EQ(all(sh, "[[ 3 -eq '1 +' ]]; echo after"),
-            "1||jfsh: bad math expression: operand expected at end of string\n");
+            "1||jfsh:1: bad math expression: operand expected at end of string\n");
 }
 
 TEST(CondM5Review, UnaryTests) {
@@ -360,22 +360,22 @@ TEST(CondM5Review, UnaryTests) {
             "TFTTFTF");
   // -o takes an option letter; -t an arithmetic descriptor.
   EXPECT_EQ(truth(sh, {"[[ -o e ]]", "set -e; [[ -o e ]]", "set +e; [[ -t 1+1000 ]]"}), "FTF");
-  EXPECT_EQ(all(sh, "[[ -o @ ]]; echo $?"), "0|3\n|jfsh: no such option: @\n");
+  EXPECT_EQ(all(sh, "[[ -o @ ]]; echo $?"), "0|3\n|jfsh:1: no such option: @\n");
   sh.opts.set(OPT_POSIXBUILTINS);
   EXPECT_EQ(all(sh, "[[ -o nosuch ]]; echo $?"), "0|1\n|");
 }
 
 TEST(TestM5Review, ParsedAsZshDoes) {
   Shell sh;
-  EXPECT_EQ(all(sh, "test x y"), "2||jfsh: parse error: condition expected: x\n");
-  EXPECT_EQ(all(sh, "test x y z"), "2||jfsh: condition expected: y\n");
-  EXPECT_EQ(all(sh, "test x y z w"), "2||jfsh: condition expected: x\n");
-  EXPECT_EQ(all(sh, "test '(' x y"), "2||jfsh: parse error: condition expected: x\n");
-  EXPECT_EQ(all(sh, "test -q x y"), "2||jfsh: test: unknown condition: -q\n");
-  EXPECT_EQ(all(sh, "test '(' x"), "2||jfsh: test: argument expected\n");
-  EXPECT_EQ(all(sh, "test '(' ')'"), "2||jfsh: test: argument expected\n");
-  EXPECT_EQ(all(sh, "test x ')'"), "2||jfsh: test: too many arguments\n");
-  EXPECT_EQ(all(sh, "test -a x"), "2||jfsh: test: too many arguments\n");
+  EXPECT_EQ(all(sh, "test x y"), "2||jfsh:1: parse error: condition expected: x\n");
+  EXPECT_EQ(all(sh, "test x y z"), "2||jfsh:1: condition expected: y\n");
+  EXPECT_EQ(all(sh, "test x y z w"), "2||jfsh:1: condition expected: x\n");
+  EXPECT_EQ(all(sh, "test '(' x y"), "2||jfsh:1: parse error: condition expected: x\n");
+  EXPECT_EQ(all(sh, "test -q x y"), "2||jfsh:test:1: unknown condition: -q\n");
+  EXPECT_EQ(all(sh, "test '(' x"), "2||jfsh:test:1: argument expected\n");
+  EXPECT_EQ(all(sh, "test '(' ')'"), "2||jfsh:test:1: argument expected\n");
+  EXPECT_EQ(all(sh, "test x ')'"), "2||jfsh:test:1: too many arguments\n");
+  EXPECT_EQ(all(sh, "test -a x"), "2||jfsh:test:1: too many arguments\n");
   // A missing last operand is an empty string.
   EXPECT_EQ(statuses(sh, {"test x -a", "[ x -a ]", "test 1 -eq 1 -a", "test x -o"}), "1110");
   // ksh's `[ -t ]` is `[ -t 1 ]`, whose output here is no terminal.
@@ -389,9 +389,9 @@ TEST(TestM5Review, Integers) {
   Shell sh;
   // zstrtol: blanks and a sign in front, nothing after; empty is 0.
   EXPECT_EQ(statuses(sh, {"test 1 -eq ''", "test ' +1' -eq 1", "test -0 -eq 0"}), "100");
-  EXPECT_EQ(all(sh, "test ' 1 ' -eq 1"), "2||jfsh: test: integer expression expected:  1 \n");
+  EXPECT_EQ(all(sh, "test ' 1 ' -eq 1"), "2||jfsh:test:1: integer expression expected:  1 \n");
   EXPECT_EQ(all(sh, "test 99999999999999999999 -gt 1; echo $?"),
-            "0|1\n|jfsh: number truncated after 19 digits: 99999999999999999999\n");
+            "0|1\n|jfsh:1: number truncated after 19 digits: 99999999999999999999\n");
 }
 
 TEST(TestM5Review, DeepArgumentListsDontCrash) {
@@ -407,7 +407,7 @@ TEST(TestM5Review, DeepArgumentListsDontCrash) {
     for (int k = 0; k < 200000; ++k) parens += " ')'";
     auto r = sh.run(parens);
     EXPECT_EQ(r.rc, 2);
-    EXPECT_EQ(r.err, "jfsh: test: condition nested too deeply\n");
+    EXPECT_EQ(r.err, "jfsh:1: test: condition nested too deeply\n");
   });
 }
 
@@ -427,9 +427,9 @@ TEST(CondM5Review2, ErrorsInEvalAndLoops) {
   Shell sh;
   // An error ends just the eval, which gives its status.
   EXPECT_EQ(all(sh, "eval '[[ -q x ]]; echo ineval'; echo $?; echo end"),
-            "0|2\nend\n|jfsh: unknown condition: -q\n");
+            "0|2\nend\n|(eval):1: unknown condition: -q\n");
   EXPECT_EQ(all(sh, "eval 'echo $(( 1/0 )); echo in'; echo $?"),
-            "0|1\n|jfsh: division by zero\n");
+            "0|1\n|(eval):1: division by zero\n");
   // A loop an error ended has status 1.
   EXPECT_EQ(sh.run("for i in 1 2; do [[ -q x ]]; done").rc, 1);
   EXPECT_EQ(sh.run("while true; do [[ -q x ]]; done").rc, 1);
@@ -466,10 +466,10 @@ TEST(CondM5Review3, HardErrorsInEvalEndTheLine) {
   Shell sh;
   sh.opts.set(OPT_INTERACTIVE);
   // `${x?}` is zsh's hard error: it ends more than the eval …
-  EXPECT_EQ(all(sh, "eval \"echo \\${x?boom}\"; echo after"), "1||jfsh: x: boom\n");
+  EXPECT_EQ(all(sh, "eval \"echo \\${x?boom}\"; echo after"), "1||(eval):1: x: boom\n");
   // … where another error ends just the eval, in the same session.
   EXPECT_EQ(all(sh, "eval '[[ -q x ]]'; echo after=$?"),
-            "0|after=2\n|jfsh: unknown condition: -q\n");
+            "0|after=2\n|(eval):1: unknown condition: -q\n");
 }
 
 }  // namespace

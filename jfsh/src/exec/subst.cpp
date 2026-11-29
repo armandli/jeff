@@ -558,6 +558,11 @@ struct Field {
   }
 };
 
+// A UTF-8 continuation byte: no character of its own.
+constexpr bool continuation_byte(char c) noexcept {
+  return (static_cast<unsigned char>(c) & 0xc0) == 0x80;
+}
+
 // A parameter's value while ${…} is being worked on.
 struct Value {
   bool     set   = false;
@@ -565,6 +570,14 @@ struct Value {
   // The elements came from a quoted string (${~"${(@)a}"}): empty ones
   // stay even unquoted.
   bool     quoted_elems = false;
+  // In an assignment's value: the text is a ${x:-word} operand's whose
+  // `~`, `=` and `:` are still zsh's tokens, so the assignment's own
+  // filesub sees them (they go back into the word as active characters).
+  bool     assign_tokens = false;
+  // One place for each of the text's characters (its elements one after
+  // another; a multibyte one is one): '1' at a `~` or `=` the operand
+  // wrote unquoted, '0' at another one, '.' elsewhere.
+  str      token_mask;
   vec<str> arr;
   str              scalar;
   // The words of a ${x:-word} operand with their quoting kept, so that
@@ -583,6 +596,15 @@ struct Value {
     for (s::size_t k = 0; k < l.size(); ++k)
       if (l[k] != words[k].text) return false;
     return true;
+  }
+  // The text is rebuilt: no tokens, also in the operand's words kept for
+  // their pattern characters (they would make `~` active again).
+  void drop_tokens() {
+    assign_tokens = false;
+    token_mask.clear();
+    for (auto& w : words)
+      for (s::size_t k = 0; k < w.text.size(); ++k)
+        if (strv("~=:").find(w.text[k]) != strv::npos) w.lit[k] = true;
   }
   void make_scalar(str s) { array = false; scalar = s::move(s); arr.clear(); }
   void make_array(vec<str> a) { array = true; arr = s::move(a); scalar.clear(); }
@@ -762,30 +784,39 @@ constexpr SpecialType SPECIAL_TYPES[] = {
   {"funcstack", "array", true, false, true}, {"dirstack", "array", false, false, true},
 };
 
-Result<void> tilde_expand(Field& f, bool assign_like, ExecContext& ctx);
+Result<void> tilde_expand(Field& f, ExecContext& ctx);
+Result<opt<Field>> equals_expand(const Field& f, Expander& ex, ExecContext& ctx);
+Result<Field> file_expand(const Field& from, bool assign, Expander& ex, ExecContext& ctx,
+                          bool typeset = false);
+void brace_expand(Field f, bool ccl, bool mb, vec<Field>& out);
 
 // The words of `w` as written: the spans between its unquoted blanks,
 // outside quotes, `$(…)`, `${…}` and backquotes (multsub's split of an
 // operand).
-vec<s::pair<s::size_t, s::size_t>> written_words(strv w) {
+// `seps`: the characters that separate them; `dq`: the text is inside
+// double quotes, where a `'` quotes nothing.
+vec<s::pair<s::size_t, s::size_t>> written_words(strv w, strv seps = " \t\n", bool dq = false) {
   vec<s::pair<s::size_t, s::size_t>> out;
   s::size_t start = str::npos;
   int depth = 0;
   char quote = 0;
   for (s::size_t i = 0; i < w.size(); ++i) {
     char c = w[i];
-    bool blank = not quote and depth == 0 and (c == ' ' or c == '\t' or c == '\n');
+    bool blank = not quote and depth == 0 and seps.find(c) != strv::npos;
     if (blank) {
       if (start != str::npos) out.emplace_back(start, i);
       start = str::npos;
       continue;
     }
     if (start == str::npos) start = i;
-    if (c == '\\' and quote != '\'') {
+    // (In double quotes a backslash quotes only `$`, `` ` ``, `"`, `\`.)
+    bool escapes = i + 1 < w.size()
+                   and (not dq or quote or strv("$`\"\\").find(w[i + 1]) != strv::npos);
+    if (c == '\\' and quote != '\'' and escapes) {
       ++i;
     } else if (quote) {
       if (c == quote) quote = 0;
-    } else if (c == '\'' or c == '"' or c == '`') {
+    } else if ((c == '\'' and not dq) or c == '"' or c == '`') {
       quote = c;
     } else if (c == '$' and i + 1 < w.size() and (w[i + 1] == '(' or w[i + 1] == '{')) {
       ++depth;
@@ -831,6 +862,9 @@ struct Scan {
   bool force_split = false;
   // The `=` operand of a result that will be split: no ${=…} splitting.
   bool no_eq_split = false;
+  // The text is an assignment's value: its operands' `~` and `=cmd` come
+  // after each `:` too (zsh's PREFORK_ASSIGN).
+  bool in_assign = false;
 
   Scan(Expander& e, Mode m) : ex{e}, mode{m} {}
 
@@ -1035,7 +1069,14 @@ struct Scan {
         src += w[j];
       }
       i = j + 1;
-      return command_output(src, dq);
+      // Its text is parsed here, as zsh's getoutput does: an error in it
+      // ends the expansion (`` `echo "a` ``).
+      auto prog = ex.exec().parse_string(src, static_cast<int>(ctx().lineno));
+      if (not prog) {
+        ex.exec().report_parse_error(prog.error());
+        return s::unexpected(subst_error("parse error in command substitution"));
+      }
+      return command_output(src, dq, *prog);
     }
     s::size_t n = i + 1;
     if (n >= w.size()) { put('$', dq or mode != Mode::Word); ++i; return {}; }
@@ -1133,8 +1174,9 @@ struct Scan {
     return param(expr, dq);
   }
 
-  Result<void> command_output(strv src, bool dq) {
-    auto out = run_command(src);
+  // `prog`: `src` parsed already (a backquote's).
+  Result<void> command_output(strv src, bool dq, const ProgRef& prog = nullptr) {
+    auto out = run_command(src, prog);
     if (not out) return s::unexpected(out.error());
     if (dq or mode != Mode::Word) {
       put(*out, true);
@@ -1146,7 +1188,7 @@ struct Scan {
 
   // Runs `src` in a subshell and returns its output without trailing
   // newlines; $? becomes its status.
-  Result<str> run_command(strv src) {
+  Result<str> run_command(strv src, const ProgRef& prog = nullptr) {
     int pfd[2];
     if (::pipe(pfd) != 0)
       return s::unexpected(ShellError::from_errno(ErrorKind::ExecError, "pipe"));
@@ -1167,7 +1209,9 @@ struct Scan {
       // Its lines go on from the line it is on, as zsh's parse_string
       // counts on from lineno.
       ctx().eval_context.emplace_back("cmdsubst");   // $ZSH_EVAL_CONTEXT
-      ex.exec().exit_child(ex.exec().exec_string(src, false, static_cast<int>(ctx().lineno)));
+      int line = static_cast<int>(ctx().lineno);
+      ex.exec().exit_child(prog ? ex.exec().exec_parsed(*prog)
+                                : ex.exec().exec_string(src, false, line));
     }
     ::close(pfd[1]);
     str out;
@@ -1574,12 +1618,14 @@ struct Scan {
     sub.force_split = force_split or split;
     // Only at the operand's own level: deeper operands split as usual.
     sub.no_eq_split = no_eq;
+    sub.in_assign = in_assign;
+    if (dq and split) return dq_split_operand(word);
     // SH_FILE_EXPANSION: its `~` and `=cmd` are expanded as written, as
     // zsh's prefork does for multsub's words: each word, when the operand
     // is to be split (PREFORK_SPLIT), else the whole.
     str written(word);
+    bool splits = sub.force_split or (opts().get(OPT_SHWORDSPLIT) and not sub.no_shwordsplit);
     if (opts().get(OPT_SHFILEEXPANSION) and not dq) {
-      bool splits = sub.force_split or (opts().get(OPT_SHWORDSPLIT) and not sub.no_shwordsplit);
       vec<s::pair<s::size_t, s::size_t>> spans{{0, written.size()}};
       if (splits) spans = written_words(written);
       str done;
@@ -1594,6 +1640,40 @@ struct Scan {
       written = done + written.substr(from);
     }
     if (auto r = sub.scan(written, dq); not r) return s::unexpected(r.error());
+    // Then prefork's braces (not for the `=` operand of a result that is
+    // split: PREFORK_SINGLE) and its `~` and `=cmd` at the start of each
+    // word, also in a word that stays one word (`y=${x:-~}`).  An operand
+    // that is split into words (PREFORK_SPLIT) has them once it is split,
+    // as the words of the word it is in.
+    // Only a field with an unquoted `{`, or `~` or `=` that can start a
+    // word, needs it.
+    auto unlit_at = [](const Field& f, char c) {
+      for (s::size_t k = 0; k < f.text.size(); ++k)
+        if (f.text[k] == c and f.unlit(k)) return true;
+      return false;
+    };
+    auto may_expand = [&](const Field& f) {
+      return unlit_at(f, '{') or (f.unlit(0) and (f.text[0] == '~' or f.text[0] == '='))
+          or (in_assign and unlit_at(f, ':'));
+    };
+    if (not dq and not splits
+        and s::any_of(sub.fields.begin(), sub.fields.end(), may_expand)) {
+      vec<Field> expanded;
+      bool braces = not opts().get(OPT_IGNOREBRACES) and not (assign and no_eq);
+      for (auto& f : sub.fields) {
+        if (f.dropped or not braces) expanded.push_back(s::move(f));
+        else brace_expand(s::move(f), opts().get(OPT_BRACECCL), opts().multibyte(), expanded);
+      }
+      // multsub has no PREFORK_ASSIGN: just the start of each word.
+      bool sh_file = opts().get(OPT_SHFILEEXPANSION);
+      for (auto& f : expanded) {
+        if (f.dropped or sh_file or f.text.empty()) continue;
+        auto r = file_expand(f, false, ex, ctx());
+        if (not r) return s::unexpected(r.error());
+        f = s::move(*r);
+      }
+      sub.fields = s::move(expanded);
+    }
     Value v;
     v.set = true;
     vec<str> out;
@@ -1605,7 +1685,51 @@ struct Scan {
     }
     if (out.size() <= 1) v.make_scalar(out.empty() ? "" : out[0]);
     else                 v.make_array(s::move(out));
+    // Its `~` and `=` as written (none from an expansion or quoted) stay
+    // tokens for an assignment's filesub (not those of `=`'s operand, whose
+    // value is assigned and read back).
+    if (in_assign and not dq and not assign and not opts().get(OPT_SHFILEEXPANSION)) {
+      bool any = false;
+      str mask;
+      for (const auto& f : words.empty() ? sub.fields : words) {
+        if (f.dropped or (f.text.empty() and not f.quoted)) continue;
+        for (s::size_t k = 0; k < f.text.size(); ++k) {
+          if (continuation_byte(f.text[k])) continue;   // a character each
+          bool token_char = f.text[k] == '~' or f.text[k] == '=';
+          bool active = token_char and not f.lit[k];
+          mask += active ? '1' : token_char ? '0' : '.';
+          any = any or active;
+        }
+      }
+      v.assign_tokens = any;
+      if (any) v.token_mask = s::move(mask);
+    }
     if (mode == Mode::Word and not dq) v.words = s::move(words);
+    return v;
+  }
+
+  // ${=x:-…} in double quotes: zsh's multsub splits the operand as
+  // written at $IFS (outside quotes and substitutions), and each piece is
+  // one word of double-quoted text; blanks at the start, and separators at
+  // the end, leave an empty word there.
+  Result<Value> dq_split_operand(strv word) {
+    str seps = ifs();
+    auto spans = written_words(word, seps, true);
+    vec<str> out;
+    bool lead = not word.empty() and strv(" \t\n").find(word[0]) != strv::npos
+            and seps.find(word[0]) != str::npos;
+    if (lead) out.emplace_back();
+    for (auto [b, e] : spans) {
+      auto r = expand_scalar_at(word.substr(b, e - b), Mode::Word, true);
+      if (not r) return s::unexpected(r.error());
+      out.push_back(s::move(*r));
+    }
+    s::size_t last = spans.empty() ? 0 : spans.back().second;
+    if (last < word.size() and (not spans.empty() or lead)) out.emplace_back();
+    if (out.empty()) out.emplace_back();
+    Value v;
+    v.set = true;
+    v.make_array(s::move(out));
     return v;
   }
 
@@ -2524,7 +2648,7 @@ struct Scan {
       if (k) all.put(' ', true);
       all.append(sub.fields[k]);
     }
-    if (auto r = tilde_expand(all, false, ctx()); not r) return s::unexpected(r.error());
+    if (auto r = tilde_expand(all, ctx()); not r) return s::unexpected(r.error());
     return s::move(all.text);
   }
 
@@ -2554,6 +2678,34 @@ struct Scan {
 
   // ${…}: `t` is the text between the braces.
   Result<void> param(strv t, bool dq) {
+    s::size_t from_field = fields.size() - 1, from_char = fields.back().text.size();
+    str mask;
+    auto r = param_put(t, dq, mask);
+    if (r and not mask.empty()) reactivate(from_field, from_char, mask);
+    return r;
+  }
+
+  // An operand's tokens (see Value) are active again in the word: the
+  // characters appended since fields[from_field][from_char] are its text,
+  // its elements one after another; an `~` or `=` stays where it was (case
+  // flags keep the number of characters, not always of bytes).  Text laid
+  // out otherwise (joined) gets all its `~` and `=` back only when all of
+  // the operand's were tokens.
+  void reactivate(s::size_t from_field, s::size_t from_char, const str& mask) {
+    vec<s::pair<s::size_t, s::size_t>> at;   // (field, char) of each one
+    for (s::size_t k = from_field; k < fields.size(); ++k)
+      for (s::size_t c = k == from_field ? from_char : 0; c < fields[k].text.size(); ++c)
+        if (not continuation_byte(fields[k].text[c])) at.emplace_back(k, c);
+    bool aligned = at.size() == mask.size();
+    if (not aligned and mask.find('0') != str::npos) return;
+    for (s::size_t i = 0; i < at.size(); ++i) {
+      auto [k, c] = at[i];
+      char ch = fields[k].text[c];
+      if ((ch == '~' or ch == '=') and (not aligned or mask[i] == '1')) fields[k].lit[c] = false;
+    }
+  }
+
+  Result<void> param_put(strv t, bool dq, str& mask) {
     // After a failed autoload the rest of the word's substitutions give
     // nothing (zsh's paramsubst returns at errflag).
     if (ctx().lookup_failing()) return {};
@@ -2562,6 +2714,7 @@ struct Scan {
     auto r = param_value(t, dq, mode != Mode::Word or no_eq_split);
     if (not r) return s::unexpected(r.error());
     auto& [v, keep_separate, split, glob, rc_expand] = *r;
+    if (v.assign_tokens and not dq) mask = v.token_mask;
     if (mode != Mode::Word) {
       // Only a pattern (`case`, `[[ = ]]`) looks at what is literal: there
       // ${~x} and GLOB_SUBST make the value's characters active.
@@ -2952,6 +3105,8 @@ struct Scan {
         null = s::all_of(v.arr.begin(), v.arr.end(), [](const str& e) { return e.empty(); })
            and (v.arr.size() == 1 or ifs_first().empty());
       bool empty_test = colon ? null : not v.set;
+      // Any other operation rebuilds the text (a nested value's tokens go).
+      if (o != '-' and o != '+') v.drop_tokens();
       if (o == '-' or o == '=' or o == '?' or o == '+') {
         strv word = rest.substr(1);
         switch (o) {
@@ -2961,6 +3116,7 @@ struct Scan {
               if (not w) return s::unexpected(w.error());
               v = *w;
               from_operand = true;
+              if (dq and eq_given and eq_split) res.keep_separate = true;
             }
           break; case '+':
             if (empty_test) { v.set = true; v.make_scalar(""); }
@@ -2969,6 +3125,7 @@ struct Scan {
               if (not w) return s::unexpected(w.error());
               v = *w;
               from_operand = true;
+              if (dq and eq_given and eq_split) res.keep_separate = true;
             }
           break; case '=':
             if (empty_test or force_assign) {
@@ -3254,6 +3411,7 @@ struct Scan {
       }
       v.set = true;
       v.make_scalar(s::to_string(n));
+      v.drop_tokens();
       res.v = s::move(v);
       return res;
     }
@@ -3485,6 +3643,8 @@ struct Scan {
       });
     }
 
+    // (e), (V), (Q) and (%) rebuild it too.
+    if (fl.reeval or fl.visible or fl.unquote or fl.prompt) v.drop_tokens();
     res.v     = s::move(v);
     res.split = eq_split;
     res.glob  = glob or fl.glob_pat;
@@ -3950,15 +4110,19 @@ void brace_range(Field& f, s::size_t lo, s::size_t hi, bool ccl, bool mb,
   }
 }
 
-void brace_expand(const Field& f, bool ccl, bool mb, vec<Field>& out) {
-  Field w = f;
+void brace_expand(Field w, bool ccl, bool mb, vec<Field>& out) {
   // zsh's lexer makes a `}` a brace only while more `{` than `}` came
   // before it; any other `}` is plain text.
-  int open = 0;
+  int  open = 0;
+  bool any  = false;
   for (s::size_t k = 0; k < w.text.size(); ++k) {
     if (w.lit[k]) continue;
-    if (w.text[k] == '{') ++open;
+    if (w.text[k] == '{') ++open, any = true;
     else if (w.text[k] == '}' and open-- == 0) { open = 0; w.lit[k] = true; }
+  }
+  if (not any) {   // (most words)
+    out.push_back(s::move(w));
+    return;
   }
   brace_range(w, 0, w.text.size(), ccl, mb, out);
 }
@@ -4071,39 +4235,124 @@ Result<void> tilde_at(Field& f, s::size_t p, s::size_t end, ExecContext& ctx) {
   return {};
 }
 
-// Tilde expansion at the start of the word and, for assignments (or
-// MAGIC_EQUAL_SUBST arguments), after `=` and each `:`.
-Result<void> tilde_expand(Field& f, bool assign_like, ExecContext& ctx) {
-  if (ctx.lookup_failing()) return {};   // none under errflag (a failed autoload)
-  auto bound = [&](s::size_t p) {
-    s::size_t e = p + 1;
-    while (e < f.text.size() and f.text[e] != '/' and not (assign_like and f.text[e] == ':'))
-      ++e;
-    return e;
+// `=cmd` at `at` (the start of a field) becomes the command's path, up
+// to the end or, in an assignment, the next `:` (zsh's equalsubstr).  Only
+// the `=` must be unquoted: the name may be quoted or come from an
+// expansion (`=$x`), as in zsh.  The field with it done (or, without
+// NOMATCH, the `=cmd` made literal); nullopt when there is none (a field
+// that has one at the start is then final: no globbing).
+Result<opt<Field>> equals_at(const Field& f, s::size_t at, bool assign, Expander& ex,
+                             ExecContext& ctx) {
+  if (not ctx.opts.get(OPT_EQUALS) or at + 1 >= f.text.size() or f.text[at] != '='
+      or not f.unlit(at) or (f.text[at + 1] == '(' and f.unlit(at + 1)))
+    return opt<Field>{};
+  s::size_t end = at + 1;
+  while (end < f.text.size() and not (assign and f.text[end] == ':')) ++end;
+  str name = f.text.substr(at + 1, end - at - 1);
+  auto path = ex.equals_path(name);
+  // Without NOMATCH the word stays (zsh's equalsubstr).
+  if (not path and ctx.opts.nomatch()) return s::unexpected(subst_error(name + " not found"));
+  Field out = f.slice(0, at);
+  out.quoted = f.quoted;
+  if (path) out.put(strv(*path), true);
+  else      out.put(strv(f.text).substr(at, end - at), true);
+  out.append(f, end, f.text.size());
+  return opt<Field>{s::move(out)};
+}
+
+Result<opt<Field>> equals_expand(const Field& f, Expander& ex, ExecContext& ctx) {
+  return equals_at(f, 0, false, ex, ctx);
+}
+
+// The first active `=` after the start (zsh's strchr(name + 1, Equals)).
+s::size_t first_equals(const Field& f) {
+  for (s::size_t k = 1; k < f.text.size(); ++k)
+    if (f.unlit(k) and f.text[k] == '=') return k;
+  return str::npos;
+}
+
+// zsh's filesub for a scalar's text (singsub, an assignment): `~` and
+// `=cmd` at the start and, in an assignment (PREFORK_ASSIGN), after each
+// `:`.  `typeset` (PREFORK_TYPESET, a MAGIC_EQUAL_SUBST word): after the
+// first `=` and the `:`s past it, none without one.  Left to right, the
+// first error ending it, as zsh's.
+Result<Field> file_expand(const Field& from, bool assign, Expander& ex, ExecContext& ctx,
+                          bool typeset) {
+  Field f = from;
+  if (ctx.lookup_failing()) return f;   // none under errflag (a failed autoload)
+  bool colon_end = assign or typeset;
+  // The `~` or `=cmd` at p done: the position after what it gave.
+  bool literal_start = false;
+  auto at = [&](s::size_t p) -> Result<s::size_t> {
+    if (p >= f.text.size() or not f.unlit(p)) return p;
+    s::size_t before = f.text.size();
+    s::size_t end    = p + 1;
+    if (f.text[p] == '~') {
+      while (end < f.text.size() and f.text[end] != '/'
+             and not (colon_end and f.text[end] == ':'))
+        ++end;
+      if (auto r = tilde_at(f, p, end, ctx); not r) return s::unexpected(r.error());
+    } else if (f.text[p] == '=') {
+      while (end < f.text.size() and not (colon_end and f.text[end] == ':')) ++end;
+      auto r = equals_at(f, p, colon_end, ex, ctx);
+      if (not r) return s::unexpected(r.error());
+      if (not *r) return p;
+      // One that stays (NO_NOMATCH) is made literal last: its `=`s are
+      // still looked for.
+      if ((*r)->text == f.text) {
+        if (p == 0) literal_start = true;
+        else        f = s::move(**r);
+        return end;
+      }
+      f = s::move(**r);
+    } else {
+      return p;
+    }
+    return end + f.text.size() - before;
   };
-  if (f.unlit(0) and f.text[0] == '~')
-    if (auto r = tilde_at(f, 0, bound(0), ctx); not r) return r;
-  if (not assign_like) return {};
-  s::size_t eq = str::npos;
-  for (s::size_t k = 0; k < f.text.size(); ++k)
-    if (f.unlit(k) and f.text[k] == '=') { eq = k; break; }
-  for (s::size_t k = 0; k + 1 < f.text.size(); ++k) {
-    bool after = (eq != str::npos and k == eq) or (f.unlit(k) and f.text[k] == ':');
-    if (after and f.unlit(k + 1) and f.text[k + 1] == '~')
-      if (auto r = tilde_at(f, k + 1, bound(k + 1), ctx); not r) return r;
+  auto done = [&]() -> Result<Field> {
+    if (literal_start) {
+      auto r = equals_at(f, 0, colon_end, ex, ctx);
+      if (not r) return s::unexpected(r.error());
+      if (*r) f = s::move(**r);
+    }
+    return f;
+  };
+  if (auto r = at(0); not r) return s::unexpected(r.error());
+  if (not colon_end) return done();
+  s::size_t k = 0;
+  if (typeset) {
+    s::size_t eq = first_equals(f);
+    if (eq == str::npos) return done();
+    if (auto r = at(eq + 1); not r) return s::unexpected(r.error());
+    k = eq + 1;
   }
-  return {};
+  // Each `:` (any, quoted or from an expansion, as zsh's strchr; only the
+  // `~` or `=` after it must be active), also in what one gave.
+  for (; k + 1 < f.text.size(); ++k)
+    if (f.text[k] == ':')
+      if (auto r = at(k + 1); not r) return s::unexpected(r.error());
+  return done();
+}
+
+// Tilde expansion at the start of the word.
+Result<void> tilde_expand(Field& f, ExecContext& ctx) {
+  if (ctx.lookup_failing()) return {};   // none under errflag (a failed autoload)
+  if (f.text.empty() or f.text[0] != '~' or not f.unlit(0)) return {};
+  s::size_t end = 1;
+  while (end < f.text.size() and f.text[end] != '/') ++end;
+  return tilde_at(f, 0, end, ctx);
 }
 
 }  // namespace
 
-Result<vec<str>> Expander::words(const vec<str>& words) {
-  vec<str> out;
+Result<void> Expander::words_into(s::span<const str> words, vec<str>& out, bool assign,
+                                  vec<bool>* tokens) {
   auto& opts = mCtx.opts;
   // CSH_NULL_GLOB: patterns that match nothing are dropped, but when none
   // of the list's matched anything that is an error (zsh's globlist).
   int  bad_csh_glob = 0;
-  int* outer_csh    = s::exchange(mGlobHooks.bad_csh_glob, &bad_csh_glob);
+  int* outer_csh    = s::exchange(mGlobHooks.bad_csh_glob, mCshList ? &*mCshList : &bad_csh_glob);
   struct Restore {
     ~Restore() { hooks.bad_csh_glob = outer; }
 
@@ -4114,21 +4363,24 @@ Result<vec<str>> Expander::words(const vec<str>& words) {
   for (const auto& written : words) {
     str w = written;
     if (sh_file) {
-      bool magic = opts.get(OPT_MAGICEQUALSUBST) and w.find('=', 1) != str::npos;
-      auto r = sh_file_expansion(w, magic);
+      // (An array element's after each `:`, never MAGIC_EQUAL_SUBST's.)
+      bool magic = not assign and mTypesetWords.value_or(opts.get(OPT_MAGICEQUALSUBST));
+      auto r = sh_file_expansion(w, magic, assign);
       if (not r) return s::unexpected(r.error());
       w = s::move(*r);
     }
     Scan scan{*this, Mode::Word};
     scan.top = true;
+    scan.in_assign = assign;
     if (auto r = scan.scan(w); not r) return s::unexpected(r.error());
 
     vec<Field> fields;
     for (auto& f : scan.fields) {
       if (f.dropped) continue;
       if (opts.get(OPT_IGNOREBRACES)) fields.push_back(s::move(f));
-      else brace_expand(f, opts.get(OPT_BRACECCL), opts.multibyte(), fields);
+      else brace_expand(s::move(f), opts.get(OPT_BRACECCL), opts.multibyte(), fields);
     }
+    bool kept_token = false;
     for (auto& f : fields) {
       if (f.text.empty()) {
         if (f.quoted and not f.empty_at) out.emplace_back();
@@ -4140,21 +4392,31 @@ Result<vec<str>> Expander::words(const vec<str>& words) {
         out.push_back(s::move(f.text));
         continue;
       }
-      bool magic = opts.get(OPT_MAGICEQUALSUBST)
-          and s::any_of(f.text.begin(), f.text.end(), [](char c) { return c == '='; });
-      if (sh_file) magic = false;   // done before the parameters
-      else if (auto r = tilde_expand(f, magic, mCtx); not r) return s::unexpected(r.error());
-      // `=cmd` becomes the command's path.  Only the `=` must be unquoted:
-      // the name may be quoted or come from an expansion (`=$x`), as in zsh.
-      if (opts.get(OPT_EQUALS) and not sh_file and f.text.size() > 1 and f.text[0] == '='
-          and f.unlit(0)
-          and not (f.text[1] == '(' and f.unlit(1))) {
-        str name = f.text.substr(1);
-        auto path = equals_path(name);
-        // Without NOMATCH the word stays (zsh's equalsubstr).
-        if (not path and opts.nomatch()) return s::unexpected(subst_error(name + " not found"));
-        out.push_back(path ? *path : f.text);
-        continue;
+      bool magic = mTypesetWords.value_or(opts.get(OPT_MAGICEQUALSUBST));
+      if (sh_file) {
+        // done before the parameters
+      } else if (assign or magic) {
+        // An array assignment's elements (never MAGIC_EQUAL_SUBST's): zsh's
+        // filesub with PREFORK_ASSIGN, `~` and `=cmd` also after each `:`;
+        // a command word under MAGIC_EQUAL_SUBST: PREFORK_TYPESET, after
+        // its first `=` instead (and its start ends at a `:`).
+        auto r = file_expand(f, true, *this, mCtx, not assign);
+        if (not r) return s::unexpected(r.error());
+        f = s::move(*r);
+      } else if (f.text[0] == '~') {
+        if (auto r = tilde_expand(f, mCtx); not r) return s::unexpected(r.error());
+      } else if (f.text[0] == '=') {
+        auto eq = equals_expand(f, *this, mCtx);
+        if (not eq) return s::unexpected(eq.error());
+        if (*eq) {
+          out.push_back(s::move((*eq)->text));
+          continue;
+        }
+      }
+      if (tokens and not kept_token) {
+        for (s::size_t k = 0; k < f.text.size() and not kept_token; ++k)
+          kept_token = f.text[k] == '-' and f.unlit(k);
+        kept_token = kept_token or f.has_unlit_glob();
       }
       if (opts.get(OPT_GLOB) and f.has_unlit_glob()) {
         auto matches = glob_expand(GlobPattern::compile(f.as_pattern()), opts, &glob_hooks());
@@ -4164,9 +4426,17 @@ Result<vec<str>> Expander::words(const vec<str>& words) {
       }
       out.push_back(s::move(f.text));
     }
+    if (tokens) tokens->resize(out.size(), kept_token);
   }
   if (bad_csh_glob == 1) return s::unexpected(ShellError{ErrorKind::BadPattern, "no match"});
-  return out;
+  return {};
+}
+
+Result<void> Expander::csh_list_end() {
+  int bad = mCshList.value_or(0);
+  mCshList.reset();
+  if (bad == 1) return s::unexpected(ShellError{ErrorKind::BadPattern, "no match"});
+  return {};
 }
 
 // SH_FILE_EXPANSION: zsh's filesub on the word as written, before its
@@ -4177,11 +4447,38 @@ Result<vec<str>> Expander::words(const vec<str>& words) {
 // the end (or `(`, or `:`), its name looked up as written, quotes and all,
 // and is an error under NOMATCH when there is no such command.  What is
 // expanded is quoted into the word, which is returned.
-Result<str> Expander::sh_file_expansion(const str& w, bool assign) {
-  // The positions of the unquoted `~`, `=`, `:` the word has.
+Result<str> Expander::sh_file_expansion(const str& w, bool assign, bool value) {
+  // The positions of the unquoted `~`, `=`, `:` the word has: zsh's
+  // tokens, so also those in a `${…}`, never those of a `$(…)` or `…`
+  // (whose text stays as written).
   vec<bool> unquoted(w.size(), false);
+  // The `)` closing the `$(` whose `(` is at i (quotes and nested parens
+  // within it skipped), or the end.
+  auto close_paren = [&](s::size_t i) {
+    s::size_t depth = 0;
+    char      q     = 0;
+    for (; i < w.size(); ++i) {
+      char c = w[i];
+      if (q == '\'') { if (c == '\'') q = 0; continue; }
+      if (c == '\\') { ++i; continue; }
+      if (q == '"') { if (c == '"') q = 0; continue; }
+      if (c == '\'' or c == '"') q = c;
+      else if (c == '(') ++depth;
+      else if (c == ')' and --depth == 0) return i;
+    }
+    return w.size();
+  };
   for (s::size_t i = 0, q = 0; i < w.size(); ++i) {
     char c = w[i];
+    if ((q == 0 or q == 2) and c == '$' and i + 1 < w.size() and w[i + 1] == '(') {
+      i = close_paren(i + 1);
+      continue;
+    }
+    if ((q == 0 or q == 2) and c == '`') {
+      for (++i; i < w.size() and w[i] != '`'; ++i)
+        if (w[i] == '\\') ++i;
+      continue;
+    }
     if (q == 0 and c == '\\') { ++i; continue; }
     if (q == 0 and c == '$' and i + 1 < w.size() and w[i + 1] == '\'') { q = 3; ++i; continue; }
     if (q == 3) { if (c == '\\') ++i; else if (c == '\'') q = 0; continue; }
@@ -4191,10 +4488,56 @@ Result<str> Expander::sh_file_expansion(const str& w, bool assign) {
     if (q == 2) { if (c == '\\') ++i; continue; }
     unquoted[i] = true;
   }
-  vec<s::size_t> starts{0};
-  if (assign) {
+  // The `~` or `=cmd` at p: the end of what it names and its expansion,
+  // or nothing.
+  struct At {
+    s::size_t end;
+    str       expanded;
+  };
+  auto expand_at = [&](s::size_t p) -> Result<opt<At>> {
+    if (p >= w.size() or not unquoted[p] or (w[p] != '~' and w[p] != '=')) return s::nullopt;
+    auto stop = [&](s::size_t k, bool slash) {
+      return k >= w.size() or (slash and w[k] == '/') or (unquoted[k] and w[k] == '(')
+          or ((assign or value) and w[k] == ':');
+    };
+    s::size_t end = p + 1;
+    if (w[p] == '~') {
+      if (end < w.size() and w[end] == '=') return s::nullopt;
+      while (not stop(end, true)) ++end;
+      for (s::size_t k = p + 1; k < end; ++k)
+        if (not unquoted[k] or (not s::isalnum(static_cast<unsigned char>(w[k]))
+                                and strv("_-.+").find(w[k]) == strv::npos))
+          return s::nullopt;
+      Field f;
+      f.put(strv(w).substr(p, end - p), false);
+      if (auto r = tilde_at(f, 0, end - p, mCtx); not r) return s::unexpected(r.error());
+      if (f.text == w.substr(p, end - p)) return s::nullopt;
+      return At{end, s::move(f.text)};
+    }
+    if (not mCtx.opts.get(OPT_EQUALS) or end >= w.size() or (unquoted[end] and w[end] == '('))
+      return s::nullopt;
+    while (not stop(end, false)) ++end;
+    str  name = w.substr(p + 1, end - p - 1);
+    auto path = equals_path(name);
+    if (not path) {
+      if (mCtx.opts.nomatch()) return s::unexpected(subst_error(name + " not found"));
+      return s::nullopt;
+    }
+    return At{end, s::move(*path)};
+  };
+  // The start first (its error before any other), then, past what it
+  // named, after each `:` (zsh's strchr, any `:`) and, with `assign`, after
+  // the first `=` and the `:`s past it.
+  auto first = expand_at(0);
+  if (not first) return s::unexpected(first.error());
+  s::size_t      from = *first ? (*first)->end : 0;
+  vec<s::size_t> starts;
+  if (value) {
+    for (s::size_t i = from; i < w.size(); ++i)
+      if (w[i] == ':') starts.push_back(i + 1);
+  } else if (assign) {
     s::size_t eq = str::npos;
-    for (s::size_t i = 1; i < w.size(); ++i)
+    for (s::size_t i = s::max<s::size_t>(from, 1); i < w.size(); ++i)
       if (unquoted[i] and w[i] == '=') { eq = i; break; }
     if (eq != str::npos) {
       starts.push_back(eq + 1);
@@ -4202,51 +4545,23 @@ Result<str> Expander::sh_file_expansion(const str& w, bool assign) {
         if (w[i] == ':') starts.push_back(i + 1);
     }
   }
-  str out = w;
-  // From the right, so the positions to the left stay as they are.
-  for (auto it = starts.rbegin(); it != starts.rend(); ++it) {
-    s::size_t p = *it;
-    if (p >= out.size() or not unquoted[p] or (out[p] != '~' and out[p] != '=')) continue;
-    auto stop = [&](s::size_t k, bool slash) {
-      return k >= out.size() or (slash and out[k] == '/') or (unquoted[k] and out[k] == '(')
-          or (assign and out[k] == ':');
-    };
-    s::size_t end = p + 1;
-    str expanded;
-    if (out[p] == '~') {
-      if (end < out.size() and out[end] == '=') continue;
-      while (not stop(end, true)) ++end;
-      for (s::size_t k = p + 1; k < end; ++k)
-        if (not unquoted[k] or (not s::isalnum(static_cast<unsigned char>(out[k]))
-                                and strv("_-.+").find(out[k]) == strv::npos))
-          goto next;
-      {
-        Field f;
-        f.put(strv(out).substr(p, end - p), false);
-        if (auto r = tilde_at(f, 0, end - p, mCtx); not r) return s::unexpected(r.error());
-        if (f.text == out.substr(p, end - p)) continue;
-        expanded = s::move(f.text);
-      }
-    } else {
-      if (not mCtx.opts.get(OPT_EQUALS) or end >= out.size()
-          or (unquoted[end] and out[end] == '('))
-        continue;
-      while (not stop(end, false)) ++end;
-      str name = out.substr(p + 1, end - p - 1);
-      auto path = equals_path(name);
-      if (not path) {
-        if (mCtx.opts.nomatch()) return s::unexpected(subst_error(name + " not found"));
-        continue;
-      }
-      expanded = s::move(*path);
-    }
-    {
-      str quoted = "'";
-      for (char c : expanded) quoted += c == '\'' ? str("'\\''") : str(1, c);
-      out = out.substr(0, p) + quoted + "'" + out.substr(end);
-    }
-  next:;
+  auto quoted = [](const str& text) {
+    str q = "'";
+    for (char c : text) q += c == '\'' ? str("'\\''") : str(1, c);
+    return q + "'";
+  };
+  // Left to right, the first error ending it, as zsh's filesub; then put
+  // in from the right, so the positions to the left stay as they are.
+  vec<s::pair<s::size_t, At>> done;
+  for (s::size_t p : starts) {
+    auto r = expand_at(p);
+    if (not r) return s::unexpected(r.error());
+    if (*r) done.emplace_back(p, s::move(**r));
   }
+  str out = w;
+  for (auto it = done.rbegin(); it != done.rend(); ++it)
+    out = out.substr(0, it->first) + quoted(it->second.expanded) + out.substr(it->second.end);
+  if (*first) out = quoted((*first)->expanded) + out.substr((*first)->end);
   return out;
 }
 
@@ -4308,16 +4623,28 @@ const GlobHooks& Expander::glob_hooks() {
 Result<str> Expander::scalar(strv word, bool assignment) {
   // Plain text (a number, a name) has nothing to expand.
   if (word.find_first_of("$`\\'\"~<>(=") == strv::npos) return str(word);
+  // SH_FILE_EXPANSION: `~` and `=cmd` as written, before the parameters
+  // (none in what they give, GLOB_SUBST's tokens neither).
+  bool sh_file = mCtx.opts.get(OPT_SHFILEEXPANSION);
+  str written(word);
+  if (sh_file) {
+    auto r = sh_file_expansion(written, false, assignment);
+    if (not r) return s::unexpected(r.error());
+    written = s::move(*r);
+  }
   Scan scan{*this, Mode::Scalar};
   scan.top = true;
-  if (auto r = scan.scan(word); not r) return s::unexpected(r.error());
+  scan.in_assign = assignment;
+  if (auto r = scan.scan(written); not r) return s::unexpected(r.error());
   Field all;
   for (s::size_t k = 0; k < scan.fields.size(); ++k) {
     if (k) all.put(' ', true);
     all.append(scan.fields[k]);
   }
-  if (auto r = tilde_expand(all, assignment, mCtx); not r) return s::unexpected(r.error());
-  return all.text;
+  if (sh_file) return s::move(all.text);
+  auto done = file_expand(all, assignment, *this, mCtx);
+  if (not done) return s::unexpected(done.error());
+  return s::move(done->text);
 }
 
 Result<vec<str>> Expander::array_elements(strv src) {
@@ -4338,7 +4665,7 @@ Result<vec<str>> Expander::array_elements(strv src) {
           "parse error near `" + tok.text + "'"});
     raw.push_back(s::move(tok.text));
   }
-  return words(raw);
+  return words(raw, true);
 }
 
 Result<str> Expander::heredoc(strv body) {
@@ -4367,15 +4694,58 @@ Result<MathNum> Expander::eval_math(strv text) {
   return scan.math(text, false);
 }
 
-Result<str> Expander::pattern(strv word) {
-  Scan scan{*this, Mode::Scalar};
-  if (auto r = scan.scan(word); not r) return s::unexpected(r.error());
-  str out;
-  for (s::size_t k = 0; k < scan.fields.size(); ++k) {
-    if (k) out += ' ';
-    out += scan.fields[k].as_pattern();
+// A case or [[ = ]] pattern: zsh's singsub, whose prefork does `~` and
+// `=cmd` at its start (filesub; under SH_FILE_EXPANSION on it as written).
+Result<str> Expander::pattern(strv word, strv group_rest, bool filesub) {
+  bool sh_file = mCtx.opts.get(OPT_SHFILEEXPANSION);
+  str written(word);
+  if (not filesub) {
+    Scan scan{*this, Mode::Scalar};
+    if (auto r = scan.scan(written); not r) return s::unexpected(r.error());
+    str out;
+    for (s::size_t k = 0; k < scan.fields.size(); ++k) {
+      if (k) out += ' ';
+      out += scan.fields[k].as_pattern();
+    }
+    return out;
   }
-  return out;
+  if (not group_rest.empty()) {
+    // The first of a group's alternatives: what follows it is `|…`, so a
+    // `~` expands only before a `/`, and `=cmd` names `cmd|…`.
+    Scan scan{*this, Mode::Scalar};
+    if (auto r = scan.scan(written); not r) return s::unexpected(r.error());
+    Field all;
+    for (s::size_t k = 0; k < scan.fields.size(); ++k) {
+      if (k) all.put(' ', true);
+      all.append(scan.fields[k]);
+    }
+    if (all.unlit(0) and all.text[0] == '~' and all.text.find('/') != str::npos) {
+      if (auto r = tilde_expand(all, mCtx); not r) return s::unexpected(r.error());
+    } else if (all.unlit(0) and all.text[0] == '=' and mCtx.opts.get(OPT_EQUALS)
+               and not (all.text.size() > 1 and all.text[1] == '(')
+               and mCtx.opts.nomatch()) {
+      return s::unexpected(subst_error(all.text.substr(1) + "|" + str(group_rest) + " not found"));
+    }
+    return all.as_pattern();
+  }
+  if (sh_file) {
+    auto r = sh_file_expansion(written, false);
+    if (not r) return s::unexpected(r.error());
+    written = s::move(*r);
+  }
+  Scan scan{*this, Mode::Scalar};
+  if (auto r = scan.scan(written); not r) return s::unexpected(r.error());
+  Field all;
+  for (s::size_t k = 0; k < scan.fields.size(); ++k) {
+    if (k) all.put(' ', true);
+    all.append(scan.fields[k]);
+  }
+  if (not sh_file and not all.text.empty()) {
+    auto r = file_expand(all, false, *this, mCtx);
+    if (not r) return s::unexpected(r.error());
+    all = s::move(*r);
+  }
+  return all.as_pattern();
 }
 
 }  // namespace jfsh

@@ -14,6 +14,7 @@
 #include <jfsh/builtins/math.h>
 #include <jfsh/builtins/util.h>
 #include <jfsh/core/aliases.h>
+#include <jfsh/core/warn.h>
 #include <jfsh/exec/executor.h>
 
 namespace jfsh {
@@ -137,17 +138,17 @@ static int loop_control(vec<str>& args, ExecContext& ctx,
     auto v = arith_eval(args[1], ctx.params, math_options(ctx),
                         &ctx.modules.math_funcs());
     if (not v) {
-      s::fprintf(stderr, "jfsh: %s: %s\n", name, v.error().message.c_str());
+      zwarn(v.error().message);
       return fail();
     }
     if (*v < 1) {
-      s::fprintf(stderr, "jfsh: %s: argument is not positive: %" PRId64 "\n", name, *v);
+      zwarnnamf(name, "argument is not positive: %" PRId64, *v);
       return fail();
     }
     n = s::min<s::int64_t>(*v, ctx.loop_depth);
   }
   if (ctx.loop_depth == 0) {
-    s::fprintf(stderr, "jfsh: %s: not in while, until, select, or repeat loop\n", name);
+    zwarnnamf(name, "not in while, until, select, or repeat loop");
     return fail();
   }
   ctx.break_level = static_cast<int>(s::min<s::int64_t>(n, ctx.loop_depth));
@@ -185,7 +186,7 @@ int builtin_let(vec<str>& args, ExecContext& ctx) {
     // goes on (zsh's bin_let clears errflag).
     if (ctx.take_lookup_error()) return 1;
     if (not v) {
-      s::fprintf(stderr, "jfsh: %s\n", v.error().message.c_str());
+      zwarn(v.error().message);
       return 1;
     }
     last = *v;

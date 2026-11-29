@@ -23,6 +23,7 @@
 #include <jfsh/core/read_file.h>
 #include <jfsh/core/signals.h>
 #include <jfsh/core/types.h>
+#include <jfsh/core/warn.h>
 #include <jfsh/editor/editor.h>
 #include <jfsh/editor/zle.h>
 #include <jfsh/exec/executor.h>
@@ -344,7 +345,8 @@ int main(int argc, char* argv[]) {
       return 127;
     }
     // $0 is the script from now on; the startup files saw the shell's.
-    ctx.arg0 = script;
+    // It is also the file being read (zsh's scriptfilename).
+    ctx.arg0 = ctx.source_name = script;
     return finish(executor.exec_string(*source, /*by_line=*/true));
   }
 
@@ -440,9 +442,9 @@ int main(int argc, char* argv[]) {
       if (ctx.hangup or warned or prev_ran_jobs) return false;
       if (not opts.get(jfsh::OPT_CHECKJOBS) or not jfsh::Signals.job_control()) return false;
       if (ctx.jobs.stopped_count() > 0) {
-        s::fprintf(stderr, "jfsh: you have suspended jobs.\n");
+        jfsh::zwarn("you have suspended jobs.");
       } else if (opts.get(jfsh::OPT_CHECKRUNNINGJOBS) and ctx.jobs.running_count() > 0) {
-        s::fprintf(stderr, "jfsh: you have running jobs.\n");
+        jfsh::zwarn("you have running jobs.");
       } else {
         return false;
       }
@@ -533,7 +535,7 @@ int main(int argc, char* argv[]) {
         auto r = history.expand_line(text, before, true, hist_quote);
         if (not r) {
           if (not r.error().message.empty())
-            s::fprintf(stderr, "jfsh: %s\n", r.error().message.c_str());
+            jfsh::zwarn(r.error().message);
           ctx.last_exit = 1;
           hist_failed = true;
           return text;
@@ -669,7 +671,7 @@ int main(int argc, char* argv[]) {
     // after a hangup).
     if (jfsh::Signals.job_control())
       if (int n = jfsh::hangup_jobs(ctx); n > 0)
-        s::fprintf(stderr, "jfsh: warning: %d jobs SIGHUPed\n", n);
+        jfsh::zwarnf("warning: %d jobs SIGHUPed", n);
   } else {
     // Lines are gathered until they make a whole command, so constructs
     // spanning lines work.  As zsh's shingetline, fd 0 is read without

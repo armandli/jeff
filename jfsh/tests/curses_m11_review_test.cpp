@@ -48,7 +48,7 @@ TEST(CursesM11Review, ParametersAreReadonlySpecials) {
             "blink bold dim reverse standout underline / black red green yellow blue"
             " magenta cyan white default\n"
             "92 BREAK SRESET RESET DOWN MOUSE RESIZE EVENT\n");
-  EXPECT_EQ(r.err, "jfsh: read-only variable: zcurses_attrs\n");
+  EXPECT_EQ(r.err, "jfsh:6: read-only variable: zcurses_attrs\n");
   EXPECT_EQ(sh.run("typeset -p ZCURSES_COLORS zcurses_windows").out,
             "typeset -ir ZCURSES_COLORS\ntypeset -ar zcurses_windows\n");
   EXPECT_EQ(sh.run("zmodload -u zsh/curses; print ${+zcurses_windows} ${+ZCURSES_COLORS}").out,
@@ -65,13 +65,13 @@ TEST(CursesM11Review, SubcommandArgumentChecks) {
       "zcurses end; print $?");
   EXPECT_EQ(r.out, "1\n1\n1\n1\n1\n1\n1\n0\n");
   EXPECT_EQ(r.err,
-            "jfsh: zcurses: not enough arguments\n"
-            "jfsh: zcurses: unknown subcommand: foo\n"
-            "jfsh: zcurses: too few arguments for subcommand: addwin\n"
-            "jfsh: zcurses: too many arguments for subcommand: init\n"
-            "jfsh: zcurses: too many arguments for subcommand: move\n"
-            "jfsh: zcurses: command `addwin' can't be used before `zcurses init'\n"
-            "jfsh: zcurses: command `mouse' can't be used before `zcurses init'\n");
+            "jfsh:zcurses:2: not enough arguments\n"
+            "jfsh:zcurses:2: unknown subcommand: foo\n"
+            "jfsh:zcurses:2: too few arguments for subcommand: addwin\n"
+            "jfsh:zcurses:3: too many arguments for subcommand: init\n"
+            "jfsh:zcurses:3: too many arguments for subcommand: move\n"
+            "jfsh:zcurses:4: command `addwin' can't be used before `zcurses init'\n"
+            "jfsh:zcurses:4: command `mouse' can't be used before `zcurses init'\n");
   sh.run("zmodload -u zsh/curses");
 }
 
@@ -87,7 +87,7 @@ TEST(CursesM11Review, WindowsInCreationOrderAndEndKeepsStdscr) {
       "zcurses init; e=$?\n"
       "zcurses end; print -r -- $a / $b / $c / $d / $e / $zcurses_windows");
   EXPECT_EQ(last_line(r.out), "stdscr zz aa / stdscr zz aa / 0 / 1 / 0 / stdscr aa mm");
-  EXPECT_EQ(r.err, "jfsh: zcurses: window `stdscr' can't be deleted\n");
+  EXPECT_EQ(r.err, "jfsh:zcurses:7: window `stdscr' can't be deleted\n");
   sh.run("zmodload -u zsh/curses");
 }
 
@@ -96,14 +96,14 @@ TEST(CursesM11Review, BadWindowNamesEndTheLine) {
   auto r = sh.run(str(kInit) + "zcurses addwin w 2 2 0 0; zcurses addwin w 2 2 0 0; print reached");
   EXPECT_EQ(r.rc, 1);
   EXPECT_EQ(r.out.find("reached"), str::npos);
-  EXPECT_EQ(r.err, "jfsh: zcurses: window already defined: w\n");
+  EXPECT_EQ(r.err, "jfsh:zcurses:2: window already defined: w\n");
   r = sh.run("zcurses addwin '' 1 1 0 0; print reached");
   EXPECT_EQ(r.out.find("reached"), str::npos);
-  EXPECT_EQ(r.err, "jfsh: zcurses: window name invalid: \n");
+  EXPECT_EQ(r.err, "jfsh:zcurses:1: window name invalid: \n");
   // An unknown parent is only a warning, and names the new window.
   r = sh.run("zcurses addwin s 1 1 0 0 nope; print -n $?; zcurses delwin nope; print $?");
   EXPECT_EQ(last_line(r.out), "11");
-  EXPECT_EQ(r.err, "jfsh: zcurses: window undefined: s\njfsh: zcurses: window undefined: nope\n");
+  EXPECT_EQ(r.err, "jfsh:zcurses:1: window undefined: s\njfsh:zcurses:1: window undefined: nope\n");
   sh.run("zcurses end; zmodload -u zsh/curses");
 }
 
@@ -115,7 +115,7 @@ TEST(CursesM11Review, SubwindowsUseScreenCoordinates) {
       "zcurses delwin p; d1=$?; zcurses delwin c; zcurses delwin p; d2=$?\n"
       "zcurses end; print -r -- $pc / $d1 $d2 / $zcurses_windows");
   EXPECT_EQ(last_line(r.out), "0 0 3 4 2 5 / 1 0 / stdscr");
-  EXPECT_EQ(r.err, "jfsh: zcurses: window `p' has subwindows, delete those first\n");
+  EXPECT_EQ(r.err, "jfsh:zcurses:4: window `p' has subwindows, delete those first\n");
   sh.run("zmodload -u zsh/curses");
 }
 
@@ -133,12 +133,12 @@ TEST(CursesM11Review, ColourPairsAndQuerychar) {
       "zcurses end; print -r -- \"$q1 / $q2 / $reply / $a1 $a2 $a3\"");
   EXPECT_EQ(last_line(r.out), "  0 / a red/blue / Z 3/4 / 1 1 1");
   EXPECT_EQ(r.err,
-            "jfsh: zcurses: foreground color `foo' not known\n"
-            "jfsh: zcurses: background color `bar' not known\n"
-            "jfsh: zcurses: attribute `nope' not known\n");
+            "jfsh:zcurses:7: foreground color `foo' not known\n"
+            "jfsh:zcurses:7: background color `bar' not known\n"
+            "jfsh:zcurses:7: attribute `nope' not known\n");
   r = sh.run("zcurses querychar w 1x; print reached");
   EXPECT_EQ(r.out.find("reached"), str::npos);
-  EXPECT_EQ(r.err, "jfsh: not an identifier: 1x\n");
+  EXPECT_EQ(r.err, "jfsh:1: not an identifier: 1x\n");
   sh.run("zmodload -u zsh/curses");
 }
 
@@ -150,7 +150,7 @@ TEST(CursesM11Review, BgSetsColourAndCharacter) {
       "zcurses bg w nope red/green; b2=$?\n"
       "zcurses end; print -r -- $b1 $b2 / $q");
   EXPECT_EQ(last_line(r.out), "0 1 / x red/blue");
-  EXPECT_EQ(r.err, "jfsh: zcurses: attribute `nope' not known\n");
+  EXPECT_EQ(r.err, "jfsh:zcurses:4: attribute `nope' not known\n");
   sh.run("zmodload -u zsh/curses");
 }
 
@@ -167,10 +167,10 @@ TEST(CursesM11Review, ScrollTimeoutClearAndResizeArguments) {
       "zcurses end; print -r -- $s1 $s2 $s3 $s4 / $t1 $t2 / $c1 $c2 / $r1 $r2 / $p");
   EXPECT_EQ(last_line(r.out), "0 0 0 1 / 1 0 / 1 0 / 0 0 / 0 0 0 0 8 30");
   EXPECT_EQ(r.err,
-            "jfsh: zcurses: scroll requires `on', `off' or integer: 2x\n"
-            "jfsh: zcurses: timeout requires an integer: x\n"
-            "jfsh: zcurses: `clear' expects `redraw', `eol' or `bot'\n"
-            "jfsh: zcurses: `resize' expects `endwin', `nosave' or `endwin_nosave' for "
+            "jfsh:zcurses:4: scroll requires `on', `off' or integer: 2x\n"
+            "jfsh:zcurses:4: timeout requires an integer: x\n"
+            "jfsh:zcurses:5: `clear' expects `redraw', `eol' or `bot'\n"
+            "jfsh:zcurses:6: `resize' expects `endwin', `nosave' or `endwin_nosave' for "
             "third argument, if given\n");
   sh.run("zmodload -u zsh/curses");
 }
@@ -183,7 +183,7 @@ TEST(CursesM11Review, MouseSubcommand) {
       "zcurses mouse delay 5; m2=$?\n"
       "zcurses end; print $m1 $m2");
   EXPECT_EQ(last_line(r.out), "0 1");
-  EXPECT_EQ(r.err, "jfsh: zcurses: mouse delay requires an integer argument\n");
+  EXPECT_EQ(r.err, "jfsh:zcurses:3: mouse delay requires an integer argument\n");
   sh.run("zmodload -u zsh/curses");
 }
 

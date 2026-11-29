@@ -37,6 +37,7 @@
 #include <jfsh/builtins/builtins.h>
 #include <jfsh/builtins/util.h>
 #include <jfsh/core/aliases.h>
+#include <jfsh/core/warn.h>
 #include <jfsh/exec/executor.h>
 #include <jfsh/glob/glob.h>
 
@@ -71,12 +72,9 @@ constexpr int PRINTMOD_FEATURES = 1 << 4;
 constexpr int PRINTMOD_LISTALL  = 1 << 5;
 constexpr int PRINTMOD_AUTO     = 1 << 6;
 
-void warn(const str& msg) { s::fprintf(stderr, "jfsh: %s\n", msg.c_str()); }
+void warn(const str& msg) { zwarn(msg); }
 
-void warnnam(strv cmd, const str& msg) {
-  s::fprintf(stderr, "jfsh: %.*s: %s\n", static_cast<int>(cmd.size()), cmd.data(),
-             msg.c_str());
-}
+void warnnam(strv cmd, const str& msg) { zwarnnam(cmd, msg); }
 
 // quotedzputs and nicezputs.
 void qputs(strv s) { s::fputs(shell_quote(s).c_str(), stdout); }

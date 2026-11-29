@@ -2,6 +2,7 @@
 // read, as zsh's params.c does with its getfn/setfn pairs.
 
 #include <cctype>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -17,8 +18,10 @@
 #include <tuple>
 
 #include <jfsh/core/aliases.h>
+#include <jfsh/core/warn.h>
 #include <jfsh/exec/executor.h>
 #include <jfsh/history/history.h>
+#include <jfsh/modules/support.h>
 
 namespace jfsh {
 
@@ -121,6 +124,10 @@ FuncFrame::FuncFrame(ExecContext& c, str name, Frame::Kind kind, str file, s::ui
     : ctx(c) {
   const Frame* prev = ctx.funcstack.empty() ? nullptr : &ctx.funcstack.back();
   str caller = prev ? prev->name : ctx.arg0;
+  // A file sourced at the top is called from the file being read, else
+  // from the shell, named as zsh names itself (zsh's source()).
+  if (kind == Frame::Source and not prev)
+    caller = ctx.source_name.empty() ? str("jfsh") : ctx.source_name;
   if (kind == Frame::Eval) {
     // As zsh's bin_eval: an eval is like a function written in where it is.
     if (not prev or prev->kind == Frame::Source) {
@@ -260,19 +267,55 @@ void install_special_params(ExecContext& ctx) {
     .set_scalar = [&ctx](str v) { ctx.optarg = s::move(v); },
   });
 
-  // Who and where: read when used, as zsh's are.
+  // Who and where: read when used, as zsh's are.  Assigning one changes
+  // the process's ID; a failure is zsh's zerr (the line ends).  None is
+  // taken from the environment (PM_DONTIMPORT), nor exported.
+  // Unset, one stays special: an assignment still calls its setter.
+  auto id_setter = [&ctx](int (*set)(id_t), const char* what, const char* name) {
+    return [&ctx, set, what, name](str v) {
+      if (set(static_cast<id_t>(s::strtoll(v.c_str(), nullptr, 10))) == 0) {
+        if (auto p = ctx.params.lookup_raw(name)) p->get().flags &= ~PM_UNSET;
+        return;
+      }
+      zwarnf("failed to change %s: %s", what, errno_text(errno).c_str());
+      // As a failed autoload's zerr: the command fails with 1, and `(( ))`
+      // takes the error back (status 2) and goes on.
+      ++ctx.params.lookup_failures;
+      ctx.raise_lookup_error();
+    };
+  };
+  auto set_uid  = [](id_t id) { return ::setuid(static_cast<uid_t>(id)); };
+  auto set_euid = [](id_t id) { return ::seteuid(static_cast<uid_t>(id)); };
+  auto set_gid  = [](id_t id) { return ::setgid(static_cast<gid_t>(id)); };
+  auto set_egid = [](id_t id) { return ::setegid(static_cast<gid_t>(id)); };
   special(params, "UID", s::int64_t{0}, PM_INTEGER, {
     .get_scalar = [] { return s::to_string(::getuid()); },
-  });
+    .set_scalar = id_setter(set_uid, "user ID", "UID"),
+  }, /*import=*/false);
+  params.lookup_raw("UID")->get().handlers->unset_fn = [&params] {
+    if (auto p = params.lookup_raw("UID")) p->get().flags |= PM_UNSET;
+  };
   special(params, "EUID", s::int64_t{0}, PM_INTEGER, {
     .get_scalar = [] { return s::to_string(::geteuid()); },
-  });
+    .set_scalar = id_setter(set_euid, "effective user ID", "EUID"),
+  }, /*import=*/false);
+  params.lookup_raw("EUID")->get().handlers->unset_fn = [&params] {
+    if (auto p = params.lookup_raw("EUID")) p->get().flags |= PM_UNSET;
+  };
   special(params, "GID", s::int64_t{0}, PM_INTEGER, {
     .get_scalar = [] { return s::to_string(::getgid()); },
-  });
+    .set_scalar = id_setter(set_gid, "group ID", "GID"),
+  }, /*import=*/false);
+  params.lookup_raw("GID")->get().handlers->unset_fn = [&params] {
+    if (auto p = params.lookup_raw("GID")) p->get().flags |= PM_UNSET;
+  };
   special(params, "EGID", s::int64_t{0}, PM_INTEGER, {
     .get_scalar = [] { return s::to_string(::getegid()); },
-  });
+    .set_scalar = id_setter(set_egid, "effective group ID", "EGID"),
+  }, /*import=*/false);
+  params.lookup_raw("EGID")->get().handlers->unset_fn = [&params] {
+    if (auto p = params.lookup_raw("EGID")) p->get().flags |= PM_UNSET;
+  };
   special(params, "USERNAME", str{}, PM_SCALAR, {
     .get_scalar = [] {
       struct passwd* pw = ::getpwuid(::getuid());
@@ -395,19 +438,14 @@ void install_special_params(ExecContext& ctx) {
   // The history characters, under either name (zsh's histchars and
   // HISTCHARS): one value, kept in histchars' own, each name with its own
   // unset flag.  Setting takes at most three ASCII characters (else a
-  // warning and no change); unsetting brings back the defaults.
+  // warning and no change); unsetting brings back the defaults.  Neither
+  // is taken from the environment (zsh's PM_DONTIMPORT).
   {
     str initial = "!^#";
-    auto env = [&params](strv name) -> opt<str> {
-      auto e = params.lookup(name);
-      return e and e->get().is_set() ? opt<str>(e->get().scalar()) : s::nullopt;
-    };
-    if (auto v = env("histchars"))      initial = *v;
-    else if (auto w = env("HISTCHARS")) initial = *w;
     auto store = [&params](str v) {
       for (char c : v)
         if (static_cast<unsigned char>(c) >= 0x80) {
-          s::fprintf(stderr, "jfsh: HISTCHARS can only contain ASCII characters\n");
+          zwarn("HISTCHARS can only contain ASCII characters");
           return;
         }
       if (auto q = params.lookup("histchars")) q->get().value = v.substr(0, 3);

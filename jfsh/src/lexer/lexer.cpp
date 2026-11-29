@@ -145,8 +145,9 @@ static bool next_is(InputSource& src, int c) {
 
 // Appends a backquoted command substitution up to and including its closing
 // backquote.  A backslash keeps the next character.
-// With `csh_quotes` (CSH_JUNKIE_QUOTES) a newline ends it too, unmatched
-// (false), unless escaped, when it stays without its backslash.
+// False when the input ends first.  With `csh_quotes` (CSH_JUNKIE_QUOTES)
+// a newline ends it too, unmatched (false), unless escaped, when it stays
+// without its backslash.
 static bool slurp_backquote(InputSource& src, str& text, bool csh_quotes = false) {
   for (int c; (c = src.next_char()) != -1;) {
     if (c == '\n' and csh_quotes) return false;
@@ -154,12 +155,12 @@ static bool slurp_backquote(InputSource& src, str& text, bool csh_quotes = false
     if (c == '`') return true;
     if (c == '\\') {
       int n = src.next_char();
-      if (n == -1) return true;
+      if (n == -1) return false;
       if (n == '\n' and csh_quotes) text.pop_back();
       text += static_cast<char>(n);
     }
   }
-  return true;
+  return false;
 }
 
 // The bracket that closes `$(`, `${` or `$[`.
@@ -402,6 +403,273 @@ static bool is_assignment_prefix(strv w) noexcept {
 
 namespace {
 
+// yyerror's message for text the input ended in: `parse error near` it,
+// up to a newline and 20 characters at most.
+str parse_error_near(strv w) {
+  s::size_t n = 0;
+  while (n != 20 and n < w.size() and w[n] != '\n') ++n;
+  if (n == 20) return "parse error near `" + str(w.substr(0, 20)) + "...'";
+  if (n == 0) return "parse error";
+  return "parse error near `" + str(w.substr(0, n)) + "'";
+}
+
+// zsh's errors for a word the input ends inside (lex.c: gettokstr,
+// dquote_parse, skipcomm): `unmatched "` (or ' or `) for a quote, `closing
+// brace expected` for `${`, and `parse error near` the word (yyerror's
+// first 20 characters) for `$(`, `$((`, `$[`, `<(` and a group.  An error
+// inside a command substitution is followed by its own.
+struct WordError {
+  // `case_pattern`: a group the input ends in is an error, as in a case
+  // pattern; elsewhere zsh's pattern code reports it later.
+  WordError(strv text, bool case_pattern) : t(text), groups(case_pattern) {}
+
+  // The messages; empty when the word ended in no construct (a trailing
+  // backslash), or when it nests too deeply to look into.
+  vec<str> scan() {
+    if (array_start()) {
+      array();
+    } else {
+      while (i < t.size())
+        if (not unquoted_char()) break;
+    }
+    if (deep) msgs.clear();
+    return msgs;
+  }
+
+  strv        t;
+  vec<str>    msgs;
+  s::size_t   i      = 0;
+  s::size_t   wstart = 0;   // where the word being read starts
+  bool        groups = false;
+  bool        deep   = false;   // the stack ran low
+
+protected:
+  bool at_end() const noexcept { return i >= t.size(); }
+  bool next(char c) const noexcept { return i < t.size() and t[i] == c; }
+
+  str near() const { return parse_error_near(t.substr(wstart)); }
+  bool fail(str msg) {
+    msgs.push_back(s::move(msg));
+    return false;
+  }
+  // Nesting that would run the stack out: give up.
+  bool too_deep() {
+    if (stack_low()) deep = true;
+    return deep;
+  }
+
+  // `NAME=(` or `NAME+=(` (with a subscript): an array value.
+  bool array_start() {
+    s::size_t p = t.find('(');
+    if (p == strv::npos or p == 0) return false;
+    if (not is_assignment_prefix(t.substr(0, p))) return false;
+    i = p + 1;
+    return true;
+  }
+  // The elements: a construct the input ends in names the element; else
+  // zsh's parser names the last element, or the name with none.
+  void array() {
+    s::size_t last = strv::npos;
+    while (not at_end()) {
+      char c = t[i];
+      if (c == ' ' or c == '\t' or c == '\n') {
+        ++i;
+        continue;
+      }
+      wstart = last = i;
+      while (not at_end() and t[i] != ' ' and t[i] != '\t' and t[i] != '\n' and t[i] != ')')
+        if (not unquoted_char()) return;
+      if (next(')')) return;
+    }
+    if (last == strv::npos) {
+      s::size_t eq = t.find('=');
+      if (t[eq - 1] == '+') --eq;
+      if (auto lb = t.find('['); lb < eq) eq = lb;
+      wstart = 0;
+      t = t.substr(0, eq);
+    } else {
+      wstart = last;
+    }
+    msgs.push_back(near());
+  }
+
+  // One character (or construct) outside quotes; false at an error.
+  bool unquoted_char() {
+    char c = t[i++];
+    switch (c) {
+      case '\\': ++i; return true;
+      case '\'': return single(false);
+      case '"':  return dquote();
+      case '`':  return backquote();
+      case '(':  return group();
+      case '<': case '>': case '=':
+        if (next('(')) {
+          ++i;
+          return cmdsub();
+        }
+        return true;
+      case '$': return dollar(false);
+      default:   return true;
+    }
+  }
+
+  // After a `$`: what it starts.
+  bool dollar(bool in_dquote) {
+    if (too_deep()) return false;
+    if (next('(')) {
+      ++i;
+      if (next('(')) {
+        ++i;
+        return arith('(', ')', 2);
+      }
+      return cmdsub();
+    }
+    if (next('{')) {
+      ++i;
+      return brace();
+    }
+    if (next('[')) {
+      ++i;
+      return arith('[', ']', 1);
+    }
+    if (not in_dquote and next('\'')) {
+      ++i;
+      return single(true);
+    }
+    if (not in_dquote and next('"')) {
+      ++i;
+      return dquote();
+    }
+    return true;
+  }
+
+  bool single(bool escapes) {
+    while (not at_end()) {
+      char c = t[i++];
+      if (escapes and c == '\\') ++i;
+      else if (c == '\'') return true;
+    }
+    return fail("unmatched '");
+  }
+
+  bool backquote() {
+    while (not at_end()) {
+      char c = t[i++];
+      if (c == '\\') ++i;
+      else if (c == '`') return true;
+    }
+    return fail("unmatched `");
+  }
+
+  // A construct that failed gives way to `error`: its own message goes,
+  // what came from inside a command substitution in it stays.
+  bool replace_last(str error) {
+    if (not msgs.empty()) msgs.pop_back();
+    return fail(s::move(error));
+  }
+
+  // Whatever ends inside "…" is an unmatched `"`.
+  bool dquote() {
+    if (too_deep()) return false;
+    while (not at_end()) {
+      char c = t[i++];
+      bool ok = true;
+      if (c == '\\')     ++i;
+      else if (c == '"') return true;
+      else if (c == '`') ok = backquote();
+      else if (c == '$') ok = dollar(true);
+      if (not ok) return replace_last("unmatched \"");
+    }
+    return fail("unmatched \"");
+  }
+
+  // `$((…))` and `$[…]`: zsh reads them as text, counting the brackets.
+  bool arith(char open, char close, int depth) {
+    while (not at_end()) {
+      char c = t[i++];
+      if (c == open) ++depth;
+      else if (c == close and --depth == 0) return true;
+    }
+    return fail(near());
+  }
+
+  // `$(…)`, `<(…)`, `=(…)`: zsh lexes the command in it (skipcomm), whose
+  // own error comes first.
+  bool cmdsub() {
+    for (int depth = 1; not at_end();) {
+      char c = t[i];
+      if (c == '(') {
+        ++i;
+        ++depth;
+      } else if (c == ')') {
+        ++i;
+        if (--depth == 0) return true;
+      } else if (not unquoted_char()) {
+        return fail(near());
+      }
+    }
+    return fail(near());
+  }
+
+  // A group in a word (a case pattern, `(a|b)`).
+  bool group() {
+    if (too_deep()) return false;
+    for (int depth = 1; not at_end();) {
+      char c = t[i];
+      if (c == '(') {
+        ++i;
+        ++depth;
+      } else if (c == ')') {
+        ++i;
+        if (--depth == 0) return true;
+      } else if (not unquoted_char()) {
+        return false;
+      }
+    }
+    return groups ? fail(near()) : true;
+  }
+
+  // `${…}`: read in the word, quotes and all; a command substitution in
+  // it that the input ends in leaves just the brace's error.
+  bool brace() {
+    for (int depth = 1; not at_end();) {
+      char c = t[i];
+      if (c == '{') {
+        ++i;
+        ++depth;
+      } else if (c == '}') {
+        ++i;
+        if (--depth == 0) return true;
+      } else if (c == '$' and i + 1 < t.size() and t[i + 1] == '(') {
+        ++i;
+        if (not dollar(false)) return replace_last("closing brace expected");
+      } else if (c == '(' or c == ')') {
+        ++i;   // flags, `${(z)x}`
+      } else if (not unquoted_char()) {
+        return false;
+      }
+    }
+    return fail("closing brace expected");
+  }
+};
+
+}  // namespace
+
+void Lexer::note_word_error(strv text) {
+  if (mWordError) return;
+  vec<str> msgs = WordError{text, (mFlags & LEX_CASEPAT) != 0}.scan();
+  if (msgs.empty()) return;
+  str all;
+  for (const auto& m : msgs) {
+    if (not all.empty()) all += '\n';
+    all += m;
+  }
+  int line = mSrc.line() - (mFuncLine >= 0 ? mFuncLine : 0);
+  mWordError = ShellError{ErrorKind::ParseError, s::move(all), line};
+}
+
+namespace {
+
 vec<str>& disabled_reserved_words() {
   static vec<str> words;
   return words;
@@ -499,7 +767,12 @@ LexToken Lexer::newline_token() {
 LexToken Lexer::read_token() {
   mTokAliases.reset();
   mTokAfterBlank = false;
+  // A word the input ends inside: zsh's error for it (note_word_error).
+  bool was_incomplete = s::exchange(mIncomplete, false);
   LexToken tok = read_token_raw();
+  if (mIncomplete and (tok.type == TokType::TK_WORD or tok.type == TokType::TK_REDIR))
+    note_word_error(tok.text);
+  mIncomplete = mIncomplete or was_incomplete;
   // A token from an alias's text adds no word to the line (zsh's ihwend
   // drops a word that put nothing in chline).
   if (mSpans and not tok.is_eof() and not mTokInAlias)
@@ -671,8 +944,24 @@ LexToken Lexer::read_token_raw() {
   }
 }
 
-opt<str> Lexer::read_arith() {
+opt<str> Lexer::read_arith(bool for_parts) {
   str text;
+  // (`(( 1 )`: the `)` it ended at.  Not counted from a function body.)
+  auto at_end = [&](bool close = false) -> opt<str> {
+    strv rest = close ? strv(")") : strv(text);
+    auto blank = [](char c) { return c == ' ' or c == '\t' or c == '\n'; };
+    if (for_parts) {
+      // Its last part that has any text (zsh lexes them one by one).
+      while (not rest.empty() and (blank(rest.back()) or rest.back() == ';'))
+        rest.remove_suffix(1);
+      if (auto semi = rest.rfind(';'); semi != strv::npos) rest.remove_prefix(semi + 1);
+      while (not rest.empty() and blank(rest[0])) rest.remove_prefix(1);
+    }
+    if (rest.empty()) rest = "((";   // nothing in it but blanks
+    if (not mWordError)
+      mWordError = ShellError{ErrorKind::ParseError, parse_error_near(rest), mSrc.line()};
+    return s::nullopt;
+  };
   int depth = 0;
   for (int c; (c = mSrc.next_char()) != -1;) {
     if (c == '(') {
@@ -688,7 +977,7 @@ opt<str> Lexer::read_arith() {
             mSpans->back().second = mSrc.pos();
           return text;
         }
-        if (n == -1) return s::nullopt;
+        if (n == -1) return at_end(true);
         text += ')';
         c = n;
       }
@@ -697,7 +986,7 @@ opt<str> Lexer::read_arith() {
     }
     text += static_cast<char>(c);
   }
-  return s::nullopt;
+  return at_end();
 }
 
 opt<str> Lexer::read_cond_pattern(str prefix) {
@@ -744,7 +1033,7 @@ opt<str> Lexer::read_cond_pattern(str prefix) {
     } else if (c == '"') {
       if (not slurp_dquote(mSrc, text)) { mIncomplete = true; break; }
     } else if (c == '`') {
-      slurp_backquote(mSrc, text);
+      if (not slurp_backquote(mSrc, text)) { mIncomplete = true; break; }
     } else if (c == '$') {
       int n = mSrc.next_char();
       if (n == '(' or n == '{') {
@@ -760,6 +1049,7 @@ opt<str> Lexer::read_cond_pattern(str prefix) {
     }
   }
   if (text.empty()) return s::nullopt;
+  if (mIncomplete) note_word_error(text);
   if (mSpans and not from_alias) {
     if (joined and not mSpans->empty()) mSpans->back().second = mSrc.pos();
     else                               mSpans->emplace_back(begin, mSrc.pos());
@@ -911,7 +1201,11 @@ LexToken Lexer::read_word(int first_char, str prefix) {
         mSrc.unget(n);
       } else if (c == '`') {
         text += '`';
-        if (not slurp_backquote(mSrc, text, csh_quotes)) return unmatched('`');
+        // Unclosed, it goes on over the next line (zsh's `bquote>`).
+        if (not slurp_backquote(mSrc, text, csh_quotes)) {
+          if (csh_quotes) return unmatched('`');
+          mIncomplete = true;
+        }
         all_digits_so_far = false;
         c = mSrc.next_char();
         continue;
@@ -942,8 +1236,15 @@ LexToken Lexer::read_word(int first_char, str prefix) {
       c = mSrc.next_char();
       // In "…" an escaped newline is one (CSH_JUNKIE_QUOTES).
       if (c == '\n' and in_double and csh_quotes) text.pop_back();
-      if (c == -1) mIncomplete = true;
-      else         text += static_cast<char>(c);
+      // At the end of the input the backslash is dropped, as zsh's; a
+      // word of it alone stays, empty (`echo a \` gives `a` and an empty word).
+      if (c == -1) {
+        mIncomplete = true;
+        text.pop_back();
+        if (text.empty()) text = "''";
+      } else {
+        text += static_cast<char>(c);
+      }
       // A backslash-newline at the end of the input: the word goes on on
       // the next line.
       int n = mSrc.next_char();

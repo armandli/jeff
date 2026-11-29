@@ -44,6 +44,7 @@
 #include <jfsh/builtins/builtins.h>
 #include <jfsh/builtins/util.h>
 #include <jfsh/core/aliases.h>
+#include <jfsh/core/warn.h>
 #include <jfsh/exec/executor.h>
 
 namespace jfsh {
@@ -171,7 +172,7 @@ int builtin_ulimit(vec<str>& args, ExecContext& ctx) {
           if (not l) return builtin_error(cmd, "bad option: -N " + number);
           k = a.size();
         } else if (not (l = find_limit(c))) {
-          s::fprintf(stderr, "jfsh: ulimit: bad option: -%c\n", c);
+          zwarnnamf("ulimit", "bad option: -%c", c);
           return 1;
         }
         if (all) return builtin_error(cmd, "no limits allowed with -a");

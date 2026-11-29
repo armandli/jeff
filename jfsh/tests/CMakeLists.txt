@@ -15,6 +15,7 @@ add_executable(jfsh_tests
   editor_test.cpp
   emulate_test.cpp
   emulate_m12_review_test.cpp
+  followups_m12_test.cpp
   exec_test.cpp
   glob_test.cpp
   history_test.cpp

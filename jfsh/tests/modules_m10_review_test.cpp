@@ -81,7 +81,7 @@ TEST(ModulesM10Review, StartupStateAsZshF) {
      "", 0},
     {"zmodload -lF zsh/main; echo $?",
      "1\n",
-     "jfsh: zmodload: module `zsh/main' does not support features\n", 0},
+     "jfsh:zmodload:1: module `zsh/main' does not support features\n", 0},
   };
   for (const auto& e : cases) check(e);
 }
@@ -121,7 +121,7 @@ TEST(ModulesM10Review, AutoloadBringsOneFeature) {
      "", 0},
     {"echo $(( sqrt(4) )); echo ${+EPOCHSECONDS}",
      "",
-     "jfsh: unknown function: sqrt\n", 1},
+     "jfsh:1: unknown function: sqrt\n", 1},
   };
   for (const auto& e : cases) check(e);
 }
@@ -131,452 +131,452 @@ TEST(ModulesM10Review, FailedAutoloads) {
   const Expect cases[] = {
     {"zmodload -ab zsh/foo bar; bar; echo $?; whence -w bar",
      "1\nbar: none\n",
-     "jfsh: failed to load module `zsh/foo'\n", 1},
+     "jfsh:1: failed to load module `zsh/foo'\n", 1},
     {"zmodload -ap zsh/foo foovar; echo ${+foovar} $foovar",
      "1 zsh/foo\n",
-     "jfsh: failed to load module `zsh/foo'\n"
-     "jfsh: failed to load module `zsh/foo'\n", 0},
+     "jfsh:1: failed to load module `zsh/foo'\n"
+     "jfsh:1: failed to load module `zsh/foo'\n", 0},
     {"zmodload -aF zsh/datetime b:nope; echo $?; zmodload zsh/datetime; "
      "echo $?; zmodload -LFa zsh/datetime",
      "0\n0\nzmodload -aF zsh/datetime\n",
-     "jfsh: module `zsh/datetime' has no such feature: `b:nope': autoload "
+     "jfsh:1: module `zsh/datetime' has no such feature: `b:nope': autoload "
      "cancelled\n", 0},
     {"zmodload -ap zsh/example exnosuch; echo $exnosuch; echo after $?",
      "The example module has now been set up.\n",
-     "jfsh: module `zsh/example' has no such feature: `p:exnosuch': "
-     "autoload cancelled\njfsh: autoloading module zsh/example failed to "
+     "jfsh:1: module `zsh/example' has no such feature: `p:exnosuch': "
+     "autoload cancelled\njfsh:1: autoloading module zsh/example failed to "
      "define parameter: exnosuch\n", 1},
     {"zmodload -ap zsh/example exnosuch; x=$exnosuch; echo after $?",
      "The example module has now been set up.\n",
-     "jfsh: module `zsh/example' has no such feature: `p:exnosuch': "
-     "autoload cancelled\njfsh: autoloading module zsh/example failed to "
+     "jfsh:1: module `zsh/example' has no such feature: `p:exnosuch': "
+     "autoload cancelled\njfsh:1: autoloading module zsh/example failed to "
      "define parameter: exnosuch\n", 1},
     {"zmodload -ap zsh/example exnosuch; echo ${+exnosuch}; echo after",
      "The example module has now been set up.\n",
-     "jfsh: module `zsh/example' has no such feature: `p:exnosuch': "
-     "autoload cancelled\njfsh: autoloading module zsh/example failed to "
+     "jfsh:1: module `zsh/example' has no such feature: `p:exnosuch': "
+     "autoload cancelled\njfsh:1: autoloading module zsh/example failed to "
      "define parameter: exnosuch\n", 1},
     {"zmodload -ap zsh/example exnosuch; (echo $exnosuch); echo after $?",
      "The example module has now been set up.\nafter 1\n",
-     "jfsh: module `zsh/example' has no such feature: `p:exnosuch': "
-     "autoload cancelled\njfsh: autoloading module zsh/example failed to "
+     "jfsh:1: module `zsh/example' has no such feature: `p:exnosuch': "
+     "autoload cancelled\njfsh:1: autoloading module zsh/example failed to "
      "define parameter: exnosuch\n", 0},
     {"zmodload -af zsh/example nofn; echo $(( nofn(1) )); echo after $?",
      "The example module has now been set up.\n"
      "Thank you for using the example module.  Have a nice day.\n",
-     "jfsh: module `zsh/example' has no such feature: `f:nofn': autoload "
-     "cancelled\njfsh: autoloading module zsh/example failed to define math "
+     "jfsh:1: module `zsh/example' has no such feature: `f:nofn': autoload "
+     "cancelled\njfsh:1: autoloading module zsh/example failed to define math "
      "function: nofn\n", 1},
     {"zmodload -ap zsh/example exnosuch; (( exnosuch + 1 )); echo after $?",
      "The example module has now been set up.\nafter 2\n",
-     "jfsh: module `zsh/example' has no such feature: `p:exnosuch': "
-     "autoload cancelled\njfsh: autoloading module zsh/example failed to "
+     "jfsh:1: module `zsh/example' has no such feature: `p:exnosuch': "
+     "autoload cancelled\njfsh:1: autoloading module zsh/example failed to "
      "define parameter: exnosuch\n", 0},
     {"zmodload -ap zsh/example exnosuch; let exnosuch; echo after $?; let "
      "exnosuch 1; echo after $?",
      "The example module has now been set up.\nafter 1\nafter 0\n",
-     "jfsh: module `zsh/example' has no such feature: `p:exnosuch': "
-     "autoload cancelled\njfsh: autoloading module zsh/example failed to "
+     "jfsh:1: module `zsh/example' has no such feature: `p:exnosuch': "
+     "autoload cancelled\njfsh:1: autoloading module zsh/example failed to "
      "define parameter: exnosuch\n", 0},
     {"zmodload -ap zsh/example exnosuch; typeset exnosuch=3; echo rc $?",
      "The example module has now been set up.\n",
-     "jfsh: module `zsh/example' has no such feature: `p:exnosuch': "
-     "autoload cancelled\njfsh: autoloading module zsh/example failed to "
+     "jfsh:1: module `zsh/example' has no such feature: `p:exnosuch': "
+     "autoload cancelled\njfsh:1: autoloading module zsh/example failed to "
      "define parameter: exnosuch\n", 1},
     {"zmodload -ap zsh/example exnosuch; export exnosuch",
      "The example module has now been set up.\n",
-     "jfsh: module `zsh/example' has no such feature: `p:exnosuch': "
-     "autoload cancelled\njfsh: autoloading module zsh/example failed to "
+     "jfsh:1: module `zsh/example' has no such feature: `p:exnosuch': "
+     "autoload cancelled\njfsh:1: autoloading module zsh/example failed to "
      "define parameter: exnosuch\n", 1},
     {"zmodload -ap zsh/example exnosuch; while [[ -z $exnosuch ]]; do echo "
      "in; break; done; echo after",
      "The example module has now been set up.\n",
-     "jfsh: module `zsh/example' has no such feature: `p:exnosuch': "
-     "autoload cancelled\njfsh: autoloading module zsh/example failed to "
+     "jfsh:1: module `zsh/example' has no such feature: `p:exnosuch': "
+     "autoload cancelled\njfsh:1: autoloading module zsh/example failed to "
      "define parameter: exnosuch\n", 1},
     {"zmodload -ap zsh/x XX; export XX; echo $?; XX=1; echo $? $XX",
      "0\n0 1\n",
-     "jfsh: failed to load module `zsh/x'\n"
-     "jfsh: failed to load module `zsh/x'\njfsh: failed to load module `1'\n", 0},
+     "jfsh:1: failed to load module `zsh/x'\n"
+     "jfsh:1: failed to load module `zsh/x'\njfsh:1: failed to load module `1'\n", 0},
     {"zmodload -ap zsh/example exnosuch; echo ${exnosuch[1]} x; echo after "
      "$?",
      "The example module has now been set up.\nx\nafter 0\n",
-     "jfsh: module `zsh/example' has no such feature: `p:exnosuch': "
-     "autoload cancelled\njfsh: autoloading module zsh/example failed to "
+     "jfsh:1: module `zsh/example' has no such feature: `p:exnosuch': "
+     "autoload cancelled\njfsh:1: autoloading module zsh/example failed to "
      "define parameter: exnosuch\n", 0},
     {"zmodload -ap zsh/example exnosuch; case $exnosuch in *) echo c;; "
      "esac; echo after",
      "The example module has now been set up.\n",
-     "jfsh: module `zsh/example' has no such feature: `p:exnosuch': "
-     "autoload cancelled\njfsh: autoloading module zsh/example failed to "
+     "jfsh:1: module `zsh/example' has no such feature: `p:exnosuch': "
+     "autoload cancelled\njfsh:1: autoloading module zsh/example failed to "
      "define parameter: exnosuch\n", 0},
     {"zmodload -ap zsh/example exnosuch; cat <<< $exnosuch; echo after $?",
      "The example module has now been set up.\nafter 1\n",
-     "jfsh: module `zsh/example' has no such feature: `p:exnosuch': "
-     "autoload cancelled\njfsh: autoloading module zsh/example failed to "
+     "jfsh:1: module `zsh/example' has no such feature: `p:exnosuch': "
+     "autoload cancelled\njfsh:1: autoloading module zsh/example failed to "
      "define parameter: exnosuch\n", 0},
     {"zmodload -ap zsh/example exnosuch; : <<< $exnosuch; echo after $?",
      "The example module has now been set up.\n",
-     "jfsh: module `zsh/example' has no such feature: `p:exnosuch': "
-     "autoload cancelled\njfsh: autoloading module zsh/example failed to "
+     "jfsh:1: module `zsh/example' has no such feature: `p:exnosuch': "
+     "autoload cancelled\njfsh:1: autoloading module zsh/example failed to "
      "define parameter: exnosuch\n", 1},
     {"zmodload -ap zsh/example exnosuch; { cat; } <<< $exnosuch; echo after "
      "$?",
      "The example module has now been set up.\n",
-     "jfsh: module `zsh/example' has no such feature: `p:exnosuch': "
-     "autoload cancelled\njfsh: autoloading module zsh/example failed to "
+     "jfsh:1: module `zsh/example' has no such feature: `p:exnosuch': "
+     "autoload cancelled\njfsh:1: autoloading module zsh/example failed to "
      "define parameter: exnosuch\n", 1},
     {"zmodload -ap zsh/example exnosuch; unset 'exnosuch[1+]'; echo rc $?",
      "rc 1\n",
-     "jfsh: bad math expression: operand expected at end of string\n", 0},
+     "jfsh:1: bad math expression: operand expected at end of string\n", 0},
     {"zmodload -ap zsh/example exnosuch; [[ -z $exnosuch ]]",
      "The example module has now been set up.\n",
-     "jfsh: module `zsh/example' has no such feature: `p:exnosuch': "
-     "autoload cancelled\njfsh: autoloading module zsh/example failed to "
+     "jfsh:1: module `zsh/example' has no such feature: `p:exnosuch': "
+     "autoload cancelled\njfsh:1: autoloading module zsh/example failed to "
      "define parameter: exnosuch\n", 0},
     {"zmodload -ap zsh/example exnosuch; true; [[ -z $exnosuch ]]",
      "The example module has now been set up.\n",
-     "jfsh: module `zsh/example' has no such feature: `p:exnosuch': "
-     "autoload cancelled\njfsh: autoloading module zsh/example failed to "
+     "jfsh:1: module `zsh/example' has no such feature: `p:exnosuch': "
+     "autoload cancelled\njfsh:1: autoloading module zsh/example failed to "
      "define parameter: exnosuch\n", 0},
     {"zmodload -ap zsh/example exnosuch; if [[ -z $exnosuch ]]; then echo "
      "y; fi",
      "The example module has now been set up.\n",
-     "jfsh: module `zsh/example' has no such feature: `p:exnosuch': "
-     "autoload cancelled\njfsh: autoloading module zsh/example failed to "
+     "jfsh:1: module `zsh/example' has no such feature: `p:exnosuch': "
+     "autoload cancelled\njfsh:1: autoloading module zsh/example failed to "
      "define parameter: exnosuch\n", 0},
     {"zmodload -ap zsh/example exnosuch; while [[ -n $exnosuch ]]; do "
      "break; done",
      "The example module has now been set up.\n",
-     "jfsh: module `zsh/example' has no such feature: `p:exnosuch': "
-     "autoload cancelled\njfsh: autoloading module zsh/example failed to "
+     "jfsh:1: module `zsh/example' has no such feature: `p:exnosuch': "
+     "autoload cancelled\njfsh:1: autoloading module zsh/example failed to "
      "define parameter: exnosuch\n", 0},
     {"zmodload -ap zsh/example exnosuch; while true $exnosuch; do echo "
      "loop; break; done",
      "The example module has now been set up.\n",
-     "jfsh: module `zsh/example' has no such feature: `p:exnosuch': "
-     "autoload cancelled\njfsh: autoloading module zsh/example failed to "
+     "jfsh:1: module `zsh/example' has no such feature: `p:exnosuch': "
+     "autoload cancelled\njfsh:1: autoloading module zsh/example failed to "
      "define parameter: exnosuch\n", 0},
     {"zmodload -ap zsh/example exnosuch; until [[ -z $exnosuch ]]; do "
      "break; done",
      "The example module has now been set up.\n",
-     "jfsh: module `zsh/example' has no such feature: `p:exnosuch': "
-     "autoload cancelled\njfsh: autoloading module zsh/example failed to "
+     "jfsh:1: module `zsh/example' has no such feature: `p:exnosuch': "
+     "autoload cancelled\njfsh:1: autoloading module zsh/example failed to "
      "define parameter: exnosuch\n", 0},
     {"zmodload -ap zsh/example exnosuch; false; while [[ -n $exnosuch ]]; "
      "do :; done",
      "The example module has now been set up.\n",
-     "jfsh: module `zsh/example' has no such feature: `p:exnosuch': "
-     "autoload cancelled\njfsh: autoloading module zsh/example failed to "
+     "jfsh:1: module `zsh/example' has no such feature: `p:exnosuch': "
+     "autoload cancelled\njfsh:1: autoloading module zsh/example failed to "
      "define parameter: exnosuch\n", 0},
     {"zmodload -ap zsh/example exnosuch; a=(1); while [[ -z "
      "$exnosuch${a[1]} ]]; do break; done",
      "The example module has now been set up.\n",
-     "jfsh: module `zsh/example' has no such feature: `p:exnosuch': "
-     "autoload cancelled\njfsh: autoloading module zsh/example failed to "
+     "jfsh:1: module `zsh/example' has no such feature: `p:exnosuch': "
+     "autoload cancelled\njfsh:1: autoloading module zsh/example failed to "
      "define parameter: exnosuch\n", 1},
     {"zmodload -ap zsh/example exnosuch; a=(1); /bin/echo hi > "
      "$exnosuch${a[1]}; echo after $?",
      "The example module has now been set up.\nafter 1\n",
-     "jfsh: module `zsh/example' has no such feature: `p:exnosuch': "
-     "autoload cancelled\njfsh: autoloading module zsh/example failed to "
+     "jfsh:1: module `zsh/example' has no such feature: `p:exnosuch': "
+     "autoload cancelled\njfsh:1: autoloading module zsh/example failed to "
      "define parameter: exnosuch\n", 0},
     {"zmodload -ap zsh/example exnosuch; x=7; (( x = exnosuch )); echo "
      "after $? x=$x",
      "The example module has now been set up.\nafter 2 x=7\n",
-     "jfsh: module `zsh/example' has no such feature: `p:exnosuch': "
-     "autoload cancelled\njfsh: autoloading module zsh/example failed to "
+     "jfsh:1: module `zsh/example' has no such feature: `p:exnosuch': "
+     "autoload cancelled\njfsh:1: autoloading module zsh/example failed to "
      "define parameter: exnosuch\n", 0},
     {"zmodload -ap zsh/example exnosuch; x=7; (( x = exnosuch, y = 3 )); "
      "echo after $? x=$x y=$y",
      "The example module has now been set up.\nafter 2 x=7 y=\n",
-     "jfsh: module `zsh/example' has no such feature: `p:exnosuch': "
-     "autoload cancelled\njfsh: autoloading module zsh/example failed to "
+     "jfsh:1: module `zsh/example' has no such feature: `p:exnosuch': "
+     "autoload cancelled\njfsh:1: autoloading module zsh/example failed to "
      "define parameter: exnosuch\n", 0},
     {"zmodload -ap zsh/example exnosuch; x=7; let \"x = 1 + exnosuch\"; "
      "echo after $? x=$x",
      "The example module has now been set up.\nafter 1 x=7\n",
-     "jfsh: module `zsh/example' has no such feature: `p:exnosuch': "
-     "autoload cancelled\njfsh: autoloading module zsh/example failed to "
+     "jfsh:1: module `zsh/example' has no such feature: `p:exnosuch': "
+     "autoload cancelled\njfsh:1: autoloading module zsh/example failed to "
      "define parameter: exnosuch\n", 0},
     {"zmodload -ap zsh/example exnosuch; let \"y=2\" \"x = exnosuch\"; echo "
      "after $? $x $y",
      "The example module has now been set up.\nafter 1 2\n",
-     "jfsh: module `zsh/example' has no such feature: `p:exnosuch': "
-     "autoload cancelled\njfsh: autoloading module zsh/example failed to "
+     "jfsh:1: module `zsh/example' has no such feature: `p:exnosuch': "
+     "autoload cancelled\njfsh:1: autoloading module zsh/example failed to "
      "define parameter: exnosuch\n", 0},
     {"zmodload -ap zsh/example exnosuch; (( exnosuch++ )); echo after $? "
      "$exnosuch",
      "The example module has now been set up.\nafter 2 1\n",
-     "jfsh: module `zsh/example' has no such feature: `p:exnosuch': "
-     "autoload cancelled\njfsh: autoloading module zsh/example failed to "
+     "jfsh:1: module `zsh/example' has no such feature: `p:exnosuch': "
+     "autoload cancelled\njfsh:1: autoloading module zsh/example failed to "
      "define parameter: exnosuch\n", 0},
     {"zmodload -ap zsh/example exnosuch; x=$exnosuch /bin/echo hi; echo "
      "after $?",
      "The example module has now been set up.\nafter 1\n",
-     "jfsh: module `zsh/example' has no such feature: `p:exnosuch': "
-     "autoload cancelled\njfsh: autoloading module zsh/example failed to "
+     "jfsh:1: module `zsh/example' has no such feature: `p:exnosuch': "
+     "autoload cancelled\njfsh:1: autoloading module zsh/example failed to "
      "define parameter: exnosuch\n", 0},
     {"zmodload -ap zsh/example exnosuch; x=$exnosuch true; echo after $?",
      "The example module has now been set up.\n",
-     "jfsh: module `zsh/example' has no such feature: `p:exnosuch': "
-     "autoload cancelled\njfsh: autoloading module zsh/example failed to "
+     "jfsh:1: module `zsh/example' has no such feature: `p:exnosuch': "
+     "autoload cancelled\njfsh:1: autoloading module zsh/example failed to "
      "define parameter: exnosuch\n", 1},
     {"zmodload -ap zsh/example exnosuch; y=$(exit 3)$exnosuch",
      "The example module has now been set up.\n",
-     "jfsh: module `zsh/example' has no such feature: `p:exnosuch': "
-     "autoload cancelled\njfsh: autoloading module zsh/example failed to "
+     "jfsh:1: module `zsh/example' has no such feature: `p:exnosuch': "
+     "autoload cancelled\njfsh:1: autoloading module zsh/example failed to "
      "define parameter: exnosuch\n", 1},
     {"zmodload -ap zsh/example exnosuch; command /bin/echo hi > $exnosuch; "
      "echo after $?",
      "The example module has now been set up.\nafter 1\n",
-     "jfsh: module `zsh/example' has no such feature: `p:exnosuch': "
-     "autoload cancelled\njfsh: autoloading module zsh/example failed to "
+     "jfsh:1: module `zsh/example' has no such feature: `p:exnosuch': "
+     "autoload cancelled\njfsh:1: autoloading module zsh/example failed to "
      "define parameter: exnosuch\n", 0},
     {"zmodload -ap zsh/example exnosuch; > $exnosuch; echo after $?",
      "The example module has now been set up.\nafter 1\n",
-     "jfsh: module `zsh/example' has no such feature: `p:exnosuch': "
-     "autoload cancelled\njfsh: autoloading module zsh/example failed to "
+     "jfsh:1: module `zsh/example' has no such feature: `p:exnosuch': "
+     "autoload cancelled\njfsh:1: autoloading module zsh/example failed to "
      "define parameter: exnosuch\n", 0},
     {"zmodload -ap zsh/example exnosuch; exnosuch[1]=5; echo rc $? $exnosuch",
      "The example module has now been set up.\nrc 0 5\n",
-     "jfsh: module `zsh/example' has no such feature: `p:exnosuch': "
-     "autoload cancelled\njfsh: autoloading module zsh/example failed to "
+     "jfsh:1: module `zsh/example' has no such feature: `p:exnosuch': "
+     "autoload cancelled\njfsh:1: autoloading module zsh/example failed to "
      "define parameter: exnosuch\n", 0},
     {"zmodload -ap zsh/example exnosuch; exnosuch=5; echo rc $?",
      "The example module has now been set up.\n",
-     "jfsh: module `zsh/example' has no such feature: `p:exnosuch': "
-     "autoload cancelled\njfsh: autoloading module zsh/example failed to "
+     "jfsh:1: module `zsh/example' has no such feature: `p:exnosuch': "
+     "autoload cancelled\njfsh:1: autoloading module zsh/example failed to "
      "define parameter: exnosuch\n", 1},
     {"zmodload -ap zsh/example exnosuch; (exit 3); case $exnosuch in *) "
      "echo c;; esac",
      "The example module has now been set up.\n",
-     "jfsh: module `zsh/example' has no such feature: `p:exnosuch': "
-     "autoload cancelled\njfsh: autoloading module zsh/example failed to "
+     "jfsh:1: module `zsh/example' has no such feature: `p:exnosuch': "
+     "autoload cancelled\njfsh:1: autoloading module zsh/example failed to "
      "define parameter: exnosuch\n", 0},
     {"zmodload -ap zsh/example exnosuch; [[ -z $exnosuch ]] && echo yes",
      "The example module has now been set up.\n",
-     "jfsh: module `zsh/example' has no such feature: `p:exnosuch': "
-     "autoload cancelled\njfsh: autoloading module zsh/example failed to "
+     "jfsh:1: module `zsh/example' has no such feature: `p:exnosuch': "
+     "autoload cancelled\njfsh:1: autoloading module zsh/example failed to "
      "define parameter: exnosuch\n", 1},
     {"zmodload -ap zsh/example exnosuch; false; [[ -z $exnosuch ]] && echo "
      "yes",
      "The example module has now been set up.\n",
-     "jfsh: module `zsh/example' has no such feature: `p:exnosuch': "
-     "autoload cancelled\njfsh: autoloading module zsh/example failed to "
+     "jfsh:1: module `zsh/example' has no such feature: `p:exnosuch': "
+     "autoload cancelled\njfsh:1: autoloading module zsh/example failed to "
      "define parameter: exnosuch\n", 1},
     {"zmodload -ap zsh/example exnosuch; ! [[ -n $exnosuch ]]",
      "The example module has now been set up.\n",
-     "jfsh: module `zsh/example' has no such feature: `p:exnosuch': "
-     "autoload cancelled\njfsh: autoloading module zsh/example failed to "
+     "jfsh:1: module `zsh/example' has no such feature: `p:exnosuch': "
+     "autoload cancelled\njfsh:1: autoloading module zsh/example failed to "
      "define parameter: exnosuch\n", 1},
     {"zmodload -ap zsh/example exnosuch; select i in $exnosuch; do break; "
      "done",
      "The example module has now been set up.\n",
-     "jfsh: module `zsh/example' has no such feature: `p:exnosuch': "
-     "autoload cancelled\njfsh: autoloading module zsh/example failed to "
+     "jfsh:1: module `zsh/example' has no such feature: `p:exnosuch': "
+     "autoload cancelled\njfsh:1: autoloading module zsh/example failed to "
      "define parameter: exnosuch\n", 1},
     {"zmodload -ap zsh/example exnosuch; read exnosuch <<< val; echo r $?",
      "The example module has now been set up.\n",
-     "jfsh: module `zsh/example' has no such feature: `p:exnosuch': "
-     "autoload cancelled\njfsh: autoloading module zsh/example failed to "
+     "jfsh:1: module `zsh/example' has no such feature: `p:exnosuch': "
+     "autoload cancelled\njfsh:1: autoloading module zsh/example failed to "
      "define parameter: exnosuch\n", 1},
     {"zmodload -ap zsh/example exnosuch; (( $exnosuch y = 5 )); echo $? y=$y",
      "The example module has now been set up.\n2 y=\n",
-     "jfsh: module `zsh/example' has no such feature: `p:exnosuch': "
-     "autoload cancelled\njfsh: autoloading module zsh/example failed to "
+     "jfsh:1: module `zsh/example' has no such feature: `p:exnosuch': "
+     "autoload cancelled\njfsh:1: autoloading module zsh/example failed to "
      "define parameter: exnosuch\n", 0},
     {"zmodload -ap zsh/example exnosuch; (( y = 5 $exnosuch )); echo $? y=$y",
      "The example module has now been set up.\n2 y=\n",
-     "jfsh: module `zsh/example' has no such feature: `p:exnosuch': "
-     "autoload cancelled\njfsh: autoloading module zsh/example failed to "
+     "jfsh:1: module `zsh/example' has no such feature: `p:exnosuch': "
+     "autoload cancelled\njfsh:1: autoloading module zsh/example failed to "
      "define parameter: exnosuch\n", 0},
     {"zmodload -ap zsh/example exnosuch; (( y = ${exnosuch}5 )); echo $? "
      "y=$y",
      "The example module has now been set up.\n2 y=\n",
-     "jfsh: module `zsh/example' has no such feature: `p:exnosuch': "
-     "autoload cancelled\njfsh: autoloading module zsh/example failed to "
+     "jfsh:1: module `zsh/example' has no such feature: `p:exnosuch': "
+     "autoload cancelled\njfsh:1: autoloading module zsh/example failed to "
      "define parameter: exnosuch\n", 0},
     {"zmodload -ap zsh/example exnosuch; [[ ${exnosuch}x = x ]]",
      "The example module has now been set up.\n",
-     "jfsh: module `zsh/example' has no such feature: `p:exnosuch': "
-     "autoload cancelled\njfsh: autoloading module zsh/example failed to "
+     "jfsh:1: module `zsh/example' has no such feature: `p:exnosuch': "
+     "autoload cancelled\njfsh:1: autoloading module zsh/example failed to "
      "define parameter: exnosuch\n", 1},
     {"zmodload -ap zsh/example exnosuch; [[ -n ${exnosuch}x ]]",
      "The example module has now been set up.\n",
-     "jfsh: module `zsh/example' has no such feature: `p:exnosuch': "
-     "autoload cancelled\njfsh: autoloading module zsh/example failed to "
+     "jfsh:1: module `zsh/example' has no such feature: `p:exnosuch': "
+     "autoload cancelled\njfsh:1: autoloading module zsh/example failed to "
      "define parameter: exnosuch\n", 1},
     {"zmodload -ap zsh/example exnosuch; [[ -z ${exnosuch}x ]]",
      "The example module has now been set up.\n",
-     "jfsh: module `zsh/example' has no such feature: `p:exnosuch': "
-     "autoload cancelled\njfsh: autoloading module zsh/example failed to "
+     "jfsh:1: module `zsh/example' has no such feature: `p:exnosuch': "
+     "autoload cancelled\njfsh:1: autoloading module zsh/example failed to "
      "define parameter: exnosuch\n", 0},
     {"zmodload -ap zsh/example exnosuch; [[ x${exnosuch} = x ]]",
      "The example module has now been set up.\n",
-     "jfsh: module `zsh/example' has no such feature: `p:exnosuch': "
-     "autoload cancelled\njfsh: autoloading module zsh/example failed to "
+     "jfsh:1: module `zsh/example' has no such feature: `p:exnosuch': "
+     "autoload cancelled\njfsh:1: autoloading module zsh/example failed to "
      "define parameter: exnosuch\n", 0},
     {"zmodload -ap zsh/example exnosuch; [[ \"${exnosuch}x\" == x ]]",
      "The example module has now been set up.\n",
-     "jfsh: module `zsh/example' has no such feature: `p:exnosuch': "
-     "autoload cancelled\njfsh: autoloading module zsh/example failed to "
+     "jfsh:1: module `zsh/example' has no such feature: `p:exnosuch': "
+     "autoload cancelled\njfsh:1: autoloading module zsh/example failed to "
      "define parameter: exnosuch\n", 1},
     {"zmodload -ap zsh/example exnosuch; echo ${exnosuch:?boom}",
      "The example module has now been set up.\n",
-     "jfsh: module `zsh/example' has no such feature: `p:exnosuch': "
-     "autoload cancelled\njfsh: autoloading module zsh/example failed to "
+     "jfsh:1: module `zsh/example' has no such feature: `p:exnosuch': "
+     "autoload cancelled\njfsh:1: autoloading module zsh/example failed to "
      "define parameter: exnosuch\n", 1},
     {"zmodload -ap zsh/example exnosuch; echo ${exnosuch:-def}",
      "The example module has now been set up.\n",
-     "jfsh: module `zsh/example' has no such feature: `p:exnosuch': "
-     "autoload cancelled\njfsh: autoloading module zsh/example failed to "
+     "jfsh:1: module `zsh/example' has no such feature: `p:exnosuch': "
+     "autoload cancelled\njfsh:1: autoloading module zsh/example failed to "
      "define parameter: exnosuch\n", 1},
     {"zmodload -ap zsh/example exnosuch; : ${exnosuch=5}",
      "The example module has now been set up.\n",
-     "jfsh: module `zsh/example' has no such feature: `p:exnosuch': "
-     "autoload cancelled\njfsh: autoloading module zsh/example failed to "
+     "jfsh:1: module `zsh/example' has no such feature: `p:exnosuch': "
+     "autoload cancelled\njfsh:1: autoloading module zsh/example failed to "
      "define parameter: exnosuch\n", 1},
     {"zmodload -ap zsh/example exnosuch; command -v echo > $exnosuch; echo "
      "after $?",
      "The example module has now been set up.\n",
-     "jfsh: module `zsh/example' has no such feature: `p:exnosuch': "
-     "autoload cancelled\njfsh: autoloading module zsh/example failed to "
+     "jfsh:1: module `zsh/example' has no such feature: `p:exnosuch': "
+     "autoload cancelled\njfsh:1: autoloading module zsh/example failed to "
      "define parameter: exnosuch\n", 1},
     {"zmodload -ap zsh/example exnosuch; setopt xtrace; x=$exnosuch "
      "/bin/echo hi",
      "The example module has now been set up.\n",
-     "jfsh: module `zsh/example' has no such feature: `p:exnosuch': "
-     "autoload cancelled\njfsh: autoloading module zsh/example failed to "
+     "jfsh:1: module `zsh/example' has no such feature: `p:exnosuch': "
+     "autoload cancelled\njfsh:1: autoloading module zsh/example failed to "
      "define parameter: exnosuch\n", 1},
     {"zmodload -ap zsh/example exnosuch; (exit 3); [[ -z $exnosuch ]]",
      "The example module has now been set up.\n",
-     "jfsh: module `zsh/example' has no such feature: `p:exnosuch': "
-     "autoload cancelled\njfsh: autoloading module zsh/example failed to "
+     "jfsh:1: module `zsh/example' has no such feature: `p:exnosuch': "
+     "autoload cancelled\njfsh:1: autoloading module zsh/example failed to "
      "define parameter: exnosuch\n", 0},
     {"zmodload -ap zsh/example exnosuch; (exit 3); echo $exnosuch",
      "The example module has now been set up.\n",
-     "jfsh: module `zsh/example' has no such feature: `p:exnosuch': "
-     "autoload cancelled\njfsh: autoloading module zsh/example failed to "
+     "jfsh:1: module `zsh/example' has no such feature: `p:exnosuch': "
+     "autoload cancelled\njfsh:1: autoloading module zsh/example failed to "
      "define parameter: exnosuch\n", 3},
     {"zmodload -ap zsh/example exnosuch; (exit 3); y=$exnosuch",
      "The example module has now been set up.\n",
-     "jfsh: module `zsh/example' has no such feature: `p:exnosuch': "
-     "autoload cancelled\njfsh: autoloading module zsh/example failed to "
+     "jfsh:1: module `zsh/example' has no such feature: `p:exnosuch': "
+     "autoload cancelled\njfsh:1: autoloading module zsh/example failed to "
      "define parameter: exnosuch\n", 1},
     {"zmodload -ap zsh/example exnosuch; (exit 3); while [[ -n $exnosuch "
      "]]; do :; done",
      "The example module has now been set up.\n",
-     "jfsh: module `zsh/example' has no such feature: `p:exnosuch': "
-     "autoload cancelled\njfsh: autoloading module zsh/example failed to "
+     "jfsh:1: module `zsh/example' has no such feature: `p:exnosuch': "
+     "autoload cancelled\njfsh:1: autoloading module zsh/example failed to "
      "define parameter: exnosuch\n", 0},
     {"command -v echo > ${nox?}; echo after $?",
      "",
-     "jfsh: nox: parameter not set\n", 1},
+     "jfsh:1: nox: parameter not set\n", 1},
     {"command -p -v echo > ${nox?}; echo after $?",
      "",
-     "jfsh: nox: parameter not set\n", 1},
+     "jfsh:1: nox: parameter not set\n", 1},
     {"setopt posixbuiltins; command echo > ${nox?}; echo after $?",
      "",
-     "jfsh: nox: parameter not set\n", 1},
+     "jfsh:1: nox: parameter not set\n", 1},
     {"setopt posixbuiltins; f(){ :; }; command f > ${nox?}; echo after $?",
      "after 1\n",
-     "jfsh: nox: parameter not set\n", 0},
+     "jfsh:1: nox: parameter not set\n", 0},
     {"command /bin/echo hi > ${nox?}; echo after $?",
      "after 1\n",
-     "jfsh: nox: parameter not set\n", 0},
+     "jfsh:1: nox: parameter not set\n", 0},
     {"echo x; /bin/echo a b > ${nox?}; echo \"[$_]\"",
      "x\n[b]\n",
-     "jfsh: nox: parameter not set\n", 0},
+     "jfsh:1: nox: parameter not set\n", 0},
     {"setopt shnullcmd; > ${x:?b}; echo after $?",
      "",
-     "jfsh: x: b\n", 1},
+     "jfsh:1: x: b\n", 1},
     {"NULLCMD=:; > ${x:?b}; echo after $?",
      "",
-     "jfsh: x: b\n", 1},
+     "jfsh:1: x: b\n", 1},
     {"READNULLCMD=:; < ${x:?b}; echo after $?",
      "",
-     "jfsh: x: b\n", 1},
+     "jfsh:1: x: b\n", 1},
     {"noglob > ${x:?b}; echo after $?",
      "",
-     "jfsh: redirection with no command\n", 1},
+     "jfsh:1: redirection with no command\n", 1},
     {"command > ${x:?b}; echo after $?",
      "",
-     "jfsh: redirection with no command\n", 1},
+     "jfsh:1: redirection with no command\n", 1},
     {"NULLCMD=; > ${x:?b}; echo after $?",
      "",
-     "jfsh: redirection with no command\n", 1},
+     "jfsh:1: redirection with no command\n", 1},
     {"setopt cshnullcmd; > ${x:?b}; echo after $?",
      "",
-     "jfsh: redirection with no command\n", 1},
+     "jfsh:1: redirection with no command\n", 1},
     {"> ${x:?b}; echo after $?",
      "after 1\n",
-     "jfsh: x: b\n", 0},
+     "jfsh:1: x: b\n", 0},
     {"f(){ :; }; NULLCMD=f; > ${x:?b}; echo after $?",
      "",
-     "jfsh: x: b\n", 1},
+     "jfsh:1: x: b\n", 1},
     {"zmodload -ap zsh/example exnosuch; setopt shnullcmd; > $exnosuch; "
      "echo after $?",
      "The example module has now been set up.\n",
-     "jfsh: module `zsh/example' has no such feature: `p:exnosuch': "
-     "autoload cancelled\njfsh: autoloading module zsh/example failed to "
+     "jfsh:1: module `zsh/example' has no such feature: `p:exnosuch': "
+     "autoload cancelled\njfsh:1: autoloading module zsh/example failed to "
      "define parameter: exnosuch\n", 1},
     {"zmodload -ap zsh/example exnosuch; command > $exnosuch; echo after $?",
      "",
-     "jfsh: redirection with no command\n", 1},
+     "jfsh:1: redirection with no command\n", 1},
     {"zmodload -ap zsh/example exnosuch; echo nosuchdir/*${exnosuch} "
      "~nosuchuser${exnosuch}",
      "The example module has now been set up.\n",
-     "jfsh: module `zsh/example' has no such feature: `p:exnosuch': "
-     "autoload cancelled\njfsh: autoloading module zsh/example failed to "
+     "jfsh:1: module `zsh/example' has no such feature: `p:exnosuch': "
+     "autoload cancelled\njfsh:1: autoloading module zsh/example failed to "
      "define parameter: exnosuch\n", 1},
     {"zmodload -ap zsh/example exnosuch; echo =nosuchcmd${exnosuch}",
      "The example module has now been set up.\n",
-     "jfsh: module `zsh/example' has no such feature: `p:exnosuch': "
-     "autoload cancelled\njfsh: autoloading module zsh/example failed to "
+     "jfsh:1: module `zsh/example' has no such feature: `p:exnosuch': "
+     "autoload cancelled\njfsh:1: autoloading module zsh/example failed to "
      "define parameter: exnosuch\n", 1},
     {"zmodload -ap zsh/example exnosuch; y=~nosuchuser${exnosuch}",
      "The example module has now been set up.\n",
-     "jfsh: module `zsh/example' has no such feature: `p:exnosuch': "
-     "autoload cancelled\njfsh: autoloading module zsh/example failed to "
+     "jfsh:1: module `zsh/example' has no such feature: `p:exnosuch': "
+     "autoload cancelled\njfsh:1: autoloading module zsh/example failed to "
      "define parameter: exnosuch\n", 1},
     {"(d=$(mktemp -d) && cd $d && trap \"cd / && rm -rf $d\" EXIT && "
      "command noglob > f$(echo X); echo *)",
      "fX\n",
-     "jfsh: command not found: noglob\n", 0},
+     "jfsh:1: command not found: noglob\n", 0},
     {"command - > ${x?}; echo after $?",
      "after 1\n",
-     "jfsh: x: parameter not set\n", 0},
+     "jfsh:1: x: parameter not set\n", 0},
     {"command noglob > ${nope?u}; echo after $?",
      "after 1\n",
-     "jfsh: nope: u\n", 0},
+     "jfsh:1: nope: u\n", 0},
     {"(d=$(mktemp -d) && cd $d && trap \"cd / && rm -rf $d\" EXIT && setopt "
      "posixbuiltins; command noglob > f$(echo X); echo r $?; echo *)",
      "",
-     "jfsh: redirection with no command\n", 1},
+     "jfsh:1: redirection with no command\n", 1},
     {"zmodload -ap zsh/example exnosuch; command exec > $exnosuch; echo "
      "after $?",
      "The example module has now been set up.\nafter 1\n",
-     "jfsh: module `zsh/example' has no such feature: `p:exnosuch': "
-     "autoload cancelled\njfsh: autoloading module zsh/example failed to "
+     "jfsh:1: module `zsh/example' has no such feature: `p:exnosuch': "
+     "autoload cancelled\njfsh:1: autoloading module zsh/example failed to "
      "define parameter: exnosuch\n", 0},
     {"zmodload -ap zsh/example exnosuch; builtin nosuch > $exnosuch; echo "
      "after $?",
      "after 1\n",
-     "jfsh: no such builtin: nosuch\n", 0},
+     "jfsh:1: no such builtin: nosuch\n", 0},
     {"builtin /bin/echo > ${nox?}; echo after $?",
      "after 1\n",
-     "jfsh: no such builtin: /bin/echo\n", 0},
+     "jfsh:1: no such builtin: /bin/echo\n", 0},
     {"setopt posixbuiltins; command builtin echo hi > ${nox?}; echo after $?",
      "",
-     "jfsh: nox: parameter not set\n", 1},
+     "jfsh:1: nox: parameter not set\n", 1},
     {"setopt posixbuiltins; noglob command builtin echo hi > ${nox?}; echo "
      "after $?",
      "",
-     "jfsh: nox: parameter not set\n", 1},
+     "jfsh:1: nox: parameter not set\n", 1},
     {"setopt posixbuiltins; command builtin nosuch > ${nox?}; echo after $?",
      "after 1\n",
-     "jfsh: no such builtin: nosuch\n", 0},
+     "jfsh:1: no such builtin: nosuch\n", 0},
   };
   for (const auto& e : cases) check(e);
 }
@@ -615,10 +615,10 @@ TEST(ModulesM10Review, TypesetLeavesMarks) {
     {"for h in commands options aliases functions; do unset \"${h}[zzz]\"; "
      "echo $h $?; done; zmodload",
      "commands 1\noptions 1\naliases 1\nfunctions 1\nzsh/main\n",
-     "jfsh: commands: assignment to invalid subscript range\n"
-     "jfsh: options: assignment to invalid subscript range\n"
-     "jfsh: aliases: assignment to invalid subscript range\n"
-     "jfsh: functions: assignment to invalid subscript range\n", 0},
+     "jfsh:1: commands: assignment to invalid subscript range\n"
+     "jfsh:1: options: assignment to invalid subscript range\n"
+     "jfsh:1: aliases: assignment to invalid subscript range\n"
+     "jfsh:1: functions: assignment to invalid subscript range\n", 0},
   };
   for (const auto& e : cases) check(e);
 }
@@ -667,14 +667,14 @@ TEST(ModulesM10Review, TiedSpecialsUnsetTogether) {
      "", 0},
     {"typeset -T FOO foo; unset FOO; typeset -p foo FOO; echo $?",
      "1\n",
-     "jfsh: typeset: no such variable: foo\n"
-     "jfsh: typeset: no such variable: FOO\n", 0},
+     "jfsh:typeset:1: no such variable: foo\n"
+     "jfsh:typeset:1: no such variable: FOO\n", 0},
     {"readonly fpath; unset FPATH; echo $?",
      "",
-     "jfsh: read-only variable: fpath\n", 0},
+     "jfsh:1: read-only variable: fpath\n", 0},
     {"readonly MODULE_PATH; unset module_path; echo $?",
      "",
-     "jfsh: read-only variable: MODULE_PATH\n", 0},
+     "jfsh:1: read-only variable: MODULE_PATH\n", 0},
     {"fpath=(/g); f(){ local -h fpath=(/q); echo $FPATH; }; f; typeset -T "
      "FOO foo; foo=(a); g(){ local foo=(x y); echo $FOO; }; g",
      "/g\na\n",
@@ -695,12 +695,12 @@ TEST(ModulesM10Review, CoreBuiltinsBecomeZsh) {
      "", 0},
     {"ttyctl -f; echo $?; ttyctl -u; echo $?; ttyctl x; echo $?",
      "0\n0\n1\n",
-     "jfsh: ttyctl: too many arguments\n", 0},
+     "jfsh:ttyctl:1: too many arguments\n", 0},
     {"unhash; echo $?; unhash nosuch; echo $?; hash foo=/bin/echo; unhash "
      "foo; hash | grep -c foo",
      "1\n1\n0\n",
-     "jfsh: unhash: not enough arguments\n"
-     "jfsh: unhash: no such hash table element: nosuch\n", 1},
+     "jfsh:unhash:1: not enough arguments\n"
+     "jfsh:unhash:1: no such hash table element: nosuch\n", 1},
     {"alias a=b; unhash -a a; alias a; echo $?; alias -s c=cat; unhash -s "
      "c; alias -s; f(){ :; }; unhash -f f; whence -w f",
      "1\nf: none\n",
@@ -708,7 +708,7 @@ TEST(ModulesM10Review, CoreBuiltinsBecomeZsh) {
     {"unhash -d x; echo $?; hash foo=/bin/echo; unhash -m 'f*'; echo $?; "
      "unhash -m 'zz*'; echo $?",
      "1\n0\n1\n",
-     "jfsh: unhash: no such hash table element: x\n", 0},
+     "jfsh:unhash:1: no such hash table element: x\n", 0},
     {"echo ${+builtins[bye]} ${+builtins[where]} ${+builtins[unhash]} "
      "${+builtins[ttyctl]} ${+builtins[-]}",
      "1 1 1 1 1\n",
@@ -763,11 +763,11 @@ TEST(ModulesM10Review, FeaturesListedAndToggled) {
     {"zmodload -F zsh/datetime b:nope; echo $?; zmodload -F zsh/main b:x; "
      "echo $?",
      "1\n1\n",
-     "jfsh: module `zsh/datetime' has no such feature: `b:nope'\n"
-     "jfsh: module `zsh/main' does not support features\n", 0},
+     "jfsh:1: module `zsh/datetime' has no such feature: `b:nope'\n"
+     "jfsh:1: module `zsh/main' does not support features\n", 0},
     {"zmodload -lF zsh/datetime; echo $?",
      "1\n",
-     "jfsh: zmodload: module `zsh/datetime' is not yet loaded\n", 0},
+     "jfsh:zmodload:1: module `zsh/datetime' is not yet loaded\n", 0},
   };
   for (const auto& e : cases) check(e);
 }
@@ -783,15 +783,15 @@ TEST(ModulesM10Review, AliasesAndDependencies) {
     {"zmodload -A foo=bar; zmodload -A bar=foo; echo $?; zmodload -A "
      "foo=foo; echo $?",
      "1\n1\n",
-     "jfsh: zmodload: module alias would refer to itself: bar\n"
-     "jfsh: zmodload: module alias would refer to itself: foo\n", 0},
+     "jfsh:zmodload:1: module alias would refer to itself: bar\n"
+     "jfsh:zmodload:1: module alias would refer to itself: foo\n", 0},
     {"zmodload -R; echo $?; zmodload -R nope; echo $?; zmodload -R foo=bar; "
      "echo $?; zmodload -R zsh/main; echo $?",
      "1\n1\n1\n1\n",
-     "jfsh: zmodload: no module alias to remove\n"
-     "jfsh: zmodload: no such module alias: nope\n"
-     "jfsh: zmodload: bad syntax for removing module alias: foo\n"
-     "jfsh: zmodload: module is not an alias: zsh/main\n", 0},
+     "jfsh:zmodload:1: no module alias to remove\n"
+     "jfsh:zmodload:1: no such module alias: nope\n"
+     "jfsh:zmodload:1: bad syntax for removing module alias: foo\n"
+     "jfsh:zmodload:1: module is not an alias: zsh/main\n", 0},
     {"zmodload -d zsh/foo zsh/bar zsh/baz; zmodload -d zsh/foo; zmodload "
      "-ud zsh/foo zsh/bar; zmodload -d zsh/foo",
      "zsh/foo: zsh/bar zsh/baz\nzsh/foo: zsh/baz\n",
@@ -799,12 +799,12 @@ TEST(ModulesM10Review, AliasesAndDependencies) {
     {"zmodload zsh/zutil; zmodload -u zsh/complete; echo $?; zmodload -u "
      "zsh/zutil zsh/complete zsh/zle; echo $?; zmodload",
      "1\n0\nzsh/main\n",
-     "jfsh: zmodload: module zsh/complete is in use by another module and "
+     "jfsh:zmodload:1: module zsh/complete is in use by another module and "
      "cannot be unloaded\n", 0},
     {"zmodload -d zsh/datetime zsh/stat; zmodload zsh/datetime; zmodload; "
      "zmodload -u zsh/stat; echo $?",
      "zsh/datetime\nzsh/main\nzsh/stat\n1\n",
-     "jfsh: zmodload: module zsh/stat is in use by another module and "
+     "jfsh:zmodload:1: module zsh/stat is in use by another module and "
      "cannot be unloaded\n", 0},
   };
   for (const auto& e : cases) check(e);
@@ -815,59 +815,59 @@ TEST(ModulesM10Review, ErrorsAsBinZmodload) {
   const Expect cases[] = {
     {"zmodload -b x; echo $?",
      "1\n",
-     "jfsh: zmodload: -b, -c, -f, and -p must be combined with -a or -u\n", 0},
+     "jfsh:zmodload:1: -b, -c, -f, and -p must be combined with -a or -u\n", 0},
     {"zmodload -Fb x; echo $?",
      "1\n",
-     "jfsh: zmodload: -b, -c, -f, and -p must be combined with -a or -u\n", 0},
+     "jfsh:zmodload:1: -b, -c, -f, and -p must be combined with -a or -u\n", 0},
     {"zmodload -Aa x=y; echo $?",
      "1\n",
-     "jfsh: zmodload: illegal flags combined with -A or -R\n", 0},
+     "jfsh:zmodload:1: illegal flags combined with -A or -R\n", 0},
     {"zmodload -da x; echo $?",
      "1\n",
-     "jfsh: zmodload: -d cannot be combined with -a\n", 0},
+     "jfsh:zmodload:1: -d cannot be combined with -a\n", 0},
     {"zmodload -u; echo $?",
      "1\n",
-     "jfsh: zmodload: what do you want to unload?\n", 0},
+     "jfsh:zmodload:1: what do you want to unload?\n", 0},
     {"zmodload -ei x; echo $?",
      "1\n",
-     "jfsh: zmodload: -e cannot be combined with other options\n", 0},
+     "jfsh:zmodload:1: -e cannot be combined with other options\n", 0},
     {"zmodload -l; echo $?",
      "1\n",
-     "jfsh: zmodload: -l is only allowed with -F\n", 0},
+     "jfsh:zmodload:1: -l is only allowed with -F\n", 0},
     {"zmodload -abc zsh/x y; echo $?",
      "1\n",
-     "jfsh: zmodload: use only one of -b, -c, or -p\n", 0},
+     "jfsh:zmodload:1: use only one of -b, -c, or -p\n", 0},
     {"zmodload -F; echo $?",
      "1\n",
-     "jfsh: zmodload: -F requires a module name\n", 0},
+     "jfsh:zmodload:1: -F requires a module name\n", 0},
     {"zmodload -aF zsh/datetime bad; echo $?",
      "1\n",
-     "jfsh: zmodload: bad format for autoloadable feature: `bad'\n", 0},
+     "jfsh:zmodload:1: bad format for autoloadable feature: `bad'\n", 0},
     {"zmodload -aF zsh/datetime x:y; echo $?",
      "1\n",
-     "jfsh: zmodload: bad autoloadable feature type: `x'\n", 0},
+     "jfsh:zmodload:1: bad autoloadable feature type: `x'\n", 0},
     {"zmodload -aF zsh/datetime b:a/b; echo $?",
      "1\n",
-     "jfsh: zmodload: a/b: `/' is illegal in a builtin\n", 0},
+     "jfsh:zmodload:1: a/b: `/' is illegal in a builtin\n", 0},
     {"zmodload -amF zsh/datetime b:x; echo $?",
      "1\n",
-     "jfsh: zmodload: -m cannot be used with -a\n", 0},
+     "jfsh:zmodload:1: -m cannot be used with -a\n", 0},
     {"zmodload -ab zsh/foo echo; echo $?",
      "1\n",
-     "jfsh: zmodload: failed to add builtin `echo'\n", 0},
+     "jfsh:zmodload:1: failed to add builtin `echo'\n", 0},
     {"zmodload -ub nope; echo $?",
      "1\n",
-     "jfsh: zmodload: nope: no such builtin\n", 0},
+     "jfsh:zmodload:1: nope: no such builtin\n", 0},
     {"zmodload -iub nope; echo $?",
      "0\n",
      "", 0},
     {"zmodload zsh/datetime; zmodload -u zsh/nonexist; echo $?; zmodload "
      "-iu zsh/nonexist; echo $?",
      "1\n0\n",
-     "jfsh: zmodload: no such module zsh/nonexist\n", 0},
+     "jfsh:zmodload:1: no such module zsh/nonexist\n", 0},
     {"zmodload 'a b'; echo after",
      "",
-     "jfsh: invalid module name `a b'\n", 1},
+     "jfsh:1: invalid module name `a b'\n", 1},
   };
   for (const auto& e : cases) check(e);
 }
@@ -878,20 +878,20 @@ TEST(ModulesM10Review, ModuleParametersClash) {
     {"EPOCHSECONDS=1; zmodload zsh/datetime; echo $? $EPOCHSECONDS; "
      "zmodload -LF zsh/datetime",
      "2 1\nzmodload -F zsh/datetime b:strftime p:EPOCHREALTIME p:epochtime\n",
-     "jfsh: Can't add module parameter `EPOCHSECONDS': parameter already "
-     "exists\njfsh: zsh/datetime: error when adding parameter "
+     "jfsh:1: Can't add module parameter `EPOCHSECONDS': parameter already "
+     "exists\njfsh:zsh/datetime:1: error when adding parameter "
      "`EPOCHSECONDS'\n", 0},
     {"f() { local x; zmodload -ap zsh/foo x; echo $?; }; f",
      "1\n",
-     "jfsh: Can't add module parameter `x': local parameter exists\n", 0},
+     "f: Can't add module parameter `x': local parameter exists\n", 0},
     {"zmodload -ap zsh/foo PATH; echo $?; zmodload -iap zsh/foo PATH; echo "
      "$?",
      "1\n0\n",
-     "jfsh: Can't add module parameter `PATH': parameter already exists\n", 0},
+     "jfsh:1: Can't add module parameter `PATH': parameter already exists\n", 0},
     {"zmodload zsh/example >/dev/null; unset exstr; zmodload -u "
      "zsh/example; echo $?; zmodload | grep -c example",
      "1\n1\n",
-     "jfsh: zsh/example: parameter `exstr' already deleted\n", 0},
+     "jfsh:zsh/example:1: parameter `exstr' already deleted\n", 0},
   };
   for (const auto& e : cases) check(e);
 }
@@ -914,7 +914,7 @@ TEST(ModulesM10Review, BuiltinsModulesAndLookup) {
     {"disable zstyle; echo \"[$builtins[zstyle]]\" $dis_builtins[zstyle]; "
      "zstyle; echo $?; enable zstyle; zstyle; echo $?",
      "[] undefined\n127\n0\n",
-     "jfsh: command not found: zstyle\n", 0},
+     "jfsh:1: command not found: zstyle\n", 0},
     {"zmodload -F zsh/files b:zf_rm; whence -w rm zf_rm",
      "rm: command\nzf_rm: builtin\n",
      "", 0},
@@ -964,7 +964,7 @@ TEST(ModulesM10Review, ParameterTablesAssignable) {
      "", 0},
     {"functions[f]='if'; echo $?",
      "0\n",
-     "jfsh:1: parse error near `if'\njfsh: invalid function definition\n", 0},
+     "jfsh:1: parse error near `if'\njfsh:1: invalid function definition\n", 0},
     {"aliases[x]='echo X'; alias x; galiases[Y]=y; alias Y; "
      "saliases[c]=cat; alias -s",
      "x='echo X'\nY=y\nc=cat\n",
@@ -972,7 +972,7 @@ TEST(ModulesM10Review, ParameterTablesAssignable) {
     {"options[kshglob]=on; echo $options[kshglob]; options[kshglob]=maybe; "
      "options[nonsense]=on; options[noglob]=on; echo $options[glob]",
      "on\noff\n",
-     "jfsh: invalid value: maybe\njfsh: no such option: nonsense\n", 0},
+     "jfsh:1: invalid value: maybe\njfsh:1: no such option: nonsense\n", 0},
     {"commands[foo]=/bin/echo; foo hi; echo $commands[foo]",
      "hi\n/bin/echo\n",
      "", 0},
@@ -1011,10 +1011,10 @@ TEST(ModulesM10Review, ParameterTablesAssignable) {
      "", 0},
     {"zmodload zsh/parameter; aliases=x; echo rc $?",
      "",
-     "jfsh: aliases: attempt to set slice of associative array\n", 1},
+     "jfsh:1: aliases: attempt to set slice of associative array\n", 1},
     {"zmodload zsh/parameter; options=x; echo rc $?",
      "",
-     "jfsh: options: attempt to set slice of associative array\n", 1},
+     "jfsh:1: options: attempt to set slice of associative array\n", 1},
     {"zmodload zsh/parameter; options+=(globdots on); echo rc $? "
      "$options[globdots]",
      "rc 0 on\n",
@@ -1073,7 +1073,7 @@ TEST(ModulesM10Review, ModuleSpecialsHideUnderLocal) {
      "", 0},
     {"typeset -A functions; echo $?",
      "",
-     "jfsh: typeset: functions: can't change type of autoloaded parameter\n", 1},
+     "jfsh:typeset:1: functions: can't change type of autoloaded parameter\n", 1},
     {"typeset + | grep 'functions$'; typeset -p functions; echo $?; set | "
      "grep '^commands'",
      "undefined dis_functions\nundefined functions\n0\ncommands\n",
@@ -1125,9 +1125,9 @@ TEST(ModulesM10Review, ZstyleAsBinZstyle) {
     {"zstyle -x; echo $?; zstyle -sx a b c; echo $?; zstyle -s a; echo $?; "
      "zstyle -s a b c d e; echo $?",
      "1\n1\n1\n1\n",
-     "jfsh: zstyle: invalid option: -x\n"
-     "jfsh: zstyle: invalid argument: -sx\n"
-     "jfsh: zstyle: not enough arguments\njfsh: zstyle: too many arguments\n", 0},
+     "jfsh:zstyle:1: invalid option: -x\n"
+     "jfsh:zstyle:1: invalid argument: -sx\n"
+     "jfsh:zstyle:1: not enough arguments\njfsh:zstyle:1: too many arguments\n", 0},
   };
   for (const auto& e : cases) check(e);
 }
@@ -1154,9 +1154,9 @@ TEST(ModulesM10Review, ZformatAsBinZformat) {
     {"zformat -f out a -x:1; echo $?; zformat -x out a b; echo $?; zformat "
      "-f; echo $?",
      "1\n1\n1\n",
-     "jfsh: zformat: invalid argument: -x:1\n"
-     "jfsh: zformat: invalid option: -x\n"
-     "jfsh: zformat: not enough arguments\n", 0},
+     "jfsh:zformat:1: invalid argument: -x:1\n"
+     "jfsh:zformat:1: invalid option: -x\n"
+     "jfsh:zformat:1: not enough arguments\n", 0},
   };
   for (const auto& e : cases) check(e);
 }
@@ -1175,7 +1175,7 @@ TEST(ModulesM10Review, ZparseoptsAsBinZparseopts) {
     {"set -- -x -a; zparseopts -F a=A; echo $?; zparseopts -E -D a=A; echo "
      "$A / $@",
      "1\n-a / -x\n",
-     "jfsh: zparseopts: bad option: -x\n", 0},
+     "jfsh:zparseopts:1: bad option: -x\n", 0},
     {"set -- -a 1 -a 2; zparseopts -A H a+:; echo $H[-a]; set -- -a 1 -b 2; "
      "zparseopts -A I a: b:; echo ${(kv)I}",
      "12\n-a 1 -b 2\n",
@@ -1187,10 +1187,10 @@ TEST(ModulesM10Review, ZparseoptsAsBinZparseopts) {
     {"zparseopts; echo $?; zparseopts a; echo $?; zparseopts a=A a=B; echo "
      "$?; zparseopts -a A -a B a; echo $?",
      "1\n1\n1\n1\n",
-     "jfsh: zparseopts: not enough arguments\n"
-     "jfsh: zparseopts: no default array defined: a\n"
-     "jfsh: zparseopts: option defined more than once: a\n"
-     "jfsh: zparseopts: default array given more than once\n", 0},
+     "jfsh:zparseopts:1: not enough arguments\n"
+     "jfsh:zparseopts:1: no default array defined: a\n"
+     "jfsh:zparseopts:1: option defined more than once: a\n"
+     "jfsh:zparseopts:1: default array given more than once\n", 0},
   };
   for (const auto& e : cases) check(e);
 }
@@ -1211,9 +1211,9 @@ TEST(ModulesM10Review, ZregexparseAsBinZregexparse) {
     {"zregexparse p q abc /a/ '(' /b/; echo $?; zregexparse p q abc 'bad'; "
      "echo $?; zregexparse p q; echo $?",
      "3\n3\n1\n",
-     "jfsh: zregexparse: not enough regex arguments\n"
-     "jfsh: zregexparse: invalid regex : bad\n"
-     "jfsh: zregexparse: not enough arguments\n", 0},
+     "jfsh:zregexparse:1: not enough regex arguments\n"
+     "jfsh:zregexparse:1: invalid regex : bad\n"
+     "jfsh:zregexparse:1: not enough arguments\n", 0},
   };
   for (const auto& e : cases) check(e);
 }
@@ -1228,14 +1228,14 @@ TEST(ModulesM10Review, StrftimeAsBinStrftime) {
     {"zmodload zsh/datetime; strftime %Y 1e3; strftime %Y 0 1000000000; "
      "strftime -s 1x %Y; strftime -r %Y",
      "",
-     "jfsh: strftime: 1e3: invalid decimal number\n"
-     "jfsh: strftime: 1000000000: invalid nanosecond value\n"
-     "jfsh: strftime: not an identifier: 1x\n"
-     "jfsh: strftime: timestring expected\n", 1},
+     "jfsh:strftime:1: 1e3: invalid decimal number\n"
+     "jfsh:strftime:1: 1000000000: invalid nanosecond value\n"
+     "jfsh:strftime:1: not an identifier: 1x\n"
+     "jfsh:strftime:1: timestring expected\n", 1},
     {"zmodload zsh/datetime; TZ=UTC strftime -r '%Y-%m-%d' 2020-01-02; "
      "TZ=UTC strftime -rq %Y 2020x; echo $?; strftime -r %Y abc; echo $?",
      "1577923200\n1577836800\n0\n1\n",
-     "jfsh: strftime: format not matched\n", 0},
+     "jfsh:strftime:1: format not matched\n", 0},
     {"zmodload zsh/datetime; TZ=UTC strftime '%N %3. %K %L %f' 0 123456789; "
      "TZ=UTC strftime -n %Y 0; echo",
      "123456789 123 0 12 1\n1970\n",
@@ -1244,7 +1244,7 @@ TEST(ModulesM10Review, StrftimeAsBinStrftime) {
      "epochtime; unset EPOCHSECONDS; echo after",
      "typeset -ir EPOCHSECONDS\ntypeset -Fr EPOCHREALTIME\n"
      "typeset -ar epochtime\n",
-     "jfsh: read-only variable: EPOCHSECONDS\n", 1},
+     "jfsh:1: read-only variable: EPOCHSECONDS\n", 1},
   };
   for (const auto& e : cases) check(e);
 }
@@ -1266,14 +1266,14 @@ TEST(ModulesM10Review, MathfuncAsZsh) {
      "", 0},
     {"zmodload zsh/mathfunc; echo $(( sqrt(1,2) ))",
      "",
-     "jfsh: wrong number of arguments: sqrt(1,2)\n", 1},
+     "jfsh:1: wrong number of arguments: sqrt(1,2)\n", 1},
     {"zmodload zsh/mathfunc; echo $(( atan2(1,1) ))",
      "",
-     "jfsh: unknown function: atan2\n", 1},
+     "jfsh:1: unknown function: atan2\n", 1},
     {"zmodload -F zsh/mathfunc f:sqrt; echo $(( sqrt(4) )); echo $(( cos(0) "
      "))",
      "2.\n",
-     "jfsh: unknown function: cos\n", 1},
+     "jfsh:1: unknown function: cos\n", 1},
   };
   for (const auto& e : cases) check(e);
 }
@@ -1304,20 +1304,20 @@ TEST(ModulesM10Review, SystemAsZsh) {
      "sysopen -u fd -o foo /dev/null; sysread -i abc; syswrite -o -1 x; "
      "sysseek -w bad 0",
      "",
-     "jfsh: sysopen: file descriptor not specified\n"
-     "jfsh: sysopen: not an identifier: 1x\n"
-     "jfsh: sysopen: unsupported option: foo\n\n"
-     "jfsh: sysread: integer expected: abc\n"
-     "jfsh: syswrite: integer expected: -1\n"
-     "jfsh: sysseek: unknown argument to -w: bad\n", 1},
+     "jfsh:sysopen:1: file descriptor not specified\n"
+     "jfsh:sysopen:1: not an identifier: 1x\n"
+     "jfsh:sysopen:1: unsupported option: foo\n\n"
+     "jfsh:sysread:1: integer expected: abc\n"
+     "jfsh:syswrite:1: integer expected: -1\n"
+     "jfsh:sysseek:1: unknown argument to -w: bad\n", 1},
     {"zmodload zsh/system; zsystem; zsystem foo; zsystem supports flock; "
      "echo $?; zsystem supports x; echo $?; zsystem flock; zsystem flock -u "
      "99; echo $?",
      "0\n1\n1\n",
-     "jfsh: zsystem: not enough arguments\n"
-     "jfsh: zsystem: unknown subcommand: foo\n"
-     "jfsh: zsystem: flock: not enough arguments\n"
-     "jfsh: zsystem: flock: file descriptor 99 not in use for locking\n", 0},
+     "jfsh:zsystem:1: not enough arguments\n"
+     "jfsh:zsystem:1: unknown subcommand: foo\n"
+     "jfsh:zsystem:1: flock: not enough arguments\n"
+     "jfsh:zsystem:1: flock: file descriptor 99 not in use for locking\n", 0},
   };
   for (const auto& e : cases) check(e);
 }
@@ -1329,26 +1329,26 @@ TEST(ModulesM10Review, FilesAsZsh) {
      "zmodload zsh/files; mkdir -p d/e/f; mkdir d; mkdir -m 8 x; ls -d "
      "d/e/f)",
      "d/e/f\n",
-     "jfsh: mkdir: cannot make directory `d': file exists\n"
-     "jfsh: mkdir: invalid mode `8'\n", 0},
+     "jfsh:mkdir:1: cannot make directory `d': file exists\n"
+     "jfsh:mkdir:1: invalid mode `8'\n", 0},
     {"(d=$(mktemp -d) && cd $d && trap \"cd / && rm -rf $d\" EXIT && "
      "zmodload zsh/files; mkdir -p d/e; : > d/e/f; rm d; echo $?; rm -r d; "
      "echo $?; ls; rm -rf nope; echo $?)",
      "1\n0\n0\n",
-     "jfsh: rm: d: is a directory\n", 0},
+     "jfsh:rm:1: d: is a directory\n", 0},
     {"(d=$(mktemp -d) && cd $d && trap \"cd / && rm -rf $d\" EXIT && "
      "zmodload zsh/files; : > a; mkdir d; ln a b; ln a b; ln -s a l; mv a "
      "d; ls d; mv b c d2; echo $?)",
      "a\n1\n",
-     "jfsh: ln: `a': file exists\n"
-     "jfsh: mv: last of many arguments must be a directory\n", 0},
+     "jfsh:ln:1: `a': file exists\n"
+     "jfsh:mv:1: last of many arguments must be a directory\n", 0},
     {"(d=$(mktemp -d) && cd $d && trap \"cd / && rm -rf $d\" EXIT && "
      "zmodload zsh/files; : > f; chmod 600 f; ls -l f | cut -c1-10; chmod "
      "u+x f; chown nosuchuserxyz f; chgrp nosuchgroupxyz f)",
      "-rw-------\n",
-     "jfsh: chmod: invalid mode `u+x'\n"
-     "jfsh: chown: nosuchuserxyz: no such user\n"
-     "jfsh: chgrp: nosuchgroupxyz: no such group\n", 1},
+     "jfsh:chmod:1: invalid mode `u+x'\n"
+     "jfsh:chown:1: nosuchuserxyz: no such user\n"
+     "jfsh:chgrp:1: nosuchgroupxyz: no such group\n", 1},
   };
   for (const auto& e : cases) check(e);
 }
@@ -1376,10 +1376,10 @@ TEST(ModulesM10Review, StatAsBinStat) {
      "zstat /no/such; zstat -x /",
      "device inode mode nlink uid gid rdev size atime mtime ctime blksize "
      "blocks link\n",
-     "jfsh: zstat: nope: no such stat element\njfsh: zstat: no files given\n"
-     "jfsh: zstat: both array and hash requested\n"
-     "jfsh: zstat: /no/such: no such file or directory\n"
-     "jfsh: zstat: bad option: -x\n", 1},
+     "jfsh:zstat:1: nope: no such stat element\njfsh:zstat:1: no files given\n"
+     "jfsh:zstat:1: both array and hash requested\n"
+     "jfsh:zstat:1: /no/such: no such file or directory\n"
+     "jfsh:zstat:1: bad option: -x\n", 1},
   };
   for (const auto& e : cases) check(e);
 }

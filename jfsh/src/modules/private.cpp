@@ -27,6 +27,7 @@
 
 #include <jfsh/builtins/builtins.h>
 #include <jfsh/core/aliases.h>
+#include <jfsh/core/warn.h>
 #include <jfsh/exec/executor.h>
 
 // zsh/param/private (M11): `private`, a `local` that the functions it calls
@@ -67,8 +68,8 @@ int builtin_private(vec<str>& args, ExecContext& ctx) {
       auto here = ctx.params.lookup_local(name);
       auto seen = ctx.params.lookup_raw(name);
       if (here or (seen and (seen->get().flags & PM_SPECIAL))) {
-        s::fprintf(stderr, "jfsh: private: can't change scope of existing param: %s\n",
-                   name.c_str());
+        zwarnnamf("private", "can't change scope of existing param: %s",
+                  name.c_str());
         rc = 1;
         continue;
       }

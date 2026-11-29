@@ -1426,7 +1426,9 @@ int zftp_login(const str& name, const vec<str>& args, int) {
     return 1;
   }
   if (ai < args.size())
-    zwarn(name, "warning: " + s::to_string(args.size() - ai) + " command arguments not used\n");
+    // (zsh's format text ends in a newline of its own.)
+    zwarnnam(name, "warning: " + s::to_string(args.size() - ai) + " command arguments not used",
+             "\n");
   z.st() |= ZFST_LOGI;
   zfsetparam("ZFTP_USER", user, ZFPM_READONLY);
   if (acct) zfsetparam("ZFTP_ACCOUNT", *acct, ZFPM_READONLY);

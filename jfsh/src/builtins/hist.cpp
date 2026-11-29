@@ -44,6 +44,7 @@
 #include <jfsh/builtins/builtins.h>
 #include <jfsh/builtins/util.h>
 #include <jfsh/core/aliases.h>
+#include <jfsh/core/warn.h>
 #include <jfsh/exec/executor.h>
 #include <jfsh/exec/loop.h>
 #include <jfsh/glob/glob.h>
@@ -166,7 +167,7 @@ bool fc_pop(ExecContext& ctx) {
     opts.savehist = static_cast<int>(s::strtol(value("SAVEHIST").c_str(), nullptr, 10));
     ctx.history->set_options(opts);
     if (auto r = ctx.history->save(file); not r)
-      s::fprintf(stderr, "jfsh: %s\n", r.error().message.c_str());
+      zwarn(r.error().message);
   }
   ctx.history->pop_stack();
   HistStackParams saved = s::move(ctx.hist_stack_params.back());
@@ -212,7 +213,7 @@ int fc_common(vec<str>& args, ExecContext& ctx, bool list_mode) {
     auto r = o.has('R') ? hist.load(file, skip_old)
            : hist.save(file, o.has('A') ? HistSave::Append : HistSave::Rewrite, skip_old);
     // zsh's savehistfile reports with zerr and fc goes on with 0.
-    if (not r and not o.has('R')) s::fprintf(stderr, "jfsh: %s\n", r.error().message.c_str());
+    if (not r and not o.has('R')) zwarn(r.error().message);
     return 0;
   }
   vec<str> rest(args.begin() + static_cast<s::ptrdiff_t>(o.next), args.end());

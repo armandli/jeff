@@ -39,6 +39,7 @@
 
 #include <jfsh/builtins/util.h>
 #include <jfsh/core/aliases.h>
+#include <jfsh/core/warn.h>
 #include <jfsh/exec/executor.h>
 #include <jfsh/modules/support.h>
 
@@ -154,7 +155,7 @@ int builtin_ztie(vec<str>& args, ExecContext& ctx) {
   const str& name = args[static_cast<s::size_t>(first)];
   if (auto p = ctx.params.lookup(name); p and p->get().is_set()) {
     if (auto r = ctx.params.unset(name); not r) {
-      s::fprintf(stderr, "jfsh: %s\n", r.error().message.c_str());
+      zwarn(r.error().message);
       return 1;
     }
     if (auto it = tied().find(name); it != tied().end()) {
@@ -225,7 +226,7 @@ int builtin_zuntie(vec<str>& args, ExecContext& ctx) {
     }
     if (ops.isset('u')) p->get().flags &= ~PM_READONLY;
     if (p->get().is_readonly()) {
-      s::fprintf(stderr, "jfsh: read-only variable: %s\n", name.c_str());
+      zwarnf("read-only variable: %s", name.c_str());
       ret = 1;
       continue;
     }

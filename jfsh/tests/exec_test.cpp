@@ -143,7 +143,7 @@ TEST(Exec, ReadonlyParameterRejectsAssignment) {
   EXPECT_EQ(r.out, "");
   r = sh.run("R=changed /bin/echo hi; echo $?");
   EXPECT_EQ(r.out, "1\n");
-  EXPECT_EQ(r.err, "jfsh: read-only variable: R\n");
+  EXPECT_EQ(r.err, "jfsh:1: read-only variable: R\n");
 }
 
 // Each assignment is expanded and made before the next is expanded, with
@@ -199,7 +199,7 @@ TEST(Exec, AssignmentsBeforeExecRedirectionsAreTemporary) {
   EXPECT_EQ(sh.run("x=1 exec; y=2 >/dev/null; echo $x $y").out, "1 2\n");
   auto r = sh.run("(readonly r; r=1 exec 8>/dev/null; echo next)");
   EXPECT_EQ(r.out, "");
-  EXPECT_EQ(r.err, "jfsh: read-only variable: r\n");
+  EXPECT_EQ(r.err, "jfsh:1: read-only variable: r\n");
 }
 
 // typeset's `name=value` arguments are expanded after the assignments in
@@ -253,7 +253,7 @@ TEST(Exec, UnsetPrefixCopyIsNoSuchVariable) {
   Shell sh;
   auto r = sh.run("unset x; f() { unset x; typeset -p x; echo rc=$?; }; x=1 f");
   EXPECT_EQ(r.out, "rc=1\n");
-  EXPECT_EQ(r.err, "jfsh: typeset: no such variable: x\n");
+  EXPECT_EQ(r.err, "f:typeset: no such variable: x\n");
   EXPECT_EQ(sh.run("y=0; h() { unset y; typeset -p y; echo rc=$?; }; y=1 h 2>/dev/null").out,
             "rc=1\n");
 }
@@ -263,7 +263,7 @@ TEST(Exec, FailedTypesetArgumentExpansionEndsTheLine) {
   Shell sh;
   auto r = sh.run("x=1 typeset y=${zz?boom}; echo after");
   EXPECT_EQ(r.out, "");
-  EXPECT_EQ(r.err, "jfsh: zz: boom\n");
+  EXPECT_EQ(r.err, "jfsh:1: zz: boom\n");
   EXPECT_EQ(sh.run("f() { typeset y=${zz?boom}; echo in; }; f; echo out").out, "");
 }
 
@@ -347,7 +347,7 @@ TEST(Exec, CommandNotFoundIs127) {
   Shell sh;
   auto r = sh.run("jfsh_no_such_command_xyz");
   EXPECT_EQ(r.rc, 127);
-  EXPECT_EQ(r.err, "jfsh: command not found: jfsh_no_such_command_xyz\n");
+  EXPECT_EQ(r.err, "jfsh:1: command not found: jfsh_no_such_command_xyz\n");
 }
 
 TEST(Exec, MissingPathIs127) {
@@ -370,7 +370,7 @@ TEST(Exec, NotExecutableIs126) {
   sh.params.set_scalar("PATH", dir.path.string());
   r = sh.run("data");
   EXPECT_EQ(r.rc, 126);
-  EXPECT_EQ(r.err, "jfsh: permission denied: data\n");
+  EXPECT_EQ(r.err, "jfsh:1: permission denied: data\n");
 }
 
 TEST(Exec, SignalledCommandIs128PlusSignal) {
@@ -406,25 +406,25 @@ TEST(Exec, ExecFailureMessagesAndStatuses) {
 
   auto r = sh.run(plain + "/x");
   EXPECT_EQ(r.rc, 127);
-  EXPECT_EQ(r.err, "jfsh: not a directory: " + plain + "/x\n");
+  EXPECT_EQ(r.err, "jfsh:1: not a directory: " + plain + "/x\n");
 
   r = sh.run(badsb);
   EXPECT_EQ(r.rc, 127);
-  EXPECT_EQ(r.err, "jfsh: " + badsb
+  EXPECT_EQ(r.err, "jfsh:1: " + badsb
                    + ": bad interpreter: /nonexistent/interp: no such file or directory\n");
 
   // A file with NUL bytes is not handed to /bin/sh.
   r = sh.run(binary);
   EXPECT_EQ(r.rc, 126);
-  EXPECT_EQ(r.err, "jfsh: exec format error: " + binary + "\n");
+  EXPECT_EQ(r.err, "jfsh:1: exec format error: " + binary + "\n");
 
   r = sh.run("(exec " + noexec + ")");
   EXPECT_EQ(r.rc, 126);
-  EXPECT_EQ(r.err, "jfsh: permission denied: " + noexec + "\n");
+  EXPECT_EQ(r.err, "jfsh:1: permission denied: " + noexec + "\n");
 
   r = sh.run(dir.path.string());
   EXPECT_EQ(r.rc, 126);
-  EXPECT_EQ(r.err, "jfsh: permission denied: " + dir.path.string() + "\n");
+  EXPECT_EQ(r.err, "jfsh:1: permission denied: " + dir.path.string() + "\n");
 }
 
 // A directory named like the command on $PATH is "permission denied".
@@ -434,7 +434,7 @@ TEST(Exec, DirectoryOnPathIs126) {
   sf::create_directory(dir.path / "dircmd");
   auto r = sh.run("PATH=" + dir.path.string() + ":$PATH; dircmd; echo $?");
   EXPECT_EQ(r.out, "126\n");
-  EXPECT_EQ(r.err, "jfsh: permission denied: dircmd\n");
+  EXPECT_EQ(r.err, "jfsh:1: permission denied: dircmd\n");
 }
 
 // `PATH=… cmd` searches the new $PATH, as zsh does.
@@ -447,10 +447,10 @@ TEST(Exec, PrefixPathIsSearched) {
 
   r = sh.run("PATH=/nonexistent ls; echo $?");
   EXPECT_EQ(r.out, "127\n");
-  EXPECT_EQ(r.err, "jfsh: command not found: ls\n");
+  EXPECT_EQ(r.err, "jfsh:1: command not found: ls\n");
   r = sh.run("PATH=/nonexistent command ls; echo $?");
   EXPECT_EQ(r.out, "127\n");
-  EXPECT_EQ(r.err, "jfsh: command not found: ls\n");
+  EXPECT_EQ(r.err, "jfsh:1: command not found: ls\n");
   r = sh.run("(PATH=" + dir.path.string() + " exec plain b)");
   EXPECT_EQ(r.out, "from-sh " + (dir.path / "plain").string() + " b\n");
 
@@ -467,7 +467,7 @@ TEST(Exec, CommandDashPSearchesOnlyTheDefaultPath) {
   dir.file("jfshcmd", "echo ran\n", EXEC);
   auto r = sh.run("PATH=" + dir.path.string() + ":$PATH; command -p jfshcmd; echo $?");
   EXPECT_EQ(r.out, "127\n");
-  EXPECT_EQ(r.err, "jfsh: command not found: jfshcmd\n");
+  EXPECT_EQ(r.err, "jfsh:1: command not found: jfshcmd\n");
   EXPECT_EQ(sh.run("command -p ls -d /").out, "/\n");
 }
 
@@ -785,7 +785,7 @@ TEST(Exec, CloseOperatorsCloseTheirOwnFd) {
   EXPECT_EQ(out(sh, "(exec <&-; echo still-here $?)"), "still-here 0\n");
   r = sh.run("(exec 3>&1; echo to3 >&3; exec 3>&-; echo x >&3; echo rc=$?)");
   EXPECT_EQ(r.out, "to3\nrc=1\n");
-  EXPECT_EQ(r.err, "jfsh: 3: bad file descriptor\n");
+  EXPECT_EQ(r.err, "jfsh:1: 3: bad file descriptor\n");
   EXPECT_EQ(out(sh, "f() { cat <&-; echo 3<&- 2>&-; }; functions f"),
             "f () {\n\tcat <&-\n\techo 3<&- 2>&-\n}\n");
 }
@@ -827,11 +827,11 @@ TEST(Exec, FdPrefixIsOneDigit) {
   EXPECT_EQ(out(sh, "(cd " + d + " && echo y 12>f; cat f)"), "y 12\n");
   auto [o, rc] = run_jfsh("echo x >&11; echo rc=$?; echo y >&12; echo rc=$?; "
                           "/usr/bin/true; echo survived");
-  EXPECT_EQ(o, "jfsh: 11: bad file descriptor\nrc=1\njfsh: 12: bad file descriptor\nrc=1\n"
+  EXPECT_EQ(o, "jfsh:1: 11: bad file descriptor\nrc=1\njfsh:1: 12: bad file descriptor\nrc=1\n"
                "survived\n");
   EXPECT_EQ(rc, 0);
   auto r = sh.run("echo c >&99999999999; echo rc=$?");
-  EXPECT_EQ(r.err, "jfsh: 1215752191: bad file descriptor\n");
+  EXPECT_EQ(r.err, "jfsh:1: 1215752191: bad file descriptor\n");
   EXPECT_EQ(r.out, "rc=1\n");
 }
 
@@ -840,14 +840,14 @@ TEST(Exec, FdPrefixIsOneDigit) {
 TEST(Exec, RedirectionErrors) {
   Shell sh;
   auto r = sh.run("cat </nonexistent; echo rc=$?; echo b >/nonexistent/dir/x; echo rc=$?");
-  EXPECT_EQ(r.err, "jfsh: no such file or directory: /nonexistent\n"
-                   "jfsh: no such file or directory: /nonexistent/dir/x\n");
+  EXPECT_EQ(r.err, "jfsh:1: no such file or directory: /nonexistent\n"
+                   "jfsh:1: no such file or directory: /nonexistent/dir/x\n");
   EXPECT_EQ(r.out, "rc=1\nrc=1\n");
   r = sh.run("echo x >$nothing; echo rc=$?; echo end");
-  EXPECT_EQ(r.err, "jfsh: no such file or directory: \n");
+  EXPECT_EQ(r.err, "jfsh:1: no such file or directory: \n");
   EXPECT_EQ(r.out, "rc=1\nend\n");
   r = sh.run("x=o; echo x <&$x; echo not-here");
-  EXPECT_EQ(r.err, "jfsh: file number expected\n");
+  EXPECT_EQ(r.err, "jfsh:1: file number expected\n");
   EXPECT_EQ(r.out, "");
   EXPECT_EQ(r.rc, 1);
 }
@@ -865,11 +865,11 @@ TEST(Exec, NoClobberAndItsOverrides) {
                   "cat in new; echo j >&|in; echo k >& o2; echo l >>& o2; cat in o2; "
                   "setopt appendcreate; echo m >>made; cat made)");
   EXPECT_EQ(r.out, "rc=1\nrc=0\nrc=1\ne\nf\ng\nh\ni\nj\nk\nl\nm\n");
-  EXPECT_EQ(r.err, "jfsh: file exists: in\njfsh: no such file or directory: missing\n");
+  EXPECT_EQ(r.err, "jfsh:1: file exists: in\njfsh:1: no such file or directory: missing\n");
   // Also for each target of a MULTIOS group.
   r = sh.run("(cd " + d + " && setopt noclobber; echo n >in >b2; echo rc=$?; cat in; ls b2)");
   EXPECT_EQ(r.out, "rc=1\nj\n");
-  EXPECT_EQ(r.err, "jfsh: file exists: in\nls: b2: No such file or directory\n");
+  EXPECT_EQ(r.err, "jfsh:1: file exists: in\nls: b2: No such file or directory\n");
 }
 
 // The last stage of a pipeline runs in the shell, as in zsh.
@@ -912,7 +912,7 @@ TEST(Exec, RedirectionsApplyInOrder) {
             "err\nout\n--\nout\n");
   auto r = sh.run("(cd " + d + " && echo r >g >/nonexist/x >h; echo rc=$?; cat g; ls h)");
   EXPECT_EQ(r.out, "rc=1\n");
-  EXPECT_EQ(r.err, "jfsh: no such file or directory: /nonexist/x\n"
+  EXPECT_EQ(r.err, "jfsh:1: no such file or directory: /nonexist/x\n"
                    "ls: h: No such file or directory\n");
   EXPECT_EQ(out(sh, "(cd " + d + " && echo rw 1<>rwf; cat rwf; { echo g; echo h >&2 } &>both; "
                     "{ echo i } &>>both; cat both)"),
@@ -951,10 +951,10 @@ TEST(Exec, NullCommand) {
   EXPECT_EQ(out(sh, "(cd " + d + " && NULLCMD=false; >g; echo rc=$?; x=1 >h; echo x=$x; ls g h)"),
             "rc=1\nx=1\ng\nh\n");
   auto r = sh.run("(cd " + d + " && command >f2; echo not-here)");
-  EXPECT_EQ(r.err, "jfsh: redirection with no command\n");
+  EXPECT_EQ(r.err, "jfsh:1: redirection with no command\n");
   EXPECT_EQ(r.out, "");
   r = sh.run("(cd " + d + " && NULLCMD=; >f3; echo not-here)");
-  EXPECT_EQ(r.err, "jfsh: redirection with no command\n");
+  EXPECT_EQ(r.err, "jfsh:1: redirection with no command\n");
   r = sh.run("(cd " + d + " && setopt shnullcmd xtrace; >f4 </dev/null; cat f4)");
   EXPECT_EQ(r.err, "+jfsh:1> :\n+jfsh:1> cat f4\n");
 }

@@ -188,14 +188,14 @@ TEST(Specials, StatusAndPipestatus) {
   // status; a scalar one or a function definition leaves it (zsh 5.9).
   EXPECT_EQ(out(sh, "pipestatus=(4 5); echo $pipestatus"), "0\n");
   EXPECT_EQ(out(sh, "true | false; x=1; f() { :; }; echo $pipestatus"), "0 1\n");
-  EXPECT_EQ(sh.run("status=3").err, "jfsh: read-only variable: status\n");
+  EXPECT_EQ(sh.run("status=3").err, "jfsh:1: read-only variable: status\n");
 }
 
 TEST(Specials, PpidIsFixedAndReadonly) {
   Shell sh;
   EXPECT_EQ(out(sh, "echo $PPID"), s::to_string(::getppid()) + "\n");
   EXPECT_EQ(out(sh, "[[ $(echo $PPID) == $PPID ]] && echo same"), "same\n");
-  EXPECT_EQ(sh.run("PPID=1").err, "jfsh: read-only variable: PPID\n");
+  EXPECT_EQ(sh.run("PPID=1").err, "jfsh:1: read-only variable: PPID\n");
 }
 
 TEST(Specials, EpochAndHistcmd) {
@@ -410,7 +410,7 @@ TEST(Sched, QueuesListsRemovesAndRuns) {
   // `--` after the time is part of the command, shown after zsh's own.
   EXPECT_TRUE(list.ends_with(" -o -- -- -x\n")) << list;
   EXPECT_EQ(sh.run("sched -3").rc, 0);
-  EXPECT_EQ(sh.run("sched -3").err, "jfsh: sched: not that many entries\n");
+  EXPECT_EQ(sh.run("sched -3").err, "jfsh:sched:1: not that many entries\n");
   ASSERT_EQ(sh.ctx.loop.sched.size(), 2u);
 
   auto r = sh.call([&] { run_sched(sh.exec, s::time(nullptr) + 15); return 0; });
@@ -422,10 +422,10 @@ TEST(Sched, QueuesListsRemovesAndRuns) {
 
 TEST(Sched, Errors) {
   Shell sh;
-  EXPECT_EQ(sh.run("sched +10").err, "jfsh: sched: not enough arguments\n");
-  EXPECT_EQ(sh.run("sched soon echo").err, "jfsh: sched: bad time specifier\n");
-  EXPECT_EQ(sh.run("sched 1:2:3:4 echo").err, "jfsh: sched: bad time specifier\n");
-  EXPECT_EQ(sh.run("sched -z +1 echo").err, "jfsh: sched: bad option: -z\n");
+  EXPECT_EQ(sh.run("sched +10").err, "jfsh:sched:1: not enough arguments\n");
+  EXPECT_EQ(sh.run("sched soon echo").err, "jfsh:sched:1: bad time specifier\n");
+  EXPECT_EQ(sh.run("sched 1:2:3:4 echo").err, "jfsh:sched:1: bad time specifier\n");
+  EXPECT_EQ(sh.run("sched -z +1 echo").err, "jfsh:sched:1: bad option: -z\n");
 }
 
 TEST(Sched, AbsoluteClockTimeIsTheNextOne) {
@@ -567,9 +567,9 @@ Proc jfsh(const vec<str>& args, const vec<str>& env = {}, strv input = "") {
 TEST(Binary, FailedAutoloadInExitTrap) {
   str pre = "zmodload -ap zsh/example exnosuch; trap 'echo trap $exnosuch' EXIT; ";
   str msg = "The example module has now been set up.\n";
-  str err = "jfsh: module `zsh/example' has no such feature: `p:exnosuch': "
+  str err = "jfsh:1: module `zsh/example' has no such feature: `p:exnosuch': "
             "autoload cancelled\n"
-            "jfsh: autoloading module zsh/example failed to define parameter: exnosuch\n";
+            "jfsh:1: autoloading module zsh/example failed to define parameter: exnosuch\n";
   auto p = jfsh({"-f", "-c", pre + "echo body"});
   EXPECT_EQ(p.out, "body\n" + msg);
   EXPECT_EQ(p.err, err);
@@ -802,9 +802,9 @@ TEST(StartupM8Review, StartupFilesAsZsh) {
   m8_rows({
     // An error abandons the file, not the shell; $? stays as it left it.
     {{"-c", "echo body $?"}, {{".jfshenv", "echo a\nreadonly r=1; r=2\necho b\n"}}, "",
-     "a\nbody 1\n", "jfsh: read-only variable: r\n", {}, 0},
+     "a\nbody 1\n", "@D/.jfshenv:2: read-only variable: r\n", {}, 0},
     {{"-c", "echo body $?"}, {{".jfshenv", "echo a\nfi\n"}}, "", "a\nbody 0\n",
-     "jfsh:2: parse error near `fi'\n", {}, 0},
+     "@D/.jfshenv:2: parse error near `fi'\n", {}, 0},
     // No ERR_EXIT, ZERR or ERR_RETURN while the startup files run.
     {{"-e", "-c", "echo body"}, {{".jfshenv", "false; echo after\n"}}, "",
      "after\nbody\n", "", {}, 0},
@@ -936,8 +936,8 @@ TEST(StartupM8Review, SchedAsZsh) {
      "  1 T -- -- -x\n  2 T -o echo o\n", "", {}, 0},
     {{"-f", "-c", "sched -0; sched - 1 cmd; sched +1x a; sched +-5 a; sched | wc -l | tr -d ' '"},
      {}, "", "1\n",
-     "jfsh: sched: usage for delete: sched -<item#>.\njfsh: sched: option expected\n"
-     "jfsh: sched: bad time specifier\n", {}, 0},
+     "jfsh:sched:1: usage for delete: sched -<item#>.\njfsh:sched:1: option expected\n"
+     "jfsh:sched:1: bad time specifier\n", {}, 0},
     {{"-f", "-c",
       "sched 100 a; sched 100 b; sched 50 c; sched 100 d; print -l $zsh_scheduled_events"},
      {}, "", "50::c\n100::d\n100::a\n100::b\n", "", {}, 0},

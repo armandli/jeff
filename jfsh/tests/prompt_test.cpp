@@ -169,7 +169,7 @@ TEST(Prompt, DefaultsFollowZsh) {
   EXPECT_EQ(sh.run("PS1=c; env | grep '^PS1='").out, "PS1=c\n");
   // A special scalar refuses an array, its value kept.
   auto arr = sh.run("histchars=(a b); print -r -- $histchars");
-  EXPECT_EQ(arr.err, "jfsh: histchars: attempt to assign array value to non-array\n");
+  EXPECT_EQ(arr.err, "jfsh:1: histchars: attempt to assign array value to non-array\n");
 }
 
 // ---- M9 review: zsh 5.9's putpromptchar and prompttrunc ----------------------
@@ -280,29 +280,29 @@ TEST(PromptM9Review, SharedStringsAndTheEnvironment) {
 TEST(PromptM9Review, SpecialScalarsRefuseArrays) {
   Shell sh;
   EXPECT_EQ(sh.run("set -A histchars a b").err,
-            "jfsh: histchars: attempt to assign array value to non-array\n");
+            "jfsh:1: histchars: attempt to assign array value to non-array\n");
   EXPECT_EQ(sh.run("read -A histchars <<< 'a b'").err,
-            "jfsh: histchars: attempt to assign array value to non-array\n");
+            "jfsh:1: histchars: attempt to assign array value to non-array\n");
   EXPECT_EQ(sh.run("typeset histchars=(a)").err,
-            "jfsh: typeset: histchars: can't assign array value to non-array special\n");
+            "jfsh:typeset:1: histchars: can't assign array value to non-array special\n");
   EXPECT_EQ(sh.run("f() { local histchars=(a); }; f").err,
-            "jfsh: local: histchars: can't change type of a special parameter\n");
+            "f:local: histchars: can't change type of a special parameter\n");
   EXPECT_EQ(sh.run("typeset -a histchars").err,
-            "jfsh: typeset: histchars: can't change type of a special parameter\n");
+            "jfsh:typeset:1: histchars: can't change type of a special parameter\n");
   EXPECT_EQ(sh.run("typeset -A PS1").err,
-            "jfsh: typeset: PS1: can't change type of a special parameter\n");
+            "jfsh:typeset:1: PS1: can't change type of a special parameter\n");
   for (const char* name : {"PS1", "PS2", "PS3", "PS4", "SPROMPT", "PROMPT4"})
     EXPECT_EQ(sh.run(str(name) + "=(a)").err,
-              "jfsh: " + str(name) + ": attempt to assign array value to non-array\n");
+              "jfsh:1: " + str(name) + ": attempt to assign array value to non-array\n");
   // Nor does a string special become a number; an integer one may.
   for (const char* t : {"-i PS1", "-i PS1=3", "-F PS2", "-E SPROMPT", "-i PROMPT",
                         "-i histchars"}) {
     str name(strv(t).substr(3, strv(t).find('=', 3) - 3));
     EXPECT_EQ(sh.run(str("typeset ") + t + "; print x").err,
-              "jfsh: typeset: " + name + ": can't change type of a special parameter\n");
+              "jfsh:typeset:1: " + name + ": can't change type of a special parameter\n");
   }
   EXPECT_EQ(sh.run("f() { local -i PS4=2; }; f").err,
-            "jfsh: local: PS4: can't change type of a special parameter\n");
+            "f:local: PS4: can't change type of a special parameter\n");
   EXPECT_EQ(sh.run("typeset -F SECONDS").err, "");
   // setaparam's failure ends the line, but bin_set returns 0, and
   // bin_read its own status.
@@ -311,19 +311,19 @@ TEST(PromptM9Review, SpecialScalarsRefuseArrays) {
   auto ra = sh.run("false; read -A PS1 <<< 'a b'; print no");
   EXPECT_EQ(ra.rc, 0);
   EXPECT_EQ(ra.out, "");
-  EXPECT_EQ(ra.err, "jfsh: PS1: attempt to assign array value to non-array\n");
+  EXPECT_EQ(ra.err, "jfsh:1: PS1: attempt to assign array value to non-array\n");
   EXPECT_EQ(sh.run("printf x | read -A PS1; print no").rc, 1);
   // As setarrvalue: read-only comes first.
   for (const char* name : {"PS4", "PS1", "RPS1", "PROMPT", "histchars"}) {
     Shell r;
     EXPECT_EQ(r.run(str("readonly ") + name + "; " + name + "=(a)").err,
-              str("jfsh: read-only variable: ") + name + "\n");
+              str("jfsh:1: read-only variable: ") + name + "\n");
   }
   for (const char* t : {"LINENO=(a)", "PPID=(a)", "readonly PS4; set -A PS4 a",
                         "readonly PS4; read -A PS4 <<< a", "readonly PS4; PS4+=(a)"}) {
     Shell r;
     str name = strv(t).starts_with("readonly") ? "PS4" : str(strv(t).substr(0, strv(t).find('=')));
-    EXPECT_EQ(r.run(t).err, "jfsh: read-only variable: " + name + "\n") << t;
+    EXPECT_EQ(r.run(t).err, "jfsh:1: read-only variable: " + name + "\n") << t;
   }
   // A subscript on a special scalar picks characters, unset or not: of
   // the empty string, or of what its getter gives.
@@ -347,7 +347,7 @@ TEST(PromptM9Review, SpecialScalarsRefuseArrays) {
               "[z^#|z^#]\n");
     EXPECT_EQ(r.run("unset histchars; histchars[2,3]=yz; " + show("$histchars")).out, "[!yz]\n");
     EXPECT_EQ(r.run("RPS1[1]=(a)").err,
-              "jfsh: RPS1: attempt to assign array value to non-array\n");
+              "jfsh:1: RPS1: attempt to assign array value to non-array\n");
   }
   EXPECT_EQ(sh.run("print -r -- $histchars").out, "!^#\n");
 }
@@ -404,7 +404,7 @@ TEST(PromptM9Review, AppendThroughASharedName) {
                    "print -r -- \"[$histchars|$HISTCHARS]\"").out,
             "[@^%|@^%]\n");
   EXPECT_EQ(sh.run("RPS1=x; RPROMPT+=(y)").err,
-            "jfsh: RPROMPT: attempt to assign array value to non-array\n");
+            "jfsh:1: RPROMPT: attempt to assign array value to non-array\n");
 }
 
 // zstrtol's warning when a prompt number has more digits than 64 bits.
@@ -412,10 +412,10 @@ TEST(PromptM9Review, NumbersTruncatedWithAWarning) {
   Shell sh;
   auto r = sh.run("print -P 'x%99999999999999999999>>abc'");
   EXPECT_EQ(r.out, "xabc\n");
-  EXPECT_EQ(r.err, "jfsh: number truncated after 19 digits: 99999999999999999999>>abc\n");
+  EXPECT_EQ(r.err, "jfsh:1: number truncated after 19 digits: 99999999999999999999>>abc\n");
   r = sh.run("print -P '%3(?.a.b)%99999999999999999999(?.a.b)'");
   EXPECT_EQ(r.out, "bb\n");
-  EXPECT_EQ(r.err, "jfsh: number truncated after 19 digits: 99999999999999999999(?.a.b)\n");
+  EXPECT_EQ(r.err, "jfsh:1: number truncated after 19 digits: 99999999999999999999(?.a.b)\n");
 }
 
 }  // namespace

@@ -61,6 +61,7 @@
 #include <jfsh/core/read_file.h>
 #include <jfsh/core/stack.h>
 #include <jfsh/core/utf8.h>
+#include <jfsh/core/warn.h>
 #include <jfsh/editor/completion.h>
 #include <jfsh/editor/editor.h>
 #include <jfsh/editor/zle.h>
@@ -74,8 +75,19 @@ namespace jfsh {
 
 static BuiltinTable Builtins;
 
+// The shell whose state the messages' prefixes come from (warn.h).
+static ExecContext* WarnCtx = nullptr;
+
+static WarnState warn_state() {
+  const ExecContext& c = *WarnCtx;
+  return {c.script_name.empty() ? strv(c.arg0) : strv(c.script_name), c.lineno,
+          c.opts.get(OPT_SHINSTDIN), c.func_depth > 0};
+}
+
 Executor::Executor(ExecContext& ctx) : mCtx(ctx) {
   mCtx.executor = this;
+  mPrevWarnCtx = s::exchange(WarnCtx, &mCtx);
+  set_warn_state(warn_state);
   static bool initialized = false;
   if (not initialized) {
     Builtins.register_all();
@@ -98,6 +110,10 @@ Executor::Executor(ExecContext& ctx) : mCtx(ctx) {
 
 Executor::~Executor() {
   if (mCtx.zle == mOwnZle.get()) mCtx.zle = nullptr;
+  if (WarnCtx == &mCtx) {
+    WarnCtx = mPrevWarnCtx;
+    if (not WarnCtx) set_warn_state(nullptr);
+  }
   mCtx.signals.traps().attach_options(nullptr);
   set_pattern_options(nullptr);
 }
@@ -128,8 +144,17 @@ Result<ProgRef> Executor::parse_string(strv src, int first_line) {
   return parser.parse();
 }
 
+// Each line of the message (an error inside a command substitution, then
+// the substitution's) has the prefix.
 void Executor::report_parse_error(const ShellError& e) {
-  s::fprintf(stderr, "jfsh:%d: %s\n", e.code, e.message.c_str());
+  str text;
+  for (s::size_t at = 0; at <= e.message.size();) {
+    s::size_t nl = s::min(e.message.find('\n', at), e.message.size());
+    text += warn_prefix(e.code);
+    text.append(e.message, at, nl - at).push_back('\n');
+    at = nl + 1;
+  }
+  s::fputs(text.c_str(), stderr);
 }
 
 int Executor::exec_string(strv src, bool by_line, int first_line) {
@@ -463,19 +488,69 @@ int Executor::exec_failed(bool special) {
   return 1;
 }
 
+// A builtin or function after `exec` runs in the shell, which then exits
+// with its status, without the EXIT trap or zshexit (zsh's fake exec:
+// entersubsh(ESUB_FAKE), then realexit; an interactive shell saves its
+// history first).  An `exit`, or a `return` at the top, that it ran
+// ends the shell the usual way.
 int Executor::exec_simple(vec<str> args,
                           vec<Assignment>  assigns,
                           vec<Redirection> redirs,
                           ExecFlags flags,
                           vec<Assignment>  typeset_args,
                           bool simple) {
+  bool outer = s::exchange(mFakeExec, false);
+  int rc = exec_simple_command(args, assigns, redirs, flags, typeset_args, simple);
+  if (s::exchange(mFakeExec, outer) and not mCtx.exiting
+      and not (mCtx.returning and mCtx.func_depth == 0)) {
+    if (::getpid() == mCtx.shell_pid and mCtx.opts.interactive() and mCtx.loop.save_history)
+      mCtx.loop.save_history();
+    s::fflush(nullptr);
+    ::_exit(rc & 0xff);
+  }
+  return rc;
+}
+
+// Whether exec's option word `w` takes the next word: -a without its
+// value in the same word.
+static bool exec_option_takes_word(strv w) {
+  return w.back() == 'a' and w.find('a') == w.size() - 1;
+}
+
+int Executor::exec_simple_command(vec<str>&         args,
+                                  vec<Assignment>&  assigns,
+                                  vec<Redirection>& redirs,
+                                  ExecFlags         flags,
+                                  vec<Assignment>&  typeset_args,
+                                  bool              simple) {
+  bool typeset_cmd = s::exchange(mTypesetCmd, false);
   opt<int> subst_status;
-  // `noglob cmd`: the words are not globbed.
+  // `noglob cmd`: the words are not globbed; also after `exec` (and its
+  // options) or `builtin`, as zsh's execcmd_getargs reads the precommand
+  // modifiers before it globs.
   bool noglob = false;
-  while (not args.empty() and args[0] == "noglob") {
-    args.erase(args.begin());
-    noglob = true;
-    for (auto& a : typeset_args) a.position -= a.position > 0 ? 1 : 0;
+  for (s::size_t k = 0; k < args.size();) {
+    if (args[k] == "noglob") {
+      // (As zsh's, it clears what a `builtin` before it chose.)
+      s::size_t from = k;
+      while (from > 0 and args[from - 1] == "builtin") --from;
+      args.erase(args.begin() + static_cast<s::ptrdiff_t>(from),
+                 args.begin() + static_cast<s::ptrdiff_t>(k + 1));
+      noglob = true;
+      for (auto& a : typeset_args)
+        a.position -= a.position > k ? k + 1 - from : a.position > from ? a.position - from : 0;
+      k = from;
+    } else if (args[k] == "builtin" or args[k] == "-") {
+      ++k;
+    } else if (args[k] == "exec") {
+      for (++k; k < args.size() and args[k].size() > 1 and args[k][0] == '-'; ++k) {
+        if (args[k] == "--") { ++k; break; }
+        // -a takes the next word unless its value is in the same one.
+        if (exec_option_takes_word(args[k])) ++k;
+      }
+    } else {
+      break;
+    }
   }
   bool globbing = mCtx.opts.get(OPT_GLOB);
   if (noglob) mCtx.opts.unset(OPT_GLOB);
@@ -509,7 +584,7 @@ int Executor::exec_simple(vec<str> args,
   bool expanded = expand_command(args, redirs, subst_status, fatal,
                                  typeset_args.empty() ? nullptr : &counts,
                                  had_words or assigns.empty(), noglob, not assigns.empty(),
-                                 &kind);
+                                 &kind, typeset_cmd);
   for (auto& a : typeset_args) {
     s::size_t n = 0;
     for (s::size_t k = 0; k < a.position and k < counts.size(); ++k) n += counts[k];
@@ -563,7 +638,7 @@ int Executor::exec_simple(vec<str> args,
     s::size_t placed = 0;
     for (auto& a : typeset_args) {
       if (auto r = expand_assignment(ex, a); not r) {
-        s::fprintf(stderr, "jfsh: %s\n", r.error().message.c_str());
+        zwarn(r.error().message);
         // As any expansion error, this ends the command line.
         mCtx.aborting = true;
         return false;
@@ -585,9 +660,9 @@ int Executor::exec_simple(vec<str> args,
         if (auto p = mCtx.params.lookup(a.name); p and p->get().scalar_special() and not a.append) {
           bool local = mCtx.func_depth > 0 and not args.empty()
                    and (args[0] == "local" or not mCtx.params.lookup_local(a.name));
-          s::fprintf(stderr, "jfsh: %s: %s: %s\n", args.empty() ? "typeset" : args[0].c_str(),
-                     a.name.c_str(), local ? "can't change type of a special parameter"
-                                           : "can't assign array value to non-array special");
+          zwarnnamf(args.empty() ? strv("typeset") : strv(args[0]), "%s: %s",
+                    a.name.c_str(), local ? "can't change type of a special parameter"
+                    : "can't assign array value to non-array special");
           mCtx.aborting = true;
           return false;
         }
@@ -606,7 +681,7 @@ int Executor::exec_simple(vec<str> args,
   Precommands pc = parse_precommands(args, noglob);
   args.erase(args.begin(), args.begin() + static_cast<s::ptrdiff_t>(pc.first));
   if (not pc.error.empty()) {
-    s::fprintf(stderr, "jfsh: %s\n", pc.error.c_str());
+    zwarn(pc.error);
     mCtx.aborting = true;
     return pc.error_fatal ? exec_failed(not pc.via_command) : 1;
   }
@@ -631,18 +706,18 @@ int Executor::exec_simple(vec<str> args,
   // (fork_kind decided it, with the same null_command, before the
   // redirections were expanded: they weren't.)
   if (kind == ForkKind::NoCommand) {
-    s::fprintf(stderr, "jfsh: redirection with no command\n");
+    zwarnf("redirection with no command");
     mCtx.aborting = true;
     return 1;
   }
   if (kind == ForkKind::NoBuiltin) {   // its redirections weren't expanded
-    s::fprintf(stderr, "jfsh: no such builtin: %s\n", args[0].c_str());
+    zwarnf("no such builtin: %s", args[0].c_str());
     return 1;
   }
   if (args.empty() and not redirs.empty() and assigns.empty() and not replace) {
     auto cmd = null_command(redirs, prefixed);
     if (not cmd) {   // (fork_kind said so already; kept for safety)
-      s::fprintf(stderr, "jfsh: redirection with no command\n");
+      zwarnf("redirection with no command");
       mCtx.aborting = true;
       return 1;
     }
@@ -678,7 +753,7 @@ int Executor::exec_simple(vec<str> args,
     vec<str> dirs{"/usr/bin", "/bin", "/usr/sbin", "/sbin"};
     auto path = search_path(args[0], dirs, nullptr);
     if (not path) {
-      s::fprintf(stderr, "jfsh: %s\n", path.error().message.c_str());
+      zwarn(path.error().message);
       return path.error().kind == ErrorKind::PermissionDenied ? 126 : 127;
     }
     args[0] = *path;
@@ -729,6 +804,21 @@ int Executor::exec_simple(vec<str> args,
     return rc;
   }
 
+  // `exec` of a builtin or a function (not under POSIX_BUILTINS, where
+  // exec runs only external commands): run in the shell, which exits
+  // after (exec_simple) once it has been called; a failed redirection
+  // leaves the shell going on, as zsh's execerr.
+  bool fake_exec = false;
+  if (replace and not mCtx.opts.get(OPT_POSIXBUILTINS) and only != Only::External) {
+    bool builtin = is_builtin(args[0]) and not mCtx.disabled_builtins.contains(args[0]);
+    bool function = only == Only::Any and not via_command
+        and not mCtx.disabled_functions.contains(args[0])
+        and (mCtx.functions.contains(args[0]) or mCtx.autoloads.contains(args[0]));
+    if (builtin or function) {
+      replace   = false;
+      fake_exec = true;
+    }
+  }
   if (replace) {
     s::fflush(nullptr);
     SavedFds saved;
@@ -748,20 +838,31 @@ int Executor::exec_simple(vec<str> args,
   // Functions come before builtins; an autoloaded one is loaded on its
   // first call.  Aliases were expanded by the parser.  After `command`
   // (POSIX_BUILTINS) functions aren't looked for.
-  auto fn = mCtx.functions.end();
+  ProgRef fn_body;
   if (only == Only::Any and not via_command and not mCtx.disabled_functions.contains(args[0])) {
-    fn = mCtx.functions.find(args[0]);
+    auto fn = mCtx.functions.find(args[0]);
     if (fn == mCtx.functions.end() and mCtx.autoloads.contains(args[0])) {
-      if (not load_autoload(args[0])) return 1;
-      fn = mCtx.functions.find(args[0]);
+      if (mCtx.autoloads[args[0]].failed) {
+        // Its `autoload +X` failed: a function with an empty body (zsh's
+        // dummy_eprog), never stored, called as any other.
+        static const ProgRef empty = s::make_shared<CompiledProgram>();
+        fn_body = empty;
+      } else if (not load_autoload_as_call(args[0])) {
+        // After `exec` the shell leaves with that status (zsh's realexit).
+        if (fake_exec) mFakeExec = true;
+        return 1;
+      } else {
+        fn = mCtx.functions.find(args[0]);
+      }
     }
+    if (fn != mCtx.functions.end()) fn_body = fn->second;
   }
   bool disabled = mCtx.disabled_builtins.contains(args[0]);
-  auto def = fn == mCtx.functions.end() and not disabled ? Builtins.find(args[0]) : s::nullopt;
+  auto def = not fn_body and not disabled ? Builtins.find(args[0]) : s::nullopt;
   // A loaded module may have contributed the builtin; fall through to that
   // before trying an external command.
   const BuiltinDef* mod_def = nullptr;
-  if (not def and fn == mCtx.functions.end() and not disabled) {
+  if (not def and not fn_body and not disabled) {
     // An autoloaded builtin: its module comes in now (zsh's resolvebuiltin).
     bool marked = false;
     mod_def = mCtx.modules.resolve_builtin(args[0], &marked);
@@ -769,16 +870,16 @@ int Executor::exec_simple(vec<str> args,
   }
   const BuiltinDef* defp = def ? &def->get() : mod_def;
   if (only == Only::Builtin and not defp) {
-    s::fprintf(stderr, "jfsh: no such builtin: %s\n", args[0].c_str());
+    zwarnf("no such builtin: %s", args[0].c_str());
     return 1;
   }
-  if (fn == mCtx.functions.end() and not defp) {
+  if (not fn_body and not defp) {
     if (not finish_typeset(STDERR_FILENO)) return typeset_failed;
     return run_external(args, assigns, redirs, flags, child_trace);
   }
 
   auto posix_fatal = [&] {
-    (void)exec_failed(fn == mCtx.functions.end() and defp and posix_special(*defp)
+    (void)exec_failed(not fn_body and defp and posix_special(*defp)
                       and not via_command);
   };
   SavedFds saved;
@@ -797,7 +898,7 @@ int Executor::exec_simple(vec<str> args,
   // function (exported) only under POSIX_BUILTINS, without `command`;
   // otherwise they last while the command runs.  Without any, no scope is
   // pushed, so `local` declares in the caller's scope.
-  bool is_fn  = fn != mCtx.functions.end();
+  bool is_fn  = fn_body != nullptr;
   bool global = not via_command and (is_fn or posix_special(*defp))
             and mCtx.opts.get(OPT_POSIXBUILTINS);
   if (not assigns.empty() and not global) {
@@ -841,7 +942,8 @@ int Executor::exec_simple(vec<str> args,
       end_loops(mCtx.loop_depth);
       rc = mCtx.last_exit;
     } else if (is_fn) {
-      ProgRef body = fn->second;  // the function may redefine itself
+      ProgRef body = fn_body;  // the function may redefine itself
+      if (fake_exec) mFakeExec = true;
       rc = call_function(body, args);
     } else {
       // `typeset -r a=(…)`: the value goes in although -r was just given.
@@ -857,6 +959,7 @@ int Executor::exec_simple(vec<str> args,
       // A module's builtin may unload its own module (`zmodload -u` from a
       // `zstyle -e` value): a copy keeps its state until it returns.
       auto failures = mCtx.params.lookup_failures;
+      if (fake_exec) mFakeExec = true;
       rc = mod_def ? BuiltinFn(defp->fn)(args, mCtx) : defp->fn(args, mCtx);
       // A failed autoload of a parameter it set (`read exnosuch`): the
       // assignment failed, so the builtin did (zsh's setsparam returns NULL).
@@ -920,7 +1023,7 @@ int Executor::exec_simple(vec<str> args,
         if (not r) {
           // As zsh's zerr in assignaparam: the command line ends, with
           // typeset's status (0) left as it was.
-          s::fprintf(stderr, "jfsh: %s\n", r.error().message.c_str());
+          zwarn(r.error().message);
           mCtx.aborting = true;
           break;
         }
@@ -1265,7 +1368,7 @@ int Executor::exec_pline(ExecState& es, ExecFlags flags) {
   for (s::uint32_t i = 0; i + 1 < n; ++i) {
     int p[2];
     if (not pipe_high(p)) {
-      s::fprintf(stderr, "jfsh: pipe: %s\n", errno_text(errno).c_str());
+      zwarnf("pipe: %s", errno_text(errno).c_str());
       close_pipes();
       return 1;
     }
@@ -1543,6 +1646,7 @@ int Executor::exec_simple_cmd(ExecState& es, ExecFlags flags, bool simple) {
       words.emplace_back(es.fetch_str());
     }
   }
+  mTypesetCmd = wc_code(head) == WC_TYPESET;
   int rc = exec_simple(s::move(words), s::move(assigns), s::move(redirs),
                        flags, s::move(typeset_args), simple);
   // A trap returned during its expansion: the function returns its status
@@ -1634,7 +1738,7 @@ bool Executor::loop_values(ExecState& es, WordCode head,
   Expander ex{*this, mCtx};
   auto expanded = ex.words(raw);
   if (not expanded) {
-    s::fprintf(stderr, "jfsh: %s\n", expanded.error().message.c_str());
+    zwarn(expanded.error().message);
     mCtx.aborting = mCtx.abort_line = true;
     return false;
   }
@@ -1694,7 +1798,7 @@ int Executor::exec_for_cond(ExecState& es, WordCode head) {
     auto v = ex.math(expr);
     if (not v) {
       // As in zsh, an arithmetic error ends the command line.
-      s::fprintf(stderr, "jfsh: %s\n", v.error().message.c_str());
+      zwarn(v.error().message);
       mCtx.aborting = mCtx.abort_line = true;
       return false;
     }
@@ -1771,11 +1875,15 @@ const CompiledPattern& Executor::kept_pattern(const CompiledProgram& prog, s::si
 int Executor::exec_case(ExecState& es, WordCode head) {
   s::size_t end = es.pc + wc_cmd_skip(head);
   Expander ex{*this, mCtx};
+  // An error in the word or a pattern ends the line with status 0, as no
+  // arm ran (zsh's execcase); `${x?}` keeps its 1.
   auto fail = [&](const ShellError& e) {
-    s::fprintf(stderr, "jfsh: %s\n", e.message.c_str());
+    zwarn(e.message);
     mCtx.aborting = mCtx.abort_line = true;
     es.pc = end;
-    return 1;
+    if (mCtx.hard_error) return 1;
+    mCtx.last_exit = 0;
+    return 0;
   };
   auto subject = ex.scalar(es.fetch_str());
   if (not subject) return fail(subject.error());
@@ -1800,15 +1908,22 @@ int Executor::exec_case(ExecState& es, WordCode head) {
     bool match = fall;
     s::size_t words_at = es.pc;
     s::size_t k = 0;
-    for (const auto& word : fetch_words(es)) {
+    vec<str> alts = fetch_words(es);
+    // `(a|b)`: zsh's one pattern for the group (see Expander::pattern).
+    bool grouped = (wc_cmd_type(arm) & WC_CASE_GROUPED) and alts.size() > 1;
+    str rest;
+    if (grouped)
+      for (s::size_t j = 1; j < alts.size(); ++j) rest += (j > 1 ? "|" : "") + alts[j];
+    for (const auto& word : alts) {
       s::size_t at = words_at + 1 + k++;
       if (match) break;
-      auto pat = ex.pattern(word);
+      auto pat = not grouped ? ex.pattern(word)
+               : k == 1 ? ex.pattern(word, rest) : ex.pattern(word, {}, false);
       if (not pat) return fail(pat.error());
       const CompiledPattern& cp = kept_pattern(*es.prog, at, word, *pat);
       if (cp.bad()) {
         // As in zsh: the command line ends, with status 0.
-        s::fprintf(stderr, "jfsh: bad pattern: %s\n", glob_unescape(*pat).c_str());
+        zwarnf("bad pattern: %s", glob_unescape(*pat).c_str());
         mCtx.aborting = mCtx.abort_line = true;
         es.pc = end;
         return 0;
@@ -1832,22 +1947,65 @@ int Executor::exec_case(ExecState& es, WordCode head) {
   return rc;
 }
 
-// One line from fd 0, read a byte at a time so nothing past it is
-// consumed.  nullopt at end of input.
-static opt<str> read_line_fd0() {
-  str line;
-  for (;;) {
-    char c;
-    ssize_t n = ::read(STDIN_FILENO, &c, 1);
-    if (n < 0 and errno == EINTR) continue;
-    if (n <= 0) {
-      if (line.empty()) return s::nullopt;
-      return line;
-    }
-    if (c == '\n') return line;
-    line += c;
+namespace {
+
+// What select reads its choices through: zsh's fdopen(dup(0)) and
+// fgets(buf, 256): a buffer of the file's block size, filled as stdio
+// fills it, so a select takes more of a pipe than its line (a select
+// nested in it, or a `read` in its body, finds that gone), and a line
+// of 255 bytes or more comes in pieces.  Closing it puts a seekable
+// file's offset back to the end of what was used, as fclose does.
+struct SelectInput {
+  SelectInput() : fd(::dup(STDIN_FILENO)) {
+    struct stat st{};
+    if (fd >= 0 and ::fstat(fd, &st) == 0 and st.st_blksize > 0)
+      size = static_cast<s::size_t>(st.st_blksize);
   }
-}
+  ~SelectInput() {
+    if (fd < 0) return;
+    if (s::size_t left = buf.size() - at; left > 0)
+      (void)::lseek(fd, -static_cast<off_t>(left), SEEK_CUR);
+    ::close(fd);
+  }
+  SelectInput(const SelectInput&) = delete;
+  SelectInput& operator=(const SelectInput&) = delete;
+
+  // fgets: up to a newline (kept off) or 255 bytes; nullopt at the end.
+  opt<str> line() {
+    str out;
+    while (out.size() < 255) {
+      if (at == buf.size() and not fill()) break;
+      char c = buf[at++];
+      if (c == '\n') return out;
+      out += c;
+    }
+    if (out.empty() and at == buf.size() and eof) return s::nullopt;
+    return out;
+  }
+
+  str       buf;
+  s::size_t at   = 0;
+  s::size_t size = 1024;   // BUFSIZ
+  int       fd;
+  bool      eof  = false;
+
+protected:
+  bool fill() {
+    if (fd < 0) eof = true;   // no stdin to dup: its end at once
+    if (eof) return false;
+    buf.resize(size);
+    at = 0;
+    for (;;) {
+      ssize_t n = ::read(fd, buf.data(), size);
+      if (n < 0 and errno == EINTR) continue;
+      buf.resize(n > 0 ? static_cast<s::size_t>(n) : 0);
+      eof = n <= 0;
+      return n > 0;
+    }
+  }
+};
+
+}  // namespace
 
 // select := WC_SELECT(IN|ARGS, skip), laid out like for.  Prints the menu
 // and $PS3 on stderr, reads a line into $REPLY and sets the name to the
@@ -1895,14 +2053,17 @@ int Executor::exec_select(ExecState& es, WordCode head) {
   };
   ++mCtx.loop_depth;
   bool menu = true;
+  SelectInput input;
   for (;;) {
     if (menu) show_menu();
     auto ps3 = mCtx.params.lookup("PS3");
     str prompt = expand_prompt((ps3 and ps3->get().is_set()) ? ps3->get().scalar() : "?# ");
     s::fprintf(stderr, "%s", prompt.c_str());
     s::fflush(stderr);
-    auto line = read_line_fd0();
+    auto line = input.line();
     if (not line) {
+      // At the end of the input $REPLY is emptied (zsh's execselect).
+      (void)mCtx.params.set_scalar("REPLY", str{});
       s::fputc('\n', stderr);
       break;
     }
@@ -1932,7 +2093,7 @@ int Executor::exec_repeat(ExecState& es, WordCode head) {
   Expander ex{*this, mCtx};
   auto count = ex.arith(es.fetch_str());
   if (not count) {
-    s::fprintf(stderr, "jfsh: %s\n", count.error().message.c_str());
+    zwarn(count.error().message);
     mCtx.aborting = mCtx.abort_line = true;
     es.pc = end;
     return 1;
@@ -1991,7 +2152,7 @@ int Executor::exec_funcdef(ExecState& es, WordCode head) {
     Expander ex{*this, mCtx};
     auto args = ex.words(raw);
     if (not args) {
-      s::fprintf(stderr, "jfsh: %s\n", args.error().message.c_str());
+      zwarn(args.error().message);
       return 1;
     }
     // A trap's `return` in its arguments: as for a named function, it
@@ -2012,7 +2173,7 @@ int Executor::exec_funcdef(ExecState& es, WordCode head) {
   Expander ex{*this, mCtx};
   auto names = ex.words(raw);
   if (not names) {
-    s::fprintf(stderr, "jfsh: %s\n", names.error().message.c_str());
+    zwarn(names.error().message);
     mCtx.aborting = mCtx.abort_line = true;
     es.pc = end;
     return 1;
@@ -2104,7 +2265,7 @@ int Executor::exec_cond_node(ExecState& es, WordCode head) {
       break;
     }
     if (stack_low()) {
-      s::fprintf(stderr, "jfsh: condition nested too deeply\n");
+      zwarnf("condition nested too deeply");
       mCtx.aborting = mCtx.abort_line = true;
       rc = 2;
       break;
@@ -2174,7 +2335,7 @@ int Executor::exec_cond_leaf(ExecState& es, WordCode head) {
   };
   // A failed expansion ends the command line, as for a simple command.
   auto fail = [&](const ShellError& e) {
-    s::fprintf(stderr, "jfsh: %s\n", e.message.c_str());
+    zwarn(e.message);
     mCtx.aborting = mCtx.abort_line = true;
     return finish(1);
   };
@@ -2183,8 +2344,8 @@ int Executor::exec_cond_leaf(ExecState& es, WordCode head) {
     case WC_COND_STR: {
       strv raw = es.fetch_str();
       if (looks_like_cond_op(raw)) {
-        s::fprintf(stderr, "jfsh: unknown condition: %.*s\n",
-                   static_cast<int>(raw.size()), raw.data());
+        zwarnf("unknown condition: %.*s",
+               static_cast<int>(raw.size()), raw.data());
         mCtx.aborting = true;
         return finish(2);
       }
@@ -2216,7 +2377,7 @@ int Executor::exec_cond_leaf(ExecState& es, WordCode head) {
                               ? mCtx.modules.find_cond(strv(op).substr(1), false) : nullptr;
       auto argc = static_cast<int>(args.size());
       if (not cd or argc < cd->min_args or (cd->max_args >= 0 and argc > cd->max_args)) {
-        s::fprintf(stderr, "jfsh: unknown condition: %s\n", op.c_str());
+        zwarnf("unknown condition: %s", op.c_str());
         return finish(2);
       }
       return finish(cd->prefix_fn(args, mCtx));
@@ -2242,7 +2403,7 @@ int Executor::exec_cond_leaf(ExecState& es, WordCode head) {
         side[k] = *v;
         continue;
       }
-      s::fprintf(stderr, "jfsh: %s\n", v.error().message.c_str());
+      zwarn(v.error().message);
       mCtx.aborting = mCtx.abort_line = true;
       error = true;
     }
@@ -2266,7 +2427,7 @@ int Executor::exec_cond_leaf(ExecState& es, WordCode head) {
     }
     const CompiledPattern& cp = kept_pattern(*es.prog, leaf_at, rhs_word, *pat);
     if (cp.bad()) {
-      s::fprintf(stderr, "jfsh: bad pattern: %s\n", glob_unescape(*pat).c_str());
+      zwarnf("bad pattern: %s", glob_unescape(*pat).c_str());
       mCtx.aborting = mCtx.abort_line = true;
       return finish(2);
     }
@@ -2290,7 +2451,7 @@ int Executor::exec_cond_leaf(ExecState& es, WordCode head) {
   if (op.size() > 1 and op[0] == '-')
     if (auto* cd = mCtx.modules.find_cond(strv(op).substr(1), true))
       return finish(cd->fn(*lhs, *rhs, mCtx));
-  s::fprintf(stderr, "jfsh: unknown condition: %s\n", op.c_str());
+  zwarnf("unknown condition: %s", op.c_str());
   return finish(2);
 }
 
@@ -2304,7 +2465,7 @@ int Executor::cond_rematch(const str& lhs, const str& re) {
   (void)mCtx.modules.ensure_feature(pcre ? "zsh/pcre" : "zsh/regex", "C:", &name);
   const CondDef* cd = mCtx.modules.find_cond(name, true);
   if (not cd) {
-    s::fprintf(stderr, "jfsh: -%s not available for regex\n", name.c_str());
+    zwarnf("-%s not available for regex", name.c_str());
     mCtx.aborting = mCtx.abort_line = true;
     return 2;
   }
@@ -2342,7 +2503,7 @@ int Executor::exec_arith(ExecState& es, WordCode) {
   if (take_trap_return())
     mCtx.return_val = v ? (v->truthy() ? 0 : 1) : 2;
   if (not v) {
-    s::fprintf(stderr, "jfsh: %s\n", v.error().message.c_str());
+    zwarn(v.error().message);
     return 2;
   }
   return v->truthy() ? 0 : 1;
@@ -2504,48 +2665,28 @@ static bool write_all(int fd, const char* p, s::size_t n) {
   return true;
 }
 
-// A pipe whose read end gives `body`, for a here-document or here-string.
-// A body that fits in the pipe is written straight in; the rest of a
-// longer one is fed by a forked writer, so the shell can't block on it.
-static int heredoc_body_fd(strv body) {
-  int p[2];
-  if (not pipe_high(p)) return -1;
-  ::fcntl(p[1], F_SETFL, O_NONBLOCK);
-  const char* data = body.data();
-  s::size_t   left = body.size();
-  while (left > 0) {
-    ssize_t w = ::write(p[1], data, left);
-    if (w < 0) {
-      if (errno == EINTR) continue;
-      break;
-    }
-    data += w;
-    left -= static_cast<s::size_t>(w);
-  }
-  if (left > 0 and errno != EAGAIN) {
-    ::close(p[0]);
-    ::close(p[1]);
-    return -1;
-  }
-  if (left > 0) {
-    ::fcntl(p[1], F_SETFL, 0);
-    s::fflush(nullptr);
-    pid_t pid = ::fork();
-    if (pid < 0) {
-      ::close(p[0]);
-      ::close(p[1]);
-      return -1;
-    }
-    if (pid == 0) {
-      Signals.child_reset(ChildKind::Other);
-      ::close(p[0]);
-      ::signal(SIGPIPE, SIG_DFL);
-      write_all(p[1], data, left);
-      _exit(0);
-    }
-  }
-  ::close(p[1]);
-  return p[0];
+// $TMPPREFIX, the start of zsh's temp file names.
+static str tmp_prefix(const ExecContext& ctx) {
+  if (auto p = ctx.params.lookup("TMPPREFIX"); p and p->get().is_set()) return p->get().scalar();
+  return "/tmp/zsh";
+}
+
+// A here-document's or here-string's text, in a temp file named after
+// $TMPPREFIX that is open for reading and already removed (zsh's
+// getherestr and gettempfile): like zsh's it can be read again from the
+// start, and a `select` that reads ahead puts back what it didn't use.
+// -1 (errno set) when no file can be made.
+static int heredoc_body_fd(strv body, const str& prefix) {
+  str tmpl = prefix + "XXXXXX";
+  int fd = ::mkstemp(tmpl.data());
+  if (fd < 0) return -1;
+  bool ok = write_all(fd, body.data(), body.size());
+  int err = errno;
+  ::close(fd);
+  int in = ok ? ::open(tmpl.c_str(), O_RDONLY | O_NOCTTY) : -1;
+  if (not ok) errno = err;
+  ::unlink(tmpl.c_str());
+  return in;
 }
 
 // The fd of a process substitution's pipe as the command gets it, as
@@ -2628,10 +2769,7 @@ int Executor::procsubst_out(strv src) {
 // Run `src` with its stdout captured into a fresh temp file and return
 // the file's path, named after $TMPPREFIX as zsh's are.  Used for =(cmd).
 str Executor::procsubst_eq(strv src) {
-  str prefix = "/tmp/zsh";
-  if (auto p = mCtx.params.lookup("TMPPREFIX"); p and p->get().is_set())
-    prefix = p->get().scalar();
-  str tmpl = prefix + "XXXXXX";
+  str tmpl = tmp_prefix(mCtx) + "XXXXXX";
   int fd = move_high(::mkstemp(tmpl.data()));
   if (fd < 0) return {};
   s::fflush(nullptr);
@@ -2732,7 +2870,7 @@ bool Executor::apply_redirects(const vec<Redirection>& redirs,
     for (int o : m.outs) ::close(o);
     m = Stream{};
     if (pid < 0) {
-      s::fprintf(stderr, "jfsh: fork failed: %s\n", errno_text(errno).c_str());
+      zwarnf("fork failed: %s", errno_text(errno).c_str());
       return false;
     }
     saved.tees.push_back(pid);
@@ -2747,7 +2885,7 @@ bool Executor::apply_redirects(const vec<Redirection>& redirs,
     return false;
   };
   auto report = [&](const str& what) {
-    s::fprintf(stderr, "jfsh: %s: %s\n", errno_text(errno).c_str(), what.c_str());
+    zwarnf("%s: %s", errno_text(errno).c_str(), what.c_str());
     return abandon();
   };
   // Opening a fifo blocks until the other end is opened, and a signal
@@ -2821,7 +2959,7 @@ bool Executor::apply_redirects(const vec<Redirection>& redirs,
     errno = EBADF;
     int fd = user ? ::fcntl(src, F_DUPFD_CLOEXEC, 10) : -1;
     if (fd < 0) {
-      s::fprintf(stderr, "jfsh: %d: %s\n", src, errno_text(errno).c_str());
+      zwarnf("%d: %s", src, errno_text(errno).c_str());
       return abandon();
     }
     return place(fd, dst, output);
@@ -2860,18 +2998,18 @@ bool Executor::apply_redirects(const vec<Redirection>& redirs,
       str v = p and p->get().is_set() ? p->get().scalar() : str{};
       auto fd = parse_fd_target(v);
       if (not fd) {
-        s::fprintf(stderr, "jfsh: parameter %s does not contain a file descriptor\n",
-                   r.varid.c_str());
+        zwarnf("parameter %s does not contain a file descriptor",
+               r.varid.c_str());
         return abandon();
       }
       if (*fd >= 10 and internal(*fd)) {
-        s::fprintf(stderr, "jfsh: file descriptor %d used by shell, not closed\n", *fd);
+        zwarnf("file descriptor %d used by shell, not closed", *fd);
         return abandon();
       }
       // A close that fails is only reported (zsh's "failed to close").
       if (::close(*fd) != 0)
-        s::fprintf(stderr, "jfsh: failed to close file descriptor %d: %s\n", *fd,
-                   errno_text(errno).c_str());
+        zwarnf("failed to close file descriptor %d: %s", *fd,
+               errno_text(errno).c_str());
       return true;
     }
     int fd = -1;
@@ -2888,24 +3026,28 @@ bool Executor::apply_redirects(const vec<Redirection>& redirs,
       break; case REDIR_MERGE: case REDIR_IN_DUP: {
         // `>&p`/`<&p` name the coprocess, and there is none (no coproc).
         if (r.target == "p") {
-          s::fprintf(stderr, "jfsh: coprocess: bad file descriptor\n");
+          zwarnf("coprocess: bad file descriptor");
           return abandon();
         }
         auto src = parse_fd_target(r.target);
         if (not src) {
-          s::fprintf(stderr, "jfsh: file number expected\n");
+          zwarnf("file number expected");
           return abandon();
         }
         fd = ::fcntl(*src, F_DUPFD, 10);
         if (fd < 0) {
-          s::fprintf(stderr, "jfsh: %d: %s\n", *src, errno_text(errno).c_str());
+          zwarnf("%d: %s", *src, errno_text(errno).c_str());
           return abandon();
         }
       }
       break; case REDIR_HERESTR:
-        fd = heredoc_body_fd(r.target + '\n');
+        fd = heredoc_body_fd(r.target + '\n', tmp_prefix(mCtx));
+        if (fd < 0) {
+          zwarnf("can't create temp file for here document: %s", errno_text(errno).c_str());
+          return abandon();
+        }
       break; default:
-        s::fprintf(stderr, "jfsh: redirection type %d not supported\n", static_cast<int>(r.type));
+        zwarnf("redirection type %d not supported", static_cast<int>(r.type));
         return abandon();
     }
     if (fd < 0) return failed_open(r.target);
@@ -2916,7 +3058,7 @@ bool Executor::apply_redirects(const vec<Redirection>& redirs,
     forget_shell_fd(high);   // the user's now
     if (auto rr = mCtx.params.set_scalar(r.varid, s::to_string(high)); not rr) {
       ::close(high);
-      s::fprintf(stderr, "jfsh: %s\n", rr.error().message.c_str());
+      zwarn(rr.error().message);
       return abandon();
     }
     return true;
@@ -2966,13 +3108,13 @@ bool Executor::apply_redirects(const vec<Redirection>& redirs,
         if (r.target == "-") return close_fd(dst);
         // `>&p`/`<&p` name the coprocess; jfsh has no coproc yet.
         if (r.target == "p") {
-          s::fprintf(stderr, "jfsh: coprocess: bad file descriptor\n");
+          zwarnf("coprocess: bad file descriptor");
           return abandon();
         }
         if (auto src = parse_fd_target(r.target)) return dup_fd(*src, dst, output);
         // `>&file` writes the file, as `&>file`.
         if (output) return both(r, dst, false, false);
-        s::fprintf(stderr, "jfsh: file number expected\n");
+        zwarnf("file number expected");
         mCtx.aborting = true;
         return abandon();
       }
@@ -2983,8 +3125,11 @@ bool Executor::apply_redirects(const vec<Redirection>& redirs,
       break; case REDIR_HEREDOC: case REDIR_HEREDOCD: case REDIR_HERESTR: {
         str body = r.target;
         if (r.type == REDIR_HERESTR) body += '\n';
-        int fd = heredoc_body_fd(body);
-        if (fd < 0) return report("here document");
+        int fd = heredoc_body_fd(body, tmp_prefix(mCtx));
+        if (fd < 0) {
+          zwarnf("can't create temp file for here document: %s", errno_text(errno).c_str());
+          return abandon();
+        }
         return place(fd, dst, false);
       }
 
@@ -3001,8 +3146,8 @@ bool Executor::apply_redirects(const vec<Redirection>& redirs,
       }
 
       break; default:
-        s::fprintf(stderr, "jfsh: redirection type %d not supported\n",
-                   static_cast<int>(r.type));
+        zwarnf("redirection type %d not supported",
+               static_cast<int>(r.type));
         return abandon();
     }
     return false;
@@ -3048,7 +3193,8 @@ bool Executor::expand_command(vec<str>& args,
                               bool              may_fork,
                               bool              noglob,
                               bool              has_assigns,
-                              ForkKind*         kind_out) {
+                              ForkKind*         kind_out,
+                              bool              typeset_cmd) {
   Expander ex{*this, mCtx};
   // zsh forks for an external command (and for redirections alone, run
   // through $NULLCMD) before it expands the redirections, so an error there
@@ -3056,7 +3202,7 @@ bool Executor::expand_command(vec<str>& args,
   // child: the shell's line goes on.
   bool forked = false;
   auto fail = [&](const ShellError& e) {
-    s::fprintf(stderr, "jfsh: %s\n", e.message.c_str());
+    zwarn(e.message);
     subst_status = ex.subst_status();
     if (forked) {
       fatal = false;
@@ -3071,22 +3217,50 @@ bool Executor::expand_command(vec<str>& args,
     return false;
   };
   // The arguments are expanded first, then the redirection targets; the
-  // assignments come last, as they are made (apply_assigns).
-  if (counts) {
-    vec<str> all;
-    for (const auto& a : args) {
-      auto words = ex.words({a});
-      if (not words) return fail(words.error());
-      counts->push_back(words->size());
-      all.insert(all.end(), s::make_move_iterator(words->begin()),
-                 s::make_move_iterator(words->end()));
-    }
-    args = s::move(all);
-  } else {
-    auto words = ex.words(args);
-    if (not words) return fail(words.error());
-    args = s::move(*words);
+  // assignments come last, as they are made (apply_assigns).  Once the
+  // words so far name the command (past the precommand modifiers), the
+  // rest of a BINF_MAGICEQUALS builtin's are expanded as typeset's (zsh's
+  // magic_assign in execcmd_exec).
+  // As there, a word looked at as the command (or a modifier) that gives
+  // no words, or keeps a token (an active glob character, a literal `-`),
+  // ends the search, the command not one of those.  The words are expanded
+  // one at a time until it is named, then all the rest at once.
+  bool             named = false;
+  vec<str>         all;
+  vec<bool>        tokens;    // each word of `all`: kept a token
+  vec<s::size_t>   empties;   // where a word gave no words
+  all.reserve(args.size());
+  // (The reserved word typeset's, each on its own, as zsh's; and never as
+  // MAGIC_EQUAL_SUBST's.)
+  if (not counts) ex.csh_list_begin();
+  if (typeset_cmd) {
+    named = true;
+    ex.typeset_words(false);
   }
+  s::size_t i = 0;
+  for (; i < args.size() and (counts or not named); ++i) {
+    s::size_t before = all.size();
+    auto r = ex.words_into(s::span<const str>(&args[i], 1), all, false, named ? nullptr : &tokens);
+    if (not r) return fail(r.error());
+    if (counts) counts->push_back(all.size() - before);
+    if (named) continue;
+    if (all.size() == before) empties.push_back(before);
+    auto naming = name_command(all, tokens, empties);
+    if (naming == Naming::More) continue;
+    if (naming == Naming::ExecNoCommand or naming == Naming::ExecNoParameter)
+      return fail(ShellError{ErrorKind::ExecError, naming == Naming::ExecNoCommand
+                                                       ? "exec requires a command to execute"
+                                                       : "exec flag -a requires a parameter"});
+    named = true;
+    if (naming == Naming::Magic) ex.typeset_words(true);
+  }
+  if (i < args.size()) {
+    if (auto r = ex.words_into(s::span<const str>(args).subspan(i), all); not r)
+      return fail(r.error());
+  }
+  ex.typeset_words(s::nullopt);
+  if (auto r = ex.csh_list_end(); not r) return fail(r.error());
+  args = s::move(all);
 
   // (Without redirections nothing here depends on it: exec_simple reports
   // a missing builtin itself.)
@@ -3130,7 +3304,7 @@ bool Executor::expand_command(vec<str>& args,
           out.push_back(s::move(r));
           break;
         }
-        auto targets = ex.words({r.target});
+        auto targets = ex.words(s::span<const str>(&r.target, 1));
         if (not targets) return fail(targets.error());
         // No words at all is a file with an empty name, which fails to
         // open as zsh's does: the command fails, the line goes on.
@@ -3154,6 +3328,71 @@ bool Executor::expand_command(vec<str>& args,
   // sets lastval to 1 at that stage, whatever it was.
   if (not failing_before and mCtx.lookup_failing()) mCtx.last_exit = 1;
   return true;
+}
+
+// zsh's execcmd_exec reading the precommand modifiers of the words so far
+// (`builtin`, `-`, `noglob`, `exec` with its options, `command`; each but
+// `builtin` and `command` clearing what those chose): More until they name
+// the command, Magic for a builtin zsh marks BINF_MAGICEQUALS (its other
+// words PREFORK_TYPESET), else Plain.  A word read as the command (or a
+// modifier) that kept a token (`tokens`), or a word that gave no words
+// where one is read (`empties`), ends it, Plain.
+Executor::Naming Executor::name_command(const vec<str>& w, const vec<bool>& tokens,
+                                        const vec<s::size_t>& empties) const {
+  static constexpr s::array<strv, 10> names{"alias", "declare", "export", "float", "hash",
+                                             "integer", "local", "private", "readonly",
+                                             "typeset"};
+  auto magic = [](strv x) { return s::find(names.begin(), names.end(), x) != names.end(); };
+  auto builtin = [&](const str& name) {
+    return is_builtin(name) and not mCtx.disabled_builtins.contains(name);
+  };
+  bool only_builtin = false;   // after `builtin`
+  bool external     = false;   // after `command` (but under POSIX_BUILTINS)
+  bool via_command  = false;
+  s::size_t k = 0;
+  for (;;) {
+    if (s::find(empties.begin(), empties.end(), k) != empties.end()) return Naming::Plain;
+    if (k >= w.size()) return Naming::More;
+    const str& x = w[k];
+    if (k < tokens.size() and tokens[k]) return Naming::Plain;
+    bool modifier = x == "builtin" or x == "-" or x == "noglob" or x == "exec" or x == "command";
+    if (not modifier and not magic(x)) return Naming::Plain;   // the common case
+    if (not only_builtin and not via_command and not mCtx.disabled_functions.contains(x)
+        and (mCtx.functions.contains(x) or mCtx.autoloads.contains(x)))
+      return Naming::Plain;
+    if (external or not (x == "-" or builtin(x))) return Naming::Plain;
+    if (not modifier) return magic(x) ? Naming::Magic : Naming::Plain;
+    only_builtin = via_command = external = false;
+    ++k;
+    if (x == "builtin") {
+      only_builtin = true;
+    } else if (x == "exec") {
+      // Its options (-a may take a word) are read here, never as the
+      // command; under POSIX_BUILTINS nothing after it is.  A word that
+      // gave nothing right after it ends them; one after an option (or
+      // -a's value) is zsh's error.
+      auto empty = [&](s::size_t at) {
+        return s::find(empties.begin(), empties.end(), at) != empties.end();
+      };
+      if (empty(k)) return Naming::Plain;
+      for (; k < w.size() and w[k].size() > 1 and w[k][0] == '-'; ++k) {
+        bool takes = w[k] != "--" and exec_option_takes_word(w[k]);
+        if (empty(k + 1)) return Naming::ExecNoCommand;
+        if (w[k] == "--") { ++k; break; }
+        if (takes and ++k < w.size() and empty(k + 1)) return Naming::ExecNoParameter;
+      }
+      if (k > w.size() or (k == w.size() and w.back().size() > 1 and w.back()[0] == '-'))
+        return Naming::More;   // (options still to come)
+      if (mCtx.opts.get(OPT_POSIXBUILTINS)) return Naming::Plain;
+    } else if (x == "command") {
+      for (; k < w.size() and w[k].size() > 1 and w[k][0] == '-'; ++k) {
+        if (w[k] == "--") { ++k; break; }
+        if (w[k].find_first_not_of("p", 1) != str::npos) return Naming::Plain;
+      }
+      via_command = true;
+      external    = not mCtx.opts.get(OPT_POSIXBUILTINS);
+    }
+  }
 }
 
 // The precommand modifiers in front of `args` (expanded); `first` is the
@@ -3537,6 +3776,8 @@ static Result<void> assign_element(ExecContext& ctx, const Assignment& a) {
       auto n = math_eval(plain ? strv(key) : f.rest, ctx.params, math_options(ctx),
                          &ctx.modules.math_funcs());
       if (not n) return s::unexpected(n.error());
+      // A setter in it that failed ($UID's) ended the line already.
+      if (ctx.lookup_failing()) return {};
       if (n->as_int() == 0
           and (flagged or (not ctx.opts.get(OPT_KSH_ARRAYS)
                            and not ctx.opts.get(OPT_KSH_ZERO_SUBSCRIPT))))
@@ -3720,6 +3961,8 @@ static Result<void> assign_element(ExecContext& ctx, const Assignment& a) {
   } else if (first == 0 and last == 0 and ctx.opts.get(OPT_KSH_ZERO_SUBSCRIPT)) {
     first = last = 1;
   }
+  // A setter in the subscript that failed ($UID's) ended the line already.
+  if (ctx.lookup_failing()) return {};
   return ctx.params.set_slice(a.name, first, last,
                               a.array ? a.elements : vec<str>{a.value}, a.append, a.array,
                               ctx.opts.multibyte());
@@ -3781,14 +4024,22 @@ static Result<void> prefix_param(ParamTable& params, const str& name, bool expor
   auto outer = params.lookup(name);
   if (outer and outer->get().is_readonly())
     return s::unexpected(ShellError{ErrorKind::ExecError, "read-only variable: " + name});
+  // $UID and its kin are the process's own: the copy keeps their setter,
+  // so the assignment changes the ID (a failure stops the command), as
+  // zsh's does.
+  bool own_id = name == "UID" or name == "EUID" or name == "GID" or name == "EGID";
   Param* p = nullptr;
   if (outer and params.in_current_scope(outer->get())) {
     p = &outer->get();   // made by an earlier assignment of this command
   } else if (outer) {
     const Param& o = outer->get();
     int level = o.scope;
-    p = &params.assign(name, o.value,
-                       o.flags & ~(PM_READONLY | PM_SPECIAL | PM_PRIVATE | PM_TIED));
+    s::uint32_t drop = PM_READONLY | PM_PRIVATE | PM_TIED | (own_id ? 0u : +PM_SPECIAL);
+    ParamValue value = o.value;
+    uptr<ParamHandlers> handlers;
+    if (own_id and o.handlers) handlers = s::make_unique<ParamHandlers>(*o.handlers);
+    p = &params.assign(name, s::move(value), o.flags & ~drop);
+    if (handlers) p->handlers = s::move(handlers);
     p->base = o.base;
     // It stands for the original, so `typeset -p` in a function says -g
     // just when it would for that one.
@@ -3814,7 +4065,7 @@ bool Executor::assign_var(str name, str value) {
                        or static_cast<unsigned char>(c) >= 0x80;
                  })));
   if (not ok) {
-    s::fprintf(stderr, "jfsh: not an identifier: %s\n", name.c_str());
+    zwarnf("not an identifier: %s", name.c_str());
     mCtx.aborting = true;
     return false;
   }
@@ -3822,7 +4073,7 @@ bool Executor::assign_var(str name, str value) {
   a.name  = s::move(name);
   a.value = s::move(value);
   if (auto r = assign_one(mCtx, a); not r) {
-    s::fprintf(stderr, "jfsh: %s\n", r.error().message.c_str());
+    zwarn(r.error().message);
     mCtx.aborting = true;
     return false;
   }
@@ -3839,9 +4090,15 @@ int Executor::apply_assigns(vec<Assignment>& assigns, AssignTo to,
     // zsh (before an external command that is in the child).
     if (r and to != AssignTo::Shell and not a.subscript)
       r = prefix_param(mCtx.params, a.name, to == AssignTo::Exported);
+    bool was_aborting = mCtx.aborting;
     if (r) r = assign_one(mCtx, a);
     if (not r) {
-      s::fprintf(stderr, "jfsh: %s\n", r.error().message.c_str());
+      zwarn(r.error().message);
+      rc = 1;
+      break;
+    }
+    // A special's setter that failed ($UID's setuid) ended the line.
+    if (mCtx.aborting and not was_aborting) {
       rc = 1;
       break;
     }
@@ -3978,16 +4235,15 @@ int Executor::call_function(const ProgRef& body,
   }
   // As zsh's zerr, this ends the command line.
   if (limit >= 0 and mCtx.func_depth >= limit) {
-    s::fprintf(stderr,
-               "jfsh: %s: maximum nested function level reached; increase FUNCNEST?\n",
-               args[0].c_str());
+    zwarnf("maximum nested function level reached; increase FUNCNEST?");
     mCtx.aborting = mCtx.abort_line = true;
     return 1;
   }
 
   str file;
   if (auto f = mCtx.function_files.find(args[0]); f != mCtx.function_files.end()) file = f->second;
-  FuncFrame frame{mCtx, args[0], FuncFrame::Frame::Function, s::move(file), body->line_base};
+  opt<FuncFrame> frame;
+  frame.emplace(mCtx, args[0], FuncFrame::Frame::Function, s::move(file), body->line_base);
   opt<EvalContextScope> context;
   context.emplace(mCtx, "shfunc");
   auto saved_positional = s::exchange(
@@ -4050,9 +4306,13 @@ int Executor::call_function(const ProgRef& body,
     } else {
       if (f != mCtx.functions.end()) mCtx.functions.erase(f);
       // (zsh's zwarn says nothing once errflag is set, and ERR_EXIT has
-      // left already.)
-      if (not mCtx.aborting and not mCtx.exit_now)
-        s::fprintf(stderr, "jfsh: %s: function not defined by file\n", args[0].c_str());
+      // left already.)  Named as by the caller (zsh's loadautofn).
+      if (not mCtx.aborting and not mCtx.exit_now) {
+        ScriptNameScope named{mCtx, saved_script};
+        --mCtx.func_depth;
+        zwarnf("%s: function not defined by file", args[0].c_str());
+        ++mCtx.func_depth;
+      }
       mCtx.returning = false;
       rc = mCtx.last_exit = 1;
     }
@@ -4081,7 +4341,7 @@ int Executor::call_function(const ProgRef& body,
 
   // The traps the function saved go back (those it set under LOCAL_TRAPS,
   // and an EXIT trap from before it); outside a trap, an EXIT trap it left
-  // that isn't POSIX_TRAPS's runs now (zsh's endtrapscope).
+  // that isn't POSIX_TRAPS's runs below (zsh's endtrapscope).
   vec<s::pair<int, TrapAction>> restored;
   // The function's own context ends before its EXIT trap runs (zsh's
   // execode for the body is done by then).
@@ -4096,6 +4356,30 @@ int Executor::call_function(const ProgRef& body,
     if (t.action == TrapAction::Function and t.prog) mCtx.functions[name] = t.prog;
     else if (was == TrapAction::Function)         mCtx.functions.erase(name);
   }
+  for (const auto& [_, hook] : mCtx.hooks.function) hook(args[0], false);
+  // History pushed with fc -p -a goes when the function does (zsh's
+  // endparamscope and saveandpophiststack).
+  while (mCtx.history and mCtx.history->stack_depth() > 0
+         and mCtx.history->stack_level() >= mCtx.func_depth)
+    if (not hist_stack_pop(mCtx)) break;
+  mCtx.params.pop_scope();
+  --mCtx.func_depth;
+  // An `exit` that has unwound the functions leaves at once from here, as
+  // zsh's does: always blocks outside them don't run.
+  if (mCtx.exiting and mCtx.func_depth == 0) mCtx.exit_now = true;
+  mCtx.noerrreturn = saved_noerrreturn;
+  if (own_optind) {
+    mCtx.optind  = saved_optind;
+    mCtx.optcind = saved_optcind;
+  }
+  mCtx.arg0       = s::move(saved_arg0);
+  mCtx.script_name = s::move(saved_script);
+  mCtx.underscore  = s::move(saved_underscore);
+  mCtx.positional = s::move(saved_positional);
+  // The EXIT trap it left runs once the function is gone (zsh's doshfunc
+  // calls endtrapscope after popping its funcstack entry and putting back
+  // the caller's parameters, $0, positional parameters and script name).
+  frame.reset();
   // It runs on an `exit` in the function too, which then goes on; there,
   // as in zsh, the trap sees $? 0.
   if (exit_trap
@@ -4134,26 +4418,6 @@ int Executor::call_function(const ProgRef& body,
       if (erred) rc = 1;
     }
   }
-  for (const auto& [_, hook] : mCtx.hooks.function) hook(args[0], false);
-  // History pushed with fc -p -a goes when the function does (zsh's
-  // endparamscope and saveandpophiststack).
-  while (mCtx.history and mCtx.history->stack_depth() > 0
-         and mCtx.history->stack_level() >= mCtx.func_depth)
-    if (not hist_stack_pop(mCtx)) break;
-  mCtx.params.pop_scope();
-  --mCtx.func_depth;
-  // An `exit` that has unwound the functions leaves at once from here, as
-  // zsh's does: always blocks outside them don't run.
-  if (mCtx.exiting and mCtx.func_depth == 0) mCtx.exit_now = true;
-  mCtx.noerrreturn = saved_noerrreturn;
-  if (own_optind) {
-    mCtx.optind  = saved_optind;
-    mCtx.optcind = saved_optcind;
-  }
-  mCtx.arg0       = s::move(saved_arg0);
-  mCtx.script_name = s::move(saved_script);
-  mCtx.underscore  = s::move(saved_underscore);
-  mCtx.positional = s::move(saved_positional);
   // An `exit` in a function the EXIT trap called gives the final status
   // but acts as `return` from that function, with $? 0, as zsh's zexit
   // while the shell is exiting (shell_exiting == -1).
@@ -4270,9 +4534,9 @@ static int exec_program(const str& path, vec<str> argv, vec<str>& env,
           interp.remove_prefix(s::min(interp.find_first_not_of(' '), interp.size()));
           interp = interp.substr(0, interp.find_first_of(" \t"));
         }
-        s::fprintf(stderr, "jfsh: %s: bad interpreter: %.*s: %s\n", path.c_str(),
-                   static_cast<int>(interp.size()), interp.data(),
-                   errno_text(err).c_str());
+        zwarnf("%s: bad interpreter: %.*s: %s", path.c_str(),
+               static_cast<int>(interp.size()), interp.data(),
+               errno_text(err).c_str());
         return 127;
       }
     } else if (err == ENOEXEC and n >= 0 and head.find('\0') == strv::npos) {
@@ -4282,7 +4546,7 @@ static int exec_program(const str& path, vec<str> argv, vec<str>& env,
       execve("/bin/sh", sh_argv.data(), ev.data());
     }
   }
-  s::fprintf(stderr, "jfsh: %s: %s\n", errno_text(err).c_str(), name.c_str());
+  zwarnf("%s: %s", errno_text(err).c_str(), name.c_str());
   return (err == EACCES or err == ENOEXEC) ? 126 : 127;
 }
 
@@ -4370,7 +4634,7 @@ int Executor::wait_command(pid_t pid) {
     mCtx.signals.let_kept_through(false);
     if (got >= 0) break;
     if (errno != EINTR) {
-      s::fprintf(stderr, "jfsh: waitpid: %s\n", s::strerror(errno));
+      zwarnf("waitpid: %s", s::strerror(errno));
       return 1;
     }
     // Hung up: as zsh, the shell goes at once, leaving the command be.
@@ -4412,7 +4676,7 @@ void Executor::exec_external_child(const vec<str>&         args,
   }
   if (not found) found = find_command(args[0]);
   if (not *found) {
-    s::fprintf(stderr, "jfsh: %s\n", found->error().message.c_str());
+    zwarn(found->error().message);
     _exit(found->error().kind == ErrorKind::PermissionDenied ? 126 : 127);
   }
   vec<str> env = mCtx.params.make_envp();
@@ -4446,7 +4710,7 @@ int Executor::exec_replace(const vec<str>& args, vec<Assignment> assigns,
   }
   auto path = find_command(args[0]);
   if (not path) {
-    s::fprintf(stderr, "jfsh: %s\n", path.error().message.c_str());
+    zwarn(path.error().message);
     return fail(path.error().kind == ErrorKind::PermissionDenied ? 126 : 127);
   }
   leave_shell(true);
@@ -4554,6 +4818,10 @@ int Executor::source_file(const str& path, const vec<str>& args, const str& name
 }
 
 bool Executor::load_autoload(const str& name) {
+  // After a failed `autoload +X` nothing is loaded, and nothing said
+  // (see AutoloadMark): a call runs nothing.
+  if (auto m = mCtx.autoloads.find(name); m != mCtx.autoloads.end() and m->second.failed)
+    return false;
   vec<str> dirs;
   if (auto p = mCtx.params.lookup("fpath"); p and p->get().is_set()) {
     dirs = p->get().array();
@@ -4594,7 +4862,12 @@ bool Executor::load_autoload(const str& name) {
     if (not has('U') and mCtx.opts.get(OPT_ALIASES)) parser.set_aliases(&mCtx.aliases);
     auto prog = parser.parse();
     if (not prog) {
-      s::fprintf(stderr, "jfsh: %s: %s\n", name.c_str(), prog.error().message.c_str());
+      // Named by the function, at the file's line, as inside the call
+      // (zsh's getfpfunc parses with scriptname set to it).
+      ScriptNameScope named{mCtx, name};
+      ++mCtx.func_depth;
+      report_parse_error(prog.error());
+      --mCtx.func_depth;
       return false;
     }
     // A file that is just `name() { … }` defines the function when run, as
@@ -4634,8 +4907,25 @@ bool Executor::load_autoload(const str& name) {
     }
     return true;
   }
-  s::fprintf(stderr, "jfsh: %s: function definition file not found\n", name.c_str());
+  zwarnf("%s: function definition file not found", name.c_str());
   return false;
+}
+
+// Under FUNCTION_ARGZERO zsh's doshfunc names $0 after the function before
+// it loads it, so a load error in a script (named by $0) names it too.
+bool Executor::load_autoload_as_call(const str& name) {
+  opt<str> saved;
+  if (mCtx.opts.get(OPT_FUNCTIONARGZERO)) saved = s::exchange(mCtx.arg0, name);
+  bool ok = load_autoload(name);
+  if (saved) mCtx.arg0 = s::move(*saved);
+  return ok;
+}
+
+ProgRef Executor::trap_function(const str& name) {
+  auto fn = mCtx.functions.find(name);
+  if (fn == mCtx.functions.end() and mCtx.autoloads.contains(name) and load_autoload_as_call(name))
+    fn = mCtx.functions.find(name);
+  return fn == mCtx.functions.end() ? nullptr : fn->second;
 }
 
 // Dropped on any assignment to $PATH (path_generation), or when its text
@@ -4722,7 +5012,7 @@ pid_t Executor::fork_child(Pid pgid, bool foreground, ChildKind kind) {
   if (pid < 0) {
     int err = errno;
     ::sigprocmask(SIG_SETMASK, &old, nullptr);
-    s::fprintf(stderr, "jfsh: fork failed: %s\n", s::strerror(err));
+    zwarnf("fork failed: %s", s::strerror(err));
     return -1;
   }
   // In the last stage of a pipeline that the shell runs itself, a
@@ -4862,7 +5152,7 @@ void Executor::untrapped_signal(int sig) {
       ::alarm(static_cast<unsigned>(tmout - idle));
     } else {
       if (mCtx.zle and mCtx.zle->active) mCtx.zle->active->trash();
-      s::fprintf(stderr, "jfsh: timeout\n");
+      zwarnf("timeout");
       s::fflush(stderr);
       mCtx.exiting  = true;
       mCtx.exit_now = false;
@@ -4906,7 +5196,7 @@ void Executor::continue_pipeline_stages() {
   Job& j = found->get();
   if (s::none_of(j.procs.begin(), j.procs.end(), [](const Process& p) { return p.stopped(); }))
     return;
-  s::fprintf(stderr, "jfsh: job can't be suspended\n");
+  zwarnf("job can't be suspended");
   s::fflush(stderr);
   (void)SignalManager::kill_job(j.pgid, SIGCONT);
   j.continued();
@@ -4939,9 +5229,7 @@ void Executor::run_trap(int sig) {
   scope.emplace(mCtx);
   if (trap.action == TrapAction::Function) {
     str name = str("TRAP") + SignalTable::sig_to_name(sig);
-    auto fn = mCtx.functions.find(name);
-    if (fn != mCtx.functions.end()) {
-      ProgRef body = fn->second;
+    if (ProgRef body = trap_function(name)) {
       vec<str> args{name};
       args.push_back(s::to_string(SignalTable::zsh_number(sig)));
       bool returned = false;
@@ -5106,8 +5394,7 @@ int Executor::run_exit_trap(int status, bool ran_off) {
       mCtx.returning = false;
       status = mCtx.return_val;
     }
-  } else if (auto fn = mCtx.functions.find("TRAPEXIT"); fn != mCtx.functions.end()) {
-    ProgRef body = fn->second;
+  } else if (ProgRef body = trap_function("TRAPEXIT")) {
     vec<str> args{"TRAPEXIT", "0"};
     call_function(body, args);
   }

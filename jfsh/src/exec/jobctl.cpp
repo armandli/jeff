@@ -12,6 +12,7 @@
 #include <algorithm>
 
 #include <jfsh/core/aliases.h>
+#include <jfsh/core/warn.h>
 #include <jfsh/exec/executor.h>
 
 namespace jfsh {
@@ -168,7 +169,7 @@ int resume_job(ExecContext& ctx, int jid, bool foreground) {
 
   if (not foreground) {
     if (auto r = signal_job(j, SIGCONT); not r) {
-      s::fprintf(stderr, "jfsh: bg: %s\n", r.error().message.c_str());
+      zwarnnam("bg", r.error().message);
       return 1;
     }
     j.continued();
@@ -182,7 +183,7 @@ int resume_job(ExecContext& ctx, int jid, bool foreground) {
   if (was_stopped) {
     if (auto r = signal_job(j, SIGCONT); not r) {
       ctx.signals.take_terminal();
-      s::fprintf(stderr, "jfsh: fg: %s\n", r.error().message.c_str());
+      zwarnnam("fg", r.error().message);
       return 1;
     }
     j.continued();

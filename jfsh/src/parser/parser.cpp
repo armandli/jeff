@@ -56,7 +56,7 @@ Result<ProgRef> Parser::parse() {
   mNull = false;
   mRedirMoves.clear();
   bool ok = par_list();
-  if (ok and not at(TokType::TK_EOF)) ok = error_near(mLex.peek());
+  if (ok and (not at(TokType::TK_EOF) or mLex.word_error())) ok = error_near(mLex.peek());
   if (not ok and mError.message.empty()) error_near(mLex.peek());
   if (not ok) {
     mProg = nullptr;
@@ -85,7 +85,7 @@ Result<ProgRef> Parser::parse_line() {
   while (eat(TokType::TK_NEWLINE) or eat(TokType::TK_SEMI)) {}
   bool ok = at(TokType::TK_EOF) or par_list1();
   mLineMode = false;
-  if (ok and not at(TokType::TK_EOF) and not at(TokType::TK_NEWLINE))
+  if (ok and ((not at(TokType::TK_EOF) and not at(TokType::TK_NEWLINE)) or mLex.word_error()))
     ok = error_near(mLex.peek());
   if (not ok and mError.message.empty()) error_near(mLex.peek());
   if (not ok) {
@@ -271,6 +271,11 @@ static s::size_t unquoted_paren(strv w) {
 
 bool Parser::error_near(const LexToken& tok) {
   mIncomplete = tok.is_eof();
+  // The input ended inside a word: the lexer's error for it.
+  if (tok.is_eof() and mLex.word_error()) {
+    mError = *mLex.word_error();
+    return false;
+  }
   if (tok.type == TokType::TK_LEXERR) {
     // Named by the line the quote began on.
     mError = ShellError{ErrorKind::ParseError, "unmatched " + tok.text, tok.line};
@@ -1006,7 +1011,7 @@ bool Parser::par_for() {
   mLex.consume();  // for
   if (at(TokType::TK_DLPAREN)) {
     mLex.consume();
-    auto text = mLex.read_arith();
+    auto text = mLex.read_arith(/*for_parts=*/true);
     if (not text) return error_near(mLex.peek());
     split_for_cond_span(*text);
     vec<str> parts;
@@ -1263,7 +1268,10 @@ bool Parser::split_open_brace() {
 bool Parser::par_function_body() {
   bool outer_cmplx = mCmplx;
   bool outer_redirs = s::exchange(mBodyRedirs, false);
+  int outer_line = mLex.func_line();
+  mLex.set_func_line(mLex.line());
   bool ok = par_function_body_inner();
+  mLex.set_func_line(outer_line);
   // Redirections after the body are the command's own (zsh's par_cmd).
   mCmplx = outer_cmplx or mBodyRedirs;
   mBodyRedirs = outer_redirs;

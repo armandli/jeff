@@ -1,5 +1,5 @@
 // M7 builtins.  Expected output is what zsh 5.9 prints for the same input
-// (`zsh -f -c`), with "jfsh: cmd: msg" for zsh's "zsh:cmd:1: msg".
+// (`zsh -f -c`), with jfsh's name for zsh's own (`jfsh:cmd:1: msg`).
 
 #include <climits>
 #include <cstdio>
@@ -63,7 +63,7 @@ TEST(Options, LettersAndDollarHyphen) {
   EXPECT_EQ(out(sh, "set -e; echo $-; set +e"), "569Xe\n");
   EXPECT_EQ(out(sh, "setopt shoptionletters; echo $-; unsetopt shoptionletters"), "b\n");
   auto r = sh.run("set -j");
-  EXPECT_EQ(r.err, "jfsh: set: bad option: -j\n");
+  EXPECT_EQ(r.err, "jfsh:set:1: bad option: -j\n");
   EXPECT_EQ(r.rc, 1);
 }
 
@@ -79,7 +79,7 @@ TEST(Set, ErrExitAndNoUnsetCanBeTurnedOn) {
   // An expansion error ends a non-interactive shell (zsh's errflag).
   r = sh.run("set -u; echo $nope; echo after");
   EXPECT_EQ(r.out, "");
-  EXPECT_EQ(r.err, "jfsh: nope: parameter not set\n");
+  EXPECT_EQ(r.err, "jfsh:1: nope: parameter not set\n");
   EXPECT_TRUE(sh.ctx.exiting);
   sh.run("set +u");
 }
@@ -122,10 +122,10 @@ TEST(Setopt, NamesNegationAndListing) {
   EXPECT_EQ(out(sh, "setopt -m 'ext*'; setopt; unsetopt -m 'ext*'"),
             "extendedglob\nextendedhistory\n");
   auto r = sh.run("setopt nosuch; echo rc=$?");
-  EXPECT_EQ(r.err, "jfsh: setopt: no such option: nosuch\n");
+  EXPECT_EQ(r.err, "jfsh:setopt:1: no such option: nosuch\n");
   EXPECT_EQ(r.out, "rc=1\n");
   r = sh.run("setopt interactive");
-  EXPECT_EQ(r.err, "jfsh: setopt: can't change option: interactive\n");
+  EXPECT_EQ(r.err, "jfsh:setopt:1: can't change option: interactive\n");
   // KSH_OPTION_PRINT makes setopt list every option.
   r = sh.run("setopt kshoptionprint; setopt | head -1; unsetopt kshoptionprint");
   EXPECT_EQ(r.out, "noaliases             off\n");
@@ -151,10 +151,10 @@ TEST(Shift, DropsPositionalsAndArrayElements) {
   Shell sh;
   EXPECT_EQ(out(sh, "set -- a b c d; shift; echo $@; shift 2; echo $@"), "b c d\nd\n");
   auto r = sh.run("set -- a b; shift 5; echo rc=$? $#");
-  EXPECT_EQ(r.err, "jfsh: shift: shift count must be <= $#\n");
+  EXPECT_EQ(r.err, "jfsh:shift:1: shift count must be <= $#\n");
   EXPECT_EQ(r.out, "rc=1 2\n");
   r = sh.run("shift -1");
-  EXPECT_EQ(r.err, "jfsh: shift: argument to shift must be non-negative\n");
+  EXPECT_EQ(r.err, "jfsh:shift:1: argument to shift must be non-negative\n");
   EXPECT_EQ(out(sh, "a=(1 2 3 4); shift 2 a; echo $a; shift -p a; echo $a"), "3 4\n3\n");
   EXPECT_EQ(out(sh, "set -- a b c; n=2; shift n; echo $@"), "c\n");
 }
@@ -180,7 +180,7 @@ TEST(Typeset, PrintsDefinitions) {
             "export ex=1\n"
             "typeset -E f=1.500000000e+00\n");
   r = sh.run("typeset -p nope");
-  EXPECT_EQ(r.err, "jfsh: typeset: no such variable: nope\n");
+  EXPECT_EQ(r.err, "jfsh:typeset:1: no such variable: nope\n");
   EXPECT_EQ(r.rc, 1);
   EXPECT_EQ(out(sh, "typeset -m '[xyz]'"), "x='a b'\ny='it'\\''s'\nz=plain\n");
   // The integer specials ($SECONDS, $LINENO, …) are listed too, as in zsh.
@@ -210,7 +210,7 @@ TEST(Unset, RemovesParametersElementsAndFunctions) {
   EXPECT_EQ(out(sh, "typeset -A h; h=(k v j w); unset 'h[k]'; echo ${(k)h}"), "j\n");
   EXPECT_EQ(out(sh, "f() { :; }; unset -f f; whence f; echo rc=$?"), "rc=1\n");
   auto r = sh.run("unset -f nosuch");
-  EXPECT_EQ(r.err, "jfsh: unset: no such hash table element: nosuch\n");
+  EXPECT_EQ(r.err, "jfsh:unset:1: no such hash table element: nosuch\n");
   EXPECT_EQ(r.rc, 1);
   EXPECT_EQ(sh.run("unset nosuch").rc, 0);
   EXPECT_EQ(out(sh, "ab=1 ac=2 b=3; unset -m 'a*'; echo ${ab-u} ${ac-u} $b"), "u u 3\n");
@@ -218,7 +218,7 @@ TEST(Unset, RemovesParametersElementsAndFunctions) {
   EXPECT_EQ(out(sh, "g=out; f() { local g=in; unset g; echo ${g-gone}; }; f; echo $g"),
             "gone\nout\n");
   r = sh.run("readonly r=1; unset r");
-  EXPECT_EQ(r.err, "jfsh: read-only variable: r\n");
+  EXPECT_EQ(r.err, "jfsh:1: read-only variable: r\n");
   EXPECT_EQ(r.rc, 1);
 }
 
@@ -228,7 +228,7 @@ TEST(Unset, ReadonlyAssignmentAbortsTheScript) {
   Shell sh;
   auto r = sh.run("readonly x=5; x=6; echo after");
   EXPECT_EQ(r.out, "");
-  EXPECT_EQ(r.err, "jfsh: read-only variable: x\n");
+  EXPECT_EQ(r.err, "jfsh:1: read-only variable: x\n");
   EXPECT_TRUE(sh.ctx.exiting);
 }
 
@@ -246,13 +246,13 @@ TEST(Cd, ChangesDirectoryAndPwd) {
   EXPECT_EQ(out(sh, "cd " + d + "; cd sub; pwd; echo $OLDPWD; cd -; pwd"),
             d + "/sub\n" + d + "\n" + d + "\n");
   auto r = sh.run("cd /nonexist");
-  EXPECT_EQ(r.err, "jfsh: cd: no such file or directory: /nonexist\n");
+  EXPECT_EQ(r.err, "jfsh:cd:1: no such file or directory: /nonexist\n");
   EXPECT_EQ(r.rc, 1);
-  EXPECT_EQ(sh.run("cd f.txt").err, "jfsh: cd: not a directory: f.txt\n");
-  EXPECT_EQ(sh.run("cd a b c").err, "jfsh: cd: too many arguments\n");
+  EXPECT_EQ(sh.run("cd f.txt").err, "jfsh:cd:1: not a directory: f.txt\n");
+  EXPECT_EQ(sh.run("cd a b c").err, "jfsh:cd:1: too many arguments\n");
   // cd old new: substitution in $PWD.
   EXPECT_EQ(out(sh, "cd " + d + "/a1/x; cd a1 a2; pwd"), d + "/a2/x\n");
-  EXPECT_EQ(sh.run("cd zzz yyy").err, "jfsh: cd: string not in pwd: zzz\n");
+  EXPECT_EQ(sh.run("cd zzz yyy").err, "jfsh:cd:1: string not in pwd: zzz\n");
   EXPECT_EQ(out(sh, "cd " + d + "; cd ''; pwd"), d + "\n");
   // CDPATH.
   EXPECT_EQ(out(sh, "CDPATH=" + d + "/sub; cd /; cd deep; pwd; unset CDPATH"),
@@ -299,9 +299,9 @@ TEST(Pushd, StackOperations) {
   EXPECT_EQ(out(sh, "echo ~1 ~-0"), d + " " + a + "\n");
   EXPECT_EQ(out(sh, "popd; dirs; popd; dirs"), d + " " + a + "\n" + a + "\n");
   auto r = sh.run("popd");
-  EXPECT_EQ(r.err, "jfsh: popd: directory stack empty\n");
+  EXPECT_EQ(r.err, "jfsh:popd:1: directory stack empty\n");
   EXPECT_EQ(r.rc, 1);
-  EXPECT_EQ(sh.run("cd -2").err, "jfsh: cd: no such entry in dir stack\n");
+  EXPECT_EQ(sh.run("cd -2").err, "jfsh:cd:1: no such entry in dir stack\n");
   // dirs abbreviates $HOME.
   EXPECT_EQ(out(sh, "HOME=" + d + "; dirs; dirs -l"), "~/a\n" + a + "\n");
 }
@@ -327,7 +327,7 @@ TEST(Echo, WriteErrors) {
   Shell sh;
   for (str cmd : {"echo", "print", "printf"}) {
     auto r = sh.run(cmd + " x >&-; echo st=$?");
-    EXPECT_EQ(r.err, "jfsh: " + cmd + ": write error: bad file descriptor\n");
+    EXPECT_EQ(r.err, "jfsh:" + cmd + ":1: write error: bad file descriptor\n");
     EXPECT_EQ(r.out, "st=1\n");
   }
   auto r = sh.run("(trap '' PIPE; sleep 0.2; echo a) | true");
@@ -358,7 +358,7 @@ TEST(Print, Options) {
   EXPECT_EQ(out(sh, "print -m 'a*' ab cd ac"), "ab ac\n");
   EXPECT_EQ(out(sh, "print -v v hello; echo $v"), "hello\n");
   EXPECT_EQ(out(sh, "HOME=/h; print -D /h/x"), "~/x\n");
-  EXPECT_EQ(sh.run("print -u").err, "jfsh: print: argument expected: -u\n");
+  EXPECT_EQ(sh.run("print -u").err, "jfsh:print:1: argument expected: -u\n");
 }
 
 TEST(Printf, Conversions) {
@@ -383,10 +383,10 @@ TEST(Printf, ArgumentsAndQuoting) {
   EXPECT_EQ(out(sh, "printf '%q\\n' 'a b' \"it's\" '' '$x'"), "a\\ b\nit\\'s\n''\n\\$x\n");
   EXPECT_EQ(out(sh, "printf -v var '%s=%d' k 3; echo $var"), "k=3\n");
   auto r = sh.run("printf");
-  EXPECT_EQ(r.err, "jfsh: printf: not enough arguments\n");
+  EXPECT_EQ(r.err, "jfsh:printf:1: not enough arguments\n");
   EXPECT_EQ(r.rc, 1);
   r = sh.run("printf '%z\\n' 1");
-  EXPECT_EQ(r.err, "jfsh: printf: %z: invalid directive\n");
+  EXPECT_EQ(r.err, "jfsh:printf:1: %z: invalid directive\n");
   EXPECT_EQ(r.rc, 1);
 }
 
@@ -423,7 +423,7 @@ TEST(Read, MoreOptions) {
   EXPECT_EQ(out(sh, "read 'x?prompt: ' <<< q; echo \"<$x>\""), "<q>\n");
   EXPECT_EQ(out(sh, "exec 9<<< fromfd; read -u 9 w; exec 9<&-; echo $w"), "fromfd\n");
   EXPECT_EQ(out(sh, "sleep 0.3 | { read -t 0.05 x; echo rc=$?; }"), "rc=1\n");
-  EXPECT_EQ(sh.run("read -z").err, "jfsh: read: -z: not implemented\n");
+  EXPECT_EQ(sh.run("read -z").err, "jfsh:read:1: -z: not implemented\n");
 }
 
 // ---- ., source, eval, exec, exit, return ------------------------------------
@@ -439,10 +439,10 @@ TEST(Source, RunsAFileInThisShell) {
   EXPECT_EQ(out(sh, "cd " + d + "; source src.zsh; . ./src.zsh x"), "in-src 0 src.zsh\nin-src 1 x ./src.zsh\n");
   // `.` searches $PATH, not the current directory.
   r = sh.run(". src.zsh; echo rc=$?");
-  EXPECT_EQ(r.err, "jfsh: .: no such file or directory: src.zsh\n");
+  EXPECT_EQ(r.err, "jfsh:.:1: no such file or directory: src.zsh\n");
   EXPECT_EQ(r.out, "rc=127\n");
   EXPECT_EQ(out(sh, "PATH=" + d + ":$PATH; cd /; . src.zsh"), "in-src 0 src.zsh\n");
-  EXPECT_EQ(sh.run("source /nofile").err, "jfsh: source: no such file or directory: /nofile\n");
+  EXPECT_EQ(sh.run("source /nofile").err, "jfsh:source:1: no such file or directory: /nofile\n");
   // return in a file sourced from a function ends only the file.
   EXPECT_EQ(out(sh, "f() { source " + d + "/src.zsh >/dev/null; echo f-goes-on $?; }; f"),
             "f-goes-on 4\n");
@@ -494,7 +494,7 @@ TEST(Exec, LowFdsAreTheUsers) {
   // again after the command.
   auto [o2, rc2] = run_binary("exec 3>&-; cat 3<<<a <&3; echo x >&3");
   EXPECT_EQ(o2.substr(0, 2), "a\n");
-  EXPECT_NE(o2.find("jfsh: 3: bad file descriptor"), str::npos) << o2;
+  EXPECT_NE(o2.find("jfsh:1: 3: bad file descriptor"), str::npos) << o2;
   EXPECT_EQ(rc2, 1);
 }
 
@@ -521,7 +521,7 @@ TEST(Exec, ReplacesTheProcess) {
   EXPECT_EQ(out(sh, "(x=1 exec sh -c 'echo $x $0') "), "1 sh\n");
   EXPECT_EQ(out(sh, "(exec -a NAME sh -c 'echo $0')"), "NAME\n");
   auto r = sh.run("(exec nosuchcmd; echo not-here)");
-  EXPECT_EQ(r.err, "jfsh: command not found: nosuchcmd\n");
+  EXPECT_EQ(r.err, "jfsh:1: command not found: nosuchcmd\n");
   EXPECT_EQ(r.out, "");
   EXPECT_EQ(r.rc, 127);
 }
@@ -531,7 +531,7 @@ TEST(Exit, StatusIsArithmeticModulo256) {
   EXPECT_EQ(sh.run("exit 300").rc, 44);
   EXPECT_EQ(sh.run("x=3; exit x+1").rc, 4);
   auto r = sh.run("exit 1 2");
-  EXPECT_EQ(r.err, "jfsh: exit: too many arguments\n");
+  EXPECT_EQ(r.err, "jfsh:exit:1: too many arguments\n");
   EXPECT_EQ(r.rc, 1);
   EXPECT_EQ(out(sh, "f() { return 3; echo no; }; f; echo $?"), "3\n");
 }
@@ -544,7 +544,7 @@ TEST(Precommand, CommandBuiltinNoglob) {
             "real\nfunc\n");
   EXPECT_EQ(out(sh, "ls() { echo func; }; command ls -d /; unset -f ls"), "/\n");
   auto r = sh.run("builtin nosuch");
-  EXPECT_EQ(r.err, "jfsh: no such builtin: nosuch\n");
+  EXPECT_EQ(r.err, "jfsh:1: no such builtin: nosuch\n");
   EXPECT_EQ(r.rc, 1);
   EXPECT_EQ(out(sh, "FOO=bar command env | grep '^FOO='"), "FOO=bar\n");
   EXPECT_EQ(sh.run("command nosuchcmd").rc, 127);
@@ -581,7 +581,7 @@ TEST(Alias, RecursionTrailingBlankGlobalSuffix) {
   t.file("f.txt", "file body\n", RW);
   sh.run("alias a=b b=a ls='ls -d' l='echo ' d=DIR; alias -g G='| wc -l'; alias -s txt=cat");
   auto r = sh.run("a");
-  EXPECT_EQ(r.err, "jfsh: command not found: a\n");
+  EXPECT_EQ(r.err, "jfsh:1: command not found: a\n");
   EXPECT_EQ(out(sh, "ls /"), "/\n");               // ls inside its own text stays ls
   EXPECT_EQ(out(sh, "l d"), "DIR\n");              // the blank makes `d` an alias too
   EXPECT_EQ(out(sh, "echo a b G | tr -d ' '"), "1\n");
@@ -614,7 +614,7 @@ TEST(Alias, ListingAndUnalias) {
   EXPECT_EQ(sh.run("alias nosuch").rc, 1);
   // Quoted: a global alias expands anywhere, in unalias's arguments too.
   auto r = sh.run("unalias 'G' nosuch");
-  EXPECT_EQ(r.err, "jfsh: unalias: no such hash table element: nosuch\n");
+  EXPECT_EQ(r.err, "jfsh:unalias:1: no such hash table element: nosuch\n");
   EXPECT_EQ(r.rc, 1);
   EXPECT_EQ(out(sh, "unalias -s txt; unalias -m 'q*'; alias; alias -s"),
             "r='a b'\nrun-help=man\nwhich-command=whence\n");
@@ -654,7 +654,7 @@ TEST(Hash, CommandTable) {
   EXPECT_EQ(out(sh, "hash -r; hash foo=/bin/ls; hash"), "foo=/bin/ls\n");
   EXPECT_EQ(out(sh, "hash -r; hash | wc -l | tr -d ' '"), "0\n");
   auto r = sh.run("hash nosuchcmd");
-  EXPECT_EQ(r.err, "jfsh: hash: no such command: nosuchcmd\n");
+  EXPECT_EQ(r.err, "jfsh:hash:1: no such command: nosuchcmd\n");
   EXPECT_EQ(r.rc, 1);
   EXPECT_EQ(out(sh, "hash -r; hash sh; hash | cut -d= -f1"), "sh\n");
   EXPECT_EQ(out(sh, "rehash; hash"), "");
@@ -675,9 +675,9 @@ TEST(Ulimit, ShowsAndSetsLimits) {
   EXPECT_NE(r.out.find("-t: cpu time (seconds)              "), str::npos);
   if (saved.rlim_max != RLIM_INFINITY) {
     r = sh.run("ulimit -n " + s::to_string(saved.rlim_max + 1));
-    EXPECT_EQ(r.err, "jfsh: ulimit: value exceeds hard limit\n");
+    EXPECT_EQ(r.err, "jfsh:ulimit:1: value exceeds hard limit\n");
   }
-  EXPECT_EQ(sh.run("ulimit -Z").err, "jfsh: ulimit: bad option: -Z\n");
+  EXPECT_EQ(sh.run("ulimit -Z").err, "jfsh:ulimit:1: bad option: -Z\n");
   EXPECT_EQ(out(sh, "ulimit -t -n"), "-t: cpu time (seconds)              " +
             out(sh, "ulimit -t") + "-n: file descriptors                200\n");
   ::setrlimit(RLIMIT_NOFILE, &saved);
@@ -691,7 +691,7 @@ TEST(Umask, OctalAndSymbolic) {
   EXPECT_EQ(out(sh, "umask u=rwx,g=rx,o=; umask; umask g+w; umask; umask a-x; umask"),
             "027\n007\n0117\n");
   auto r = sh.run("umask 99");
-  EXPECT_EQ(r.err, "jfsh: umask: bad umask\n");
+  EXPECT_EQ(r.err, "jfsh:umask:1: bad umask\n");
   EXPECT_EQ(r.rc, 1);
   ::umask(saved);
 }
@@ -764,7 +764,7 @@ TEST(Autoload, LoadsFromFpath) {
   EXPECT_EQ(out(sh, "whence -v af"), "af is a shell function from " + d + "/af\n");
   EXPECT_EQ(out(sh, "functions af"), "af () {\n\techo body-of-af \"$@\"\n}\n");
   auto r = sh.run("autoload -U zz; zz; echo rc=$?");
-  EXPECT_EQ(r.err, "jfsh: zz: function definition file not found\n");
+  EXPECT_EQ(r.err, "jfsh:1: zz: function definition file not found\n");
   EXPECT_EQ(r.out, "rc=1\n");
   // autoload /path/name loads from that file.
   t.file("other", "echo other-file\n", RW);
@@ -807,13 +807,13 @@ TEST(History, ListsAndReruns) {
   auto r = line("fc -s a=Z 1");
   EXPECT_EQ(r.out + r.err, "Z\necho Z\n");
   EXPECT_EQ(hist.entries().back().text, "echo Z");
-  EXPECT_EQ(line("r b=B echo").err, "jfsh: fc: no substitutions performed\n");
+  EXPECT_EQ(line("r b=B echo").err, "jfsh:fc:1: no substitutions performed\n");
   EXPECT_EQ(line("r Z=Y echo").out, "Y\n");
   EXPECT_EQ(line("fc -e - 2").out, "b\n");
-  EXPECT_EQ(sh.run("fc -l 99").err, "jfsh: fc: no such event: 99\n");
+  EXPECT_EQ(sh.run("fc -l 99").err, "jfsh:fc:1: no such event: 99\n");
   sh.ctx.history = nullptr;
   // As zsh -c, whose history is empty.
-  EXPECT_EQ(sh.run("history").err, "jfsh: fc: no such event: 1\n");
+  EXPECT_EQ(sh.run("history").err, "jfsh:fc:1: no such event: 1\n");
 }
 
 // ---- builtins that need later milestones ---------------------------------------
@@ -930,7 +930,7 @@ TEST(Builtins15c, ArgvIsThePositionalParameters) {
 
 TEST(BuiltinsM7Review, BuiltinsAsZshC) {
   // Expected stdout and stderr from zsh 5.9 -f -c (stable over three runs),
-  // its "zsh:cmd:1: msg" as "jfsh: cmd: msg".  Each runs in a fresh shell;
+  // its "zsh:cmd:1: msg" as "jfsh:cmd:1: msg".  Each runs in a fresh shell;
   // the directory ones in a subshell of a scratch directory.
   struct Case {
     const char* script;
@@ -970,13 +970,13 @@ TEST(BuiltinsM7Review, BuiltinsAsZshC) {
      ""},
     {"typeset x+=a; echo after",
      "",
-     "jfsh: typeset: not valid in this context: x+\n"},
+     "jfsh:typeset:1: not valid in this context: x+\n"},
     {"typeset -a arr; typeset arr+=(1); echo after",
      "",
-     "jfsh: typeset: not valid in this context: arr+\n"},
+     "jfsh:typeset:1: not valid in this context: arr+\n"},
     {"typeset -A h=(a); echo after",
      "",
-     "jfsh: bad set of key/value pairs for associative array\n"},
+     "jfsh:1: bad set of key/value pairs for associative array\n"},
     {"f() { local x=1; unset x; typeset -p x; echo st $?; }; f",
      "st 0\n",
      ""},
@@ -988,22 +988,22 @@ TEST(BuiltinsM7Review, BuiltinsAsZshC) {
      ""},
     {"export -n x; echo st $?",
      "st 1\n",
-     "jfsh: export: bad option: -n\n"},
+     "jfsh:export:1: bad option: -n\n"},
     {"abc=1 abd=2; typeset -m 'ab*'",
      "abc=1\nabd=2\n",
      ""},
     {"unset; echo st $?",
      "st 1\n",
-     "jfsh: unset: not enough arguments\n"},
+     "jfsh:unset:1: not enough arguments\n"},
     {"unset 1x; echo after",
      "",
-     "jfsh: unset: 1x: invalid parameter name\n"},
+     "jfsh:unset:1: 1x: invalid parameter name\n"},
     {"readonly r=1; unset r; echo after",
      "",
-     "jfsh: read-only variable: r\n"},
+     "jfsh:1: read-only variable: r\n"},
     {"set -o nosuch; echo after",
      "",
-     "jfsh: set: no such option: nosuch\n"},
+     "jfsh:set:1: no such option: nosuch\n"},
     {"set -Q; echo after",
      "after\n",
      ""},
@@ -1032,19 +1032,19 @@ TEST(BuiltinsM7Review, BuiltinsAsZshC) {
      ""},
     {"print -v 1x a; echo after",
      "",
-     "jfsh: not an identifier: 1x\n"},
+     "jfsh:1: not an identifier: 1x\n"},
     {"print -lv x a b; echo \"[$x]\"",
      "[a\nb\n]\n",
      ""},
     {"print -u 9 x; echo st $?",
      "st 1\n",
-     "jfsh: print: bad file number: 9\n"},
+     "jfsh:print:1: bad file number: 9\n"},
     {"print -p x; echo st $?",
      "st 1\n",
-     "jfsh: print: -p: no coprocess\n"},
+     "jfsh:print:1: -p: no coprocess\n"},
     {"print -C 0 a; echo st $?; print -C x a; echo st $?",
      "st 1\nst 1\n",
-     "jfsh: print: invalid number of columns: 0\njfsh: print: numbe"
+     "jfsh:print:1: invalid number of columns: 0\njfsh:print:1: numbe"
      "r expected after -C: x\n"},
     {"print -C 2 -a a b c | sed 's/$/|/'",
      "a  b|\nc  |\n",
@@ -1054,7 +1054,7 @@ TEST(BuiltinsM7Review, BuiltinsAsZshC) {
      ""},
     {"print -x 0 a; echo st $?",
      "st 1\n",
-     "jfsh: print: positive integer expected after -x: 0\n"},
+     "jfsh:print:1: positive integer expected after -x: 0\n"},
     {"printf '%q\\n' 'a b' \"it's\" '' $'\\n' $'\\t' $'\\e' '*' '$x' '~a"
      "' 'a~' 'a=b' '=a' '!'",
      "a\\ b\nit\\'s\n''\n$'\\n'\n$'\\t'\n$'\\033'\n\\*\n\\$x\n\\~a\na~\na=b\n\\=a\n!\n",
@@ -1071,22 +1071,22 @@ TEST(BuiltinsM7Review, BuiltinsAsZshC) {
      ""},
     {"printf '%2$s\\n' a; echo st $?",
      "st 1\n",
-     "jfsh: printf: 2: argument specifier out of range\n"},
+     "jfsh:printf:1: 2: argument specifier out of range\n"},
     {"printf '%0$s\\n' a; echo st $?",
      "st 1\n",
-     "jfsh: printf: %0$: invalid directive\n"},
+     "jfsh:printf:1: %0$: invalid directive\n"},
     {"printf '%ld %lld\\n' 1 2; echo st $?",
      "1 st 1\n",
-     "jfsh: printf: %ll: invalid directive\n"},
+     "jfsh:printf:1: %ll: invalid directive\n"},
     {"printf '%5'; echo st $?",
      "st 1\n",
-     "jfsh: printf: %5: invalid directive\n"},
+     "jfsh:printf:1: %5: invalid directive\n"},
     {"printf '%a\\n' 1; echo st $?",
      "st 1\n",
-     "jfsh: printf: %a: invalid directive\n"},
+     "jfsh:printf:1: %a: invalid directive\n"},
     {"printf '%d\\n' 12abc; echo st $?",
      "0\nst 1\n",
-     "jfsh: bad math expression: operator expected at `abc'\n"},
+     "jfsh:1: bad math expression: operator expected at `abc'\n"},
     {"printf '%b|\\n' '\\101|\\0101|\\q|\\E'",
      "\\101|A|\\q|\\E|\n",
      ""},
@@ -1107,14 +1107,14 @@ TEST(BuiltinsM7Review, BuiltinsAsZshC) {
      ""},
     {"echo 'a b' | read -A x y; echo st $?",
      "st 1\n",
-     "jfsh: read: only one array argument allowed\n"},
+     "jfsh:read:1: only one array argument allowed\n"},
     {"read -k x </dev/null; echo st $?",
      "st 1\n",
      "not interactive and can't open terminal\n"},
     {"( mkdir -p d/a; cd d; cd -x; echo st $?; mkdir -- -x; cd -x;"
      " echo ${PWD##*/} )",
      "st 1\n-x\n",
-     "jfsh: cd: no such file or directory: -x\n"},
+     "jfsh:cd:1: no such file or directory: -x\n"},
     {"( mkdir -p d/a; cd d; chpwd() { echo hook ${PWD##*/}; }; cd "
      "a; cd .; cd -q ..; echo ${PWD##*/} )",
      "hook a\nhook a\nd\n",
@@ -1145,7 +1145,7 @@ TEST(BuiltinsM7Review, BuiltinsAsZshC) {
      ""},
     {"pwd a; echo st $?",
      "st 1\n",
-     "jfsh: pwd: too many arguments\n"},
+     "jfsh:pwd:1: too many arguments\n"},
     {"eval -- echo x",
      "x\n",
      ""},
@@ -1164,7 +1164,7 @@ TEST(BuiltinsM7Review, BuiltinsAsZshC) {
      ""},
     {"autoload -X; echo after",
      "",
-     "jfsh: autoload: bad autoload\n"},
+     "jfsh:autoload:1: bad autoload\n"},
     {"f() { autoload -X; }; f 2>/dev/null; echo st $?",
      "st 1\n",
      ""},
@@ -1183,25 +1183,25 @@ TEST(BuiltinsM7Review, BuiltinsAsZshC) {
      ""},
     {"command -x; echo st $?",
      "st 127\n",
-     "jfsh: command not found: -x\n"},
+     "jfsh:1: command not found: -x\n"},
     {"alias -L a=b c; echo st $?; alias a",
      "st 1\n",
      ""},
     {"alias -gs a=b; echo st $?",
      "st 1\n",
-     "jfsh: alias: illegal combination of options\n"},
+     "jfsh:alias:1: illegal combination of options\n"},
     {"alias -s txt=cat; alias -L a1 txt; alias a1=b '=x=1'; echo a"
      "fter",
      "",
-     "jfsh: bad assignment\n"},
+     "jfsh:1: bad assignment\n"},
     {"( ulimit -c 0 -n 256; ulimit -c -n; ulimit -c hard; ulimit -"
      "c soft; echo st $? )",
      "-c: core file size (blocks)         0\n-n: file descriptors  "
      "              256\nst 1\n",
-     "jfsh: ulimit: invalid number: soft\n"},
+     "jfsh:ulimit:1: invalid number: soft\n"},
     {"ulimit -a -c; echo st $?",
      "st 1\n",
-     "jfsh: ulimit: no limits allowed with -a\n"},
+     "jfsh:ulimit:1: no limits allowed with -a\n"},
     {"ulimit -N 4 -N4 | wc -l | tr -d ' '; ulimit -N 0 -t -N 0 | w"
      "c -l | tr -d ' '",
      "1\n1\n",
@@ -1213,15 +1213,15 @@ TEST(BuiltinsM7Review, BuiltinsAsZshC) {
     {"( umask u=q; echo st $?; umask abc; echo st $?; umask 1 2; e"
      "cho st $?; umask -x; echo st $? )",
      "st 1\nst 1\nst 1\nst 1\n",
-     "jfsh: umask: bad symbolic mode permission: q\njfsh: umask: ba"
-     "d symbolic mode operator: b\njfsh: umask: too many arguments\n"
-     "jfsh: umask: bad option: -x\n"},
+     "jfsh:umask:1: bad symbolic mode permission: q\njfsh:umask:1: ba"
+     "d symbolic mode operator: b\njfsh:umask:1: too many arguments\n"
+     "jfsh:umask:1: bad option: -x\n"},
     {"times x; echo st $?",
      "st 1\n",
-     "jfsh: times: too many arguments\n"},
+     "jfsh:times:1: too many arguments\n"},
     {"history; echo st $?",
      "st 1\n",
-     "jfsh: fc: no such event: 1\n"},
+     "jfsh:fc:1: no such event: 1\n"},
     {"fc -W /dev/null; echo st $?",
      "st 0\n",
      ""},
@@ -1250,10 +1250,10 @@ TEST(BuiltinsM7Review, BuiltinsAsZshC) {
      ""},
     {"set -o nosuch -o >/dev/null; echo rc $?; echo next",
      "",
-     "jfsh: set: no such option: nosuch\n"},
+     "jfsh:set:1: no such option: nosuch\n"},
     {"set +o nosuch -o | head -2",
      "set +o noaliases\nset +o aliasfuncdef\n",
-     "jfsh: set: no such option: nosuch\n"},
+     "jfsh:set:1: no such option: nosuch\n"},
     {"a=(1); set +A | grep \"^a\"",
      "a\nargv\n",
      ""},
@@ -1265,10 +1265,10 @@ TEST(BuiltinsM7Review, BuiltinsAsZshC) {
      ""},
     {"command - echo hi; echo $?",
      "127\n",
-     "jfsh: command not found: -\n"},
+     "jfsh:1: command not found: -\n"},
     {"command nocorrect echo hi; echo $?",
      "127\n",
-     "jfsh: command not found: nocorrect\n"},
+     "jfsh:1: command not found: nocorrect\n"},
     {"unset -m \"nosuch*\"; echo $?",
      "1\n",
      ""},
@@ -1286,12 +1286,12 @@ TEST(BuiltinsM7Review, BuiltinsAsZshC) {
      ""},
     {"r; echo rc $?",
      "rc 1\n",
-     "jfsh: fc: current history line would recurse endlessly, abor"
+     "jfsh:fc:1: current history line would recurse endlessly, abor"
      "ted\n"},
     {"r foo; history 5; fc -l 3 4",
      "",
-     "jfsh: fc: event not found: foo\njfsh: fc: no such event: 5\njf"
-     "sh: fc: no events in that range\n"},
+     "jfsh:fc:1: event not found: foo\njfsh:fc:1: no such event: 5\njfsh:fc:1"
+     ": no events in that range\n"},
     {"autoload -U g; autoload g; functions g",
      "g () {\n\t# undefined\n\tbuiltin autoload -XU\n}\n",
      ""},
@@ -1307,18 +1307,18 @@ TEST(BuiltinsM7Review, BuiltinsAsZshC) {
     {"fc -l -1; fc -l -3 -2; fc -l 0 0; fc -l 3 3; fc -l -0; fc -l"
      " 3 4",
      "",
-     "jfsh: fc: no such event: 0\njfsh: fc: no such event: 0\njfsh: "
-     "fc: no such event: 0\njfsh: fc: no such event: 3\njfsh: fc: ev"
-     "ent not found: -0\njfsh: fc: no events in that range\n"},
+     "jfsh:fc:1: no such event: 0\njfsh:fc:1: no such event: 0\njfsh:fc:1"
+     ": no such event: 0\njfsh:fc:1: no such event: 3\njfsh:fc:1: ev"
+     "ent not found: -0\njfsh:fc:1: no events in that range\n"},
     {"setopt posixbuiltins; command nocorrect echo hi; echo $?",
      "127\n",
-     "jfsh: command not found: nocorrect\n"},
+     "jfsh:1: command not found: nocorrect\n"},
     {"noglob nocorrect echo hi; echo $?",
      "127\n",
-     "jfsh: command not found: nocorrect\n"},
+     "jfsh:1: command not found: nocorrect\n"},
     {"readonly zzr=1; unset -m \"zz*\"; echo rc $?",
      "",
-     "jfsh: read-only variable: zzr\n"},
+     "jfsh:1: read-only variable: zzr\n"},
     {"g() { autoload -X; }; g 2>/dev/null; functions g",
      "g () {\n\t# undefined\n\tbuiltin autoload -X\n}\n",
      ""},
@@ -1333,7 +1333,7 @@ TEST(BuiltinsM7Review, BuiltinsAsZshC) {
      ""},
     {"autoload -kz g; echo $?",
      "1\n",
-     "jfsh: autoload: invalid option(s)\n"},
+     "jfsh:autoload:1: invalid option(s)\n"},
     {"( mkdir d; print 'echo outer; g() { echo inner }' > d/g; fpa"
      "th=($PWD/d); autoload -k g; g; g )",
      "outer\ninner\ninner\n",
@@ -1421,11 +1421,11 @@ TEST(BuiltinsM7Review, BuiltinsAsZshC) {
     {"( mkdir d; print 'return 3; g() { :; }' > d/g; fpath=($PWD/d"
      "); autoload -k g; g; echo st $?; echo next )",
      "st 1\nnext\n",
-     "jfsh: g: function not defined by file\n"},
+     "jfsh:1: g: function not defined by file\n"},
     {"( mkdir d; print 'echo body $1' > d/g; fpath=($PWD/d); autol"
      "oad -k g; g x; echo st $?; g y; echo st $? )",
      "body x\nst 1\nbody y\nst 1\n",
-     "jfsh: g: function not defined by file\njfsh: g: function not "
+     "jfsh:1: g: function not defined by file\njfsh:1: g: function not "
      "defined by file\n"},
     {"( mkdir d; print 'echo outer $1; g() { echo inner $1; }' > d"
      "/g; fpath=($PWD/d); g() { autoload -X -k; }; g a b )",
@@ -1510,11 +1510,11 @@ TEST(BuiltinsM7Review, BuiltinsAsZshC) {
     {"( mkdir d; print -r 'echo nodef' > d/g; fpath=($PWD/d); auto"
      "load -k g; g; echo st $?; functions g )",
      "nodef\nst 1\ng () {\n\t# undefined\n\tbuiltin autoload -Xk\n}\n",
-     "jfsh: g: function not defined by file\n"},
+     "jfsh:1: g: function not defined by file\n"},
     {"( mkdir d; print -r 'return 3; g() { :; }' > d/g; fpath=($PW"
      "D/d); autoload -k g; g; echo st $? )",
      "st 1\n",
-     "jfsh: g: function not defined by file\n"},
+     "jfsh:1: g: function not defined by file\n"},
     {"( mkdir d; print -r 'echo outer $1; g() { echo inner $1; }' "
      "> d/g; fpath=($PWD/d); autoload -k g; autoload +X g; functio"
      "ns g; g q )",

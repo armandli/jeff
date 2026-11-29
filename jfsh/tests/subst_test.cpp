@@ -77,8 +77,8 @@ TEST(Subst, ErrorOperatorFailsTheCommand) {
   auto r = sh.run("echo ${nope:?custom message}");
   EXPECT_EQ(r.rc, 1);
   EXPECT_EQ(r.out, "");
-  EXPECT_EQ(r.err, "jfsh: nope: custom message\n");
-  EXPECT_EQ(sh.run("echo ${nope?}").err, "jfsh: nope: parameter not set\n");
+  EXPECT_EQ(r.err, "jfsh:1: nope: custom message\n");
+  EXPECT_EQ(sh.run("echo ${nope?}").err, "jfsh:1: nope: parameter not set\n");
 }
 
 TEST(Subst, NounsetRejectsUnsetParameters) {
@@ -86,7 +86,7 @@ TEST(Subst, NounsetRejectsUnsetParameters) {
   sh.opts.unset(OPT_UNSET);
   auto r = sh.run("echo $nope");
   EXPECT_EQ(r.rc, 1);
-  EXPECT_EQ(r.err, "jfsh: nope: parameter not set\n");
+  EXPECT_EQ(r.err, "jfsh:1: nope: parameter not set\n");
   EXPECT_EQ(sh.run("echo ${nope:-ok}").out, "ok\n");
 }
 
@@ -268,7 +268,7 @@ TEST(Subst, ArithmeticErrors) {
   Shell sh;
   auto r = sh.run("echo $((10/0))");
   EXPECT_EQ(r.rc, 1);
-  EXPECT_EQ(r.err, "jfsh: division by zero\n");
+  EXPECT_EQ(r.err, "jfsh:1: division by zero\n");
   EXPECT_NE(sh.run("echo $((1+))").err.find("bad math expression"), str::npos);
 }
 
@@ -310,7 +310,7 @@ TEST(Subst, TildeExpansion) {
   ASSERT_NE(root, nullptr);
   EXPECT_EQ(out(sh, "echo ~root"), str(root->pw_dir) + "\n");  // /var/root on macOS
   EXPECT_EQ(sh.run("echo ~no_such_user_xyz").err,
-            "jfsh: no such user or named directory: no_such_user_xyz\n");
+            "jfsh:1: no such user or named directory: no_such_user_xyz\n");
   EXPECT_EQ(out(sh, "echo --a=~/x"), "--a=~/x\n");
   sh.opts.set(OPT_MAGICEQUALSUBST);
   EXPECT_EQ(out(sh, "echo --a=~/x"), "--a=/home/t/x\n");
@@ -321,7 +321,7 @@ TEST(Subst, EqualsExpansion) {
   auto env_path = sh.exec.find_command("env");
   ASSERT_TRUE(env_path);
   EXPECT_EQ(out(sh, "echo =env"), *env_path + "\n");
-  EXPECT_EQ(sh.run("echo =no_such_cmd_xyz").err, "jfsh: no_such_cmd_xyz not found\n");
+  EXPECT_EQ(sh.run("echo =no_such_cmd_xyz").err, "jfsh:1: no_such_cmd_xyz not found\n");
   EXPECT_EQ(out(sh, "echo '=env' a=b ="), "=env a=b =\n");
 }
 
@@ -371,7 +371,7 @@ TEST(Subst, GlobOptions) {
   sh.params.assign("d", t.d, PM_SCALAR);
   auto r = sh.run("echo $d/*.none");
   EXPECT_EQ(r.rc, 1);
-  EXPECT_EQ(r.err, "jfsh: no matches found: " + t.d + "/*.none\n");
+  EXPECT_EQ(r.err, "jfsh:1: no matches found: " + t.d + "/*.none\n");
   EXPECT_EQ(out(sh, "echo x $d/*.none(N) y"), "x y\n");
   sh.opts.unset(OPT_NOMATCH);
   EXPECT_EQ(out(sh, "echo $d/*.none"), t.d + "/*.none\n");
@@ -444,7 +444,7 @@ TEST(Subst, BadSubstitutionIsAnError) {
   EXPECT_EQ(sh.run("echo ${").rc, 1);
   auto r = sh.run("echo ${x!y}");
   EXPECT_EQ(r.rc, 1);
-  EXPECT_EQ(r.err, "jfsh: bad substitution\n");
+  EXPECT_EQ(r.err, "jfsh:1: bad substitution\n");
 }
 
 // ---- M3 review fixes (expected values from zsh 5.9) ---------------------------
@@ -489,8 +489,8 @@ TEST(SubstReview, OffsetAndLengthDoNotOverflow) {
   EXPECT_EQ(out(sh, "a=(a b c d); echo ${a:1:9223372036854775807} "
                     "${a: -9223372036854775807:1} ${a[-9,2]}x"),
             "b c d a x\n");
-  EXPECT_EQ(err(sh, "x=abcdef; echo ${x:2:-10}"), "jfsh: substring expression: -4 < 2\n");
-  EXPECT_EQ(err(sh, "x=abc; echo ${x:y}"), "jfsh: unrecognized modifier `y'\n");
+  EXPECT_EQ(err(sh, "x=abcdef; echo ${x:2:-10}"), "jfsh:1: substring expression: -4 < 2\n");
+  EXPECT_EQ(err(sh, "x=abc; echo ${x:y}"), "jfsh:1: unrecognized modifier `y'\n");
 }
 
 TEST(SubstReview, BraceSequences) {
@@ -533,7 +533,7 @@ TEST(SubstReview, SubstitutionWithoutAName) {
   Shell sh;
   EXPECT_EQ(out(sh, "printf '[%s]' ${:-foo} ${(U):-foo} ${#:-abc} ${${:-a/b}:t}"),
             "[foo][FOO][3][b]");
-  EXPECT_EQ(err(sh, "echo ${:=foo}"), "jfsh: not an identifier: \n");
+  EXPECT_EQ(err(sh, "echo ${:=foo}"), "jfsh:1: not an identifier: \n");
 }
 
 TEST(SubstReview, QuotesInsideNestedCommandSubstitution) {
@@ -559,13 +559,13 @@ TEST(SubstReview, NoUnsetCoversPositionalElementsAndArithmetic) {
   sh.opts.unset(OPT_UNSET);
   auto r = sh.run("echo $1; echo after");
   EXPECT_EQ(r.out, "");
-  EXPECT_EQ(r.err, "jfsh: 1: parameter not set\n");
-  EXPECT_EQ(err(sh, "a=(1); echo ${a[5]}"), "jfsh: a[5]: parameter not set\n");
-  EXPECT_EQ(err(sh, "typeset -A h; echo ${h[z]}"), "jfsh: h[z]: parameter not set\n");
-  EXPECT_EQ(err(sh, "echo $((zz+1))"), "jfsh: zz: parameter not set\n");
+  EXPECT_EQ(r.err, "jfsh:1: 1: parameter not set\n");
+  EXPECT_EQ(err(sh, "a=(1); echo ${a[5]}"), "jfsh:1: a[5]: parameter not set\n");
+  EXPECT_EQ(err(sh, "typeset -A h; echo ${h[z]}"), "jfsh:1: h[z]: parameter not set\n");
+  EXPECT_EQ(err(sh, "echo $((zz+1))"), "jfsh:1: zz: parameter not set\n");
   EXPECT_EQ(out(sh, "a=(1); echo ${a[5]-d} $((a[2]))"), "d 0\n");
   sh.opts.set(OPT_UNSET);
-  EXPECT_EQ(err(sh, "y=; echo ${y:?}"), "jfsh: y: parameter not set\n");
+  EXPECT_EQ(err(sh, "y=; echo ${y:?}"), "jfsh:1: y: parameter not set\n");
 }
 
 TEST(SubstReview, QuotingSurvivesEval) {
@@ -590,7 +590,7 @@ TEST(SubstReview, ControlAndMetaEscapes) {
 TEST(SubstReview, ArithmeticTakesDoubleQuotes) {
   Shell sh;
   EXPECT_EQ(out(sh, "echo $((\"1\"+2)) $(( \"1 + 2\" * 2 ))"), "3 5\n");
-  EXPECT_EQ(err(sh, "echo $(( '1' + 2 ))"), "jfsh: bad math expression: illegal character: '\n");
+  EXPECT_EQ(err(sh, "echo $(( '1' + 2 ))"), "jfsh:1: bad math expression: illegal character: '\n");
 }
 
 TEST(SubstReview, HeadAndTailIgnoreTrailingSlashes) {
@@ -608,7 +608,7 @@ TEST(SubstReview, HeredocExpansionErrorFailsOnlyTheCommand) {
   Shell sh;
   auto r = sh.run_script("cat <<E\n${x?m}\nE\necho rc=$?\n");
   EXPECT_EQ(r.out, "rc=1\n");
-  EXPECT_EQ(r.err, "jfsh: x: m\n");
+  EXPECT_EQ(r.err, "jfsh:1: x: m\n");
 }
 
 TEST(SubstReview, SortFlags) {
@@ -648,7 +648,7 @@ TEST(SubstReview, EqualsAndTildeTakeQuotedNames) {
   Shell sh;
   str ls = out(sh, "whence -p ls");
   EXPECT_EQ(out(sh, "x=ls; echo =$x; echo =\"ls\""), ls + ls);
-  EXPECT_EQ(err(sh, "echo =ls/x"), "jfsh: ls/x not found\n");
+  EXPECT_EQ(err(sh, "echo =ls/x"), "jfsh:1: ls/x not found\n");
   if (auto* pw = ::getpwnam("root"))
     EXPECT_EQ(out(sh, "echo ~\"root\" ~'ro'ot"), str(pw->pw_dir) + " " + pw->pw_dir + "\n");
   EXPECT_EQ(out(sh, "(unset HOME; echo \"[\" ~ \"]\")"), "[  ]\n");
@@ -664,7 +664,7 @@ TEST(SubstReview, ElementsAreReadInPlace) {
   // A failed element assignment leaves the array as it was.
   auto r = sh.run("a=(1 2); (( a[0] = 3 )); echo $a");
   EXPECT_EQ(r.out, "1 2\n");
-  EXPECT_EQ(r.err, "jfsh: a: assignment to invalid subscript range\n");
+  EXPECT_EQ(r.err, "jfsh:1: a: assignment to invalid subscript range\n");
 }
 
 TEST(SubstReview, LongSubjectsDoNotRecursePerCharacter) {
@@ -699,8 +699,8 @@ TEST(SubstReview, DeepNestingFailsCleanly) {
   test::on_stack(1 << 20, [&] {
     Shell sh;
     auto clean = [](const test::Run& r) {
-      return r.err == "jfsh: substitutions nested too deeply\n"
-          or r.err == "jfsh: stack overflow\n";
+      return r.err == "jfsh:1: substitutions nested too deeply\n"
+          or r.err == "jfsh:1: stack overflow\n";
     };
     EXPECT_EQ(out(sh, "x=a; echo " + nest("${", "}", 200, "x")), "a\n");
     EXPECT_EQ(out(sh, "x=a; echo " + nest("\"${", "}\"", 200, "x")), "a\n");
@@ -776,10 +776,10 @@ TEST(SubstReview, GlobRecursiveDirectoriesAndBrackets) {
   EXPECT_EQ(out(sh, "(cd $d; echo **/ ***/; echo sub/**/; echo [!]*.log)"),
             "sub/ sub/deep/ sub/ sub/deep/\nsub/ sub/deep/\nc.log\n");
   auto r = sh.run("(cd $d; echo [])");
-  EXPECT_EQ(r.err, "jfsh: no matches found: []\n");
+  EXPECT_EQ(r.err, "jfsh:1: no matches found: []\n");
   r = sh.run("echo [a; echo after");
   EXPECT_EQ(r.out, "");
-  EXPECT_EQ(r.err, "jfsh: bad pattern: [a\n");
+  EXPECT_EQ(r.err, "jfsh:1: bad pattern: [a\n");
   EXPECT_EQ(out(sh, "[ x = x ] && echo test"), "test\n");
 }
 
@@ -889,8 +889,8 @@ TEST(SubstReview, FlagArgumentsAreText) {
 
 TEST(SubstReview, QuestionMessageIsTheWordAsWritten) {
   Shell sh;
-  EXPECT_EQ(sh.run("echo \"${x:?'boom'}\"").err, "jfsh: x: 'boom'\n");
-  EXPECT_EQ(sh.run("y=Q; echo ${x:?$y $(echo hi)}").err, "jfsh: x: $y $(echo hi)\n");
+  EXPECT_EQ(sh.run("echo \"${x:?'boom'}\"").err, "jfsh:1: x: 'boom'\n");
+  EXPECT_EQ(sh.run("y=Q; echo ${x:?$y $(echo hi)}").err, "jfsh:1: x: $y $(echo hi)\n");
 }
 
 TEST(SubstReview, UnmatchedClosingBracesArePlain) {
@@ -943,7 +943,7 @@ TEST(SubstReview, ArrayFlagsAndNulSplitting) {
   EXPECT_EQ(out(sh, "x=$'a # b; c\\nd'; printf '[%s]' ${(Z:C:)x}; x=$'a # b \"c\\nd'; "
                     "printf '[%s]' ${(Z:C:)x}; x='a b'; printf '[%s]' ${(Z::)x}"),
             "[a][;][d][a][;][d][a b]");
-  EXPECT_EQ(sh.run("x='a b'; echo ${(Z:q:)x}").err, "jfsh: error in flags\n");
+  EXPECT_EQ(sh.run("x='a b'; echo ${(Z:q:)x}").err, "jfsh:1: error in flags\n");
   EXPECT_EQ(out(sh, "y=1; print ${y::=a} $y; x=q; print ${x:=r} ${x::=s} $x"), "a a\nq s s\n");
 }
 
@@ -951,8 +951,9 @@ TEST(SubstReview, IndexesAndMessages) {
   Shell sh;
   // An index stops at its first top-level comma, as zsh's getindex.
   EXPECT_EQ(out(sh, "a=(p q r); i=2,3; print ${a[$i]} ${a[${(s:,:)i}]} ${a[2,3]}"), "q q q r\n");
-  EXPECT_EQ(sh.run("echo ${x:?a$'\\t'b}").err, "jfsh: x: a$'\\t'b\n");
-  EXPECT_EQ(sh.run("t=\"$(printf '\\t')\"; eval \"echo \\${x:?a${t}b}\"").err, "jfsh: x: a\\tb\n");
+  EXPECT_EQ(sh.run("echo ${x:?a$'\\t'b}").err, "jfsh:1: x: a$'\\t'b\n");
+  EXPECT_EQ(sh.run("t=\"$(printf '\\t')\"; eval \"echo \\${x:?a${t}b}\"").err,
+            "(eval):1: x: a\\tb\n");
 }
 
 TEST(SubstReview, BraceSequencesSaturate) {
@@ -1244,7 +1245,7 @@ TEST(SubstMerge, IndirectionOnceAndSliceAssignment) {
             "1 X 4\n1 Y 3 4\n");
   (void)sh.run("a=(1 2 3)");
   auto r = sh.run("a[1/0]=x");
-  EXPECT_EQ(r.err, "jfsh: division by zero\n");
+  EXPECT_EQ(r.err, "jfsh:1: division by zero\n");
   EXPECT_EQ(out(sh, "print -r -- $a"), "1 2 3\n");
 }
 
@@ -1281,7 +1282,7 @@ TEST(Subst15c, GlobTypeMarksGroupsAndExclusions) {
   EXPECT_EQ(out(sh, cd + "touch a1 b1 bar; mkdir d1; print -r -- *(T); "
                          "echo (b1)(N) x (*~a*) ((b*)~bar) (b*~bar))"),
             "a1  b1  bar  d1/\nb1 x b1 bar d1 b1 b1\n");
-  EXPECT_EQ(sh.run(cd + "echo (a1))").err, "jfsh: no matches found: (a1)\n");
+  EXPECT_EQ(sh.run(cd + "echo (a1))").err, "jfsh:1: no matches found: (a1)\n");
 }
 
 // (#s) and (#e) anchor to the whole value, not the part tried.
@@ -1334,7 +1335,7 @@ TEST(Subst15c, TrailingTildeIsLiteral) {
   str cd = "(setopt extendedglob; cd " + dir.path.string() + "; ";
   EXPECT_EQ(out(sh, cd + "touch foo.c bar.c; echo x~y x~y~ x~y~z foo.c~y *.c~foo*)"),
             "x~y x~y~ x~y~z foo.c~y bar.c\n");
-  EXPECT_EQ(sh.run(cd + "echo foo.c~f*)").err, "jfsh: no matches found: foo.c~f*\n");
+  EXPECT_EQ(sh.run(cd + "echo foo.c~f*)").err, "jfsh:1: no matches found: foo.c~f*\n");
 }
 
 // M13 Phase 13c.1: the pattern matcher follows zsh 5.9; expected values
@@ -1483,17 +1484,17 @@ TEST(Pattern13c, BadPatterns) {
     EXPECT_EQ(r.err, err) << cmd;
     EXPECT_EQ(r.rc, rc) << cmd;
   };
-  bad("[[ ab = (#X)ab ]]; print after", "jfsh: bad pattern: (#X)ab\n", 2);
-  bad("[[ a = (#c2)a ]]; print after", "jfsh: bad pattern: (#c2)a\n", 2);
-  bad("[[ ac = (#a)ac ]] || print no; print after", "jfsh: bad pattern: (#a)ac\n", 2);
-  bad("x=ab; y=${x#(#X)a}; print after", "jfsh: bad pattern: (#X)a\n", 1);
-  bad("x=ab; print ${x/(#X)\\*/b}; print after", "jfsh: bad pattern: (#X)*\n", 1);
-  bad("case ab in (#X)ab) print y;; esac; print after", "jfsh: bad pattern: (#X)ab\n", 0);
-  bad("print (#X)*", "jfsh: bad pattern: (#X)*\n", 1);
-  bad("setopt histsubstpattern; x=abc; print ${x:s/(#X)b/Z/}", "jfsh: bad pattern: (#X)b\n", 1);
+  bad("[[ ab = (#X)ab ]]; print after", "jfsh:1: bad pattern: (#X)ab\n", 2);
+  bad("[[ a = (#c2)a ]]; print after", "jfsh:1: bad pattern: (#c2)a\n", 2);
+  bad("[[ ac = (#a)ac ]] || print no; print after", "jfsh:1: bad pattern: (#a)ac\n", 2);
+  bad("x=ab; y=${x#(#X)a}; print after", "jfsh:1: bad pattern: (#X)a\n", 1);
+  bad("x=ab; print ${x/(#X)\\*/b}; print after", "jfsh:1: bad pattern: (#X)*\n", 1);
+  bad("case ab in (#X)ab) print y;; esac; print after", "jfsh:1: bad pattern: (#X)ab\n", 0);
+  bad("print (#X)*", "jfsh:1: bad pattern: (#X)*\n", 1);
+  bad("setopt histsubstpattern; x=abc; print ${x:s/(#X)b/Z/}", "jfsh:1: bad pattern: (#X)b\n", 1);
   for (strv p : {"(#a255)a", "#a", "a###", "*#", "*(#c2)", "a(#cx)", "a#(#c2)", "a(#i)(#c2)",
                  "(#se)a", "(#i", "^#", "a|(#X)", "a~(#X)"})
-    bad("p='" + str(p) + "'; [[ a = $~p ]]", "jfsh: bad pattern: " + str(p) + "\n", 2);
+    bad("p='" + str(p) + "'; [[ a = $~p ]]", "jfsh:1: bad pattern: " + str(p) + "\n", 2);
   EXPECT_EQ(out(sh, "for p in '(#a254)a' '(#)a' '(#q.)a' 'a(#c,2)' '(#a 1)a' '(#ia1)a'; do "
                     "[[ a = $~p ]]; print -n $?; done; print"),
             "000000\n");
@@ -1623,7 +1624,7 @@ TEST(Pattern13c, CountSyntax) {
             "00011\n");
   for (strv p : {"(a)(#c- 1,2)", "(a)(#c--1,2)"}) {
     auto r = sh.run("p='" + str(p) + "'; [[ a = $~p ]]");
-    EXPECT_EQ(r.err, "jfsh: bad pattern: " + str(p) + "\n");
+    EXPECT_EQ(r.err, "jfsh:1: bad pattern: " + str(p) + "\n");
   }
 }
 

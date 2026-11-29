@@ -37,6 +37,7 @@
 #include <memory>
 
 #include <jfsh/core/aliases.h>
+#include <jfsh/core/warn.h>
 #include <jfsh/exec/executor.h>
 #include <jfsh/modules/support.h>
 
@@ -213,7 +214,7 @@ opt<long> whole_int(const str& s) {
 // "not an identifier", which ends the command line.
 bool ident(ExecContext& ctx, const str& name) {
   if (zsh_isident(name)) return true;
-  s::fprintf(stderr, "jfsh: not an identifier: %s\n", name.c_str());
+  zwarnf("not an identifier: %s", name.c_str());
   ctx.aborting = ctx.abort_line = true;
   return false;
 }

@@ -42,6 +42,7 @@
 
 #include <jfsh/core/aliases.h>
 #include <jfsh/core/utf8.h>
+#include <jfsh/core/warn.h>
 
 namespace jfsh {
 
@@ -461,9 +462,9 @@ struct PromptExpander {
       calc /= 10;
     }
     if (trunc) {
-      s::fprintf(stderr, "jfsh: number truncated after %d digits: %.*s\n",
-                 static_cast<int>(*trunc - from), static_cast<int>(src.size() - from),
-                 src.data() + from);
+      zwarnf("number truncated after %d digits: %.*s",
+             static_cast<int>(*trunc - from), static_cast<int>(src.size() - from),
+             src.data() + from);
     }
     return static_cast<int>(static_cast<s::int64_t>(calc));
   }

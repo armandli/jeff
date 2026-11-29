@@ -225,16 +225,16 @@ TEST(Matcher, BadSpecifications) {
     s::ofstream{err};   // empty it for the next one
     return ss.str() + t.var("rc");
   };
-  EXPECT_EQ(check("q:x=y"), "jfsh: compadd: unknown match specification character `q'\n1");
-  EXPECT_EQ(check("m:x"), "jfsh: compadd: missing word pattern\n1");
-  EXPECT_EQ(check("m:[ab=y"), "jfsh: compadd: unterminated character class\n1");
-  EXPECT_EQ(check("m:*=y"), "jfsh: compadd: invalid pattern character `*'\n1");
-  EXPECT_EQ(check("m:a=*"), "jfsh: compadd: need anchor for `*'\n1");
-  EXPECT_EQ(check("x:foo"), "jfsh: compadd: unexpected pattern following x: specification\n1");
-  EXPECT_EQ(check("r:a"), "jfsh: compadd: missing right anchor\n1");
-  EXPECT_EQ(check("l:a|"), "jfsh: compadd: missing line pattern\n1");
-  EXPECT_EQ(check("m:="), "jfsh: compadd: need non-empty word or line pattern\n1");
-  EXPECT_EQ(check("l:a||"), "jfsh: compadd: missing right anchor\n1");
+  EXPECT_EQ(check("q:x=y"), "f:compadd: unknown match specification character `q'\n1");
+  EXPECT_EQ(check("m:x"), "f:compadd: missing word pattern\n1");
+  EXPECT_EQ(check("m:[ab=y"), "f:compadd: unterminated character class\n1");
+  EXPECT_EQ(check("m:*=y"), "f:compadd: invalid pattern character `*'\n1");
+  EXPECT_EQ(check("m:a=*"), "f:compadd: need anchor for `*'\n1");
+  EXPECT_EQ(check("x:foo"), "f:compadd: unexpected pattern following x: specification\n1");
+  EXPECT_EQ(check("r:a"), "f:compadd: missing right anchor\n1");
+  EXPECT_EQ(check("l:a|"), "f:compadd: missing line pattern\n1");
+  EXPECT_EQ(check("m:="), "f:compadd: need non-empty word or line pattern\n1");
+  EXPECT_EQ(check("l:a||"), "f:compadd: missing right anchor\n1");
 }
 
 // ---- Condition codes ---------------------------------------------------------------
@@ -280,10 +280,10 @@ TEST(CompletionConditions, ParsedAsZshDoes) {
 TEST(CompletionConditions, OnlyInCompletionFunctions) {
   test::Shell sh;
   auto r = sh.run("[[ -prefix x ]]; echo rc=$?");
-  EXPECT_EQ(r.err, "jfsh: condition can only be used in completion function\n");
+  EXPECT_EQ(r.err, "jfsh:1: condition can only be used in completion function\n");
   EXPECT_EQ(r.out, "");
-  EXPECT_EQ(sh.run("[[ -foo x y ]]").err, "jfsh: unknown condition: -foo\n");
-  EXPECT_EQ(sh.run("f() { [[ -prefix x y z ]] }; f").err, "jfsh: unknown condition: -prefix\n");
+  EXPECT_EQ(sh.run("[[ -foo x y ]]").err, "jfsh:1: unknown condition: -foo\n");
+  EXPECT_EQ(sh.run("f() { [[ -prefix x y z ]] }; f").err, "f: unknown condition: -prefix\n");
   EXPECT_EQ(sh.run("f() { [[ -prefix 2 x* ]] && [[ -between a b ]] }; which f").out,
             "f () {\n\t[[ -prefix 2 x* ]] && [[ -between a b ]]\n}\n");
 }
@@ -298,8 +298,8 @@ TEST(Computil, LoadsAsAModule) {
             "compfiles: builtin\ncompgroups: builtin\n");
   for (strv b : {"comptags -i x", "comptry a", "compdescribe -i a b", "compvalues -i a b",
                  "compfiles -r a b", "compgroups a"})
-    EXPECT_EQ(sh.run(str(b)).err, "jfsh: " + str(b.substr(0, b.find(' ')))
-                                    + ": can only be called from completion function\n");
+    EXPECT_EQ(sh.run(str(b)).err, "jfsh:" + str(b.substr(0, b.find(' ')))
+                                    + ":1: can only be called from completion function\n");
 }
 
 TEST(Computil, ComptagsAndComptry) {
@@ -424,12 +424,12 @@ TEST(Computil, Compvalues) {
   s::ifstream in(err);
   s::stringstream ss;
   ss << in.rdbuf();
-  EXPECT_EQ(ss.str(), "jfsh: compvalues: not enough arguments\n"
-                      "jfsh: compvalues: not enough arguments\n"
-                      "jfsh: compvalues: invalid argument: (a\n"
-                      "jfsh: compvalues: invalid value definition: a[x\n"
-                      "jfsh: compvalues: no multi-letter values with empty separator allowed\n"
-                      "jfsh: compvalues: no value with argument with empty separator allowed\n");
+  EXPECT_EQ(ss.str(), "f:compvalues: not enough arguments\n"
+                      "f:compvalues: not enough arguments\n"
+                      "f:compvalues: invalid argument: (a\n"
+                      "f:compvalues: invalid value definition: a[x\n"
+                      "f:compvalues: no multi-letter values with empty separator allowed\n"
+                      "f:compvalues: no value with argument with empty separator allowed\n");
 }
 
 TEST(Computil, Compfiles) {

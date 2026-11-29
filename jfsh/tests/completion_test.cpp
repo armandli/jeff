@@ -51,8 +51,8 @@ struct WRig : Rig {
 
 TEST(CompletionWidget, DefinedWithZleC) {
   Shell sh;
-  EXPECT_EQ(sh.run("zle -C a b c").err, "jfsh: zle: invalid widget `b'\n");
-  EXPECT_EQ(sh.run("zle -C a complete-word").err, "jfsh: zle: not enough arguments for -C\n");
+  EXPECT_EQ(sh.run("zle -C a b c").err, "jfsh:zle:1: invalid widget `b'\n");
+  EXPECT_EQ(sh.run("zle -C a complete-word").err, "jfsh:zle:1: not enough arguments for -C\n");
   sh.run("zle -C foo complete-word bar");
   EXPECT_EQ(sh.run("zle -l -L").out, "zle -C foo complete-word bar\n");
   EXPECT_EQ(sh.run("zle -l").out, "foo -C complete-word bar\n");
@@ -541,8 +541,8 @@ TEST(CompletionBuiltins, OnlyInCompletionFunctions) {
   for (strv b : {"compadd x", "compset -p 1", "compquote x"}) {
     auto r = sh.run(str(b));
     EXPECT_EQ(r.rc, 1);
-    EXPECT_EQ(r.err, "jfsh: " + str(b.substr(0, b.find(' ')))
-                         + ": can only be called from completion function\n");
+    EXPECT_EQ(r.err, "jfsh:" + str(b.substr(0, b.find(' ')))
+                         + ":1: can only be called from completion function\n");
   }
 }
 

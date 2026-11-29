@@ -115,7 +115,7 @@ TEST(CompctlM11Review, Alternatives) {
             "compctl ls\n");
   r = compctl(sh, "compctl -f + -- ls");
   EXPECT_EQ(r.rc, 1);
-  EXPECT_EQ(r.err, "jfsh: compctl: bad option: --\n");
+  EXPECT_EQ(r.err, "jfsh:compctl:2: bad option: --\n");
 }
 
 TEST(CompctlM11Review, ExtendedConditions) {
@@ -156,7 +156,7 @@ TEST(CompctlM11Review, SpecialCompctls) {
             "DEFAULT -g '*.x' + -f\n"
             "FIRST -x 'p[1,1]' -c\n");
   r = compctl(sh, "compctl -C -f ls; echo $?; compctl -L -C");
-  EXPECT_EQ(r.err, "jfsh: compctl: extraneous commands ignored\n");
+  EXPECT_EQ(r.err, "jfsh:compctl:2: extraneous commands ignored\n");
   EXPECT_EQ(r.out, "0\ncompctl -C -f\n");
 }
 
@@ -165,7 +165,7 @@ TEST(CompctlM11Review, GlobalMatchers) {
   auto r = compctl(sh,
       "compctl -M 'm:{a-z}={A-Z}' 'r:|.=*'; echo $?; compctl -L -M; compctl -M x; echo $?\n"
       "compctl | tail -1");
-  EXPECT_EQ(r.err, "jfsh: compctl: missing `:'\n");
+  EXPECT_EQ(r.err, "jfsh:compctl:2: missing `:'\n");
   EXPECT_EQ(r.out,
             "1\n"
             "compctl -M 'm:{a-z}={A-Z}' 'r:|.=*'\n"
@@ -202,22 +202,22 @@ TEST(CompctlM11Review, Errors) {
   for (const auto& c : cases) {
     auto r = compctl(sh, c.src);
     EXPECT_EQ(r.rc, 1) << c.src;
-    EXPECT_EQ(r.err, "jfsh: compctl: " + str(c.err) + "\n") << c.src;
+    EXPECT_EQ(r.err, "jfsh:compctl:2: " + str(c.err) + "\n") << c.src;
   }
   // `compctl + name' of nothing is quiet; -y without its argument only warns.
   auto r = compctl(sh, "compctl + ls; echo $?; compctl -y > /dev/null; echo $?");
   EXPECT_EQ(r.out, "0\n0\n");
-  EXPECT_EQ(r.err, "jfsh: compctl: function/variable expected after -y\n");
+  EXPECT_EQ(r.err, "jfsh:compctl:2: function/variable expected after -y\n");
 }
 
 TEST(CompctlM11Review, CompcallOutsideCompletion) {
   Shell sh;
   auto r = compctl(sh, "compcall");
   EXPECT_EQ(r.rc, 1);
-  EXPECT_EQ(r.err, "jfsh: compcall: can only be called from completion function\n");
+  EXPECT_EQ(r.err, "jfsh:compcall:2: can only be called from completion function\n");
   r = compctl(sh, "compcall -x");
   EXPECT_EQ(r.rc, 1);
-  EXPECT_EQ(r.err, "jfsh: compcall: bad option: -x\n");
+  EXPECT_EQ(r.err, "jfsh:compcall:2: bad option: -x\n");
 }
 
 TEST(CompctlM11Review, CompletionAlternativesAndConditions) {

@@ -40,6 +40,7 @@
 #include <jfsh/builtins/math.h>
 #include <jfsh/builtins/util.h>
 #include <jfsh/core/aliases.h>
+#include <jfsh/core/warn.h>
 #include <jfsh/exec/executor.h>
 #include <jfsh/modules/support.h>
 
@@ -203,7 +204,7 @@ int cond_pcre_match(const str& lhs, const str& rhs, ExecContext& ctx) {
   bool bash = ctx.opts.get(OPT_BASHREMATCH);
   str re = rhs;
   if (re.find('\0') != str::npos) {
-    s::fprintf(stderr, "jfsh: embedded NULs in PCRE pattern terminate pattern\n");
+    zwarnf("embedded NULs in PCRE pattern terminate pattern");
     re.resize(re.find('\0'));
   }
   int errcode = 0;
@@ -211,22 +212,22 @@ int cond_pcre_match(const str& lhs, const str& rhs, ExecContext& ctx) {
   pcre2_code* pat = pcre2_compile(reinterpret_cast<PCRE2_SPTR>(re.c_str()), re.size(), opts,
                                   &errcode, &erroffset, nullptr);
   if (not pat) {
-    s::fprintf(stderr, "jfsh: failed to compile regexp /%s/: %s\n", rhs.c_str(),
-               pcre_message(errcode).c_str());
+    zwarnf("failed to compile regexp /%s/: %s", rhs.c_str(),
+           pcre_message(errcode).c_str());
     return 1;
   }
   pcre2_match_data* md = pcre2_match_data_create_from_pattern(pat, nullptr);
   int r = pcre2_match(pat, reinterpret_cast<PCRE2_SPTR>(lhs.data()), lhs.size(), 0, 0, md, nullptr);
   int ret = 1;
   if (r == 0) {
-    s::fprintf(stderr, "jfsh: reportable zsh problem: pcre_exec() returned 0\n");
+    zwarnf("reportable zsh problem: pcre_exec() returned 0");
     ret = 0;
   } else if (r > 0) {
     get_substrings(ctx, lhs, pcre2_get_ovector_pointer(md), r, bash ? nullptr : "MATCH",
                    bash ? "BASH_REMATCH" : "match", false, bash, not bash);
     ret = 0;
   } else if (r != PCRE2_ERROR_NOMATCH) {
-    s::fprintf(stderr, "jfsh: pcre_exec() error [%d]\n", r);
+    zwarnf("pcre_exec() error [%d]", r);
   }
   pcre2_match_data_free(md);
   pcre2_code_free(pat);
