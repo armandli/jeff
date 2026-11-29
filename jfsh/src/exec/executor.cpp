@@ -25,9 +25,11 @@
 #include <jfsh/builtins/builtins.h>
 #include <jfsh/builtins/cond.h>
 #include <jfsh/builtins/math.h>
+#include <jfsh/builtins/util.h>
 #include <jfsh/core/aliases.h>
 #include <jfsh/core/read_file.h>
 #include <jfsh/core/stack.h>
+#include <jfsh/core/utf8.h>
 #include <jfsh/editor/completion.h>
 #include <jfsh/editor/editor.h>
 #include <jfsh/editor/zle.h>
@@ -252,21 +254,81 @@ static Redirection fetch_redir(ExecState& es) {
   return r;
 }
 
+// The first top-level comma of a subscript as written, from `from`:
+// outside parentheses, brackets and braces (`$(…)`, `${…}` too).  As zsh's
+// getarg finds it, a quoted or escaped one counts (`a["2,3"]=Q`).  npos
+// when there is none.
+static s::size_t written_comma(strv sub, s::size_t from) {
+  int depth = 0;
+  for (s::size_t i = from; i < sub.size(); ++i) {
+    char c = sub[i];
+    if (c == '(' or c == '[' or c == '{') {
+      ++depth;
+    } else if ((c == ')' or c == ']' or c == '}') and depth > 0) {
+      --depth;
+    } else if (c == ',' and depth == 0) {
+      return i;
+    }
+  }
+  return strv::npos;
+}
+
+s::size_t note_written_subscript(Assignment& a, strv written) {
+  s::size_t flags_len = written.starts_with('(') ? written_flags_length(written) : 0;
+  // Flags only as written: `h[($k)x]` has none, whatever $k holds.
+  a.subscript_flags = flags_len > 0;
+  a.subscript_whole = written == "@" or written == "*";
+  auto comma = written_comma(written, flags_len);
+  a.subscript_comma = comma != strv::npos;
+  // A second bound with written flags of its own (`a[2,(i)z]`).
+  a.subscript_hi_flags = a.subscript_comma and written_flags_length(written.substr(comma + 1)) > 0;
+  return flags_len;
+}
+
 // Expands an assignment's value in place: a scalar without splitting, an
 // array like command arguments.
 static Result<void> expand_assignment(Expander& ex, Assignment& a) {
   if (auto lb = a.name.find('['); lb != str::npos and a.name.back() == ']') {
     strv raw = strv(a.name).substr(lb + 1, a.name.size() - lb - 2);
-    int depth = 0;
-    for (char c : raw) {
-      if (c == '(' or c == '[' or c == '{') ++depth;
-      else if (c == ')' or c == ']' or c == '}') --depth;
-      else if (c == ',' and depth == 0) { a.subscript_comma = true; break; }
+    // zsh's parse_subscript: unbalanced parentheses (escaped ones don't
+    // count) make no subscript, so the word is no identifier.
+    // `$(…)` and `${…}` are skipped; quoted parentheses count, as zsh's.
+    int parens = 0;
+    for (s::size_t i = 0; i < raw.size() and parens >= 0; ++i) {
+      char c = raw[i];
+      if (c == '\\') {
+        ++i;
+      } else if (c == '$' and i + 1 < raw.size() and (raw[i + 1] == '(' or raw[i + 1] == '{')) {
+        char open = raw[++i], close = open == '(' ? ')' : '}';
+        for (int nest = 1; nest > 0 and ++i < raw.size();) {
+          char d = raw[i];
+          if (d == '\\') {
+            ++i;
+          } else if (d == '\'') {
+            while (++i < raw.size() and raw[i] != '\'') {}
+          } else if (d == '"' or d == '`') {
+            while (++i < raw.size() and raw[i] != d)
+              if (raw[i] == '\\') ++i;
+          } else if (d == open) {
+            ++nest;
+          } else if (d == close) {
+            --nest;
+          }
+        }
+      } else if (c == '(') {
+        ++parens;
+      } else if (c == ')') {
+        --parens;
+      }
     }
-    a.subscript_whole = raw == "@" or raw == "*";
-    auto sub = ex.scalar(raw);
+    if (parens != 0)
+      return s::unexpected(ShellError{ErrorKind::ExecError, "not an identifier: " + a.name});
+    // Flags as written stay as written (no quote removal in a separator,
+    // `(pws:\t:)`); the rest is expanded.
+    s::size_t flags_len = note_written_subscript(a, raw);
+    auto sub = ex.scalar(raw.substr(flags_len));
     if (not sub) return s::unexpected(sub.error());
-    a.subscript = s::move(*sub);
+    a.subscript = str(raw.substr(0, flags_len)) + s::move(*sub);
     a.name.resize(lb);
   }
   if (a.array) {
@@ -1724,10 +1786,8 @@ int Executor::exec_select(ExecState& es, WordCode head) {
     str choice = (n >= 1
                   and static_cast<s::size_t>(n) <= values.size())
                        ? values[static_cast<s::size_t>(n) - 1] : str{};
-    if (not assign_var(names[0], s::move(choice))) {
-      rc = 1;
-      break;
-    }
+    // A failed assignment is zsh's zerr: the line ends, the status stays.
+    if (not assign_var(names[0], s::move(choice))) break;
     es.pc = body;
     rc = exec_list(es, EF_NONE);
     if (loop_done()) break;
@@ -3138,6 +3198,138 @@ static Result<void> set_numeric(ExecContext& ctx, Param& p, const Assignment& a)
   return {};
 }
 
+// One key of an association: through a special's handlers, or the table.
+static Result<void> assign_hash_element(Param& p, const Assignment& a, const str& key) {
+  if (p.handlers and p.handlers->readonly_elem and p.handlers->readonly_elem(key))
+    return s::unexpected(ShellError{ErrorKind::ExecError, "read-only variable: " + key});
+  if (p.handlers and p.handlers->set_elem) {
+    str value = a.value;
+    if (a.append and p.handlers->get_elem)
+      value = p.handlers->get_elem(key).value_or("") + value;
+    p.handlers->set_elem(key, s::move(value));
+    return {};
+  }
+  if (p.is_readonly())
+    return s::unexpected(ShellError{ErrorKind::ExecError,
+        "read-only variable: " + a.name});
+  if (auto* h = p.hash_ptr(); h and p.is_set()) {
+    str& slot = (*h)[key];
+    slot = a.append ? slot + a.value : a.value;
+    return {};
+  }
+  auto h = p.hash();
+  h[key] = a.append ? h[key] + a.value : a.value;
+  p.set(s::move(h));
+  return {};
+}
+
+// Subscript flags as written (`(rb:2:)pat`), as zsh's getarg reads them:
+// a search kind, (e), word splitting (w, s:x:), and the arguments of n and
+// b.  A flag whose argument has no closing delimiter makes the whole
+// subscript the key itself (`(n2)x`).
+struct WrittenFlags {
+  str        sep, nth_expr, begin_expr;
+  strv       rest;           // the subscript after the flags
+  char       kind  = 0;      // r R i I k K, or 0
+  bool       exact = false;
+  bool       words = false;    // w or f: the scalar's words
+  bool       sep_given = false;
+  bool       escapes = false;  // p
+  bool       literal = false;
+};
+
+static WrittenFlags written_flags(strv key) {
+  WrittenFlags f;
+  s::size_t i = 1;
+  while (i < key.size() and key[i] != ')') {
+    char c = key[i++];
+    if (c == 'n' or c == 'b' or c == 's') {
+      if (i >= key.size()) { f.literal = true; return f; }
+      // zsh's get_strarg: an opening bracket closes with its pair.
+      char open = key[i++];
+      char delim = open == '(' ? ')' : open == '[' ? ']' : open == '{' ? '}'
+                 : open == '<' ? '>' : open;
+      auto end = key.find(delim, i);
+      if (end == strv::npos) {
+        f.literal = true;
+        return f;
+      }
+      (c == 'n' ? f.nth_expr : c == 'b' ? f.begin_expr : f.sep) = str(key.substr(i, end - i));
+      if (c == 's') f.sep_given = true;
+      i = end + 1;
+    } else if (strv("rRiIkK").find(c) != strv::npos) {
+      f.kind = c;
+    } else if (c == 'e') {
+      f.exact = true;
+    } else if (c == 'w') {
+      f.words = true;
+    } else if (c == 'f') {
+      f.words = true;   // words split at newlines
+      f.sep = "\n";
+      f.sep_given = true;
+    } else if (c == 'p') {
+      f.escapes = true;
+    } else {
+      f.literal = true;   // no flag: the subscript is the key itself
+      return f;
+    }
+  }
+  if (i >= key.size()) {
+    f.literal = true;     // no closing parenthesis
+    return f;
+  }
+  // (p): the separator's escapes are read as print reads them.
+  if (f.escapes and f.sep_given) f.sep = unescape_sep(f.sep);
+  f.rest = i < key.size() ? key.substr(i + 1) : strv{};
+  return f;
+}
+
+// How much of `key` its written flags take: none when it has none, or when
+// one is malformed (the whole is then the key).
+s::size_t written_flags_length(strv key) {
+  if (not key.starts_with('(')) return 0;
+  WrittenFlags f = written_flags(key);
+  return f.literal ? 0 : key.size() - f.rest.size();
+}
+
+// Whether the subscript as written starts with flags.
+// (Assignment::subscript_flags says so; the expanded rest is never read
+// as flags.)
+static bool has_written_flags(const Assignment& a, strv key) {
+  return a.subscript_flags and key.starts_with('(');
+}
+
+// h[(flags)key]=v, as zsh's getarg for an association: the flags drop off
+// and the rest is the key; a search (r R k K i I) picks elements, which
+// can't be assigned: "slice" when it finds one (or for R K I), else "set
+// associative array to scalar".  The pattern is the expanded text, never
+// expanded again.
+static Result<str> hash_flags_key(ExecContext& ctx, const Assignment& a, strv key) {
+  WrittenFlags f = written_flags(key);
+  if (f.literal) return str(key);
+  if (not f.kind) return str(f.rest);
+  bool match = f.kind == 'R' or f.kind == 'K' or f.kind == 'I';
+  if (not match) {
+    bool ext = ctx.opts.extended_glob(), mb = ctx.opts.multibyte();
+    auto pat = CompiledPattern::compile(f.rest, false, ext, mb);
+    auto test = [&](strv text) { return f.exact ? text == f.rest : pat.matches(text); };
+    auto raw = ctx.params.lookup(a.name);
+    static const umap<str, str> NONE;
+    const umap<str, str>& h = raw and raw->get().is_hash() ? raw->get().hash_ref() : NONE;
+    for (const auto& [k, v] : h) {
+      // (k): each key is a pattern for the subscript, (e) or not.
+      if ((f.kind == 'r' and test(v)) or (f.kind == 'i' and test(k))
+          or (f.kind == 'k' and CompiledPattern::compile(k, false, ext, mb).matches(f.rest))) {
+        match = true;
+        break;
+      }
+    }
+  }
+  return s::unexpected(ShellError{ErrorKind::ExecError, a.name + (match
+      ? ": attempt to set slice of associative array"
+      : ": attempt to set associative array to scalar")});
+}
+
 // `name[sub]=value` (or `+=`, or `=(…)` for an array slice): one element
 // of an associative array — through the handlers of a special one such as
 // $mapfile — or of an ordinary array, which grows to fit.  On a scalar the
@@ -3154,27 +3346,11 @@ static Result<void> assign_element(ExecContext& ctx, const Assignment& a) {
     if (a.array or a.subscript_whole)
       return s::unexpected(ShellError{ErrorKind::ExecError,
           a.name + ": attempt to set slice of associative array"});
-    if (p.handlers and p.handlers->readonly_elem and p.handlers->readonly_elem(key))
-      return s::unexpected(ShellError{ErrorKind::ExecError, "read-only variable: " + key});
-    if (p.handlers and p.handlers->set_elem) {
-      str value = a.value;
-      if (a.append and p.handlers->get_elem)
-        value = p.handlers->get_elem(key).value_or("") + value;
-      p.handlers->set_elem(key, s::move(value));
-      return {};
-    }
-    if (p.is_readonly())
-      return s::unexpected(ShellError{ErrorKind::ExecError,
-          "read-only variable: " + a.name});
-    if (auto* h = p.hash_ptr(); h and p.is_set()) {
-      str& slot = (*h)[key];
-      slot = a.append ? slot + a.value : a.value;
-      return {};
-    }
-    auto h = p.hash();
-    h[key] = a.append ? h[key] + a.value : a.value;
-    p.set(s::move(h));
-    return {};
+    // Flags only as written (`h[(e)k]`), not from an expansion (`h[$k]`).
+    if (not has_written_flags(a, key)) return assign_hash_element(p, a, key);
+    auto stripped = hash_flags_key(ctx, a, key);
+    if (not stripped) return s::unexpected(stripped.error());
+    return assign_hash_element(p, a, *stripped);
   }
   if (auto p = ctx.params.lookup(a.name); p and p->get().is_readonly()) {
     return s::unexpected(ShellError{ErrorKind::ExecError,
@@ -3195,11 +3371,22 @@ static Result<void> assign_element(ExecContext& ctx, const Assignment& a) {
   } else if (p and p->get().is_set() and (p->get().is_integer() or p->get().is_float())) {
     // As in zsh, a number has no elements: the whole value is assigned,
     // once its subscript has been checked (`k=@; i[$k]=5` and `i[0]=5` fail).
-    if (not is_subscript_flags(key)) {
-      auto n = math_eval(key, ctx.params, math_options(ctx), &ctx.modules.math_funcs());
+    // As zsh's getindex on a number: a search or a word flag (w f s)
+    // leaves it alone; otherwise the index (after the flags, or all of a
+    // malformed subscript) must not be 0.
+    bool flagged = has_written_flags(a, key);
+    WrittenFlags f;
+    if (flagged) f = written_flags(key);
+    bool plain = not flagged or f.literal;
+    if (not plain and not f.kind and f.rest.find_first_not_of(" \t\n") == strv::npos)
+      return s::unexpected(ShellError{ErrorKind::ExecError, "bad math expression: empty string"});
+    if (plain or not (f.kind or f.words)) {
+      auto n = math_eval(plain ? strv(key) : f.rest, ctx.params, math_options(ctx),
+                         &ctx.modules.math_funcs());
       if (not n) return s::unexpected(n.error());
-      if (n->as_int() == 0 and not ctx.opts.get(OPT_KSH_ARRAYS)
-          and not ctx.opts.get(OPT_KSH_ZERO_SUBSCRIPT))
+      if (n->as_int() == 0
+          and (flagged or (not ctx.opts.get(OPT_KSH_ARRAYS)
+                           and not ctx.opts.get(OPT_KSH_ZERO_SUBSCRIPT))))
         return s::unexpected(ShellError{ErrorKind::ExecError,
             a.name + ": assignment to invalid subscript range"});
     }
@@ -3219,21 +3406,137 @@ static Result<void> assign_element(ExecContext& ctx, const Assignment& a) {
     return n->as_int();
   };
   s::int64_t first, last;
-  if (is_subscript_flags(key)) {
-    // a[(r)pat]=…: the element a search finds, as ${a[(i)pat]} gives it.
-    str flags = key.substr(1, key.find(')') - 1);
-    for (char& c : flags) c = c == 'r' ? 'i' : c == 'R' ? 'I' : c;
-    Expander ex{*ctx.executor, ctx};
-    auto v = ex.scalar("${" + a.name + "[(" + flags + ")" + key.substr(key.find(')') + 1) + "]}");
-    if (not v) return s::unexpected(v.error());
-    first = last = s::strtoll(v->c_str(), nullptr, 10);
-  } else {
-    s::size_t comma = str::npos;
-    for (s::size_t k = 0, depth = 0; k < key.size(); ++k) {
-      if (key[k] == '(' or key[k] == '[') ++depth;
-      else if ((key[k] == ')' or key[k] == ']') and depth > 0) --depth;
-      else if (key[k] == ',' and depth == 0) { comma = k; break; }
+  // Flags as written: a search (r R i I) picks the element, as
+  // ${a[(i)pat]} finds it; the others drop off with their arguments,
+  // leaving the index (on a scalar, w and s:x: count words).
+  strv idx = key;
+  WrittenFlags f;
+  if (has_written_flags(a, key)) {
+    f = written_flags(key);
+    if (not f.literal) idx = f.rest;
+    if (not f.literal and not f.kind and idx.find_first_not_of(" \t\n") == strv::npos)
+      return s::unexpected(ShellError{ErrorKind::ExecError, "bad math expression: empty string"});
+  }
+  bool ksh = ctx.opts.get(OPT_KSH_ARRAYS);
+  auto p = ctx.params.lookup(a.name);
+  bool scalar = p and p->get().is_set() and not p->get().is_array();
+  // One search: the index it gives, as the user counts (KSH_ARRAYS from
+  // 0): the first match, one past the end for r i, none (0) for R I.
+  bool searched_backward = false;   // the last search went from the end
+  auto search_index = [&](const WrittenFlags& g, strv pattern) -> Result<s::int64_t> {
+    SubscriptSearch q{g.kind, g.exact, 1, s::nullopt};
+    if (not g.nth_expr.empty()) {
+      auto nth = math(g.nth_expr);
+      if (not nth) return s::unexpected(nth.error());
+      q.nth = *nth;
     }
+    if (not g.begin_expr.empty()) {
+      auto beg = math(g.begin_expr);
+      if (not beg) return s::unexpected(beg.error());
+      q.begin = *beg;
+    }
+    bool mb = ctx.opts.multibyte();
+    auto pat = CompiledPattern::compile(pattern, false, ctx.opts.extended_glob(), mb);
+    static const vec<str> NONE;
+    const vec<str>& arr = p and p->get().is_set() and p->get().is_array() ? p->get().array_ref()
+                                                                          : NONE;
+    // The scalar's own text when it holds one (no copy), else its value.
+    const str* held = scalar ? s::get_if<str>(&p->get().value) : nullptr;
+    str made = scalar and not held ? p->get().scalar() : str{};
+    strv text = held ? strv(*held) : strv(made);
+    s::int64_t found = subscript_search(q, scalar ? nullptr : &arr, text, pattern, pat, ksh, mb);
+    s::int64_t n = static_cast<s::int64_t>(
+        scalar ? (mb ? code_point_count(text) : text.size()) : arr.size());
+    searched_backward = q.backward();
+    found = found ? found : searched_backward ? 0 : n + 1;
+    return ksh and found >= 1 ? found - 1 : found;
+  };
+  // The first top-level comma of the (expanded) subscript text.
+  auto top_comma = [](strv text) {
+    for (s::size_t k = 0, depth = 0; k < text.size(); ++k) {
+      if (text[k] == '(' or text[k] == '[') ++depth;
+      else if ((text[k] == ')' or text[k] == ']') and depth > 0) --depth;
+      else if (text[k] == ',' and depth == 0) return k;
+    }
+    return strv::npos;
+  };
+  // A top-level comma written in the subscript ends the first bound.
+  auto split_comma = [&](strv text) {
+    auto k = a.subscript_comma ? top_comma(text) : strv::npos;
+    if (k == strv::npos) return s::pair<strv, opt<strv>>{text, s::nullopt};
+    return s::pair<strv, opt<strv>>{text.substr(0, k), text.substr(k + 1)};
+  };
+  // A range's second bound may have flags of its own (`a[2,(i)z]`).
+  auto high_bound = [&](strv text) -> Result<s::int64_t> {
+    if (not a.subscript_hi_flags or not text.starts_with('(')) return math(text);
+    WrittenFlags g = written_flags(text);
+    if (g.literal) return math(text);
+    return g.kind ? search_index(g, g.rest) : math(g.rest);
+  };
+  if (not f.literal and f.kind) {
+    auto [lo_text, hi_text] = split_comma(f.rest);
+    // An (i)/(I) search gives an index, which can't start a range.
+    if (hi_text and (f.kind == 'i' or f.kind == 'I'))
+      return s::unexpected(ShellError{ErrorKind::ExecError, "invalid subscript"});
+    auto lo = search_index(f, lo_text);
+    if (not lo) return s::unexpected(lo.error());
+    first = last = *lo;
+    if (hi_text) {
+      // `a[(r)b,]=X`: a bound left out is bad arithmetic, as in zsh.
+      if (hi_text->find_first_not_of(" \t\n") == strv::npos)
+        return s::unexpected(ShellError{ErrorKind::ExecError,
+                                        "bad math expression: empty string"});
+      auto hi = high_bound(*hi_text);
+      if (not hi) return s::unexpected(hi.error());
+      last = *hi;
+    } else if (*lo == 0 and searched_backward and (f.kind == 'i' or f.kind == 'I') and not ksh) {
+      first = 1;   // an index search from the end finds nothing: before the
+      last  = 0;   // first (a[1,0])
+    }
+    // zsh's quirk: a[(i)pat]+=v appends to the index the search gave, not
+    // to the element (`x 2Q z`, `0Q x y z`).
+    if (a.append and not a.array and not hi_text and (f.kind == 'i' or f.kind == 'I')
+        and not scalar) {
+      return ctx.params.set_slice(a.name, ksh ? first + 1 : first, ksh ? last + 1 : last,
+                                  {s::to_string(*lo) + a.value}, false, false,
+                                  ctx.opts.multibyte());
+    }
+  } else if (not f.literal and f.words and scalar) {
+    // s[(w)2]=x: the second word of the scalar is replaced.
+    auto nth = math(split_comma(idx).first);
+    if (not nth) return s::unexpected(nth.error());
+    str text = p->get().scalar();
+    vec<s::pair<s::size_t, s::size_t>> spans;   // [begin, end) of each word
+    if (f.sep.empty()) {
+      str ifs = ctx.params.lookup("IFS") ? ctx.params.lookup("IFS")->get().scalar() : " \t\n";
+      for (s::size_t i = 0; i < text.size();) {
+        while (i < text.size() and ifs.find(text[i]) != str::npos) ++i;
+        if (i >= text.size()) break;
+        s::size_t b = i;
+        while (i < text.size() and ifs.find(text[i]) == str::npos) ++i;
+        spans.emplace_back(b, i);
+      }
+    } else if (not text.empty()) {
+      // As zsh's findword: empty fields don't count, but for the last.
+      for (s::size_t b = 0;;) {
+        auto e = text.find(f.sep, b);
+        s::size_t end = e == str::npos ? text.size() : e;
+        if (end > b or e == str::npos) spans.emplace_back(b, end);
+        if (e == str::npos) break;
+        b = e + f.sep.size();
+      }
+    }
+    // As zsh's getindex on words: the first bound only, kept in range.
+    auto count = static_cast<s::int64_t>(spans.size());
+    if (count == 0)
+      return s::unexpected(ShellError{ErrorKind::ExecError,
+          a.name + ": assignment to invalid subscript range"});
+    s::int64_t w = s::clamp<s::int64_t>(*nth < 0 ? *nth + count + 1 : *nth, 1, count);
+    auto [wb, we] = spans[static_cast<s::size_t>(w - 1)];
+    str v = a.append ? text.substr(wb, we - wb) + a.value : a.value;
+    return ctx.params.set_scalar(a.name, text.substr(0, wb) + v + text.substr(we));
+  } else {
+    s::size_t comma = top_comma(idx);
     // As zsh's getindex, an index from an expansion stops at its first
     // top-level comma (`i=2,3; a[$i]=x` sets a[2]); only a comma written
     // in the subscript makes a range (`a[2,3]=x`).
@@ -3241,13 +3544,13 @@ static Result<void> assign_element(ExecContext& ctx, const Assignment& a) {
     // A range with a bound left out (`a[2,]=x`) is bad arithmetic, as in
     // zsh, where an empty expression would otherwise be 0.
     auto blank = [](strv text) { return text.find_first_not_of(" \t\n") == strv::npos; };
-    if (range and (blank(strv(key).substr(0, comma)) or blank(strv(key).substr(comma + 1))))
-      if (auto whole = math(key); not whole) return s::unexpected(whole.error());
-    auto lo = math(strv(key).substr(0, comma));
+    if (range and (blank(idx.substr(0, comma)) or blank(idx.substr(comma + 1))))
+      if (auto whole = math(idx); not whole) return s::unexpected(whole.error());
+    auto lo = math(idx.substr(0, comma));
     if (not lo) return s::unexpected(lo.error());
     first = last = *lo;
     if (range) {
-      auto hi = math(strv(key).substr(comma + 1));
+      auto hi = high_bound(idx.substr(comma + 1));
       if (not hi) return s::unexpected(hi.error());
       last = *hi;
     }
@@ -3318,6 +3621,10 @@ static Result<void> assign_one(ExecContext& ctx, const Assignment& a) {
 // readonly: an assignment to that fails), so assigning to the copy acts
 // as on the original and the original comes back afterwards.
 static Result<void> prefix_param(ParamTable& params, const str& name, bool exported) {
+  // A caller's private parameter can't be shadowed either.
+  if (params.private_blocks(name))
+    return s::unexpected(ShellError{ErrorKind::ExecError,
+                                    name + ": can't change parameter attribute"});
   auto outer = params.lookup(name);
   if (outer and outer->get().is_readonly())
     return s::unexpected(ShellError{ErrorKind::ExecError, "read-only variable: " + name});

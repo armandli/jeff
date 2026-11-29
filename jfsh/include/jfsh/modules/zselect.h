@@ -2,14 +2,14 @@
 #define JFSH_MODULES_ZSELECT_H
 // jfsh/modules/zselect.h — the `zsh/zselect` module (M11 Phase 11a).
 //
-// Contributes `zselect`: a shell-level binding of pselect(2).
+// Contributes `zselect`, select(2) on file descriptors, as zsh's:
 //
-//   zselect [-A arr] [-t timeout] [-r fd…] [-w fd…] [-e fd…]
+//   zselect [-rwe] [-t timeout] [-a array | -A assoc] fd …
 //
-// Waits for any of the listed fds to be readable (`-r`), writable (`-w`),
-// or to have an exceptional condition (`-e`).  `-t secs` sets a timeout
-// (fractional seconds; 0 means poll).  With `-A arr`, the ready fds are
-// stored as "r:fd" / "w:fd" / "e:fd" entries; without, they go to stdout.
+// `-r`, `-w` and `-e` say which set the following fds go to (read by
+// default); `-t` is in hundredths of a second.  The ready fds go to
+// $reply (or the -a array) as `-r 0 -w 1`, or to the -A association as
+// fd → "rw".  0 when one is ready, 1 on a timeout or an error.
 
 #include <jfsh/modules/module.h>
 

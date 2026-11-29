@@ -1113,27 +1113,28 @@ TEST(Modules, LanginfoIsAnAssociativeArray) {
 // M11 Phase 11a: zsh/zselect.
 // ---------------------------------------------------------------------------
 
-TEST(Modules, ZselectNoFdsNoTimeoutErrors) {
+TEST(Modules, ZselectNoFdsWaitsForTheTimeout) {
   Shell sh;
-  auto r = sh.run("zmodload zsh/zselect; zselect");
-  EXPECT_NE(r.rc, 0);
-  EXPECT_NE(r.err.find("no fds"), std::string::npos);
+  // As zsh's: no fds is no error, select just waits (here 0.1 s).
+  auto r = sh.run("zmodload zsh/zselect; zselect -t 10");
+  EXPECT_EQ(r.rc, 1);
+  EXPECT_EQ(r.err, "");
 }
 
 TEST(Modules, ZselectBadFdErrors) {
   Shell sh;
   auto r = sh.run("zmodload zsh/zselect; zselect -t 10 -r notanint");
   EXPECT_NE(r.rc, 0);
-  EXPECT_NE(r.err.find("bad fd"), std::string::npos);
+  EXPECT_NE(r.err.find("expecting file descriptor: notanint"), std::string::npos);
 }
 
 TEST(Modules, ZselectReadyStdinOnPipe) {
   Shell sh;
   // Write to a pipe; the read side should be ready immediately.
   // We use a here-string to feed data to zselect's own stdin (fd 0).
-  auto r = sh.run("zmodload zsh/zselect; zselect -t 100 -r 0 <<<x");
+  auto r = sh.run("zmodload zsh/zselect; zselect -t 100 -r 0 <<<x; print -r -- $reply");
   EXPECT_EQ(r.rc, 0);
-  EXPECT_EQ(r.out, "r:0\n");
+  EXPECT_EQ(r.out, "-r 0\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -1170,16 +1171,14 @@ TEST(Modules, ZsocketListenAcceptConnectRoundTrip) {
   EXPECT_NE(r.out.find("yes"), std::string::npos);
 }
 
-TEST(Modules, ZsocketBadPathTooLongFails) {
+TEST(Modules, ZsocketLongPathIsCutToFit) {
   Shell sh;
-  // UNIX sockaddr_un.sun_path is 108 bytes on Linux; a 200-char name
-  // definitely exceeds it.
+  TempDir td;
+  // As zsh's strncpy into sun_path: a name too long is cut, not refused.
   str too_long(200, 'a');
-  auto r = sh.run(
-      "zmodload zsh/net/socket\n"
-      "zsocket -l " + too_long);
-  EXPECT_NE(r.rc, 0);
-  EXPECT_NE(r.err.find("path too long"), std::string::npos);
+  auto r = sh.run("zmodload zsh/net/socket\n(builtin cd " + td.path.string() + " && zsocket -l "
+                  + too_long + ")");
+  EXPECT_EQ(r.rc, 0) << r.err;
 }
 
 // ---------------------------------------------------------------------------

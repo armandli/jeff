@@ -95,6 +95,10 @@ private:
 // zsh's ztrftime, as %D{…} uses it (fc -t, -i, -E, -f too).
 str ztrftime(strv fmt, const struct tm& tm, long nsec = 0);
 
+// The SGR sequence %F{name} (fg) or %K{name} gives, nullopt when `name`
+// is no colour (zsh's match_colour).
+opt<str> prompt_color(strv name, bool fg);
+
 // zsh/nearcolor (M11): while set, a `%F{#rrggbb}` / `%K{#rrggbb}` colour
 // is handed here for the SGR sequence to use instead of a 24-bit one, so a
 // terminal without truecolor gets the nearest palette colour.

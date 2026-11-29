@@ -276,7 +276,12 @@ str color_seq(strv spec, bool fg) {
     } else {
       return def;
     }
-    if (truecolor_mapper) return truecolor_mapper(r, g, b, fg);
+    // zsh/nearcolor's hook: a palette colour, or none ("") for a terminal
+    // with neither 256 nor 88 colours, which shows the default.
+    if (truecolor_mapper) {
+      str mapped = truecolor_mapper(r, g, b, fg);
+      return mapped.empty() ? def : mapped;
+    }
     char buf[48];
     s::snprintf(buf, sizeof buf, "\x1b[%d;2;%u;%u;%um", fg ? 38 : 48, r, g, b);
     return buf;
@@ -307,6 +312,8 @@ opt<str> color_spec(strv name, bool fg) {
 }  // namespace
 
 str ztrftime(strv fmt, const struct tm& tm, long nsec) { return format_time(fmt, tm, nsec); }
+
+opt<str> prompt_color(strv name, bool fg) { return color_spec(name, fg); }
 
 // One expansion of a prompt string.
 struct PromptExpander {

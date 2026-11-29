@@ -7,9 +7,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <fcntl.h>
+#include <sys/stat.h>
 
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <utility>
 
 #include <jfsh/core/aliases.h>
 #include <jfsh/core/param.h>
@@ -77,6 +81,75 @@ inline bool set_iparam(ExecContext& ctx, const str& name, s::int64_t v) {
   if (fresh)
     if (auto p = ctx.params.lookup_raw(name)) p->get().set(v);
   return true;
+}
+
+// zsh's setaparam: `name` becomes an array of `value`.  A failure is
+// reported as zsh's zerr does, and ends the command line.
+inline bool set_aparam(ExecContext& ctx, const str& name, vec<str> value) {
+  if (auto r = ctx.params.set_array(name, s::move(value)); not r) {
+    s::fprintf(stderr, "jfsh: %s\n", r.error().message.c_str());
+    ctx.aborting = ctx.abort_line = true;
+    return false;
+  }
+  return true;
+}
+
+// zsh's sethparam: `name` becomes an association of the key/value pairs
+// (an existing parameter of another type is replaced).
+inline bool set_hparam(ExecContext& ctx, const str& name, vec<str> pairs) {
+  // A caller's private parameter: zsh's createparam refuses it.
+  if (ctx.params.private_blocks(name)) {
+    s::fprintf(stderr, "jfsh: %s: can't change parameter attribute\n", name.c_str());
+    ctx.aborting = ctx.abort_line = true;
+    return false;
+  }
+  auto p = ctx.params.lookup(name);
+  if (not p or not p->get().is_hash()) {
+    if (p and p->get().is_readonly()) {
+      s::fprintf(stderr, "jfsh: read-only variable: %s\n", name.c_str());
+      ctx.aborting = ctx.abort_line = true;
+      return false;
+    }
+    (void)ctx.params.unset(name);
+    // Made where an assignment makes it: global, unless a local exists.
+    if (not set_aparam(ctx, name, {})) return false;
+    if (auto q = ctx.params.lookup(name)) q->get().set(umap<str, str>{});
+  }
+  return set_aparam(ctx, name, s::move(pairs));
+}
+
+// zsh's movefd: the descriptor moved to 10 or above.
+inline int movefd(int fd) {
+  if (fd < 0 or fd >= 10) return fd;
+  int nfd = ::fcntl(fd, F_DUPFD, 10);
+  ::close(fd);
+  return nfd;
+}
+
+// The descriptors modules opened for the user (zsh's addmodulefd with
+// FDT_EXTERNAL: zsocket's, ztcp's), with the file each was open on, so a
+// number the user closed and reused no longer counts.
+inline umap<int, s::pair<dev_t, ino_t>>& module_fds() {
+  static umap<int, s::pair<dev_t, ino_t>> fds;
+  return fds;
+}
+
+inline void note_module_fd(int fd) {
+  struct stat st{};
+  if (fd >= 0 and ::fstat(fd, &st) == 0) module_fds()[fd] = {st.st_dev, st.st_ino};
+}
+
+inline void forget_module_fd(int fd) { module_fds().erase(fd); }
+
+// zsh's `fdtable[fd] != FDT_UNUSED` for a descriptor a module is asked to
+// use (zsocket -d, ztcp -d): standard input, output and error, the
+// shell's own above 9, and those modules opened, while they are open.
+inline bool fd_in_use_by_shell(int fd) {
+  struct stat st{};
+  if (fd < 0 or ::fstat(fd, &st) != 0) return false;
+  if (fd <= 2 or fd >= 10) return true;
+  auto it = module_fds().find(fd);
+  return it != module_fds().end() and it->second == s::pair{st.st_dev, st.st_ino};
 }
 
 // An environment variable set (or unset, with null) for the C library

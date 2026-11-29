@@ -117,6 +117,43 @@ static bool hidden_private(const Param& p, int scope, int current) noexcept {
   return (p.flags & PM_PRIVATE) and scope != current;
 }
 
+// zsh/param/private: a name whose only parameter is another scope's
+// private one, or this scope's private one after an unset, can't be
+// assigned: zsh's createparam finds the private (special) parameter and
+// refuses to change it ("can't change parameter attribute").
+bool ParamTable::private_blocks(strv name) const noexcept {
+  if (mPrivates == 0) return false;   // the common case: no private parameter
+  str key(name);
+  for (int i = static_cast<int>(mScopes.size()) - 1; i >= 0; --i) {
+    auto it = mScopes[static_cast<s::size_t>(i)].find(key);
+    if (it == mScopes[static_cast<s::size_t>(i)].end()) continue;
+    const Param& p = it->second;
+    if (hidden_private(p, i, local_scope())) {
+      // Seen through to an outer one, if there is one.
+      for (int j = i - 1; j >= 0; --j) {
+        auto o = mScopes[static_cast<s::size_t>(j)].find(key);
+        if (o != mScopes[static_cast<s::size_t>(j)].end()
+            and not hidden_private(o->second, j, local_scope()))
+          return false;
+      }
+      return true;
+    }
+    return (p.flags & PM_PRIVATE) and not p.is_set();
+  }
+  return false;
+}
+
+void ParamTable::mark_private(Param& p) noexcept {
+  if (not (p.flags & PM_PRIVATE)) {
+    p.flags |= PM_PRIVATE;
+    ++mPrivates;
+  }
+}
+
+static ShellError private_error(strv name) {
+  return ShellError{ErrorKind::ExecError, str(name) + ": can't change parameter attribute"};
+}
+
 optref<Param> ParamTable::lookup_raw(strv name) noexcept {
   str key(name);   // made once: find() wants a str
   for (int i = static_cast<int>(mScopes.size()) - 1; i >= 0; --i) {
@@ -202,6 +239,7 @@ Param& ParamTable::assign(
 Result<void> ParamTable::set_scalar(
     strv name, str value, bool append) {
   note_assigned(name);
+  if (private_blocks(name)) return s::unexpected(private_error(name));
   if (auto existing = lookup(name)) {
     Param& p = existing->get();
     if (p.is_readonly())
@@ -251,6 +289,7 @@ Result<void> ParamTable::set_scalar(
 Result<void> ParamTable::set_slice(
     strv name, s::int64_t first, s::int64_t last, vec<str> value, bool append,
     bool array, bool multibyte) {
+  if (private_blocks(name)) return s::unexpected(private_error(name));
   auto p = lookup(name);
   auto error = [](str msg) {
     return s::unexpected(ShellError{ErrorKind::ExecError, s::move(msg)});
@@ -340,6 +379,7 @@ Result<void> ParamTable::set_slice(
 
 Result<void> ParamTable::set_array(
     strv name, vec<str> words, bool append) {
+  if (private_blocks(name)) return s::unexpected(private_error(name));
   // A module's mark: the module comes in once.  One that came without the
   // parameter is the error, and nothing is assigned; a mark whose module
   // didn't load is replaced by the array, as zsh's.
@@ -448,6 +488,9 @@ Result<void> ParamTable::unset_element(strv name, const str& key) {
   auto existing = lookup_raw(name);
   if (not existing) return {};
   Param& p = existing->get();
+  // A special's read-only key ($langinfo's): the key is what is named.
+  if (p.handlers and p.handlers->readonly_elem and p.handlers->readonly_elem(key))
+    return s::unexpected(ShellError{ErrorKind::ExecError, "read-only variable: " + key});
   if (p.is_readonly() and not (p.handlers and p.handlers->unset_elem))
     return s::unexpected(ShellError{ErrorKind::ExecError,
         "read-only variable: " + str(name)});
@@ -649,6 +692,7 @@ void ParamTable::push_scope(bool prefix) {
 void ParamTable::pop_scope() {
   if (mScopes.size() <= 1) return;
   for (auto& [name, p] : mScopes.back()) {
+    if ((p.flags & PM_PRIVATE) and mPrivates > 0) --mPrivates;
     if (not p.restore or not p.handlers) continue;
     if (auto* a = s::get_if<vec<str>>(&*p.restore); a and p.handlers->set_array)
       p.handlers->set_array(*a);
@@ -727,9 +771,10 @@ str param_type_text(const Param& p) {
   if (p.flags & PM_TIED)     t += "-tied";
   if (p.is_exported())       t += "-export";
   if (p.flags & PM_UNIQUE)   t += "-unique";
-  if (p.flags & PM_HIDE)     t += "-hide";
-  if (p.flags & PM_HIDEVAL)  t += "-hideval";
-  if (p.flags & PM_SPECIAL)  t += "-special";
+  // A private parameter is zsh's PM_HIDE | PM_SPECIAL one.
+  if (p.flags & (PM_HIDE | PM_PRIVATE))    t += "-hide";
+  if (p.flags & PM_HIDEVAL)                t += "-hideval";
+  if (p.flags & (PM_SPECIAL | PM_PRIVATE)) t += "-special";
   return t;
 }
 

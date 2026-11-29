@@ -59,25 +59,63 @@ int typeset_one(strv cmd, strv arg, const TypesetAttrs& attrs, ExecContext& ctx)
   str  value = has_value ? str(arg.substr(eq + 1)) : str{};
   // `name[sub]=value` sets an element of a parameter that exists in the
   // scope typeset declares in, as an assignment would.
-  if (auto lb = name.find('['); lb != str::npos and lb > 0 and name.back() == ']'
-                                and is_identifier(strv(name).substr(0, lb))) {
+  // `name[sub]+=value` gets the same checks, then isn't an identifier.
+  auto lb = name.find('[');
+  bool element = lb != str::npos and lb > 0 and is_identifier(strv(name).substr(0, lb))
+                 and (name.ends_with(']') or name.ends_with("]+"));
+  if (element) {
     str base = name.substr(0, lb);
+    auto fail = [&](const str& msg) {
+      builtin_error(cmd, msg);
+      ctx.aborting = ctx.abort_line = true;
+      return 1;
+    };
+    // bin_typeset's order: read-only first, then local.
+    if (attrs.on & PM_READONLY) return fail(name + ": can't create readonly array elements");
     if (not attrs.global and ctx.params.local_scope() > 0 and not ctx.params.lookup_local(base))
-      return builtin_error(cmd, name + ": can't create local array elements");
+      return fail(name + ": can't create local array elements");
+  }
+  if (element and name.back() == ']') {
+    str base = name.substr(0, lb);
+    // Unbalanced parentheses make no subscript (zsh's parse_subscript).
+    int parens = 0;
+    for (s::size_t i = lb + 1; i + 1 < name.size() and parens >= 0; ++i) {
+      if (name[i] == '\\') ++i;
+      else if (name[i] == '(') ++parens;
+      else if (name[i] == ')') --parens;
+    }
+    if (parens != 0) {
+      s::fprintf(stderr, "jfsh: not an identifier: %s\n", name.c_str());
+      ctx.aborting = ctx.abort_line = true;
+      return 1;
+    }
     if (attrs.type or not has_value)
       return builtin_error(cmd, name + ": inconsistent array element or slice assignment");
     Assignment a;
     a.name      = s::move(base);
     a.subscript = name.substr(lb + 1, name.size() - lb - 2);
-    a.subscript_whole = *a.subscript == "@" or *a.subscript == "*";
+    // typeset reads its (expanded) argument as written.
+    (void)note_written_subscript(a, *a.subscript);
     a.value     = s::move(value);
+    auto target = ctx.params.lookup(a.name);
+    bool readonly = target and target->get().is_readonly();
     if (auto r = ctx.executor->assign_expanded(a); not r) {
+      // zsh's zerr from the assignment: the line ends; the status is 1
+      // only for a read-only parameter (its error sets it), else 0.
       s::fprintf(stderr, "jfsh: %s\n", r.error().message.c_str());
-      return 1;
+      ctx.aborting = ctx.abort_line = true;
+      return readonly ? 1 : 0;
     }
     return 0;
   }
   if (not is_identifier(name)) {
+    // A subscript that isn't an element assignment (`h[k]+=v`) is zsh's
+    // zerr from the assignment's parse: it ends the line.
+    if (name.find('[') != str::npos) {
+      s::fprintf(stderr, "jfsh: not an identifier: %s\n", name.c_str());
+      ctx.aborting = ctx.abort_line = true;
+      return 1;
+    }
     bool digit = not name.empty() and s::isdigit(static_cast<unsigned char>(name[0]));
     return builtin_error(cmd, (digit ? "not an identifier: " : "not valid in this context: ")
                                   + name);
@@ -118,8 +156,9 @@ int typeset_one(strv cmd, strv arg, const TypesetAttrs& attrs, ExecContext& ctx)
   if (attrs.type) {
     auto sp = existing ? existing : tried ? ctx.params.lookup_raw(name) : ctx.params.lookup(name);
     bool string = sp and not sp->get().is_integer() and not sp->get().is_float();
-    if (sp and sp->get().scalar_special()
-        and (attrs.type == 'a' or attrs.type == 'A' or string))
+    // A private parameter is a special one in zsh (makeprivate).
+    bool special = sp and (sp->get().scalar_special() or (sp->get().flags & PM_PRIVATE));
+    if (special and (attrs.type == 'a' or attrs.type == 'A' or string))
       return builtin_error(cmd, name + ": can't change type of a special parameter");
   }
   if (not p) {
@@ -128,7 +167,12 @@ int typeset_one(strv cmd, strv arg, const TypesetAttrs& attrs, ExecContext& ctx)
     optref<Param> outer = autoload_mark ? optref<Param>{}
                           : tried ? ctx.params.lookup_raw(name) : ctx.params.lookup(name);
     if (attrs.global) {
-      (void)ctx.params.set_scalar(name, "");
+      // A caller's private parameter can't be made global here: zsh's zerr.
+      if (auto r = ctx.params.set_scalar(name, ""); not r) {
+        s::fprintf(stderr, "jfsh: %s\n", r.error().message.c_str());
+        ctx.aborting = ctx.abort_line = true;
+        return 1;
+      }
       p = &ctx.params.lookup(name)->get();
     } else {
       // A special parameter stays special in the function, as in zsh
@@ -361,7 +405,9 @@ int typeset_list(const TypesetAttrs& attrs, const vec<str>& patterns, ExecContex
     // As printparamnode: an unset parameter isn't shown, nor with -p a
     // special that is read-only by design.
     if (not p.is_set()) return false;
-    if (attrs.print and (ro_by_design(p) or (p.flags & PM_AUTOLOAD))) return false;
+    // (makeprivate gives a private parameter PM_RO_BY_DESIGN.)
+    if (attrs.print and (ro_by_design(p) or (p.flags & (PM_AUTOLOAD | PM_PRIVATE))))
+      return false;
     if (not has_attrs(p, attrs)) return false;
     if (pats.empty()) return true;
     return s::any_of(pats.begin(), pats.end(),
@@ -574,7 +620,8 @@ int typeset_common(vec<str>& args, ExecContext& ctx, strv implied) {
       }
       // As printparamnode: an unset one, or a special read-only by
       // design, prints nothing.
-      if (not p->get().is_set() or ro_by_design(p->get())) continue;
+      if (not p->get().is_set() or ro_by_design(p->get()) or (p->get().flags & PM_PRIVATE))
+        continue;
       s::printf("%s\n", typeset_line(p->get(), ctx.params.local_scope(), attrs.lines).c_str());
     }
     return rc;
@@ -702,16 +749,22 @@ int builtin_unset(vec<str>& args, ExecContext& ctx) {
     if (auto lb = name.find('['); lb != str::npos and name.back() == ']') {
       str base = name.substr(0, lb);
       str key  = name.substr(lb + 1, name.size() - lb - 2);
+      auto raw = ctx.params.lookup_raw(base);
       // A special hash with per-key handlers ($mapfile, a ztie'd db)
-      // deletes just that key.
-      if (auto raw = ctx.params.lookup_raw(base);
-          raw and raw->get().handlers and raw->get().handlers->unset_elem) {
-        (void)ctx.params.unset_element(base, key);
-        continue;
+      // deletes just that key; a read-only key ($langinfo's) ends the line.
+      if (raw and raw->get().handlers
+          and (raw->get().handlers->unset_elem or raw->get().handlers->readonly_elem)) {
+        if (auto r = ctx.params.unset_element(base, key); not r) {
+          // zsh's zerr: the line ends, unset's status stays 0.
+          s::fprintf(stderr, "jfsh: %s\n", r.error().message.c_str());
+          abort.fatal = true;
+          continue;
+        }
+        if (raw->get().handlers->unset_elem) continue;
       }
       // A module's mark stays unloaded (zsh's getnode2): zsh takes it for
       // a scalar, whose subscript is a position, and position 0 is an error.
-      if (auto raw = ctx.params.lookup_raw(base); raw and (raw->get().flags & PM_AUTOLOAD)) {
+      if (raw and (raw->get().flags & PM_AUTOLOAD)) {
         auto v = math_eval(key, ctx.params, math_options(ctx), &ctx.modules.math_funcs());
         if (v and v->as_int() != 0) continue;
         str msg = v ? base + ": assignment to invalid subscript range" : v.error().message;

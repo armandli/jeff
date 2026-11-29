@@ -7,7 +7,8 @@
 // cd, cdup, dir, ls, get, getat, put, putat, append, appendat, delete,
 // mkdir, rmdir, rename, remote, local, type, ascii, binary, mode, quote,
 // site, close, quit, test, session and rmsession.  Data connections are
-// passive (PASV), as zsh's default $ZFTP_PREFS asks.
+// passive (PASV, EPSV) or sent (PORT, EPRT) as $ZFTP_PREFS asks, in
+// stream or block mode.
 
 #include <jfsh/modules/module.h>
 

@@ -206,8 +206,12 @@ int cond_regex(const str& l, const str& re, ExecContext& ctx,
   ::regfree(&rx);
   if (rc != 0) return 1;
   auto set_int = [&](const char* name, s::int64_t v) {
-    (void)ctx.params.set_scalar(name, {});
-    ctx.params.lookup(name)->get().set(v);
+    if (auto r = ctx.params.set_scalar(name, {}); not r) {
+      s::fprintf(stderr, "jfsh: %s\n", r.error().message.c_str());
+      ctx.aborting = ctx.abort_line = true;
+      return;
+    }
+    if (auto q = ctx.params.lookup(name)) q->get().set(v);
   };
   auto text = [&](const regmatch_t& r) {
     return l.substr(static_cast<s::size_t>(r.rm_so), static_cast<s::size_t>(r.rm_eo - r.rm_so));

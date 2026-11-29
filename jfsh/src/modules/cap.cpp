@@ -1,9 +1,35 @@
+// The builtins in this file are derived from zsh 5.9's Src/Modules/cap.c.
+// zsh's copyright and licence:
+//
+// Copyright (c) 1997 Andrew Main
+// All rights reserved.
+//
+// Permission is hereby granted, without written agreement and without
+// license or royalty fees, to use, copy, modify, and distribute this
+// software and to distribute modified versions of this software for any
+// purpose, provided that the above copyright notice and the following two
+// paragraphs appear in all copies of this software.
+//
+// In no event shall Andrew Main or the Zsh Development Group be liable to
+// any party for direct, indirect, special, incidental, or consequential
+// damages arising out of the use of this software and its documentation,
+// even if Andrew Main and the Zsh Development Group have been advised of the
+// possibility of such damage.
+//
+// Andrew Main and the Zsh Development Group specifically disclaim any
+// warranties, including, but not limited to, the implied warranties of
+// merchantability and fitness for a particular purpose.  The software
+// provided hereunder is on an "as is" basis, and Andrew Main and the Zsh
+// Development Group have no obligation to provide maintenance, support,
+// updates, enhancements, or modifications.
+
 #include <jfsh/modules/cap.h>
 
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
 
+#include <jfsh/builtins/util.h>
 #include <jfsh/core/aliases.h>
 #include <jfsh/exec/executor.h>
 #include <jfsh/modules/support.h>
@@ -12,61 +38,97 @@
 #include <sys/capability.h>
 #endif
 
-// zsh/cap (M11): POSIX.1e capabilities, as zsh's Src/Modules/cap.c.
-// Only Linux with libcap has them; elsewhere the builtins say so.
+// zsh/cap: POSIX.1e capabilities, as zsh's bin_cap, bin_getcap and
+// bin_setcap.  Only Linux with libcap has them; elsewhere the builtins
+// say so (zsh's bin_notavail), after the argument count is checked.
 
 namespace jfsh {
 
 namespace {
 
+// execbuiltin's argument count check.
+bool counted(vec<str>& args, int min, int max) {
+  ZOps ops;
+  return zsh_options(args, nullptr, min, max, ops) >= 0;
+}
+
 #ifdef JFSH_HAVE_LIBCAP
 
-// Prints a capability set as text, freeing both.
-int print_caps(cap_t caps, strv cmd, const char* prefix = nullptr) {
-  if (not caps) return mod_error(cmd, s::strerror(errno));
-  char* text = ::cap_to_text(caps, nullptr);
+// cap [capabilities]: the process's set shown, or set.
+int bin_cap(vec<str>& args, ExecContext&) {
+  if (not counted(args, 0, 1)) return 1;
+  strv nam = args[0];
+  int ret = 0;
+  cap_t caps;
+  if (args.size() > 1) {
+    caps = ::cap_from_text(args[1].c_str());
+    if (not caps) return mod_error(nam, "invalid capability string");
+    if (::cap_set_proc(caps)) {
+      mod_error(nam, "can't change capabilities: " + errno_text(errno));
+      ret = 1;
+    }
+  } else {
+    char* result = nullptr;
+    caps = ::cap_get_proc();
+    if (caps) result = ::cap_to_text(caps, nullptr);
+    if (not caps or not result) {
+      mod_error(nam, "can't get capabilities: " + errno_text(errno));
+      ret = 1;
+    } else {
+      s::puts(result);
+      ::cap_free(result);
+    }
+  }
   ::cap_free(caps);
-  if (not text) return mod_error(cmd, s::strerror(errno));
-  if (prefix) s::printf("%s %s\n", prefix, text);
-  else        s::printf("%s\n", text);
-  ::cap_free(text);
-  return 0;
+  return ret;
 }
 
-int builtin_cap(vec<str>& args, ExecContext&) {
-  if (args.size() < 2) return print_caps(::cap_get_proc(), "cap");
+// getcap file …: each file's capabilities.
+int bin_getcap(vec<str>& args, ExecContext&) {
+  if (not counted(args, 1, -1)) return 1;
+  strv nam = args[0];
+  int ret = 0;
+  for (s::size_t i = 1; i < args.size(); ++i) {
+    char* result = nullptr;
+    cap_t caps = ::cap_get_file(args[i].c_str());
+    if (caps) result = ::cap_to_text(caps, nullptr);
+    if (not caps or not result) {
+      mod_error(nam, args[i] + ": " + errno_text(errno));
+      ret = 1;
+    } else {
+      s::printf("%s %s\n", args[i].c_str(), result);
+      ::cap_free(result);
+    }
+    ::cap_free(caps);
+  }
+  return ret;
+}
+
+// setcap capabilities file ….
+int bin_setcap(vec<str>& args, ExecContext&) {
+  if (not counted(args, 2, -1)) return 1;
+  strv nam = args[0];
   cap_t caps = ::cap_from_text(args[1].c_str());
-  if (not caps) return mod_error("cap", "invalid capability string");
-  int rc = ::cap_set_proc(caps);
-  ::cap_free(caps);
-  return rc == 0 ? 0 : mod_error("cap", s::strerror(errno));
-}
-
-int builtin_getcap(vec<str>& args, ExecContext&) {
-  int rc = 0;
-  for (s::size_t i = 1; i < args.size(); ++i)
-    if (print_caps(::cap_get_file(args[i].c_str()), "getcap", args[i].c_str()) != 0) rc = 1;
-  return rc;
-}
-
-int builtin_setcap(vec<str>& args, ExecContext&) {
-  if (args.size() < 3) return mod_error("setcap", "not enough arguments");
-  cap_t caps = ::cap_from_text(args[1].c_str());
-  if (not caps) return mod_error("setcap", "invalid capability string");
-  int rc = 0;
+  if (not caps) return mod_error(nam, "invalid capability string");
+  int ret = 0;
   for (s::size_t i = 2; i < args.size(); ++i)
-    if (::cap_set_file(args[i].c_str(), caps) != 0)
-      rc = mod_error("setcap", args[i] + ": " + s::strerror(errno));
+    if (::cap_set_file(args[i].c_str(), caps)) {
+      mod_error(nam, args[i] + ": " + errno_text(errno));
+      ret = 1;
+    }
   ::cap_free(caps);
-  return rc;
+  return ret;
 }
 
 #else
 
-int unsupported(strv cmd) { return mod_error(cmd, "not supported on this system"); }
-int builtin_cap   (vec<str>&, ExecContext&) { return unsupported("cap"); }
-int builtin_getcap(vec<str>&, ExecContext&) { return unsupported("getcap"); }
-int builtin_setcap(vec<str>&, ExecContext&) { return unsupported("setcap"); }
+int notavail(vec<str>& args, int min, int max) {
+  if (not counted(args, min, max)) return 1;
+  return mod_error(args[0], "not available on this system");
+}
+int bin_cap   (vec<str>& args, ExecContext&) { return notavail(args, 0, 1); }
+int bin_getcap(vec<str>& args, ExecContext&) { return notavail(args, 1, -1); }
+int bin_setcap(vec<str>& args, ExecContext&) { return notavail(args, 2, -1); }
 
 #endif
 
@@ -74,9 +136,9 @@ int builtin_setcap(vec<str>&, ExecContext&) { return unsupported("setcap"); }
 
 void register_cap_module(ModuleManager& mm) {
   mm.register_builtin_module("zsh/cap", [](ModuleFeatures& out, ExecContext&) {
-    out.builtins.push_back(BuiltinDef{"cap",    builtin_cap,    BINF_NONE, 0});
-    out.builtins.push_back(BuiltinDef{"getcap", builtin_getcap, BINF_NONE, 1});
-    out.builtins.push_back(BuiltinDef{"setcap", builtin_setcap, BINF_NONE, 2});
+    out.builtins.push_back(BuiltinDef{"cap",    bin_cap,    BINF_NONE});
+    out.builtins.push_back(BuiltinDef{"getcap", bin_getcap, BINF_NONE});
+    out.builtins.push_back(BuiltinDef{"setcap", bin_setcap, BINF_NONE});
   });
 }
 

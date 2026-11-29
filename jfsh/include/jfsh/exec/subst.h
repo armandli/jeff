@@ -105,6 +105,29 @@ str remove_quotes(strv w);
 // trailing whitespace makes no empty word.
 vec<str> ifs_split(strv s, strv ifs);
 
+// A subscript search (zsh's getarg with r R i I k K): what to look for.
+struct SubscriptSearch {
+  char            kind  = 'r';
+  bool            exact = false;   // (e): the text, not a pattern
+  s::int64_t      nth   = 1;       // (n:N:); a negative one searches the
+                                   // other way (zsh's getarg)
+  opt<s::int64_t> begin;           // (b:N:)
+
+  // Whether the search goes from the end: R I K, flipped by a negative n.
+  bool backward() const noexcept {
+    bool down = kind == 'R' or kind == 'I' or kind == 'K';
+    return nth < 0 ? not down : down;
+  }
+};
+
+// The 1-based position the search finds among the elements of `arr`, or
+// with no array among the characters of `scalar` (where the pattern must
+// match the start of the rest), 0 when there is none.  `text` is the
+// subscript, `pat` it compiled; (k)/(K) are (r)/(R) here.
+// Shared by ${a[(i)…]} and assignments to a[(r)…].
+s::int64_t subscript_search(const SubscriptSearch& q, const vec<str>* arr, strv scalar,
+                            strv text, const CompiledPattern& pat, bool ksh, bool multibyte);
+
 }  // namespace jfsh
 
 #endif  // JFSH_EXEC_SUBST_H

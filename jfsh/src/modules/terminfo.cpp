@@ -1,7 +1,35 @@
+// The echoti builtin and the $terminfo parameter in this file are derived
+// from zsh 5.9's Src/Modules/terminfo.c.  zsh's copyright and licence:
+//
+// Copyright (c) 2000 Sven Wishnowsky, Clint Adams
+// All rights reserved.
+//
+// Permission is hereby granted, without written agreement and without
+// license or royalty fees, to use, copy, modify, and distribute this
+// software and to distribute modified versions of this software for any
+// purpose, provided that the above copyright notice and the following two
+// paragraphs appear in all copies of this software.
+//
+// In no event shall Sven Wishnowsky, Clint Adams or the Zsh Development
+// Group be liable to any party for direct, indirect, special, incidental, or
+// consequential damages arising out of the use of this software and its
+// documentation, even if Sven Wishnowsky, Clint Adams and the Zsh
+// Development Group have been advised of the possibility of such damage.
+//
+// Sven Wishnowsky, Clint Adams and the Zsh Development Group specifically
+// disclaim any warranties, including, but not limited to, the implied
+// warranties of merchantability and fitness for a particular purpose.  The
+// software provided hereunder is on an "as is" basis, and Sven Wishnowsky,
+// Clint Adams and the Zsh Development Group have no obligation to provide
+// maintenance, support, updates, enhancements, or modifications.
+
 #include <jfsh/modules/terminfo.h>
 
 #include <cstdio>
 #include <cstdlib>
+
+#include <algorithm>
+#include <iterator>
 #include <unistd.h>
 
 #include <jfsh/core/aliases.h>
@@ -49,7 +77,7 @@ str term_of(ExecContext& ctx) { return param_or(ctx.params, "TERM"); }
 opt<str> capability(const str& name) {
   char* cap = const_cast<char*>(name.c_str());
   int num = ::tigetnum(cap);
-  if (num >= 0) return s::to_string(num);
+  if (num != -1 and num != -2) return s::to_string(num);
   int flag = ::tigetflag(cap);
   if (flag >= 0) return str(flag ? "yes" : "no");
   char* v = ::tigetstr(cap);
@@ -57,33 +85,39 @@ opt<str> capability(const str& name) {
   return s::nullopt;
 }
 
-int put_byte(int c) { return s::putchar(c); }
-
+// echoti cap [arg …], as zsh's bin_echoti: a number or yes/no is shown,
+// a string sent through tparm with up to nine arguments (strings for the
+// pfkey family past the first, numbers otherwise).
 int builtin_echoti(vec<str>& args, ExecContext& ctx) {
   if (args.size() < 2) return mod_error("echoti", "not enough arguments");
-  if (not term_setup(term_of(ctx)))
-    return mod_error("echoti", "terminal does not support necessary capabilities");
+  if (not term_setup(term_of(ctx))) return 1;
+  strv nam = args[0];
   char* cap = const_cast<char*>(args[1].c_str());
-  if (int num = ::tigetnum(cap); num >= 0) {
+  if (int num = ::tigetnum(cap); num != -1 and num != -2) {
     s::printf("%d\n", num);
     return 0;
   }
-  switch (::tigetflag(cap)) {
-    case -1: break;
-    case 0:  s::puts("no");  return 0;
-    default: s::puts("yes"); return 0;
+  if (int flag = ::tigetflag(cap); flag != -1) {
+    s::puts(flag ? "yes" : "no");
+    return 0;
   }
-  char* v = ::tigetstr(cap);
-  if (not v or v == reinterpret_cast<char*>(-1) or not *v)
-    return mod_error("echoti", "no such terminfo capability: " + args[1]);
-  if (args.size() > 11) return mod_error("echoti", "too many arguments");
-  long p[9] = {};
-  for (s::size_t k = 2; k < args.size(); ++k)
-    p[k - 2] = s::strtol(args[k].c_str(), nullptr, 10);
-  const char* out = args.size() > 2
-      ? ::tparm(v, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8])
-      : v;
-  if (out) ::tputs(out, 1, put_byte);
+  char* t = ::tigetstr(cap);
+  if (not t or t == reinterpret_cast<char*>(-1) or not *t)
+    return mod_error(nam, "no such terminfo capability: " + args[1]);
+  if (args.size() > 11) return mod_error(nam, "too many arguments");
+  constexpr const char* STRCAP[] = {"pfkey", "pfloc", "pfx", "pln", "pfxl"};
+  bool strarg = s::any_of(s::begin(STRCAP), s::end(STRCAP),
+                          [&](const char* c) { return args[1] == c; });
+  long pars[9] = {};
+  s::size_t nargs = args.size() - 2;
+  for (s::size_t k = 0; k < nargs; ++k)
+    pars[k] = strarg and k > 0 ? reinterpret_cast<long>(args[k + 2].c_str())
+                               : s::atoi(args[k + 2].c_str());
+  if (not nargs)
+    ::putp(t);
+  else
+    ::putp(::tparm(t, pars[0], pars[1], pars[2], pars[3], pars[4], pars[5], pars[6],
+                   pars[7], pars[8]));
   s::fflush(stdout);
   return 0;
 }
@@ -93,9 +127,9 @@ int builtin_echoti(vec<str>& args, ExecContext& ctx) {
 void register_terminfo_module(ModuleManager& mm) {
   mm.register_builtin_module("zsh/terminfo", [](ModuleFeatures& out, ExecContext& ctx) {
     ExecContext* ctxp = &ctx;
-    out.builtins.push_back(BuiltinDef{"echoti", builtin_echoti, BINF_NONE, 1});
+    out.builtins.push_back(BuiltinDef{"echoti", builtin_echoti, BINF_NONE});
     Param& p = ctx.params.assign("terminfo", umap<str, str>{},
-                                 PM_HASH | PM_SPECIAL | PM_READONLY);
+                                 PM_HASH | PM_SPECIAL | PM_READONLY | PM_HIDE | PM_HIDEVAL);
     p.handlers = s::make_unique<ParamHandlers>();
     p.handlers->get_hash = [ctxp] {
       umap<str, str> h;
@@ -129,7 +163,7 @@ int builtin_echoti(vec<str>&, ExecContext&) {
 
 void register_terminfo_module(ModuleManager& mm) {
   mm.register_builtin_module("zsh/terminfo", [](ModuleFeatures& out, ExecContext&) {
-    out.builtins.push_back(BuiltinDef{"echoti", builtin_echoti, BINF_NONE, 1});
+    out.builtins.push_back(BuiltinDef{"echoti", builtin_echoti, BINF_NONE});
   });
 }
 

@@ -1,3 +1,28 @@
+// The ztcp builtin and its sessions in this file are derived from zsh 5.9's
+// Src/Modules/tcp.c.  zsh's copyright and licence:
+//
+// Copyright (c) 1998-2001 Peter Stephenson
+// All rights reserved.
+//
+// Permission is hereby granted, without written agreement and without
+// license or royalty fees, to use, copy, modify, and distribute this
+// software and to distribute modified versions of this software for any
+// purpose, provided that the above copyright notice and the following two
+// paragraphs appear in all copies of this software.
+//
+// In no event shall Peter Stephenson or the Zsh Development Group be liable
+// to any party for direct, indirect, special, incidental, or consequential
+// damages arising out of the use of this software and its documentation,
+// even if Peter Stephenson and the Zsh Development Group have been advised
+// of the possibility of such damage.
+//
+// Peter Stephenson and the Zsh Development Group specifically disclaim any
+// warranties, including, but not limited to, the implied warranties of
+// merchantability and fitness for a particular purpose.  The software
+// provided hereunder is on an "as is" basis, and Peter Stephenson and the
+// Zsh Development Group have no obligation to provide maintenance, support,
+// updates, enhancements, or modifications.
+
 #include <jfsh/modules/net_tcp.h>
 
 #include <arpa/inet.h>
@@ -11,26 +36,26 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-#include <algorithm>
 
+#include <jfsh/builtins/util.h>
 #include <jfsh/core/aliases.h>
 #include <jfsh/exec/executor.h>
 #include <jfsh/modules/support.h>
 
-// zsh/net/tcp (M11): `ztcp`, TCP sessions the shell keeps track of, as
-// zsh's Src/Modules/tcp.c.  IPv4 and IPv6 both go through getaddrinfo.
+// zsh/net/tcp: `ztcp`, TCP sessions the shell keeps track of, as zsh's
+// bin_ztcp: IPv4, as zsh 5.9's is.
 
 namespace jfsh {
 
 namespace {
 
+// zsh's struct tcp_session: the local address (filled for a listener)
+// and the peer's (for an outgoing or accepted connection).
 struct TcpSession {
-  int  fd = -1;
-  char kind = 'O';     // L listening, I accepted (incoming), O outgoing
-  str  local_host;
-  int  local_port = 0;
-  str  remote_host;
-  int  remote_port = 0;
+  int                fd = -1;
+  char               kind = 'O';   // L listening, I inbound, O outbound
+  struct sockaddr_in sock{};
+  struct sockaddr_in peer{};
 };
 
 vec<TcpSession>& sessions() {
@@ -38,221 +63,214 @@ vec<TcpSession>& sessions() {
   return v;
 }
 
-int err(strv msg) { return mod_error("ztcp", msg); }
-
-// The numeric host and port of a socket address.
-s::pair<str, int> describe(const struct sockaddr* sa, socklen_t len) {
-  char host[NI_MAXHOST] = "", serv[NI_MAXSERV] = "";
-  if (::getnameinfo(sa, len, host, sizeof host, serv, sizeof serv,
-                    NI_NUMERICHOST | NI_NUMERICSERV) != 0)
-    return {"", 0};
-  // An IPv4 peer on the dual-stack listener shows as itself.
-  str h = host;
-  if (h.starts_with("::ffff:") and h.find('.') != str::npos) h.erase(0, 7);
-  return {h, s::atoi(serv)};
+TcpSession* by_fd(int fd) {
+  for (auto& t : sessions())
+    if (t.fd == fd) return &t;
+  return nullptr;
 }
 
-void fill_ends(TcpSession& t) {
-  struct sockaddr_storage ss{};
-  socklen_t len = sizeof ss;
-  if (::getsockname(t.fd, reinterpret_cast<struct sockaddr*>(&ss), &len) == 0)
-    s::tie(t.local_host, t.local_port) = describe(reinterpret_cast<struct sockaddr*>(&ss), len);
-  len = sizeof ss;
-  if (t.kind != 'L' and ::getpeername(t.fd, reinterpret_cast<struct sockaddr*>(&ss), &len) == 0)
-    s::tie(t.remote_host, t.remote_port) = describe(reinterpret_cast<struct sockaddr*>(&ss), len);
-}
-
-// `-d fd`: the session's socket moves to `target`.
-bool move_fd(int& fd, int target) {
-  if (target < 0 or target == fd) return true;
-  if (::dup2(fd, target) < 0) return false;
-  ::close(fd);
-  fd = target;
-  return true;
-}
-
-int store(ExecContext& ctx, TcpSession t, bool verbose) {
-  fill_ends(t);
-  (void)ctx.params.set_scalar("REPLY", s::to_string(t.fd));
-  if (verbose)
-    s::printf("%d %s:%d\n", t.fd, (t.kind == 'L' ? t.local_host : t.remote_host).c_str(),
-              t.kind == 'L' ? t.local_port : t.remote_port);
-  sessions().push_back(s::move(t));
-  return 0;
-}
-
-int do_connect(ExecContext& ctx, const str& host, const str& port, int target, bool verbose) {
-  struct addrinfo hints{}, *res = nullptr;
-  hints.ai_socktype = SOCK_STREAM;
-  if (int rc = ::getaddrinfo(host.c_str(), port.c_str(), &hints, &res); rc != 0)
-    return err("host resolution failure: " + host + ": " + ::gai_strerror(rc));
-  int fd = -1, saved = 0;
-  for (auto* ai = res; ai; ai = ai->ai_next) {
-    fd = ::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-    if (fd < 0) { saved = errno; continue; }
-    if (::connect(fd, ai->ai_addr, ai->ai_addrlen) == 0) break;
-    saved = errno;
-    ::close(fd);
-    fd = -1;
-  }
-  ::freeaddrinfo(res);
-  if (fd < 0) return err(str("connection failed: ") + s::strerror(saved));
-  if (not move_fd(fd, target)) { ::close(fd); return err(s::strerror(errno)); }
-  TcpSession t;
-  t.fd = fd;
-  t.kind = 'O';
-  return store(ctx, s::move(t), verbose);
-}
-
-int do_listen(ExecContext& ctx, const str& port, int target, bool verbose) {
-  char* end = nullptr;
-  long p = s::strtol(port.c_str(), &end, 10);
-  if (port.empty() or *end or p < 0 or p > 65535) {
-    struct servent* se = ::getservbyname(port.c_str(), "tcp");
-    if (not se) return err("bad service name or port number: " + port);
-    p = ntohs(static_cast<s::uint16_t>(se->s_port));
-  }
-  int fd = ::socket(AF_INET6, SOCK_STREAM, 0);
-  bool v6 = fd >= 0;
-  if (not v6) fd = ::socket(AF_INET, SOCK_STREAM, 0);
-  if (fd < 0) return err(s::strerror(errno));
-  int one = 1;
-  ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-  int rc;
-  if (v6) {
-    int zero = 0;
-    ::setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof zero);
-    struct sockaddr_in6 a{};
-    a.sin6_family = AF_INET6;
-    a.sin6_addr   = in6addr_any;
-    a.sin6_port   = htons(static_cast<s::uint16_t>(p));
-    rc = ::bind(fd, reinterpret_cast<struct sockaddr*>(&a), sizeof a);
-  } else {
-    struct sockaddr_in a{};
-    a.sin_family      = AF_INET;
-    a.sin_addr.s_addr = htonl(INADDR_ANY);
-    a.sin_port        = htons(static_cast<s::uint16_t>(p));
-    rc = ::bind(fd, reinterpret_cast<struct sockaddr*>(&a), sizeof a);
-  }
-  if (rc < 0 or ::listen(fd, 1) < 0) {
-    int saved = errno;
-    ::close(fd);
-    return err(str("could not bind or listen: ") + s::strerror(saved));
-  }
-  if (not move_fd(fd, target)) { ::close(fd); return err(s::strerror(errno)); }
-  TcpSession t;
-  t.fd = fd;
-  t.kind = 'L';
-  return store(ctx, s::move(t), verbose);
-}
-
-int do_accept(ExecContext& ctx, const str& lfd_text, int target, bool test, bool verbose) {
-  int lfd = static_cast<int>(s::strtol(lfd_text.c_str(), nullptr, 10));
+void tcp_close(int fd) {
   auto& v = sessions();
-  if (s::none_of(v.begin(), v.end(), [&](const TcpSession& t) { return t.fd == lfd and t.kind == 'L'; }))
-    return err("could not find listening socket on fd " + lfd_text);
-  if (test) {
-    struct pollfd p{lfd, POLLIN, 0};
-    if (::poll(&p, 1, 0) <= 0) return 1;
-  }
-  int fd;
-  do fd = ::accept(lfd, nullptr, nullptr);
-  while (fd < 0 and errno == EINTR);
-  if (fd < 0) return err(str("could not accept connection: ") + s::strerror(errno));
-  if (not move_fd(fd, target)) { ::close(fd); return err(s::strerror(errno)); }
-  TcpSession t;
-  t.fd = fd;
-  t.kind = 'I';
-  return store(ctx, s::move(t), verbose);
+  for (auto it = v.begin(); it != v.end(); ++it)
+    if (it->fd == fd) {
+      if (fd >= 0) ::close(fd);
+      forget_module_fd(fd);
+      v.erase(it);
+      return;
+    }
 }
 
-int do_close(const vec<str>& rest, bool force) {
-  auto& v = sessions();
-  if (rest.empty()) {
-    for (auto& t : v) ::close(t.fd);
-    v.clear();
+int redup(int x, int y) {
+  if (x == y) return y;
+  int ret = ::dup2(x, y) == -1 ? -1 : y;
+  ::close(x);
+  return ret;
+}
+
+// A port by service name or number (network order); 0 when neither.
+int port_of(const str& text) {
+  if (struct servent* srv = ::getservbyname(text.c_str(), "tcp")) return srv->s_port;
+  return htons(static_cast<s::uint16_t>(s::atoi(text.c_str())));
+}
+
+str host_name(const struct in_addr& addr) {
+  if (struct hostent* h = ::gethostbyaddr(&addr, sizeof addr, AF_INET)) return h->h_name;
+  return ::inet_ntoa(addr);
+}
+
+void listing(bool script) {
+  for (const auto& t : sessions()) {
+    if (t.fd == -1) continue;
+    str localname = host_name(t.sock.sin_addr), remotename = host_name(t.peer.sin_addr);
+    int lport = ntohs(t.sock.sin_port), rport = ntohs(t.peer.sin_port);
+    if (script)
+      s::printf("%d %c %s %d %s %d\n", t.fd, t.kind, localname.c_str(), lport,
+                remotename.c_str(), rport);
+    else
+      s::printf("%s:%d %s %s:%d is on fd %d\n", localname.c_str(), lport,
+                t.kind == 'L' ? "-<" : t.kind == 'I' ? "<-" : "->", remotename.c_str(), rport,
+                t.fd);
+  }
+}
+
+// ztcp [-acflLtv] [-d fd] [args]: connect to host [port] (telnet's by
+// default), listen on a port (-l), accept on a listener (-a, -t only when
+// one is waiting), close (-c [fd]), or list the sessions ([-L]).
+int bin_ztcp(vec<str>& args, ExecContext& ctx) {
+  ZOps ops;
+  int first = zsh_options(args, "acd:flLtv", 0, 3, ops);
+  if (first < 0) return 1;
+  strv nam = args[0];
+  vec<str> rest(args.begin() + first, args.end());
+  bool force = ops.isset('f'), verbose = ops.isset('v'), test = ops.isset('t');
+  int targetfd = 0;
+  if (ops.isset('d')) {
+    targetfd = s::atoi(ops.arg('d').c_str());
+    if (not targetfd) return mod_error(nam, ops.arg('d') + " is an invalid argument to -d");
+  }
+
+  if (ops.isset('c')) {
+    if (rest.empty()) {
+      while (not sessions().empty()) tcp_close(sessions().back().fd);
+      return 0;
+    }
+    int fd = s::atoi(rest[0].c_str());
+    if (not fd) return mod_error(nam, rest[0] + " is an invalid argument to -c");
+    if (not by_fd(fd)) return mod_error(nam, "fd " + rest[0] + " not found in tcp table");
+    (void)force;   // for a zftp control connection, which jfsh's zftp doesn't share
+    tcp_close(fd);
     return 0;
   }
-  int rc = 0;
-  for (const auto& a : rest) {
-    int fd = static_cast<int>(s::strtol(a.c_str(), nullptr, 10));
-    auto it = s::find_if(v.begin(), v.end(), [&](const TcpSession& t) { return t.fd == fd; });
-    if (it == v.end()) {
-      if (force) { ::close(fd); continue; }
-      rc = err("fd " + a + " not found in tcp table");
-      continue;
-    }
-    ::close(it->fd);
-    v.erase(it);
-  }
-  return rc;
-}
 
-void list(bool script) {
-  for (const auto& t : sessions()) {
-    if (script) {
-      s::printf("%d %c %s %d %s %d\n", t.fd, t.kind, t.local_host.c_str(), t.local_port,
-                t.remote_host.c_str(), t.remote_port);
-    } else if (t.kind == 'L') {
-      s::printf("%s:%d is on fd %d (listening)\n", t.local_host.c_str(), t.local_port, t.fd);
-    } else {
-      s::printf("%s:%d %s %s:%d is on fd %d\n", t.local_host.c_str(), t.local_port,
-                t.kind == 'I' ? "<-" : "->", t.remote_host.c_str(), t.remote_port, t.fd);
+  if (ops.isset('l')) {
+    if (rest.empty()) return mod_error(nam, "-l requires an argument");
+    int lport = port_of(rest[0]);
+    if (not lport) return mod_error(nam, "bad service name or port number");
+    TcpSession t;
+    t.kind = 'L';
+    t.fd = ::socket(PF_INET, SOCK_STREAM, 0);
+    if (t.fd < 0) return mod_error(nam, "unable to allocate a TCP session slot");
+#ifdef SO_OOBINLINE
+    int one = 1;
+    ::setsockopt(t.fd, SOL_SOCKET, SO_OOBINLINE, &one, sizeof one);
+#endif
+    t.sock.sin_family = AF_INET;
+    t.sock.sin_addr.s_addr = htonl(INADDR_ANY);
+    t.sock.sin_port = static_cast<in_port_t>(lport);
+    if (::bind(t.fd, reinterpret_cast<struct sockaddr*>(&t.sock), sizeof t.sock)) {
+      mod_error(nam, "could not bind to port " + s::to_string(ntohs(static_cast<in_port_t>(lport)))
+                     + ": " + errno_text(errno));
+      ::close(t.fd);
+      return 1;
     }
+    if (::listen(t.fd, 1)) {
+      mod_error(nam, "could not listen on socket: " + errno_text(errno));
+      ::close(t.fd);
+      return 1;
+    }
+    // Moved out of the way, since no one will want to read from it.
+    t.fd = targetfd ? redup(t.fd, targetfd) : movefd(t.fd);
+    if (t.fd == -1) return mod_error(nam, "cannot duplicate fd -1: " + errno_text(errno));
+    note_module_fd(t.fd);
+    sessions().push_back(t);
+    (void)set_iparam(ctx, "REPLY", t.fd);
+    if (verbose) s::printf("%d listener is on fd %d\n", ntohs(t.sock.sin_port), t.fd);
+    return 0;
   }
-}
 
-int builtin_ztcp(vec<str>& args, ExecContext& ctx) {
-  bool listen = false, accept = false, close = false, force = false;
-  bool script = false, test = false, verbose = false;
-  int target = -1;
-  s::size_t i = 1;
-  for (; i < args.size(); ++i) {
-    const str& a = args[i];
-    if (a == "--") { ++i; break; }
-    if (a.size() < 2 or a[0] != '-') break;
-    for (s::size_t k = 1; k < a.size(); ++k) {
-      switch (a[k]) {
-        case 'l': listen  = true; break;
-        case 'a': accept  = true; break;
-        case 'c': close   = true; break;
-        case 'f': force   = true; break;
-        case 'L': script  = true; break;
-        case 't': test    = true; break;
-        case 'v': verbose = true; break;
-        case 'd': {
-          str fd = a.substr(k + 1);
-          if (fd.empty()) {
-            if (++i >= args.size()) return err("-d requires an argument");
-            fd = args[i];
-          }
-          target = static_cast<int>(s::strtol(fd.c_str(), nullptr, 10));
-          k = a.size();
-          break;
-        }
-        default: return err(str("bad option: -") + a[k]);
-      }
+  if (ops.isset('a')) {
+    if (rest.empty()) return mod_error(nam, "-a requires an argument");
+    int lfd = s::atoi(rest[0].c_str());
+    if (not lfd) return mod_error(nam, "invalid numerical argument");
+    TcpSession* l = by_fd(lfd);
+    if (not l) return mod_error(nam, "fd " + rest[0] + " is not registered as a tcp connection");
+    if (l->kind != 'L') return mod_error(nam, "tcp connection not a listener");
+    if (test) {
+      struct pollfd pfd{lfd, POLLIN, 0};
+      int ret = ::poll(&pfd, 1, 0);
+      if (ret == 0) return 1;
+      if (ret == -1) return mod_error(nam, "poll error: " + errno_text(errno));
+    }
+    TcpSession t;
+    t.kind = 'I';
+    socklen_t len = sizeof t.peer;
+    int rfd;
+    do {
+      rfd = ::accept(lfd, reinterpret_cast<struct sockaddr*>(&t.peer), &len);
+    } while (rfd < 0 and errno == EINTR and not ctx.aborting);
+    if (rfd == -1) return mod_error(nam, "could not accept connection: " + errno_text(errno));
+    t.fd = targetfd ? redup(rfd, targetfd) : rfd;
+    if (t.fd < 0) {
+      mod_error(nam, "could not duplicate socket fd to " + s::to_string(targetfd) + ": "
+                     + errno_text(errno));
+      ctx.aborting = ctx.abort_line = true;
+      return 1;
+    }
+    note_module_fd(t.fd);
+    sessions().push_back(t);
+    (void)set_iparam(ctx, "REPLY", t.fd);
+    if (verbose) s::printf("%d is on fd %d\n", ntohs(t.peer.sin_port), t.fd);
+    return 0;
+  }
+
+  if (rest.empty()) {
+    listing(ops.isset('L'));
+    return 0;
+  }
+  int destport = rest.size() > 1 ? port_of(rest[1]) : htons(23);
+  const str& desthost = rest[0];
+  struct hostent* zthost = ::gethostbyname(desthost.c_str());
+  if (not zthost or zthost->h_addrtype != AF_INET)
+    return mod_error(nam, "host resolution failure: " + desthost);
+  vec<struct in_addr> addrs;
+  for (char** a = zthost->h_addr_list; *a; ++a) {
+    if (zthost->h_length != 4) mod_error(nam, "address length mismatch");
+    struct in_addr in{};
+    s::memcpy(&in, *a, sizeof in);
+    addrs.push_back(in);
+  }
+  TcpSession t;
+  t.fd = ::socket(PF_INET, SOCK_STREAM, 0);
+  if (t.fd < 0) return mod_error(nam, "socket creation failed: " + errno_text(errno));
+#ifdef SO_OOBINLINE
+  int one = 1;
+  ::setsockopt(t.fd, SOL_SOCKET, SO_OOBINLINE, &one, sizeof one);
+#endif
+  int err = 1;
+  for (s::size_t i = 0; err and i < addrs.size(); ++i) {
+    t.peer.sin_family = AF_INET;
+    t.peer.sin_port = static_cast<in_port_t>(destport);
+    t.peer.sin_addr = addrs[i];
+    do {
+      err = ::connect(t.fd, reinterpret_cast<struct sockaddr*>(&t.peer), sizeof t.peer);
+    } while (err and errno == EINTR and not ctx.aborting);
+  }
+  if (err) {
+    mod_error(nam, "connection failed: " + errno_text(errno));
+    ::close(t.fd);
+    return 1;
+  }
+  if (targetfd) {
+    t.fd = redup(t.fd, targetfd);
+    if (t.fd < 0) {
+      mod_error(nam, "could not duplicate socket fd to " + s::to_string(targetfd) + ": "
+                     + errno_text(errno));
+      ctx.aborting = ctx.abort_line = true;
+      return 1;
     }
   }
-  vec<str> rest(args.begin() + static_cast<s::ptrdiff_t>(i), args.end());
-  if (close)  return do_close(rest, force);
-  if (listen) {
-    if (rest.empty()) return err("-l requires an argument");
-    return do_listen(ctx, rest[0], target, verbose);
-  }
-  if (accept) {
-    if (rest.empty()) return err("-a requires an argument");
-    return do_accept(ctx, rest[0], target, test, verbose);
-  }
-  if (rest.empty()) { list(script); return 0; }
-  return do_connect(ctx, rest[0], rest.size() > 1 ? rest[1] : "telnet", target, verbose);
+  note_module_fd(t.fd);
+  sessions().push_back(t);
+  (void)set_iparam(ctx, "REPLY", t.fd);
+  if (verbose) s::printf("%s:%d is now on fd %d\n", desthost.c_str(), destport, t.fd);
+  return 0;
 }
 
 }  // namespace
 
 void register_net_tcp_module(ModuleManager& mm) {
   mm.register_builtin_module("zsh/net/tcp", [](ModuleFeatures& out, ExecContext&) {
-    out.builtins.push_back(BuiltinDef{"ztcp", builtin_ztcp, BINF_NONE, 0});
+    out.builtins.push_back(BuiltinDef{"ztcp", bin_ztcp, BINF_NONE});
   });
 }
 

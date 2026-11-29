@@ -1172,16 +1172,8 @@ int bin_zparseopts(vec<str>& argv, ExecContext& ctx) {
           if (v->arg) joined += *v->arg;
         aval.push_back(joined);
       }
-      // sethparam: the parameter is made an association.
-      if (auto h = ctx.params.lookup(*assoc); not h or not h->get().is_hash()) {
-        if (h and h->get().is_readonly()) {
-          s::fprintf(stderr, "jfsh: read-only variable: %s\n", assoc->c_str());
-          return 1;
-        }
-        (void)ctx.params.unset(*assoc);
-        ctx.params.assign(*assoc, umap<str, str>{}, PM_HASH).scope = 0;
-      }
-      (void)set_array(ctx, *assoc, s::move(aval));
+      // A failure ends the line; zparseopts's own status stands.
+      (void)set_hparam(ctx, *assoc, s::move(aval));
     }
   }
   if (del) {

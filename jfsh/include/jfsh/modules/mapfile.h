@@ -4,8 +4,9 @@
 //
 // Contributes `$mapfile`, an associative array of files: reading
 // `${mapfile[path]}` reads the file, `mapfile[path]=text` writes it and
-// `unset 'mapfile[path]'` removes it.  Its keys are the regular files in
-// the current directory.
+// `unset 'mapfile[path]'` removes it.  Its keys are the names in the
+// current directory (with empty values); an empty or unreadable file, or a
+// directory, is an unset element.
 
 #include <jfsh/modules/module.h>
 
