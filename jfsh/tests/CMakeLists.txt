@@ -14,6 +14,7 @@ add_executable(jfsh_tests
   curses_m11_review_test.cpp
   editor_test.cpp
   emulate_test.cpp
+  emulate_m12_review_test.cpp
   exec_test.cpp
   glob_test.cpp
   history_test.cpp

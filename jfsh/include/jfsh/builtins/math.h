@@ -94,6 +94,7 @@ struct MathOptions {
   bool ksh_zero_subscript = false;   // KSH_ZERO_SUBSCRIPT: $a[0] = $a[1]
   bool no_unset           = false;   // NO_UNSET: an unset name is an error
   bool multibyte          = true;    // MULTIBYTE: subscripts count code points
+  bool sh_emulation       = false;   // NaN and Inf are names
 };
 
 MathOptions math_options(const OptionState& opts) noexcept;

@@ -28,6 +28,7 @@
 #include <vector>
 
 #include <jfsh/core/aliases.h>
+#include <jfsh/core/options.h>
 #include <jfsh/core/types.h>
 
 namespace jfsh {
@@ -75,6 +76,9 @@ struct Trap {
   // TRAPxxx function's body, so a function's frame can put back the one
   // it hid.  Null for a trap set without one.
   sptr<CompiledProgram> prog;
+  // The function level it was set at (zsh's sigtrapped >> ZSIG_SHIFT); 0
+  // for a POSIX_TRAPS EXIT trap.
+  int        level   = 0;
   TrapAction action  = TrapAction::Default;
   // Set as ERR rather than ZERR: listed under that name, as zsh does.
   bool       alias   = false;
@@ -91,26 +95,24 @@ struct SignalTable {
     return a == TrapAction::Command or a == TrapAction::Function;
   }
 
-  // A function call opens a frame; set() remembers in the innermost frame
-  // the first value each trap had before the function changed it.
-  void push_frame() { mFrames.emplace_back(); }
-  // Closes the frame.  When `restore` (LOCAL_TRAPS), every trap the
-  // function changed gets its old value back; an EXIT trap set inside the
-  // function is always function-local: it is handed back in `exit_trap`
-  // for the caller to run, and the outer EXIT trap is restored.  Returns
-  // each signal whose trap was put back (EXIT always, when the function
-  // changed it) with the action it had in the function, so dispositions
-  // and TRAPxxx functions can be redone.
-  vec<s::pair<int, TrapAction>> pop_frame(bool restore, opt<Trap>& exit_trap);
+  // zsh's trap scopes.  set() saves the trap it replaces, to be put back
+  // when the function returns, when LOCAL_TRAPS is on as it is set (for
+  // EXIT: unless POSIX_TRAPS is) and the trap was set outside this
+  // function (zsh's removetrap).  The options are read from `opts`, when
+  // given (attach_options).
+  void attach_options(const OptionState* opts) noexcept { mOpts = opts; }
+  // A function call opens a frame (zsh's starttrapscope): outside a trap,
+  // an EXIT trap that isn't POSIX_TRAPS's is taken away (and saved) for
+  // the call.
+  void push_frame(bool in_trap);
+  // Closes the frame (zsh's endtrapscope): outside a trap an EXIT trap the
+  // function left that isn't POSIX_TRAPS's is taken out and handed back in
+  // `exit_trap` for the caller to run; then the saved traps go back.
+  // Returns each signal whose trap was taken out or put back, with the
+  // action it had in the function, so dispositions and TRAPxxx functions
+  // can be redone.
+  vec<s::pair<int, TrapAction>> pop_frame(bool in_trap, opt<Trap>& exit_trap);
   s::size_t depth() const noexcept { return mFrames.size(); }
-  // The EXIT trap belongs to the current function (or there is none):
-  // `trap` lists an outer one only outside functions, as zsh.
-  bool exit_trap_here() const noexcept {
-    if (mFrames.empty()) return true;
-    const auto& saved = mFrames.back().saved;
-    return s::any_of(saved.begin(), saved.end(),
-                     [](const auto& e) { return e.first == SIGEXIT; });
-  }
 
   // In a forked child of `kind` (see ChildKind), as zsh's entersubsh.
   // `keep_ignored` (POSIX_TRAPS) keeps `trap '' SIG` in a subshell.
@@ -118,6 +120,7 @@ struct SignalTable {
   void clear_all() {
     mTraps.fill(Trap{});
     mFrames.clear();
+    mExitPosix = false;
   }
 
   // "INT", "SIGINT", "2" → SIGINT; "EXIT" or "0" → SIGEXIT.  Names are
@@ -135,11 +138,21 @@ struct SignalTable {
   static const char* sig_message(int sig_no) noexcept;
 
 private:
-  struct Frame {
-    vec<s::pair<int, Trap>> saved;   // first old value per signal
+  // zsh's struct savetrap.
+  struct Saved {
+    Trap trap;
+    int  sig;
+    bool posix;   // for EXIT: it was a POSIX_TRAPS one
   };
+  struct Frame {
+    vec<Saved> saved;   // in the order saved
+  };
+  bool option(OptIndex o) const noexcept { return mOpts and mOpts->get(o); }
+
   s::array<Trap, TRAP_TABLE_SIZE> mTraps{};
   vec<Frame>                      mFrames;
+  const OptionState*              mOpts      = nullptr;
+  bool                            mExitPosix = false;   // zsh's exit_trap_posix
 };
 
 // Signals that have arrived but not been handled yet.  Set from signal
@@ -216,9 +229,9 @@ struct SignalManager {
   // Resets every trap to its default.
   void reset_traps();
   // See SignalTable::pop_frame; also redoes the dispositions.
-  void push_trap_frame() { mTraps.push_frame(); }
+  void push_trap_frame(bool in_trap = false) { mTraps.push_frame(in_trap); }
   // `changed`, when given, gets what pop_frame returned.
-  opt<Trap> pop_trap_frame(bool restore,
+  opt<Trap> pop_trap_frame(bool in_trap,
                            vec<s::pair<int, TrapAction>>* changed = nullptr);
 
   // While the trap for real signal `sig` runs (zsh's ZSIG_IGNORED), its

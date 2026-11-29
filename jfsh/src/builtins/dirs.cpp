@@ -1,3 +1,32 @@
+// resolve_with_cdpath is derived from zsh 5.9's cd_do_chdir in
+// Src/builtin.c.  zsh's copyright and licence:
+//
+// The Z Shell is copyright (c) 1992-2017 Paul Falstad, Richard Coleman,
+// Zoltán Hidvégi, Andrew Main, Peter Stephenson, Sven Wischnowsky, and
+// others.  All rights reserved.  Individual authors, whether or not
+// specifically named, retain copyright in all changes; in what follows, they
+// are referred to as `the Zsh Development Group'.  This is for convenience
+// only and this body has no legal status.  The Z shell is distributed under
+// the following licence; any provisions made in individual files take
+// precedence.
+//
+// Permission is hereby granted, without written agreement and without
+// licence or royalty fees, to use, copy, modify, and distribute this
+// software and to distribute modified versions of this software for any
+// purpose, provided that the above copyright notice and the following
+// two paragraphs appear in all copies of this software.
+//
+// In no event shall the Zsh Development Group be liable to any party for
+// direct, indirect, special, incidental, or consequential damages arising out
+// of the use of this software and its documentation, even if the Zsh
+// Development Group have been advised of the possibility of such damage.
+//
+// The Zsh Development Group specifically disclaim any warranties, including,
+// but not limited to, the implied warranties of merchantability and fitness
+// for a particular purpose.  The software provided hereunder is on an "as is"
+// basis, and the Zsh Development Group have no obligation to provide
+// maintenance, support, updates, enhancements, or modifications.
+
 // Directory builtins: cd (chdir), pushd, popd, dirs, pwd.  $PWD is kept
 // logical (symlinks as walked) unless CHASE_LINKS or -P says otherwise;
 // the directory stack, without $PWD, is ExecContext::dirstack ($dirstack).
@@ -188,38 +217,32 @@ s::size_t cd_options(const vec<str>& args, CdOptions& o) {
   return i;
 }
 
-// Resolves a cd argument: CDPATH for a relative name (reports whether a
-// CDPATH entry was used, which makes cd print the result), then
-// CDABLE_VARS.
+// Resolves a cd argument, as zsh's cd_do_chdir: CDPATH for a relative
+// name (reports whether a CDPATH entry was used, which makes cd print the
+// result), then CDABLE_VARS.  The name as it is comes first, unless CDPATH
+// has `.` or an empty entry; under POSIX_CD it comes after CDPATH instead,
+// and an empty entry is no reason to print.
 str resolve_with_cdpath(const str& dir, ExecContext& ctx, bool& via_cdpath) {
   via_cdpath = false;
-  bool relative = dir[0] != '/' and not dir.starts_with("./") and not dir.starts_with("../")
-                  and dir != "." and dir != "..";
-  if (relative) {
-    vec<str> cdpath;
-    if (auto p = ctx.params.lookup("cdpath"); p and p->get().is_array()) {
-      cdpath = p->get().array();
-    } else {
-      str all = param_value(ctx.params, "CDPATH");
-      s::size_t start = 0;
-      while (not all.empty() and start <= all.size()) {
-        s::size_t end = all.find(':', start);
-        if (end == str::npos) end = all.size();
-        cdpath.push_back(all.substr(start, end - start));
-        start = end + 1;
-      }
-    }
-    // The current directory comes first unless CDPATH lists it.
+  bool posix = ctx.opts.get(OPT_POSIXCD);
+  auto is_dir = [](const str& d) {
     struct stat st{};
-    if (::stat(dir.c_str(), &st) == 0 and S_ISDIR(st.st_mode)) return dir;
+    return ::stat(d.c_str(), &st) == 0 and S_ISDIR(st.st_mode);
+  };
+  bool nocdpath = dir == "." or dir == ".." or dir.starts_with("./") or dir.starts_with("../");
+  if (dir[0] != '/') {
+    vec<str> cdpath;
+    if (not nocdpath) cdpath = colon_list(ctx.params, "cdpath", "CDPATH");
+    bool hasdot = not posix and s::any_of(cdpath.begin(), cdpath.end(),
+                                          [](const str& e) { return e.empty() or e == "."; });
+    if (not hasdot and not posix and is_dir(dir)) return dir;
     for (const auto& base : cdpath) {
-      if (base.empty() or base == ".") continue;
-      str candidate = base + "/" + dir;
-      if (::stat(candidate.c_str(), &st) == 0 and S_ISDIR(st.st_mode)) {
-        via_cdpath = true;
-        return candidate[0] == '/' ? candidate : current_dir(ctx.params) + "/" + candidate;
-      }
+      str candidate = base.empty() ? dir : base + "/" + dir;
+      if (not is_dir(candidate)) continue;
+      via_cdpath = posix ? not base.empty() : base != ".";
+      return candidate[0] == '/' ? candidate : current_dir(ctx.params) + "/" + candidate;
     }
+    if (posix and is_dir(dir)) return dir;
   }
   if (ctx.opts.get(OPT_CDABLEVARS) and is_identifier(dir)) {
     struct stat st{};
@@ -267,7 +290,9 @@ int cd_common(vec<str>& args, ExecContext& ctx, bool pushd) {
     target = param_value(ctx.params, "OLDPWD");
     if (target.empty()) return builtin_error(cmd, "no previous directory");
     print = true;
-  } else if (auto idx = stack_index(rest[0], ctx.dirstack.size() + 1, minus_swapped)) {
+  } else if (auto idx = ctx.opts.get(OPT_POSIXCD)
+                            ? s::nullopt
+                            : stack_index(rest[0], ctx.dirstack.size() + 1, minus_swapped)) {
     if (*idx == s::size_t(-1)) return builtin_error(cmd, "no such entry in dir stack");
     auto all = full_stack(ctx);
     if (pushd) {

@@ -43,11 +43,15 @@ struct Invocation {
   str api_key;                 // --api-key KEY
   str llm_model;               // --llm-model NAME
 
-  // Emulation picked from argv[0] (`sh`, `ksh`, `csh`, or `-sh`/`-ksh`/`-csh`
-  // for a login shell), or by `--emulate NAME`.  main() applies this before
-  // reading the rc files, and `emulate` can later override it.  ZSH when no
-  // name match.
+  // The emulation, as zsh picks it: by the first letter of argv[0]'s last
+  // element (after a login `-` and an `r`; `su` stands for $SHELL): c, k,
+  // s or b, else zsh; or by `--emulate NAME`.  main() applies it before
+  // anything else.
   OptionState::Emulation emulation = OptionState::Emulation::ZSH;
+  // RESTRICTED, set once the startup files have been read (zsh's
+  // init_misc): by -r, or by a name starting with `r` (`rzsh`).
+  bool restricted      = false;
+  bool restricted_name = false;
 
   // Options the invocation decides; each is set only when asked for, so the
   // caller can fall back to what the terminal says.
@@ -60,7 +64,7 @@ struct Invocation {
   bool rcs           = true;   // -f / -o norcs: read no startup files but jfshenv
   bool global_rcs    = true;   // -d / -o noglobalrcs: skip the /etc files
   bool zsh_compat_rc = false;  // --zsh-compat-rc: also read ~/.zshenv, ~/.zshrc, …
-  bool help          = false;  // --help, -h
+  bool help          = false;  // --help
   bool version       = false;  // --version
   bool norouter      = false;  // --norouter
 };

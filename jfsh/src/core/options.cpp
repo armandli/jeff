@@ -99,12 +99,12 @@ const OptionInfo OPTION_INFO[OPT_COUNT] = {
   {"cshnullglob",          OPT_CSHNULLGLOB,          false, false, false, true , true , false},
   {"debugbeforecmd",       OPT_DEBUGBEFORECMD,       true , true , true , true , false, false},
   {"dvorak",               OPT_DVORAK,               false, false, false, false, false, false},
-  {"emacs",                OPT_EMACS,                false, false, false, false, true , false},
+  {"emacs",                OPT_EMACS,                false, false, false, false, false, false},
   {"equals",               OPT_EQUALS,               true , false, false, false, true , false},
   {"errexit",              OPT_ERREXIT,              false, false, false, false, true , false},
   {"errreturn",            OPT_ERRRETURN,            false, false, false, false, true , false},
   {"evallineno",           OPT_EVALLINENO,           true , false, false, false, true , false},
-  {"exec",                 OPT_EXEC,                 true , true , true , true , true , false},
+  {"exec",                 OPT_EXEC,                 true , true , true , true , false, false},
   {"extendedglob",         OPT_EXTENDEDGLOB,         false, false, false, false, true , false},
   {"extendedhistory",      OPT_EXTENDEDHISTORY,      false, false, false, true , false, false},
   {"flowcontrol",          OPT_FLOWCONTROL,          true , true , true , true , false, false},
@@ -119,7 +119,7 @@ const OptionInfo OPTION_INFO[OPT_COUNT] = {
   {"globstarshort",        OPT_GLOBSTARSHORT,        false, false, false, false, true , false},
   {"globsubst",            OPT_GLOBSUBST,            false, true , true , true , true , false},
   {"hashcmds",             OPT_HASHCMDS,             true , true , true , true , false, false},
-  {"hashdirs",             OPT_HASHDIRS,             true , true , true , true , false, true },
+  {"hashdirs",             OPT_HASHDIRS,             true , true , true , true , false, false},
   {"hashexecutablesonly",  OPT_HASHEXECUTABLESONLY,  false, false, false, false, false, false},
   {"hashlistall",          OPT_HASHLISTALL,          true , true , true , true , false, false},
   {"histallowclobber",     OPT_HISTALLOWCLOBBER,     false, false, false, false, false, false},
@@ -202,7 +202,7 @@ const OptionInfo OPTION_INFO[OPT_COUNT] = {
   {"pushdtohome",          OPT_PUSHDTOHOME,          false, false, false, false, true , false},
   {"rcexpandparam",        OPT_RCEXPANDPARAM,        false, false, false, false, true , false},
   {"rcquotes",             OPT_RCQUOTES,             false, false, false, false, true , false},
-  {"rcs",                  OPT_RCS,                  true , true , true , true , false, true },
+  {"rcs",                  OPT_RCS,                  true , true , true , true , false, false},
   {"recexact",             OPT_RECEXACT,             false, false, false, false, false, false},
   {"rematchpcre",          OPT_REMATCHPCRE,          false, false, false, false, false, false},
   {"restricted",           OPT_RESTRICTED,           false, false, false, false, false, true },
@@ -226,11 +226,11 @@ const OptionInfo OPTION_INFO[OPT_COUNT] = {
   {"typesetsilent",        OPT_TYPESETSILENT,        false, true , true , false, true , false},
   {"typesettounset",       OPT_TYPESETTOUNSET,       false, true , true , false, true , false},
   {"unset",                OPT_UNSET,                true , true , true , false, true , false},
-  {"verbose",              OPT_VERBOSE,              false, false, false, false, true , false},
+  {"verbose",              OPT_VERBOSE,              false, false, false, false, false, false},
   {"vi",                   OPT_VI,                   false, false, false, false, false, false},
   {"warncreateglobal",     OPT_WARNCREATEGLOBAL,     false, false, false, false, true , false},
   {"warnnestedvar",        OPT_WARNNESTEDVAR,        false, false, false, false, true , false},
-  {"xtrace",               OPT_XTRACE,               false, false, false, false, true , false},
+  {"xtrace",               OPT_XTRACE,               false, false, false, false, false, false},
   {"zle",                  OPT_ZLE,                  false, false, false, false, false, true },
 };
 
@@ -318,10 +318,25 @@ bool OptionState::default_of(const OptionInfo& info) const noexcept {
   }
 }
 
+OptionState::Emulation OptionState::emulation_named(strv name) noexcept {
+  char c = name.empty() ? '\0' : name[0];
+  if (c == 'r') c = name.size() > 1 ? name[1] : '\0';
+  if (c == 'c') return Emulation::CSH;
+  if (c == 'k') return Emulation::KSH;
+  if (c == 's' or c == 'b') return Emulation::SH;
+  return Emulation::ZSH;
+}
+
 void OptionState::apply_emulation(Emulation mode, bool full) {
   mEmulation = mode;
   for (const auto& info : OPTION_INFO)
     if (not info.special and (full or info.emulate)) mOpts[info.index] = default_of(info);
+}
+
+void OptionState::apply_sticky(const StickyEmulation& sticky) {
+  apply_emulation(sticky.emulation, sticky.fully);
+  for (OptIndex o : sticky.on)  mOpts[o] = true;
+  for (OptIndex o : sticky.off) mOpts[o] = false;
 }
 
 namespace {

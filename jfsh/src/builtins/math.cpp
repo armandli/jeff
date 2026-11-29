@@ -71,6 +71,7 @@ MathOptions math_options(const OptionState& opts) noexcept {
   m.ksh_zero_subscript = opts.get(OPT_KSH_ZERO_SUBSCRIPT);
   m.no_unset           = not opts.get(OPT_UNSET);
   m.multibyte          = opts.multibyte();
+  m.sh_emulation       = opts.emulation() == OptionState::Emulation::SH;
   return m;
 }
 
@@ -531,7 +532,7 @@ bool Arith::resolve(Entry& e, bool write) {
 }
 
 opt<str> Arith::shell_param(strv name) const {
-  if (not opts.shell) return s::nullopt;
+  if (not opts.shell or not opts.shell->zsh_params) return s::nullopt;
   const auto& pos_params = opts.shell->positional;
   if (name == "ARGC") return s::to_string(pos_params.size());
   if (name == "argv") {
@@ -994,7 +995,8 @@ Tok Arith::lex() {
           return T_NUM;
         }
         pos = ie;
-        if (ie - p == 3) {
+        // NaN and Inf, but not under sh emulation (zsh's zzlex).
+        if (ie - p == 3 and not opts.sh_emulation) {
           auto lower = [&](s::size_t k) {
             return static_cast<char>(s::tolower(static_cast<unsigned char>(s[k])));
           };

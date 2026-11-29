@@ -113,6 +113,18 @@ bool Parser::expand_alias(bool cmdpos) {
     return false;
   const str& name = tok.text;
   if (name.empty()) return false;
+  // Under POSIX_ALIASES only a plain, unquoted word that isn't a reserved
+  // word is looked up (zsh's checkalias and its reswdtab).
+  if (mLex.option(OPT_POSIXALIASES)) {
+    static constexpr strv RESERVED[] = {
+      "!", "[[", "{", "}", "case", "coproc", "declare", "do", "done", "elif", "else", "end",
+      "esac", "export", "fi", "float", "for", "foreach", "function", "if", "integer", "local",
+      "nocorrect", "readonly", "repeat", "select", "then", "time", "typeset", "until", "while",
+    };
+    if (tok.type != TokType::TK_WORD or name.find_first_of("'\"\\$`") != str::npos
+        or s::find(s::begin(RESERVED), s::end(RESERVED), name) != s::end(RESERVED))
+      return false;
+  }
   auto in_use = [&](const str& n) {
     return tok.aliases and s::find(tok.aliases->begin(), tok.aliases->end(), n)
                            != tok.aliases->end();
@@ -160,6 +172,7 @@ bool is_incomplete(strv src, bool comments) {
 Result<ProgRef> Parser::parse_string(strv src) {
   StringInputSource in{str(src)};
   Lexer lex{in};
+  lex.set_options(mLex.options());
   lex.push_state(LEX_SKIPCOMMENTS);
   Parser p{lex, mFlags};
   return p.parse();
@@ -230,8 +243,39 @@ bool Parser::at_list_terminator() const noexcept {
   }
 }
 
+// Where `w` has its first `(` that isn't quoted or in a `$(…)`, `${…}` or
+// `$((…))`: npos for none.
+static s::size_t unquoted_paren(strv w) {
+  for (s::size_t i = 0; i < w.size(); ++i) {
+    char c = w[i];
+    if (c == '\\') {
+      ++i;
+    } else if (c == '\'') {
+      i = s::min(w.find('\'', i + 1), w.size());
+    } else if (c == '"') {
+      for (++i; i < w.size() and w[i] != '"'; ++i)
+        if (w[i] == '\\') ++i;
+    } else if (c == '$' and i + 1 < w.size() and (w[i + 1] == '(' or w[i + 1] == '{')) {
+      char open = w[i + 1], close = open == '(' ? ')' : '}';
+      int depth = 0;
+      for (++i; i < w.size(); ++i) {
+        if (w[i] == open) ++depth;
+        else if (w[i] == close and --depth == 0) break;
+      }
+    } else if (c == '(') {
+      return i;
+    }
+  }
+  return strv::npos;
+}
+
 bool Parser::error_near(const LexToken& tok) {
   mIncomplete = tok.is_eof();
+  if (tok.type == TokType::TK_LEXERR) {
+    // Named by the line the quote began on.
+    mError = ShellError{ErrorKind::ParseError, "unmatched " + tok.text, tok.line};
+    return false;
+  }
   // At the end of the input zsh names the last token it read.
   if (tok.is_eof() and not mLex.last_text().empty())
     error("parse error near `" + mLex.last_text() + "'");
@@ -713,8 +757,11 @@ bool Parser::par_simple() {
     }
     break;
   }
+  // `name ( )`; under SH_GLOB only `name()` (zsh's INOUTPAR), so the `(`
+  // of `echo (a|b)` is the error.
   if (at(TokType::TK_LPAREN) and not words.empty() and not typeset
-      and nassign == 0 and nredir == 0) {
+      and nassign == 0 and nredir == 0
+      and (mLex.peek().inout or not mLex.option(OPT_SHGLOB))) {
     mLex.consume();
     if (not expect(TokType::TK_RPAREN)) return false;
     mCmplx = entry_cmplx or nocorrect;   // zsh's par_simple: *cmplx = c
@@ -792,12 +839,18 @@ bool Parser::par_if() {
   return true;
 }
 
-bool Parser::par_loop_body() {
+// As zsh's par_for, par_while and par_repeat: without `do` or `{`, the
+// body runs to `end` under CSH_JUNKIE_LOOPS, else it is one sublist, which
+// needs SHORT_LOOPS (for `repeat` SHORT_REPEAT does too).
+bool Parser::par_loop_body(bool repeat) {
   skip_newlines();
   if (eat(TokType::TK_DO))
     return par_body() and expect(TokType::TK_DONE);
   if (eat(TokType::TK_LBRACE))
     return par_body() and expect(TokType::TK_RBRACE);
+  if (mLex.option(OPT_CSHJUNKIELOOPS)) return par_body() and expect(TokType::TK_END);
+  if (not mLex.option(OPT_SHORTLOOPS) and not (repeat and mLex.option(OPT_SHORTREPEAT)))
+    return error_near(mLex.peek());
   return par_sublist_body();
 }
 
@@ -1041,6 +1094,14 @@ bool Parser::par_case() {
     while (eat(TokType::TK_NEWLINE) or eat(TokType::TK_SEMI)) {}
     if (eat(TokType::TK_ESAC)) break;
     s::size_t arm = emit(make_wc_cmd(WC_CASE, WC_CASE_BREAK, 0));
+    // Under SH_GLOB a `((` there is arithmetic, as zsh's gettok makes it:
+    // its text is what is wrong.
+    if (at(TokType::TK_DLPAREN)) {
+      mLex.consume();
+      auto text = mLex.read_arith();
+      error("parse error near `" + (text ? *text : str("((")) + "'");
+      return false;
+    }
     eat(TokType::TK_LPAREN);
     vec<str> patterns;
     bool closed = false;
@@ -1103,7 +1164,7 @@ bool Parser::par_repeat() {
   emit_str(mLex.peek().text);
   mLex.consume();
   eat(TokType::TK_SEMI);
-  if (not par_loop_body()) return false;
+  if (not par_loop_body(true)) return false;
   patch(head, make_wc_cmd(WC_REPEAT, 0, words_after(*mProg, head)));
   return true;
 }
@@ -1482,6 +1543,17 @@ bool Parser::par_cond_primary() {
   str w3;
   if (is_cond_pattern_op(w2)) {
     auto pat = mLex.read_cond_pattern();
+    // Under SH_GLOB (without KSH_GLOB) a `(` is no part of a pattern: the
+    // condition's own at its start, else the end of the word (zsh's gettok).
+    if (pat and mLex.option(OPT_SHGLOB) and not mLex.option(OPT_KSH_GLOB)) {
+      if (auto at = unquoted_paren(*pat); at == 0) {
+        error("parse error: condition expected: " + w1);
+        return false;
+      } else if (at != str::npos) {
+        error("parse error near `('");
+        return false;
+      }
+    }
     if (not pat or *pat == "]]") {
       if (pat) mLex.unread({TokType::TK_WORD, *pat, mLex.line()});
       if (not pat or w2 == "<" or w2 == ">") return error_near(mLex.peek());

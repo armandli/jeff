@@ -84,10 +84,14 @@ struct Expander {
   ExecContext& ctx()  noexcept { return mCtx; }
   void         note_subst_status(int rc) noexcept { mSubstStatus = rc; }
   bool         process_substitution() const noexcept { return mProcSubst; }
+  // SH_FILE_EXPANSION's `~` and `=cmd` in a word as written (zsh's filesub
+  // in prefork): the word rewritten, the expansions quoted into it.
+  Result<str>  sh_file_expansion(const str& w, bool assign);
 
 private:
   // What glob qualifiers run through the shell, made on first use.
   const GlobHooks& glob_hooks();
+  opt<str>         equals_path(const str& name);
 
   Executor&    mExec;
   ExecContext& mCtx;

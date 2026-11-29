@@ -49,6 +49,9 @@ int wait_foreground_job(ExecContext& ctx, int jid) {
             return 128 + SIGHUP;
           }
         }
+        // TRAPS_ASYNC: a trap runs while the job is waited for, not after.
+        if (ctx.opts.get(OPT_TRAPSASYNC) and sig.pending_trapped() and ctx.executor)
+          ctx.executor->handle_signals();
         continue;
       }
       // Nothing left to wait for (already reaped): count it as done.

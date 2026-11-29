@@ -119,7 +119,7 @@ protected:
   // A nested program: list* WC_END.
   bool par_body();
   // `do list done`, `{ list }`, or with SHORT_LOOPS a single sublist.
-  bool par_loop_body();
+  bool par_loop_body(bool repeat = false);
   // One sublist wrapped as a body (`f() cmd`, `for x (a b) cmd`).
   bool par_sublist_body();
   // `for`/`select` after the keyword: names, then the value list.

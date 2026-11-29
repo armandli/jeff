@@ -1,3 +1,33 @@
+// sh_file_expansion is derived from zsh 5.9's filesub, filesubstr and
+// equalsubstr in Src/subst.c, and the CSH_NULL_GLOB rule from globlist.
+// zsh's copyright and licence:
+//
+// The Z Shell is copyright (c) 1992-2017 Paul Falstad, Richard Coleman,
+// Zoltán Hidvégi, Andrew Main, Peter Stephenson, Sven Wischnowsky, and
+// others.  All rights reserved.  Individual authors, whether or not
+// specifically named, retain copyright in all changes; in what follows, they
+// are referred to as `the Zsh Development Group'.  This is for convenience
+// only and this body has no legal status.  The Z shell is distributed under
+// the following licence; any provisions made in individual files take
+// precedence.
+//
+// Permission is hereby granted, without written agreement and without
+// licence or royalty fees, to use, copy, modify, and distribute this
+// software and to distribute modified versions of this software for any
+// purpose, provided that the above copyright notice and the following
+// two paragraphs appear in all copies of this software.
+//
+// In no event shall the Zsh Development Group be liable to any party for
+// direct, indirect, special, incidental, or consequential damages arising out
+// of the use of this software and its documentation, even if the Zsh
+// Development Group have been advised of the possibility of such damage.
+//
+// The Zsh Development Group specifically disclaim any warranties, including,
+// but not limited to, the implied warranties of merchantability and fitness
+// for a particular purpose.  The software provided hereunder is on an "as is"
+// basis, and the Zsh Development Group have no obligation to provide
+// maintenance, support, updates, enhancements, or modifications.
+
 #include <jfsh/exec/subst.h>
 
 #include <cctype>
@@ -158,18 +188,20 @@ void append_utf8(str& out, s::uint32_t cp) {
 
 // Decodes the body of $'…' (and the (p) flag's separators): C escapes,
 // with zsh's \C-x (control) and \M-x (meta) applying to the next
-// character, however it is written.
-str c_escapes(strv s) {
+// character, however it is written.  With `nul_ends` (POSIX_STRINGS) a
+// NUL ends it, but for one written \u or \U (zsh's getkeystring).
+str c_escapes(strv s, bool nul_ends = false) {
   str out;
-  bool ctl = false, meta = false;
+  bool ctl = false, meta = false, ended = false;
   auto emit = [&](char ch) {
     auto c = static_cast<unsigned char>(ch);
     if (ctl)  c = c == '?' ? 0x7f : static_cast<unsigned char>(c & 0x9f);
     if (meta) c = static_cast<unsigned char>(c | 0x80);
     ctl = meta = false;
-    out += static_cast<char>(c);
+    if (c == 0 and nul_ends) ended = true;
+    else                     out += static_cast<char>(c);
   };
-  for (s::size_t i = 0; i < s.size(); ++i) {
+  for (s::size_t i = 0; i < s.size() and not ended; ++i) {
     if (s[i] != '\\' or i + 1 >= s.size()) { emit(s[i]); continue; }
     char e = s[++i];
     auto hex = [&](s::size_t max) {
@@ -481,9 +513,12 @@ struct Field {
 
   void put(char c, bool l) { text += c; lit.push_back(l); }
   // The text of an expansion: even where it may glob, its braces and
-  // commas are never brace syntax.
-  void put(strv s, bool l) {
-    for (char c : s) put(c, l or c == '{' or c == '}' or c == ',');
+  // commas are never brace syntax, and under SH_GLOB (`sh_glob`) ( ) | and
+  // < are no pattern characters (zsh's shtokenize).
+  void put(strv s, bool l, bool sh_glob = false) {
+    for (char c : s)
+      put(c, l or c == '{' or c == '}' or c == ','
+                or (sh_glob and (c == '(' or c == ')' or c == '|' or c == '<')));
   }
 
   Field slice(s::size_t b, s::size_t e) const {
@@ -723,11 +758,47 @@ constexpr SpecialType SPECIAL_TYPES[] = {
   {"path", "array", false, true}, {"fpath", "array", false, true},
   {"cdpath", "array", false, true}, {"manpath", "array", false, true},
   {"module_path", "array", false, true}, {"psvar", "array", false, true},
-  {"ZSH_EVAL_CONTEXT", "scalar", true, true},
+  {"ZSH_EVAL_CONTEXT", "scalar", true, true}, {"zsh_eval_context", "array", true, true},
   {"funcstack", "array", true, false, true}, {"dirstack", "array", false, false, true},
 };
 
 Result<void> tilde_expand(Field& f, bool assign_like, ExecContext& ctx);
+
+// The words of `w` as written: the spans between its unquoted blanks,
+// outside quotes, `$(…)`, `${…}` and backquotes (multsub's split of an
+// operand).
+vec<s::pair<s::size_t, s::size_t>> written_words(strv w) {
+  vec<s::pair<s::size_t, s::size_t>> out;
+  s::size_t start = str::npos;
+  int depth = 0;
+  char quote = 0;
+  for (s::size_t i = 0; i < w.size(); ++i) {
+    char c = w[i];
+    bool blank = not quote and depth == 0 and (c == ' ' or c == '\t' or c == '\n');
+    if (blank) {
+      if (start != str::npos) out.emplace_back(start, i);
+      start = str::npos;
+      continue;
+    }
+    if (start == str::npos) start = i;
+    if (c == '\\' and quote != '\'') {
+      ++i;
+    } else if (quote) {
+      if (c == quote) quote = 0;
+    } else if (c == '\'' or c == '"' or c == '`') {
+      quote = c;
+    } else if (c == '$' and i + 1 < w.size() and (w[i + 1] == '(' or w[i + 1] == '{')) {
+      ++depth;
+      ++i;
+    } else if (depth > 0 and (c == '(' or c == '{')) {
+      ++depth;
+    } else if (depth > 0 and (c == ')' or c == '}')) {
+      --depth;
+    }
+  }
+  if (start != str::npos) out.emplace_back(start, w.size());
+  return out;
+}
 
 struct Scan {
   Expander& ex;
@@ -769,9 +840,12 @@ struct Scan {
   Field& cur() { return fields.back(); }
   template <typename T>
   void put(T x, bool lit) {
-    Field& f = cur();
-    if (rc_from == NONE) { f.put(x, lit); return; }
-    for (s::size_t k = rc_from; k < fields.size(); ++k) fields[k].put(x, lit);
+    auto put_in = [&](Field& f) {
+      if constexpr (s::is_same_v<T, char>) f.put(x, lit);
+      else f.put(strv(x), lit, not lit and opts().get(OPT_SHGLOB));
+    };
+    if (rc_from == NONE) { put_in(cur()); return; }
+    for (s::size_t k = rc_from; k < fields.size(); ++k) put_in(fields[k]);
   }
   void mark_quoted() {
     cur().quoted = true;
@@ -902,7 +976,8 @@ struct Scan {
           cur().qmarks.push_back(cur().text.size());
           s::size_t e = i + 2;
           while (e < w.size() and w[e] != '\'') e += (w[e] == '\\') ? 2u : 1u;
-          put(c_escapes(w.substr(i + 2, s::min(e, w.size()) - i - 2)), true);
+          put(c_escapes(w.substr(i + 2, s::min(e, w.size()) - i - 2),
+                        opts().get(OPT_POSIXSTRINGS)), true);
           i = e + 1;
           continue;
         }
@@ -997,13 +1072,23 @@ struct Scan {
     str expr;
     while (j < w.size() and (w[j] == '=' or w[j] == '~' or w[j] == '^')) ++j;
     if (j < w.size() and (w[j] == '#' or w[j] == '+') and j + 1 < w.size()
-        and is_name_start(w[j + 1])) ++j;
+        and is_name_start(w[j + 1])) {
+      // $#name is a length, but under POSIX_IDENTIFIERS $# then `name`.
+      if (w[j] == '+' or not opts().get(OPT_POSIXIDENTIFIERS)) ++j;
+    } else if (j < w.size() and w[j] == '#' and j + 1 < w.size()
+               and not opts().get(OPT_POSIXIDENTIFIERS)
+               and (s::isdigit(static_cast<unsigned char>(w[j + 1]))
+                    or strv("*@?$-").find(w[j + 1]) != strv::npos)) {
+      // $#1, $#*, $#?: the length of those too (zsh's paramsubst).
+      ++j;
+    }
     expr = str(w.substr(n, j - n));
     if (j < w.size() and is_name_start(w[j])) {
       s::size_t s = j;
       while (j < w.size() and is_name_char(w[j])) ++j;
       expr += w.substr(s, j - s);
-      if (j < w.size() and w[j] == '[') {
+      // Under KSH_ARRAYS a subscript needs the braces (zsh's getvalue).
+      if (j < w.size() and w[j] == '[' and not opts().get(OPT_KSH_ARRAYS)) {
         s::size_t e = find_close(w, j);
         if (e != strv::npos) {
           expr += w.substr(j, e - j + 1);
@@ -1023,8 +1108,9 @@ struct Scan {
       ++i;
       return {};
     }
-    // csh-style modifiers on an unbraced parameter: $x:h, $0:t:r, $x:s/a/b/.
-    for (;;) {
+    // csh-style modifiers on an unbraced parameter: $x:h, $0:t:r, $x:s/a/b/
+    // (under KSH_ARRAYS only in braces, zsh's paramsubst).
+    for (; not opts().get(OPT_KSH_ARRAYS);) {
       s::size_t k = j;
       if (k + 1 >= w.size() or w[k] != ':') break;
       char m = w[k + 1];
@@ -1080,6 +1166,7 @@ struct Scan {
       }
       // Its lines go on from the line it is on, as zsh's parse_string
       // counts on from lineno.
+      ctx().eval_context.emplace_back("cmdsubst");   // $ZSH_EVAL_CONTEXT
       ex.exec().exit_child(ex.exec().exec_string(src, false, static_cast<int>(ctx().lineno)));
     }
     ::close(pfd[1]);
@@ -1197,6 +1284,24 @@ struct Scan {
 
   str option_letters() { return opts().letters(); }
 
+  // KSH_ARRAYS: a hash named without a subscript is one value, whatever
+  // its (k) and (v) say: under ksh emulation the one for the key `0`, else
+  // the first in the hash's order (zsh's getstrvalue; jfsh's order is by
+  // key, zsh's its hash table's).
+  void ksh_hash_value(strv name, Value& v) {
+    if (not opts().get(OPT_KSH_ARRAYS)) return;
+    auto p = ctx().params.lookup(name);
+    if (not p or not p->get().is_set() or not p->get().is_hash()) return;
+    const auto& h = p->get().hash_ref();
+    str value;
+    if (opts().emulation() == OptionState::Emulation::KSH) {
+      if (auto it = h.find("0"); it != h.end()) value = it->second;
+    } else if (auto entries = sorted_entries(h); not entries.empty()) {
+      value = entries.front()->second;
+    }
+    v.make_scalar(s::move(value));
+  }
+
   Value get_param(strv name, const ParamFlags& fl) {
     Value v;
     auto scalar = [&](str s) { v.set = true; v.make_scalar(s::move(s)); };
@@ -1204,10 +1309,14 @@ struct Scan {
     if (name == "?") { scalar(s::to_string(c.last_exit)); return v; }
     if (name == "$") { scalar(s::to_string(c.shell_pid)); return v; }
     if (name == "!") { scalar(s::to_string(c.last_bg_pid < 0 ? 0 : c.last_bg_pid)); return v; }
-    if (name == "#" or name == "ARGC") { scalar(s::to_string(c.positional.size())); return v; }
+    bool zsh_params = c.zsh_params;
+    if (name == "#" or (name == "ARGC" and zsh_params)) {
+      scalar(s::to_string(c.positional.size()));
+      return v;
+    }
     if (name == "-") { scalar(option_letters()); return v; }
     if (name == "0") { scalar(c.arg0); return v; }
-    if (name == "@" or name == "*" or name == "argv") {
+    if (name == "@" or name == "*" or (name == "argv" and zsh_params)) {
       v.set = true;
       v.make_array(c.positional);
       return v;
@@ -1241,16 +1350,25 @@ struct Scan {
     bool set = p and p->get().is_set();
     const SpecialType* sp = nullptr;
     for (const auto& e : SPECIAL_TYPES) if (e.name == name) { sp = &e; break; }
+    // An `sh` or `ksh` doesn't have zsh's own (see ExecContext::zsh_params).
+    static constexpr strv ZSH_ONLY[] = {
+      "ARGC", "argv", "status", "pipestatus", "HISTCHARS", "PROMPT", "MANPATH", "manpath",
+      "path", "fpath", "cdpath", "module_path", "psvar", "zsh_eval_context",
+    };
+    if (sp and not ctx().zsh_params
+        and s::find(s::begin(ZSH_ONLY), s::end(ZSH_ONLY), name) != s::end(ZSH_ONLY))
+      sp = nullptr;
     // The positional and status parameters are always set.
-    bool always = sp and (name.size() == 1 or name == "ARGC" or name == "argv"
-                          or name == "status" or name == "pipestatus");
+    bool always = sp and (name.size() == 1
+                          or (ctx().zsh_params and (name == "ARGC" or name == "argv"
+                                                    or name == "status" or name == "pipestatus")));
     if (not set and not always) return {};
     if (not sp) return param_type_text(p->get());
     const Param* param = set ? &p->get() : nullptr;
     str t(sp->type);
     if (param and param->flags & PM_LOCAL)                  t += "-local";
     if (sp->readonly or (param and param->is_readonly()))   t += "-readonly";
-    if (sp->tied)                                           t += "-tied";
+    if (sp->tied and ctx().zsh_params)                      t += "-tied";   // (sh: untied)
     if (param and param->is_exported())                     t += "-export";
     if (sp->hide)                                           t += "-hide-hideval";
     t += "-special";
@@ -1456,7 +1574,26 @@ struct Scan {
     sub.force_split = force_split or split;
     // Only at the operand's own level: deeper operands split as usual.
     sub.no_eq_split = no_eq;
-    if (auto r = sub.scan(word, dq); not r) return s::unexpected(r.error());
+    // SH_FILE_EXPANSION: its `~` and `=cmd` are expanded as written, as
+    // zsh's prefork does for multsub's words: each word, when the operand
+    // is to be split (PREFORK_SPLIT), else the whole.
+    str written(word);
+    if (opts().get(OPT_SHFILEEXPANSION) and not dq) {
+      bool splits = sub.force_split or (opts().get(OPT_SHWORDSPLIT) and not sub.no_shwordsplit);
+      vec<s::pair<s::size_t, s::size_t>> spans{{0, written.size()}};
+      if (splits) spans = written_words(written);
+      str done;
+      s::size_t from = 0;
+      for (auto [b, e] : spans) {
+        done += written.substr(from, b - from);   // the blanks between
+        auto r = ex.sh_file_expansion(written.substr(b, e - b), false);
+        if (not r) return s::unexpected(r.error());
+        done += *r;
+        from = e;
+      }
+      written = done + written.substr(from);
+    }
+    if (auto r = sub.scan(written, dq); not r) return s::unexpected(r.error());
     Value v;
     v.set = true;
     vec<str> out;
@@ -1546,6 +1683,7 @@ struct Scan {
       v = get_param(name, fl);
     }
     if (name == "@") res.keep_separate = true;
+    if (j == ref.size()) ksh_hash_value(name, v);
     // KSH_ARRAYS: an array named without a subscript is its first element.
     if (j == ref.size() and opts().get(OPT_KSH_ARRAYS) and v.array
         and name != "@" and name != "*") {
@@ -2599,7 +2737,11 @@ struct Scan {
     ParamResult res;
     s::size_t i = 0;
     ParamFlags fl;
-    if (i < t.size() and t[i] == '(') {
+    // Under ksh emulation a leading `!` is (k) (zsh's paramsubst).
+    if (t.size() > 1 and t[0] == '!' and opts().emulation() == OptionState::Emulation::KSH) {
+      fl.keys = true;
+      i = 1;
+    } else if (i < t.size() and t[i] == '(') {
       auto e = flags_end(t, i);
       if (e == strv::npos) return s::unexpected(subst_error("bad substitution"));
       auto f = parse_flags(t.substr(i + 1, e - i - 1));
@@ -2719,6 +2861,7 @@ struct Scan {
 
     // The parameter as error messages name it: `a[5]: parameter not set`.
     str label = name;
+    if (not nested and not fl.indirect and (i >= t.size() or t[i] != '[')) ksh_hash_value(name, v);
     // KSH_ARRAYS: an array named without a subscript is its first element.
     if (opts().get(OPT_KSH_ARRAYS) and not nested and v.array and not fl.indirect
         and name != "@" and name != "*" and (i >= t.size() or t[i] != '[')) {
@@ -3914,6 +4057,9 @@ Result<void> tilde_at(Field& f, s::size_t p, s::size_t end, ExecContext& ctx) {
     for (char c : name)
       if (not is_name_char(c) and c != '-' and c != '.') return {};
     if (auto* pw = ::getpwnam(name.c_str())) dir = pw->pw_dir;
+    // Without NOMATCH (or under NO_EXEC) the word is left as it is (zsh's
+    // filesubstr).
+    else if (not ctx.opts.nomatch() or not ctx.opts.get(OPT_EXEC)) return {};
     else return s::unexpected(subst_error("no such user or named directory: " + name));
   }
   if (not dir) return {};
@@ -3954,7 +4100,25 @@ Result<void> tilde_expand(Field& f, bool assign_like, ExecContext& ctx) {
 Result<vec<str>> Expander::words(const vec<str>& words) {
   vec<str> out;
   auto& opts = mCtx.opts;
-  for (const auto& w : words) {
+  // CSH_NULL_GLOB: patterns that match nothing are dropped, but when none
+  // of the list's matched anything that is an error (zsh's globlist).
+  int  bad_csh_glob = 0;
+  int* outer_csh    = s::exchange(mGlobHooks.bad_csh_glob, &bad_csh_glob);
+  struct Restore {
+    ~Restore() { hooks.bad_csh_glob = outer; }
+
+    GlobHooks& hooks;
+    int*       outer;
+  } restore{mGlobHooks, outer_csh};
+  bool sh_file = opts.get(OPT_SHFILEEXPANSION);
+  for (const auto& written : words) {
+    str w = written;
+    if (sh_file) {
+      bool magic = opts.get(OPT_MAGICEQUALSUBST) and w.find('=', 1) != str::npos;
+      auto r = sh_file_expansion(w, magic);
+      if (not r) return s::unexpected(r.error());
+      w = s::move(*r);
+    }
     Scan scan{*this, Mode::Word};
     scan.top = true;
     if (auto r = scan.scan(w); not r) return s::unexpected(r.error());
@@ -3978,21 +4142,18 @@ Result<vec<str>> Expander::words(const vec<str>& words) {
       }
       bool magic = opts.get(OPT_MAGICEQUALSUBST)
           and s::any_of(f.text.begin(), f.text.end(), [](char c) { return c == '='; });
-      if (auto r = tilde_expand(f, magic, mCtx); not r) return s::unexpected(r.error());
+      if (sh_file) magic = false;   // done before the parameters
+      else if (auto r = tilde_expand(f, magic, mCtx); not r) return s::unexpected(r.error());
       // `=cmd` becomes the command's path.  Only the `=` must be unquoted:
       // the name may be quoted or come from an expansion (`=$x`), as in zsh.
-      if (opts.get(OPT_EQUALS) and f.text.size() > 1 and f.text[0] == '=' and f.unlit(0)
+      if (opts.get(OPT_EQUALS) and not sh_file and f.text.size() > 1 and f.text[0] == '='
+          and f.unlit(0)
           and not (f.text[1] == '(' and f.unlit(1))) {
         str name = f.text.substr(1);
-        auto path = mExec.find_command(name);
-        // A name with a slash must be an executable file.
-        struct stat st{};
-        if (path and name.find('/') != str::npos
-            and (::stat(path->c_str(), &st) != 0 or not S_ISREG(st.st_mode)
-                 or ::access(path->c_str(), X_OK) != 0))
-          path = s::unexpected(subst_error(name + " not found"));
-        if (not path) return s::unexpected(subst_error(name + " not found"));
-        out.push_back(*path);
+        auto path = equals_path(name);
+        // Without NOMATCH the word stays (zsh's equalsubstr).
+        if (not path and opts.nomatch()) return s::unexpected(subst_error(name + " not found"));
+        out.push_back(path ? *path : f.text);
         continue;
       }
       if (opts.get(OPT_GLOB) and f.has_unlit_glob()) {
@@ -4004,7 +4165,102 @@ Result<vec<str>> Expander::words(const vec<str>& words) {
       out.push_back(s::move(f.text));
     }
   }
+  if (bad_csh_glob == 1) return s::unexpected(ShellError{ErrorKind::BadPattern, "no match"});
   return out;
+}
+
+// SH_FILE_EXPANSION: zsh's filesub on the word as written, before its
+// parameters and braces (prefork): a `~` or `=cmd` that starts it and, with
+// `assign` (MAGIC_EQUAL_SUBST), one after its first `=` and after each `:`
+// past that.  A `~` ends at `/`, `(` or (`assign`) `:`, and stays as it is
+// unless a user name or a stack entry is all that follows; `=cmd` runs to
+// the end (or `(`, or `:`), its name looked up as written, quotes and all,
+// and is an error under NOMATCH when there is no such command.  What is
+// expanded is quoted into the word, which is returned.
+Result<str> Expander::sh_file_expansion(const str& w, bool assign) {
+  // The positions of the unquoted `~`, `=`, `:` the word has.
+  vec<bool> unquoted(w.size(), false);
+  for (s::size_t i = 0, q = 0; i < w.size(); ++i) {
+    char c = w[i];
+    if (q == 0 and c == '\\') { ++i; continue; }
+    if (q == 0 and c == '$' and i + 1 < w.size() and w[i + 1] == '\'') { q = 3; ++i; continue; }
+    if (q == 3) { if (c == '\\') ++i; else if (c == '\'') q = 0; continue; }
+    if (q == 0 and c == '\'') { q = 1; continue; }
+    if (q == 1) { if (c == '\'') q = 0; continue; }
+    if (c == '"') { q = q == 2 ? 0 : 2; continue; }
+    if (q == 2) { if (c == '\\') ++i; continue; }
+    unquoted[i] = true;
+  }
+  vec<s::size_t> starts{0};
+  if (assign) {
+    s::size_t eq = str::npos;
+    for (s::size_t i = 1; i < w.size(); ++i)
+      if (unquoted[i] and w[i] == '=') { eq = i; break; }
+    if (eq != str::npos) {
+      starts.push_back(eq + 1);
+      for (s::size_t i = eq + 1; i < w.size(); ++i)
+        if (w[i] == ':') starts.push_back(i + 1);
+    }
+  }
+  str out = w;
+  // From the right, so the positions to the left stay as they are.
+  for (auto it = starts.rbegin(); it != starts.rend(); ++it) {
+    s::size_t p = *it;
+    if (p >= out.size() or not unquoted[p] or (out[p] != '~' and out[p] != '=')) continue;
+    auto stop = [&](s::size_t k, bool slash) {
+      return k >= out.size() or (slash and out[k] == '/') or (unquoted[k] and out[k] == '(')
+          or (assign and out[k] == ':');
+    };
+    s::size_t end = p + 1;
+    str expanded;
+    if (out[p] == '~') {
+      if (end < out.size() and out[end] == '=') continue;
+      while (not stop(end, true)) ++end;
+      for (s::size_t k = p + 1; k < end; ++k)
+        if (not unquoted[k] or (not s::isalnum(static_cast<unsigned char>(out[k]))
+                                and strv("_-.+").find(out[k]) == strv::npos))
+          goto next;
+      {
+        Field f;
+        f.put(strv(out).substr(p, end - p), false);
+        if (auto r = tilde_at(f, 0, end - p, mCtx); not r) return s::unexpected(r.error());
+        if (f.text == out.substr(p, end - p)) continue;
+        expanded = s::move(f.text);
+      }
+    } else {
+      if (not mCtx.opts.get(OPT_EQUALS) or end >= out.size()
+          or (unquoted[end] and out[end] == '('))
+        continue;
+      while (not stop(end, false)) ++end;
+      str name = out.substr(p + 1, end - p - 1);
+      auto path = equals_path(name);
+      if (not path) {
+        if (mCtx.opts.nomatch()) return s::unexpected(subst_error(name + " not found"));
+        continue;
+      }
+      expanded = s::move(*path);
+    }
+    {
+      str quoted = "'";
+      for (char c : expanded) quoted += c == '\'' ? str("'\\''") : str(1, c);
+      out = out.substr(0, p) + quoted + "'" + out.substr(end);
+    }
+  next:;
+  }
+  return out;
+}
+
+// The command `=name` stands for (zsh's findcmd): one with a slash must be
+// an executable file.
+opt<str> Expander::equals_path(const str& name) {
+  auto path = mExec.find_command(name);
+  if (not path) return s::nullopt;
+  struct stat st{};
+  if (name.find('/') != str::npos
+      and (::stat(path->c_str(), &st) != 0 or not S_ISREG(st.st_mode)
+           or ::access(path->c_str(), X_OK) != 0))
+    return s::nullopt;
+  return *path;
 }
 
 const GlobHooks& Expander::glob_hooks() {
@@ -4017,6 +4273,7 @@ const GlobHooks& Expander::glob_hooks() {
     (void)params.set_scalar("REPLY", file);
     int  last     = mCtx.last_exit;
     bool aborting = mCtx.aborting;
+    EvalContextScope context{mCtx, "globqual"};
     int  rc       = mExec.exec_string(str(code));
     opt<vec<str>> out;
     if (rc == 0 and not (mCtx.aborting and not aborting)) {

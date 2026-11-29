@@ -146,12 +146,12 @@ int main(int argc, char* argv[]) {
 
   jfsh::ParamTable  params;
   jfsh::OptionState opts;
-  // M12: when argv[0] is `sh`, `ksh` or `csh`, switch to that emulation
-  // before applying any invocation-specific options or environment vars,
-  // so SH_WORD_SPLIT, BSD_ECHO, SH_OPTION_LETTERS, etc. defaults are in
-  // place before the rc files see them.
+  // The emulation's options first (zsh's parseopts_setemulate), so
+  // SH_WORD_SPLIT, BSD_ECHO and the rest are sh's for an `sh`.
+  opts.apply_emulation(inv.emulation, /*full=*/true);
+  // zsh's init_builtins: `repeat` is no reserved word outside zsh.
   if (inv.emulation != jfsh::OptionState::Emulation::ZSH)
-    opts.apply_emulation(inv.emulation, /*full=*/true);
+    jfsh::Lexer::disable_reserved_word("repeat");
   opts.assign(jfsh::OPT_INTERACTIVE,   interactive);
   opts.assign(jfsh::OPT_SHINSTDIN,     inv.shinstdin);
   // MONITOR needs a terminal: zsh's init_io turns it off when it finds none.
@@ -192,6 +192,8 @@ int main(int argc, char* argv[]) {
   auto agent = jfsh::Agent::create(provider_config(inv));
 
   jfsh::ExecContext ctx{params, opts, jfsh::Jobs, jfsh::Signals, 0, -1};
+  ctx.zsh_params = inv.emulation != jfsh::OptionState::Emulation::SH
+               and inv.emulation != jfsh::OptionState::Emulation::KSH;
   ctx.arg0       = inv.arg0;
   ctx.positional = inv.positional;
   jfsh::Executor executor(ctx);
@@ -225,9 +227,10 @@ int main(int argc, char* argv[]) {
 
   jfsh::StartupConfig startup;
   startup.zsh_compat = inv.zsh_compat_rc;
-  jfsh::run_startup_files(executor, startup);
+  bool startup_error = jfsh::run_startup_files(executor, startup);
   ctx.aborting = false;
   ctx.end_trap_abort();
+  if (inv.restricted or inv.restricted_name) opts.set(jfsh::OPT_RESTRICTED);
 
   // History, after the startup files have had their say on HISTFILE,
   // HISTSIZE and the history options.  Every shell has one in memory
@@ -310,9 +313,13 @@ int main(int argc, char* argv[]) {
   ctx.lineno = 1;   // as zsh's setupshin, once there is input to number
 
   if (inv.command) {
+    ctx.eval_context = {"cmdarg"};
     // %N and the like name the -c string as the shell (zsh's scriptname).
     ctx.source_name = ctx.script_name = "jfsh";
     if (opts.get(jfsh::OPT_VERBOSE)) s::fprintf(stderr, "%s\n", inv.command->c_str());
+    // A $ENV that failed to expand leaves zsh's errflag set: the string
+    // doesn't run.
+    if (startup_error) return finish(1);
     int rc = executor.exec_string(*inv.command);
     return finish(rc, not ctx.exiting);
   }
@@ -325,12 +332,11 @@ int main(int argc, char* argv[]) {
     if (not is_file(file)) {
       file.clear();
       if (opts.get(jfsh::OPT_PATHSCRIPT) and script.find('/') == str::npos)
-        if (auto p = params.lookup("path"); p and p->get().is_array())
-          for (const auto& dir : p->get().array())
-            if (str f = dir + "/" + script; is_file(f)) {
-              file = s::move(f);
-              break;
-            }
+        for (const auto& dir : jfsh::colon_list(params, "path", "PATH"))
+          if (str f = dir + "/" + script; is_file(f)) {
+            file = s::move(f);
+            break;
+          }
     }
     opt<str> source = file.empty() ? s::nullopt : jfsh::read_file(file);
     if (not source) {

@@ -13,6 +13,7 @@
 #include <functional>
 #include <optional>
 #include <string_view>
+#include <vector>
 
 #include <jfsh/core/aliases.h>
 
@@ -230,6 +231,8 @@ struct OptionLetter {
   bool     negated;
 };
 
+struct StickyEmulation;
+
 struct OptionState {
   OptionState();
 
@@ -256,6 +259,13 @@ struct OptionState {
   // `emulate mode`: the emulation options to the mode's defaults; with
   // `full` (`emulate -R`) every option but the special ones.
   void apply_emulation(Emulation, bool full = false);
+  // The emulation a name stands for, as zsh's emulate() reads it: its
+  // first letter (after an `r`), c, k, s or b, else zsh.
+  static Emulation emulation_named(strv name) noexcept;
+  // A sticky emulation's options: its emulation's, then those it set.
+  void apply_sticky(const StickyEmulation& sticky);
+  // Sets the emulation without changing any option (`emulate -l MODE`).
+  void set_emulation(Emulation mode) noexcept { mEmulation = mode; }
   Emulation emulation() const noexcept { return mEmulation; }
   // The default of `info`'s option in the current emulation.
   bool default_of(const OptionInfo& info) const noexcept;
@@ -278,6 +288,19 @@ private:
 };
 
 extern const OptionInfo OPTION_INFO[OPT_COUNT];
+
+// zsh's Emulation_options: what an `emulate MODE [options] -c cmd` runs
+// under (the emulation, -R, and the options its command line set, in
+// option order), kept by each function defined there.  Calling such a
+// function from elsewhere switches to it, as zsh's doshfunc does.
+struct StickyEmulation {
+  bool operator==(const StickyEmulation&) const = default;
+
+  vec<OptIndex>          on;
+  vec<OptIndex>          off;
+  OptionState::Emulation emulation = OptionState::Emulation::ZSH;
+  bool                   fully     = false;
+};
 
 // zsh's option aliases (braceexpand, dotglob, …): names find() accepts
 // that aren't in OPTION_INFO.

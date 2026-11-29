@@ -35,6 +35,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cstdlib>
 
 #include <jfsh/core/aliases.h>
 
@@ -61,6 +62,8 @@ void record(Invocation& inv, OptIndex idx, bool on) {
     break; case OPT_RCS: inv.rcs = on;
 
     break; case OPT_GLOBALRCS: inv.global_rcs = on;
+
+    break; case OPT_RESTRICTED: inv.restricted = on;
 
     break; default: inv.options.emplace_back(idx, on);
   }
@@ -100,17 +103,6 @@ opt<str> value_opt(Invocation& inv, strv name, str value) {
   return s::nullopt;
 }
 
-// The emulation a name stands for, by zsh's emulate(): its first letter
-// (after an `r`): c, k, s or b, else zsh.
-OptionState::Emulation emulation_named(strv name) {
-  char c = name.empty() ? '\0' : name[0];
-  if (c == 'r' and name.size() > 1) c = name[1];
-  if (c == 'c') return OptionState::Emulation::CSH;
-  if (c == 'k') return OptionState::Emulation::KSH;
-  if (c == 's' or c == 'b') return OptionState::Emulation::SH;
-  return OptionState::Emulation::ZSH;
-}
-
 }  // namespace
 
 Result<Invocation> parse_invocation(const vec<str>& argv) {
@@ -118,20 +110,24 @@ Result<Invocation> parse_invocation(const vec<str>& argv) {
   inv.arg0  = argv.empty() ? str("jfsh") : argv[0];
   inv.login = not inv.arg0.empty() and inv.arg0[0] == '-';
 
-  // M12: pick an emulation from argv[0]'s basename (zsh's init.c does the
-  // same).  `-sh` means a login `sh`; `rbash` / `bash` are treated as sh;
-  // `ksh` and `csh` get their own emulations.  Anything else stays zsh.
+  // The emulation, from the name the shell was started by, as zsh_main
+  // reads it: the last element of argv[0] without a login `-`; `su` stands
+  // for $SHELL (the shell su ran).  A name starting with `r` (after that
+  // `-`) makes the shell restricted (zsh's init_misc).
   {
-    strv name = inv.arg0;
-    if (not name.empty() and name[0] == '-') name = name.substr(1);
-    if (auto slash = name.rfind('/'); slash != strv::npos) name = name.substr(slash + 1);
-    if (name == "sh" or name == "bash" or name == "rbash" or name == "-sh"
-        or name == "ash" or name == "dash")
-      inv.emulation = OptionState::Emulation::SH;
-    else if (name == "ksh" or name == "ksh93" or name == "mksh" or name == "pdksh")
-      inv.emulation = OptionState::Emulation::KSH;
-    else if (name == "csh" or name == "tcsh")
-      inv.emulation = OptionState::Emulation::CSH;
+    str  name = inv.arg0;
+    bool took_shell = false;   // $SHELL is taken once (zsh's arg0 != sh)
+    for (;;) {
+      if (auto slash = name.rfind('/'); slash != str::npos) name.erase(0, slash + 1);
+      if (not name.empty() and name[0] == '-') name.erase(0, 1);
+      if (name != "su" or took_shell) break;
+      const char* shell = s::getenv("SHELL");
+      if (not shell or not *shell) break;
+      name       = shell;
+      took_shell = true;
+    }
+    inv.emulation  = OptionState::emulation_named(name);
+    inv.restricted_name = not name.empty() and name[0] == 'r';
   }
 
   // Errors are zerr's: named by $0, or by the shell once -c is seen (zsh's
@@ -142,9 +138,21 @@ Result<Invocation> parse_invocation(const vec<str>& argv) {
                                     (cmd_flag ? str("jfsh") : inv.arg0) + ": " + msg});
   };
 
-  OptionState letters;   // single letters are zsh's, not ksh's
-  bool emulate_allowed = true;   // --emulate must come before any option
-  bool option_break    = false;  // -b: options end with this argument
+  // Single letters are those of the emulation (zsh's parseopts_setemulate
+  // comes first), so `sh -f` is NO_GLOB.
+  // Set at the first option (zsh's parseopts_setemulate), which --emulate
+  // must come before.
+  opt<OptionState> letters;
+  auto setemulate = [&] {
+    if (letters) return;
+    letters.emplace();
+    letters->apply_emulation(inv.emulation, true);
+  };
+  auto letter_for = [&](char c) {
+    setemulate();
+    return letters->letter(c);
+  };
+  bool option_break = false;  // -b: options end with this argument
   s::size_t i = 1;
   // Options, as zsh's parseopts: each argument starting with `-` or `+`.  A
   // lone `-` or `+` is taken as `--`.
@@ -167,8 +175,8 @@ Result<Invocation> parse_invocation(const vec<str>& argv) {
         if (name == "help")    { inv.help    = true; return inv; }
         if (name == "emulate") {
           if (++i >= argv.size()) return fail("--emulate: argument required");
-          if (not emulate_allowed) return fail("--emulate: must precede other options");
-          inv.emulation = emulation_named(argv[i]);
+          if (letters) return fail("--emulate: must precede other options");
+          inv.emulation = OptionState::emulation_named(argv[i]);
           break;
         }
         // jfsh's own; `--name=value` or `--name value` for those with a value.
@@ -189,20 +197,21 @@ Result<Invocation> parse_invocation(const vec<str>& argv) {
         if (name == "zsh-compat-rc") { inv.zsh_compat_rc = true; break; }
         // `-` characters are allowed in long option names.
         s::replace(name.begin(), name.end(), '-', '_');
-        emulate_allowed = false;
+        setemulate();
         if (not named(inv, name, on)) return fail("no such option: " + name);
         break;
       }
-      if (c == 'b') {
-        emulate_allowed = false;
-        option_break    = true;
+      // -b ends the options after this word, unless the emulation's
+      // letters make it sh's NOTIFY: as zsh's parseopts, the emulation's
+      // options aren't in force before the first option has been read.
+      if (c == 'b' and (not letters or not letter_for('b'))) {
+        setemulate();
+        option_break = true;
       } else if (c == 'c') {
-        emulate_allowed = false;
-        cmd_flag        = a.substr(j);
-      } else if (c == 'h' and on and a.size() == 2) {
-        inv.help = true;
+        setemulate();
+        cmd_flag = a.substr(j);
       } else if (c == 'o') {
-        emulate_allowed = false;
+        setemulate();
         str name = a.substr(j + 1);
         if (name.empty()) {
           if (++i >= argv.size()) return fail("string expected after -o");
@@ -216,8 +225,8 @@ Result<Invocation> parse_invocation(const vec<str>& argv) {
           return fail("bad option string: '" + argv[i] + "'");
         break;
       } else {
-        emulate_allowed = false;
-        auto l = letters.letter(c);
+        setemulate();
+        auto l = letter_for(c);
         if (not l) return fail(str("bad option: -") + c);
         record(inv, l->index, on != l->negated);
       }

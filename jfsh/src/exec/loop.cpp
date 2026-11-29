@@ -1,3 +1,33 @@
+// run_sh_startup_files and the sh/ksh rules of zdotdir are derived from
+// zsh 5.9's run_init_scripts and sourcehome in Src/init.c.  zsh's
+// copyright and licence:
+//
+// The Z Shell is copyright (c) 1992-2017 Paul Falstad, Richard Coleman,
+// Zoltán Hidvégi, Andrew Main, Peter Stephenson, Sven Wischnowsky, and
+// others.  All rights reserved.  Individual authors, whether or not
+// specifically named, retain copyright in all changes; in what follows, they
+// are referred to as `the Zsh Development Group'.  This is for convenience
+// only and this body has no legal status.  The Z shell is distributed under
+// the following licence; any provisions made in individual files take
+// precedence.
+//
+// Permission is hereby granted, without written agreement and without
+// licence or royalty fees, to use, copy, modify, and distribute this
+// software and to distribute modified versions of this software for any
+// purpose, provided that the above copyright notice and the following
+// two paragraphs appear in all copies of this software.
+//
+// In no event shall the Zsh Development Group be liable to any party for
+// direct, indirect, special, incidental, or consequential damages arising out
+// of the use of this software and its documentation, even if the Zsh
+// Development Group have been advised of the possibility of such damage.
+//
+// The Zsh Development Group specifically disclaim any warranties, including,
+// but not limited to, the implied warranties of merchantability and fitness
+// for a particular purpose.  The software provided hereunder is on an "as is"
+// basis, and the Zsh Development Group have no obligation to provide
+// maintenance, support, updates, enhancements, or modifications.
+
 // What the shell does around the commands it reads: startup and logout
 // files, and the hooks run before each prompt and each command line.
 
@@ -30,10 +60,16 @@ str param(ExecContext& ctx, strv name) {
 
 // The directory of the user's startup files: $ZDOTDIR when it is set (even
 // to nothing), else $HOME, else the home directory in the password file
-// (zsh's sourcehome and its `home`).
+// (zsh's sourcehome and its `home`).  Under sh and ksh emulation it is
+// $HOME alone.
 opt<str> zdotdir(ExecContext& ctx) {
-  for (strv name : {strv("ZDOTDIR"), strv("HOME")})
+  auto emu = ctx.opts.emulation();
+  bool sh_like = emu == OptionState::Emulation::SH or emu == OptionState::Emulation::KSH;
+  for (strv name : {strv("ZDOTDIR"), strv("HOME")}) {
+    if (sh_like and name == "ZDOTDIR") continue;
     if (auto p = ctx.params.lookup(name); p and p->get().is_set()) return p->get().scalar();
+  }
+  if (sh_like) return s::nullopt;
   if (struct passwd* pw = ::getpwuid(::getuid()); pw and pw->pw_dir) return str(pw->pw_dir);
   return s::nullopt;
 }
@@ -192,7 +228,15 @@ void init_shell_params(ExecContext& ctx) {
   // file; $HOME, which is that as a rule, saves a slow getpwuid here.)
   str pwd;
   str home = param(ctx, "HOME");
-  if (home.empty())
+  // In zsh's emulation $HOME is always set, from the password file when
+  // the environment has none (exported, as zsh's addenv); an `sh` takes it
+  // from the environment only (createparamtable).
+  if (auto h = params.lookup("HOME"); ctx.zsh_params and (not h or not h->get().is_set())) {
+    struct passwd* pw = ::getpwuid(::getuid());
+    home = pw and pw->pw_dir ? str(pw->pw_dir) : str("/");
+    params.assign("HOME", home, PM_SCALAR | PM_EXPORTED);
+  }
+  if (home.empty() and ctx.zsh_params)
     if (struct passwd* pw = ::getpwuid(::getuid()); pw and pw->pw_dir) home = pw->pw_dir;
   if (is_pwd(home)) {
     pwd = s::move(home);
@@ -217,12 +261,28 @@ void init_shell_params(ExecContext& ctx) {
     bool set = p and p->get().is_set() and scalar != "MODULE_PATH";
     str text = set ? p->get().scalar() : str{};
     s::uint32_t flags = set ? p->get().flags & PM_EXPORTED : 0;
+    // An `sh` or `ksh` has the scalars alone, set even when empty (and no
+    // $MANPATH).
+    if (not ctx.zsh_params) {
+      if (scalar == "MANPATH") continue;
+      params.assign(str(scalar), s::move(text), PM_SCALAR | PM_SPECIAL | flags);
+      continue;
+    }
     params.assign(str(array), vec<str>{}, PM_ARRAY | PM_SPECIAL);
     Param& sp = params.assign(str(scalar), str{}, PM_SCALAR | PM_SPECIAL | flags);
     params.tie(sp, str(array), ':');
     if (set) sp.handlers->set_scalar(text);
   }
-  if (*JFSH_MODULE_DIR) (void)params.set_array("module_path", {JFSH_MODULE_DIR});
+  auto set_list = [&](str array, str scalar, vec<str> dirs) {
+    if (ctx.zsh_params) {
+      (void)params.set_array(array, s::move(dirs));
+      return;
+    }
+    str text;
+    for (const auto& d : dirs) text += (text.empty() ? "" : ":") + d;
+    (void)params.set_scalar(scalar, s::move(text));
+  };
+  if (*JFSH_MODULE_DIR) set_list("module_path", "MODULE_PATH", {JFSH_MODULE_DIR});
   if (param(ctx, "FPATH").empty()) {
     vec<str> fpath;
     if (*JFSH_SITE_FUNCTIONS_DIR) fpath.emplace_back(JFSH_SITE_FUNCTIONS_DIR);
@@ -231,15 +291,49 @@ void init_shell_params(ExecContext& ctx) {
       fpath.emplace_back(JFSH_FUNCTIONS_DIR);
     else if (*JFSH_SOURCE_FUNCTIONS_DIR)
       fpath.emplace_back(JFSH_SOURCE_FUNCTIONS_DIR);
-    (void)params.set_array("fpath", s::move(fpath));
+    set_list("fpath", "FPATH", s::move(fpath));
   }
 }
 
-void run_startup_files(Executor& ex, const StartupConfig& cfg) {
+// zsh's run_init_scripts under sh or ksh emulation: a login shell reads
+// SYSCONFDIR/profile and ~/.profile, an interactive one the file $ENV
+// names (expanded, quietly); a privileged one SYSCONFDIR/suid_profile
+// instead of the user's.  NO_RCS doesn't stop them.  True when $ENV
+// failed to expand: that error is still pending (zsh's noerrs hides only
+// its message).
+bool run_sh_startup_files(Executor& ex, const StartupConfig& cfg) {
+  auto& ctx = ex.context();
+  auto& o   = ctx.opts;
+  if (o.login() and not source_if_exists(ex, cfg.sysconfdir + "/profile")) return false;
+  if (o.get(OPT_PRIVILEGED)) {
+    source_if_exists(ex, cfg.sysconfdir + "/suid_profile");
+    return false;
+  }
+  if (o.login())
+    if (auto home = zdotdir(ctx); home and not source_if_exists(ex, *home + "/.profile"))
+      return false;
+  if (not o.interactive()) return false;
+  auto env = ctx.params.lookup("ENV");
+  if (not env or not env->get().is_set()) return false;
+  Expander expander{ex, ctx};
+  auto file = expander.heredoc(env->get().scalar());   // zsh's parsestr and singsub
+  ctx.aborting = false;
+  if (not file) return true;
+  source_if_exists(ex, *file);
+  return false;
+}
+
+bool run_startup_files(Executor& ex, const StartupConfig& cfg) {
   Startup st{ex, cfg};
   auto& ctx = ex.context();
   auto& o   = ctx.opts;
   ctx.in_startup = true;
+  auto emu = o.emulation();
+  if (emu == OptionState::Emulation::SH or emu == OptionState::Emulation::KSH) {
+    bool failed = run_sh_startup_files(ex, cfg);
+    ctx.in_startup = false;
+    return failed;
+  }
   [&] {
     // jfshenv is read even with NO_RCS, as zsh reads /etc/zshenv.
     if (not source_if_exists(ex, cfg.sysconfdir + "/jfshenv")) return;
@@ -258,6 +352,7 @@ void run_startup_files(Executor& ex, const StartupConfig& cfg) {
     }
   }();
   ctx.in_startup = false;
+  return false;
 }
 
 void run_logout_files(Executor& ex, const StartupConfig& cfg) {
@@ -325,6 +420,7 @@ void run_sched(Executor& ex, s::time_t now) {
     str cmd = s::move(events.front().cmd);
     events.erase(events.begin());
     if (ctx.opts.get(OPT_VERBOSE)) s::fprintf(stderr, "%s\n", cmd.c_str());
+    EvalContextScope context{ctx, "sched"};
     ex.exec_string(cmd);
     ctx.aborting = false;
     ctx.end_trap_abort();
@@ -335,8 +431,7 @@ void check_mail(Executor& ex, s::time_t now) {
   ExecContext& ctx = ex.context();
   // $mailpath when its first entry isn't empty, else $MAIL.
   vec<str> entries;
-  if (auto p = ctx.params.lookup("mailpath"); p and p->get().is_set() and p->get().is_array())
-    entries = p->get().array();
+  entries = colon_list(ctx.params, "mailpath", "MAILPATH");
   if (entries.empty() or entries.front().empty()) {
     entries.clear();
     if (str mail = param(ctx, "MAIL"); not mail.empty()) entries.push_back(s::move(mail));

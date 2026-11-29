@@ -59,7 +59,9 @@ void for_each_named(const char* name, vec<str> specs, ExecContext& ctx, int& rc,
   for (const auto& spec : specs) {
     auto id = ctx.jobs.find(spec);
     if (not id) {
-      s::fprintf(stderr, "jfsh: %s: %s\n", name, id.error().message.c_str());
+      // Under POSIX_BUILTINS without a word (zsh's getjob).
+      if (not ctx.opts.get(OPT_POSIXBUILTINS))
+        s::fprintf(stderr, "jfsh: %s: %s\n", name, id.error().message.c_str());
       rc = implicit ? 1 : 127;
       continue;
     }
@@ -85,7 +87,6 @@ int builtin_trap(vec<str>& args, ExecContext& ctx) {
   if (i >= args.size()) {
     for (int sig : trap_listing_order()) {
       const Trap& t = traps.get(sig);
-      if (sig == SIGEXIT and not traps.exit_trap_here()) continue;
       if (t.action == TrapAction::Function) {
         str name = trap_function_name(sig);
         if (auto fn = ctx.functions.find(name); fn != ctx.functions.end())
@@ -128,6 +129,7 @@ int builtin_trap(vec<str>& args, ExecContext& ctx) {
       return 1;
     }
     prog = s::move(*parsed);
+    prog->keeps_patterns = true;   // kept by the trap, as zsh's dupeprog
   }
   int rc = 0;
   for (; i < args.size(); ++i) {
@@ -296,14 +298,16 @@ static int wait_for(vec<str>& args, ExecContext& ctx) {
       } else if (auto st = ctx.jobs.take_remembered(pid)) {
         rc = *st;
       } else {
-        s::fprintf(stderr, "jfsh: wait: pid %s is not a child of this shell\n", arg.c_str());
+        if (not ctx.opts.get(OPT_POSIXBUILTINS))
+          s::fprintf(stderr, "jfsh: wait: pid %s is not a child of this shell\n", arg.c_str());
         rc = 127;
       }
       continue;
     }
     auto id = ctx.jobs.find(arg.starts_with('%') ? arg : "%" + arg);
     if (not id) {
-      s::fprintf(stderr, "jfsh: wait: %s\n", id.error().message.c_str());
+      if (not ctx.opts.get(OPT_POSIXBUILTINS))
+        s::fprintf(stderr, "jfsh: wait: %s\n", id.error().message.c_str());
       rc = 127;
       continue;
     }
@@ -516,7 +520,8 @@ int builtin_kill(vec<str>& args, ExecContext& ctx) {
     if (target.starts_with('%')) {
       auto id = ctx.jobs.find(target);
       if (not id) {
-        s::fprintf(stderr, "jfsh: kill: %s\n", id.error().message.c_str());
+        if (not ctx.opts.get(OPT_POSIXBUILTINS))
+          s::fprintf(stderr, "jfsh: kill: %s\n", id.error().message.c_str());
         ++errors;
         continue;
       }

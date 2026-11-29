@@ -1,9 +1,41 @@
+// The SH_GLOB and CSH_JUNKIE_QUOTES rules of read_word are derived from
+// zsh 5.9's gettokstr and dquote_parse in Src/lex.c.  zsh's copyright
+// and licence:
+//
+// The Z Shell is copyright (c) 1992-2017 Paul Falstad, Richard Coleman,
+// Zoltán Hidvégi, Andrew Main, Peter Stephenson, Sven Wischnowsky, and
+// others.  All rights reserved.  Individual authors, whether or not
+// specifically named, retain copyright in all changes; in what follows, they
+// are referred to as `the Zsh Development Group'.  This is for convenience
+// only and this body has no legal status.  The Z shell is distributed under
+// the following licence; any provisions made in individual files take
+// precedence.
+//
+// Permission is hereby granted, without written agreement and without
+// licence or royalty fees, to use, copy, modify, and distribute this
+// software and to distribute modified versions of this software for any
+// purpose, provided that the above copyright notice and the following
+// two paragraphs appear in all copies of this software.
+//
+// In no event shall the Zsh Development Group be liable to any party for
+// direct, indirect, special, incidental, or consequential damages arising out
+// of the use of this software and its documentation, even if the Zsh
+// Development Group have been advised of the possibility of such damage.
+//
+// The Zsh Development Group specifically disclaim any warranties, including,
+// but not limited to, the implied warranties of merchantability and fitness
+// for a particular purpose.  The software provided hereunder is on an "as is"
+// basis, and the Zsh Development Group have no obligation to provide
+// maintenance, support, updates, enhancements, or modifications.
+
 #include <jfsh/lexer/lexer.h>
 
 #include <cctype>
 #include <cstring>
 
+#include <algorithm>
 #include <utility>
+#include <vector>
 
 #include <jfsh/core/aliases.h>
 #include <jfsh/core/stack.h>
@@ -113,16 +145,21 @@ static bool next_is(InputSource& src, int c) {
 
 // Appends a backquoted command substitution up to and including its closing
 // backquote.  A backslash keeps the next character.
-static void slurp_backquote(InputSource& src, str& text) {
+// With `csh_quotes` (CSH_JUNKIE_QUOTES) a newline ends it too, unmatched
+// (false), unless escaped, when it stays without its backslash.
+static bool slurp_backquote(InputSource& src, str& text, bool csh_quotes = false) {
   for (int c; (c = src.next_char()) != -1;) {
+    if (c == '\n' and csh_quotes) return false;
     text += static_cast<char>(c);
-    if (c == '`') return;
+    if (c == '`') return true;
     if (c == '\\') {
       int n = src.next_char();
-      if (n == -1) return;
+      if (n == -1) return true;
+      if (n == '\n' and csh_quotes) text.pop_back();
       text += static_cast<char>(n);
     }
   }
+  return true;
 }
 
 // The bracket that closes `$(`, `${` or `$[`.
@@ -363,7 +400,32 @@ static bool is_assignment_prefix(strv w) noexcept {
   return true;
 }
 
+namespace {
+
+vec<str>& disabled_reserved_words() {
+  static vec<str> words;
+  return words;
+}
+
+}  // namespace
+
+bool Lexer::option(OptIndex o) const noexcept {
+  static const OptionState defaults;
+  return (mOpts ? *mOpts : defaults).get(o);
+}
+
+void Lexer::disable_reserved_word(strv word) {
+  auto& words = disabled_reserved_words();
+  if (s::find(words.begin(), words.end(), word) == words.end()) words.emplace_back(word);
+}
+
+bool Lexer::reserved_word_disabled(strv word) noexcept {
+  const auto& off = disabled_reserved_words();
+  return s::find(off.begin(), off.end(), word) != off.end();
+}
+
 bool Lexer::is_keyword(strv s) const noexcept {
+  if (reserved_word_disabled(s)) return false;
   for (auto* k = KEYWORDS; k->word; ++k)
     if (s == k->word) return true;
   return false;
@@ -523,8 +585,13 @@ LexToken Lexer::read_token_raw() {
         return read_word(c);
       }
       case '(': {
-        bool group = mFlags & LEX_CASEPAT;
-        if (not group and (mFlags & LEX_ARGPAREN)) {
+        // Under SH_GLOB (without KSH_GLOB) no pattern starts with a group:
+        // a case pattern's `(` is the arm's own (zsh's gettokstr).
+        bool sh_glob = option(OPT_SHGLOB) and not option(OPT_KSH_GLOB);
+        bool group = (mFlags & LEX_CASEPAT) and not sh_glob;
+        // Under SH_GLOB an argument can't start with a group (zsh's
+        // gettok returns INPAR).
+        if (not group and (mFlags & LEX_ARGPAREN) and not option(OPT_SHGLOB)) {
           int n = mSrc.next_char();
           mSrc.unget(n);
           group = n != -1 and n != ')' and n != ' ' and n != '\t' and n != '\n';
@@ -709,8 +776,17 @@ LexToken Lexer::read_word(int first_char, str prefix) {
   bool all_digits_so_far =
       text.empty() and s::isdigit(static_cast<unsigned char>(first_char)) != 0;
   int  braces = 0;   // unquoted `{` of the word not closed yet
+  // CSH_JUNKIE_QUOTES: a quote doesn't run over a newline, unless the
+  // newline is escaped (zsh's gettokstr and dquote_parse).
+  bool csh_quotes = option(OPT_CSHJUNKIEQUOTES);
+  auto unmatched  = [&](char q) { return LexToken{TokType::TK_LEXERR, str(1, q), ln}; };
   for (;;) {
     if (c == -1) break;
+    if (c == '\n' and (in_single or in_double) and csh_quotes) {
+      if (not in_single or text.empty() or text.back() != '\\')
+        return unmatched(in_single ? '\'' : '"');
+      text.pop_back();   // an escaped newline in '…' is the newline
+    }
     if (not in_single and not in_double) {
       // Fd prefix: `2>`, `0<foo` etc.  When the word so far is one digit
       // and the next character is a redirection operator, hand the whole
@@ -765,6 +841,13 @@ LexToken Lexer::read_word(int first_char, str prefix) {
       // `name=(…)` is an array assignment, and inside a word `(…)` is a
       // glob group or qualifier (`*.(c|h)`, `*(.)`).  `name()` is left
       // alone: it is a function definition.
+      // Under SH_GLOB (without KSH_GLOB) a `(` ends the word instead
+      // (zsh's gettokstr).
+      if (c == '(' and not text.empty() and option(OPT_SHGLOB) and not option(OPT_KSH_GLOB)
+          and not is_assignment_prefix(text)) {
+        mSrc.unget(c);
+        break;
+      }
       if (c == '(' and not text.empty()) {
         int n = mSrc.next_char();
         mSrc.unget(n);
@@ -807,6 +890,7 @@ LexToken Lexer::read_word(int first_char, str prefix) {
           text += "$'";
           bool closed = false;
           for (int q; (q = mSrc.next_char()) != -1;) {
+            if (q == '\n' and csh_quotes) return unmatched('\'');
             text += static_cast<char>(q);
             if (q == '\'') {
               closed = true;
@@ -827,7 +911,7 @@ LexToken Lexer::read_word(int first_char, str prefix) {
         mSrc.unget(n);
       } else if (c == '`') {
         text += '`';
-        slurp_backquote(mSrc, text);
+        if (not slurp_backquote(mSrc, text, csh_quotes)) return unmatched('`');
         all_digits_so_far = false;
         c = mSrc.next_char();
         continue;
@@ -856,6 +940,8 @@ LexToken Lexer::read_word(int first_char, str prefix) {
     if (c == '\\' and not in_single) {
       text += static_cast<char>(c);
       c = mSrc.next_char();
+      // In "…" an escaped newline is one (CSH_JUNKIE_QUOTES).
+      if (c == '\n' and in_double and csh_quotes) text.pop_back();
       if (c == -1) mIncomplete = true;
       else         text += static_cast<char>(c);
       // A backslash-newline at the end of the input: the word goes on on

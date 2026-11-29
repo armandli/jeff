@@ -1,3 +1,33 @@
+// SignalTable's trap scopes (set, push_frame, pop_frame) are derived from
+// zsh 5.9's removetrap, settrap, starttrapscope and endtrapscope in
+// Src/signals.c.  zsh's copyright and licence:
+//
+// The Z Shell is copyright (c) 1992-2017 Paul Falstad, Richard Coleman,
+// Zoltán Hidvégi, Andrew Main, Peter Stephenson, Sven Wischnowsky, and
+// others.  All rights reserved.  Individual authors, whether or not
+// specifically named, retain copyright in all changes; in what follows, they
+// are referred to as `the Zsh Development Group'.  This is for convenience
+// only and this body has no legal status.  The Z shell is distributed under
+// the following licence; any provisions made in individual files take
+// precedence.
+//
+// Permission is hereby granted, without written agreement and without
+// licence or royalty fees, to use, copy, modify, and distribute this
+// software and to distribute modified versions of this software for any
+// purpose, provided that the above copyright notice and the following
+// two paragraphs appear in all copies of this software.
+//
+// In no event shall the Zsh Development Group be liable to any party for
+// direct, indirect, special, incidental, or consequential damages arising out
+// of the use of this software and its documentation, even if the Zsh
+// Development Group have been advised of the possibility of such damage.
+//
+// The Zsh Development Group specifically disclaim any warranties, including,
+// but not limited to, the implied warranties of merchantability and fitness
+// for a particular purpose.  The software provided hereunder is on an "as is"
+// basis, and the Zsh Development Group have no obligation to provide
+// maintenance, support, updates, enhancements, or modifications.
+
 #include <jfsh/core/signals.h>
 
 #include <cctype>
@@ -159,17 +189,25 @@ void SignalTable::set(int sig, TrapAction action, str cmd,
                       sptr<CompiledProgram> prog, bool alias) {
   if (sig < 0 or sig >= TRAP_TABLE_SIZE) return;
   auto& t = mTraps[static_cast<s::size_t>(sig)];
-  if (not mFrames.empty()) {
-    auto& saved = mFrames.back().saved;
-    bool known = s::any_of(saved.begin(), saved.end(),
-                           [&](const auto& e) { return e.first == sig; });
-    if (not known) saved.emplace_back(sig, t);
-  }
+  // zsh's removetrap: the trap it replaces is saved for the function's end.
+  int  level   = static_cast<int>(mFrames.size());
+  bool trapped = t.action != TrapAction::Default;
+  bool local   = sig == SIGEXIT ? not option(OPT_POSIXTRAPS) : option(OPT_LOCALTRAPS);
+  if (local and level > 0 and (not trapped or level > t.level))
+    mFrames.back().saved.push_back({t, sig, sig == SIGEXIT and mExitPosix});
+  if (sig == SIGEXIT) mExitPosix = false;
   bool command = action == TrapAction::Command;
   t.action  = action;
   t.command = command ? s::move(cmd) : str{};
   t.prog    = command or action == TrapAction::Function ? s::move(prog) : nullptr;
   t.alias   = alias;
+  t.level   = action == TrapAction::Default ? 0 : level;
+  // zsh's settrap: a POSIX_TRAPS EXIT trap is the shell's, not the
+  // function's.
+  if (sig == SIGEXIT and action != TrapAction::Default) {
+    mExitPosix = option(OPT_POSIXTRAPS);
+    if (mExitPosix) t.level = 0;
+  }
 }
 
 const Trap& SignalTable::get(int sig) const noexcept {
@@ -178,30 +216,34 @@ const Trap& SignalTable::get(int sig) const noexcept {
   return mTraps[static_cast<s::size_t>(sig)];
 }
 
-vec<s::pair<int, TrapAction>> SignalTable::pop_frame(bool restore, opt<Trap>& exit_trap) {
+void SignalTable::push_frame(bool in_trap) {
+  mFrames.emplace_back();
+  if (not in_trap and trapped(SIGEXIT) and not mExitPosix) set(SIGEXIT, TrapAction::Default);
+}
+
+vec<s::pair<int, TrapAction>> SignalTable::pop_frame(bool in_trap, opt<Trap>& exit_trap) {
   vec<s::pair<int, TrapAction>> changed;
   exit_trap.reset();
   if (mFrames.empty()) return changed;
+  auto& exit = mTraps[static_cast<s::size_t>(SIGEXIT)];
+  if (not in_trap and not mExitPosix and exit.action != TrapAction::Default) {
+    changed.emplace_back(SIGEXIT, exit.action);
+    exit_trap = s::exchange(exit, Trap{});
+  }
   Frame frame = s::move(mFrames.back());
   mFrames.pop_back();
-  for (auto& [sig, old] : frame.saved) {
-    auto& t = mTraps[static_cast<s::size_t>(sig)];
-    if (sig == SIGEXIT) {
-      if (t.action != TrapAction::Default) exit_trap = t;
-      changed.emplace_back(sig, t.action);
-      t = s::move(old);
-      continue;
-    }
-    if (restore) {
-      changed.emplace_back(sig, t.action);
-      t = s::move(old);
-    } else if (not mFrames.empty()) {
-      // The change outlives this function; an outer LOCAL_TRAPS function
-      // still needs the value from before it.
-      auto& outer = mFrames.back().saved;
-      bool known = s::any_of(outer.begin(), outer.end(),
-                             [&](const auto& e) { return e.first == sig; });
-      if (not known) outer.emplace_back(sig, s::move(old));
+  // The latest first, so the oldest value saved is the one left.
+  for (auto it = frame.saved.rbegin(); it != frame.saved.rend(); ++it) {
+    auto& t = mTraps[static_cast<s::size_t>(it->sig)];
+    if (it->trap.action != TrapAction::Default) {
+      changed.emplace_back(it->sig, t.action);
+      t = s::move(it->trap);
+      if (it->sig == SIGEXIT) mExitPosix = it->posix;
+    } else if (t.action != TrapAction::Default and (it->sig != SIGEXIT or not mExitPosix)) {
+      // A POSIX_TRAPS EXIT trap set meanwhile stays.
+      changed.emplace_back(it->sig, t.action);
+      t = Trap{};
+      if (it->sig == SIGEXIT) mExitPosix = false;
     }
   }
   return changed;
@@ -220,6 +262,7 @@ void SignalTable::reset_for_child(ChildKind kind, bool keep_ignored) {
     if (not keep) t = Trap{};
   }
   mFrames.clear();
+  mExitPosix = false;
 }
 
 // ---- PendingSignals ----------------------------------------------------------
@@ -603,10 +646,10 @@ void SignalManager::reset_traps() {
   mPending.clear_all();
 }
 
-opt<Trap> SignalManager::pop_trap_frame(bool restore,
+opt<Trap> SignalManager::pop_trap_frame(bool in_trap,
                                         vec<s::pair<int, TrapAction>>* changed) {
   opt<Trap> exit_trap;
-  auto sigs = mTraps.pop_frame(restore, exit_trap);
+  auto sigs = mTraps.pop_frame(in_trap, exit_trap);
   for (const auto& [sig, _] : sigs) install(sig);
   if (changed) *changed = s::move(sigs);
   return exit_trap;

@@ -13,6 +13,7 @@
 #include <vector>
 
 #include <jfsh/core/aliases.h>
+#include <jfsh/core/options.h>
 #include <jfsh/core/types.h>
 
 namespace jfsh {
@@ -52,6 +53,8 @@ enum class TokType : s::uint16_t {
   TK_TIME,
   TK_COPROC,
   TK_ALWAYS,
+  // A quote CSH_JUNKIE_QUOTES left unmatched; its text is the quote.
+  TK_LEXERR,
   TK_MAX,
 };
 
@@ -160,6 +163,18 @@ struct Lexer {
   explicit Lexer(InputSource& src) : mSrc{src} {}
   ~Lexer();
 
+  // Turns reserved word `word` off for the whole shell, as `disable -r`
+  // does: zsh's init_builtins does it for `repeat` when the shell starts in
+  // an emulation other than zsh.
+  static void disable_reserved_word(strv word);
+  static bool reserved_word_disabled(strv word) noexcept;
+
+  // The shell's options, read as the text is lexed and parsed (SH_GLOB,
+  // CSH_JUNKIE_QUOTES, CSH_JUNKIE_LOOPS, …); without them zsh's defaults.
+  void set_options(const OptionState* opts) noexcept { mOpts = opts; }
+  const OptionState* options() const noexcept { return mOpts; }
+  bool option(OptIndex o) const noexcept;
+
   LexToken         next_token();
   const LexToken&  peek();
   void             consume();
@@ -265,6 +280,7 @@ private:
   // When set, each token's [begin, end) in the source is added to it.
   vec<s::pair<s::size_t, s::size_t>>* mSpans = nullptr;
   s::size_t            mTokBegin = 0;
+  const OptionState*   mOpts     = nullptr;
   bool                 mTokAfterBlank = false;
   bool                 mHadHeredoc    = false;
   bool                 mTokInAlias    = false;   // (spans) it began in alias text

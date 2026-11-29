@@ -311,6 +311,9 @@ constexpr WordCode wc_cmd_skip(WordCode w) noexcept {
   return wc_data(w) >> WC_CMD_TYPE_BITS;
 }
 
+struct StickyEmulation;
+struct CompiledPattern;
+
 struct CompiledProgram {
   vec<WordCode> prog;      // bytecode stream
   vec<str>      strs;      // string literal table
@@ -324,6 +327,19 @@ struct CompiledProgram {
   // A ksh-style autoload file loaded as the body of its function (zsh's
   // EF_RUN): once it has run, the function it defined is called too.
   bool             run_after = false;
+  bool             keeps_patterns = false;   // see `patterns`
+  // Loaded from its file for the call about to run it: that call runs it
+  // in zsh's "loadautofunc" context ($ZSH_EVAL_CONTEXT).
+  bool             fresh_autoload = false;
+  // A function defined inside `emulate … -c` runs in that emulation
+  // (zsh's shf->sticky); null for any other.
+  sptr<const StickyEmulation> sticky{};
+  // The `[[ = ]]` and case patterns written with nothing to expand,
+  // compiled the first time they are used, by their position in `prog`:
+  // zsh's prog->pats, kept for a function's body (a program that isn't
+  // EF_HEAP), so the options they were compiled under stay with them.
+  // Sorted by position; only the positions used have an entry.
+  mutable vec<s::pair<s::uint32_t, sptr<const CompiledPattern>>> patterns{};
 
   bool empty() const noexcept { return prog.empty(); }
 };
