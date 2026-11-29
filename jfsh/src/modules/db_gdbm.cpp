@@ -1,13 +1,43 @@
+// The ztie, zuntie and zgdbmpath builtins in this file are derived from zsh
+// 5.9's Src/Modules/db_gdbm.c.  zsh's copyright and licence:
+//
+// Copyright (c) 2008 Clint Adams
+// Modifications copyright (c) 2017 Sebastian Gniazdowski
+// All rights reserved.
+//
+// Permission is hereby granted, without written agreement and without
+// license or royalty fees, to use, copy, modify, and distribute this
+// software and to distribute modified versions of this software for any
+// purpose, provided that the above copyright notice and the following two
+// paragraphs appear in all copies of this software.
+//
+// In no event shall Clint Adams or the Zsh Development Group be liable to
+// any party for direct, indirect, special, incidental, or consequential
+// damages arising out of the use of this software and its documentation,
+// even if Clint Adams and the Zsh Development Group have been advised of the
+// possibility of such damage.
+//
+// Clint Adams and the Zsh Development Group specifically disclaim any
+// warranties, including, but not limited to, the implied warranties of
+// merchantability and fitness for a particular purpose.  The software
+// provided hereunder is on an "as is" basis, and Clint Adams and the Zsh
+// Development Group have no obligation to provide maintenance, support,
+// updates, enhancements, or modifications.
+
 #include <jfsh/modules/db_gdbm.h>
 
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <climits>
+#include <cstdlib>
 #include <fcntl.h>
+#include <unistd.h>
 
 #include <map>
 #include <memory>
 
+#include <jfsh/builtins/util.h>
 #include <jfsh/core/aliases.h>
 #include <jfsh/exec/executor.h>
 #include <jfsh/modules/support.h>
@@ -18,8 +48,8 @@
 #include <ndbm.h>
 #endif
 
-// zsh/db/gdbm (M11): ztie / zuntie / zgdbmpath, as zsh's
-// Src/Modules/db_gdbm.c.  A tied parameter's every read and write goes to
+// zsh/db/gdbm: ztie / zuntie / zgdbmpath, as zsh's bin_ztie, bin_zuntie
+// and bin_zgdbmpath.  A tied parameter's every read and write goes to
 // the database.  GDBM when it was found at build time; otherwise the
 // system's ndbm (macOS libc), whose files aren't GDBM's but which gives
 // scripts the same interface.
@@ -109,31 +139,44 @@ s::map<str, sptr<Db>>& tied() {
   return m;
 }
 
+// ztie -d db/gdbm -f file [-r] name: `name` becomes the database's hash
+// (read-only with -r).  An existing `name` is unset first.
 int builtin_ztie(vec<str>& args, ExecContext& ctx) {
-  str type, file;
-  bool ro = false;
-  s::size_t i = 1;
-  for (; i < args.size(); ++i) {
-    const str& a = args[i];
-    if (a == "-d" and i + 1 < args.size()) type = args[++i];
-    else if (a == "-f" and i + 1 < args.size()) file = args[++i];
-    else if (a == "-r") ro = true;
-    else if (a == "--") { ++i; break; }
-    else if (a.size() > 1 and a[0] == '-') return err("ztie", "bad option: " + a);
-    else break;
+  ZOps ops;
+  int first = zsh_options(args, "d:f:r", 1, -1, ops);
+  if (first < 0) return 1;
+  strv nam = args[0];
+  if (not ops.isset('d')) return err(nam, "you must pass `-d db/gdbm'");
+  if (not ops.isset('f')) return err(nam, "you must pass `-f' with a filename");
+  if (ops.arg('d') != "db/gdbm") return err(nam, "unsupported backend type `" + ops.arg('d') + "'");
+  bool ro = ops.isset('r');
+  const str& file = ops.arg('f');
+  const str& name = args[static_cast<s::size_t>(first)];
+  if (auto p = ctx.params.lookup(name); p and p->get().is_set()) {
+    if (auto r = ctx.params.unset(name); not r) {
+      s::fprintf(stderr, "jfsh: %s\n", r.error().message.c_str());
+      return 1;
+    }
+    if (auto it = tied().find(name); it != tied().end()) {
+      it->second->close();
+      tied().erase(it);
+    }
   }
-  if (type != "db/gdbm") return err("ztie", "unsupported database type: " + type);
-  if (file.empty()) return err("ztie", "database file name required (-f)");
-  if (i + 1 != args.size()) return err("ztie", "one parameter name required");
-  const str& name = args[i];
-  if (tied().count(name)) return err("ztie", "parameter " + name + " is already tied");
-  if (auto p = ctx.params.lookup(name); p and p->get().is_readonly())
-    return err("ztie", "read-only parameter: " + name);
   auto db = s::make_shared<Db>();
-  db->path = file;
   db->readonly = ro;
+  errno = 0;
   if (not db->open(file, ro))
-    return err("ztie", "error opening database file " + file + " (" + s::strerror(errno) + ")");
+    return err(nam, "error opening database file " + file + " (" + s::strerror(errno) + ")");
+  // The path made absolute, as zgdbmpath gives it.
+  db->path = file;
+  if (file.empty() or file[0] != '/') {
+    char cwd[4096];
+    if (::getcwd(cwd, sizeof cwd)) {
+      db->path = str(cwd) + "/" + file;
+      char real[PATH_MAX];
+      if (::realpath(db->path.c_str(), real)) db->path = real;
+    }
+  }
   (void)ctx.params.unset(name);
   Param& p = ctx.params.assign(name, umap<str, str>{},
                                PM_HASH | PM_SPECIAL | (ro ? +PM_READONLY : 0));
@@ -158,29 +201,51 @@ int builtin_ztie(vec<str>& args, ExecContext& ctx) {
   return 0;
 }
 
+// zuntie [-u] name …: the parameters unset, their databases closed; -u
+// for one tied read-only.
 int builtin_zuntie(vec<str>& args, ExecContext& ctx) {
-  bool force = false;
-  s::size_t i = 1;
-  if (i < args.size() and args[i] == "-u") { force = true; ++i; }
-  int rc = 0;
-  for (; i < args.size(); ++i) {
-    auto it = tied().find(args[i]);
-    if (it == tied().end()) { rc = err("zuntie", "cannot untie " + args[i]); continue; }
-    if (it->second->readonly and not force) {
-      rc = err("zuntie", "cannot untie " + args[i] + ": read-only (use -u)");
+  ZOps ops;
+  int first = zsh_options(args, "u", 1, -1, ops);
+  if (first < 0) return 1;
+  strv nam = args[0];
+  int ret = 0;
+  for (auto i = static_cast<s::size_t>(first); i < args.size(); ++i) {
+    const str& name = args[i];
+    auto p = ctx.params.lookup_raw(name);
+    if (not p) {
+      err(nam, "cannot untie " + name);
+      ret = 1;
+      continue;
+    }
+    auto it = tied().find(name);
+    if (it == tied().end()) {
+      err(nam, "not a tied gdbm hash: " + name);
+      ret = 1;
+      continue;
+    }
+    if (ops.isset('u')) p->get().flags &= ~PM_READONLY;
+    if (p->get().is_readonly()) {
+      s::fprintf(stderr, "jfsh: read-only variable: %s\n", name.c_str());
+      ret = 1;
       continue;
     }
     it->second->close();
     tied().erase(it);
-    drop_module_param(ctx.params, args[i]);
+    drop_module_param(ctx.params, name);
   }
-  return rc;
+  return ret;
 }
 
+// zgdbmpath name: the database file's path in $REPLY.
 int builtin_zgdbmpath(vec<str>& args, ExecContext& ctx) {
-  if (args.size() != 2) return err("zgdbmpath", "one parameter name required");
-  auto it = tied().find(args[1]);
-  if (it == tied().end()) return err("zgdbmpath", "no such tied parameter: " + args[1]);
+  ZOps ops;
+  int first = zsh_options(args, "", 1, -1, ops);
+  if (first < 0) return 1;
+  strv nam = args[0];
+  const str& name = args[static_cast<s::size_t>(first)];
+  if (not ctx.params.lookup_raw(name)) return err(nam, "no such parameter: " + name);
+  auto it = tied().find(name);
+  if (it == tied().end()) return err(nam, "not a tied gdbm parameter: " + name);
   (void)ctx.params.set_scalar("REPLY", it->second->path);
   return 0;
 }

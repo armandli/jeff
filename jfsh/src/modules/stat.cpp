@@ -259,13 +259,8 @@ int bin_stat(vec<str>& argv, ExecContext& ctx) {
   args.erase(args.begin(), args.begin() + static_cast<s::ptrdiff_t>(a));
   if ((flags & STF_ARRAY) and (flags & STF_HASH))
     return mod_error(name, "both array and hash requested");
-  auto set_array = [&](const str& nm, vec<str> v) {
-    if (auto r = ctx.params.set_array(nm, s::move(v)); not r) {
-      s::fprintf(stderr, "jfsh: %s\n", r.error().message.c_str());
-      return false;
-    }
-    return true;
-  };
+  // zsh's setaparam: a failure is a zerr, which ends the line.
+  auto set_array = [&](const str& nm, vec<str> v) { return set_aparam(ctx, nm, s::move(v)); };
   if (o['l']) {
     if (arrnam) {
       vec<str> v(s::begin(STATELTS), s::end(STATELTS));
@@ -339,16 +334,7 @@ int bin_stat(vec<str>& argv, ExecContext& ctx) {
   }
   if (arrnam and not ret and not set_array(*arrnam, s::move(array))) return 1;
   if (hashnam and not ret) {
-    // sethparam: the parameter is made an association.
-    if (auto h = ctx.params.lookup(*hashnam); not h or not h->get().is_hash()) {
-      if (h and h->get().is_readonly()) {
-        s::fprintf(stderr, "jfsh: read-only variable: %s\n", hashnam->c_str());
-        return 1;
-      }
-      (void)ctx.params.unset(*hashnam);
-      ctx.params.assign(*hashnam, umap<str, str>{}, PM_HASH);
-    }
-    if (not set_array(*hashnam, s::move(hash))) return 1;
+    if (not set_hparam(ctx, *hashnam, s::move(hash))) return 1;
   }
   return ret;
 }

@@ -513,6 +513,11 @@ str expand_tabs(strv s, s::size_t tab, bool all) {
 
 }  // namespace
 
+str unescape_sep(strv s) {
+  bool stop = false;
+  return unescape(s, ESC_OCTAL | ESC_EMACS, stop);
+}
+
 // echo [-neE] [arg …]: escapes are interpreted unless -E or BSD_ECHO
 // (then only with -e).  Only words made of those letters are options.
 int builtin_echo(vec<str>& args, ExecContext& ctx) {

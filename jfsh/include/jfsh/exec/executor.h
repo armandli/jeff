@@ -316,14 +316,23 @@ struct FuncFrame {
 // $EPOCHSECONDS and $EPOCHREALTIME.  The Executor constructor calls it.
 void install_special_params(ExecContext& ctx);
 
+// How much of a subscript as written its flags take (`(rb:2:)` in
+// `(rb:2:)pat`): 0 when it has none, or when they are malformed (the whole
+// is then the key).
+s::size_t written_flags_length(strv sub);
+
+struct Assignment;
+
+// Records on `a` the shape of its subscript as written (flags, a top-level
+// comma, flags on the second bound, `@`/`*`); returns the flags' length.
+s::size_t note_written_subscript(Assignment& a, strv written);
+
 // A `name=value` (or `name+=value`, `name=(…)`) word in front of a simple
 // command.  For an array assignment `value` holds the source between the
 // parentheses until expansion fills `elements`.
 struct Assignment {
   str      name;
   str      value;
-  bool     append = false;
-  bool     array  = false;
   vec<str> elements;
   // `name[sub]=value`: the subscript, expanded, once `name` has been split
   // off it.
@@ -336,6 +345,13 @@ struct Assignment {
   // The subscript as written is `@` or `*`, the whole parameter (`h[$k]=x`
   // with k=@ is the key `@`).
   bool     subscript_whole = false;
+  // The subscript as written starts with flags (`h[(e)k]=x`), kept as
+  // written in `subscript`, as opposed to text from an expansion (`h[$k]=x`,
+  // `h[($k)x]=x`); and its second bound does (`a[2,(i)z]=x`).
+  bool     subscript_flags = false;
+  bool     subscript_hi_flags = false;
+  bool     append = false;   // `name+=value`
+  bool     array  = false;   // `name=(…)`
 };
 
 // A single redirection decoded from the bytecode.  `fd == -1` means the

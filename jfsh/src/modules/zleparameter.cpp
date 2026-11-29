@@ -17,7 +17,7 @@ void register_zleparameter_module(ModuleManager& mm) {
 
     // $widgets — associative: widget name → kind string.
     Param& pw = ctx.params.assign("widgets", umap<str, str>{},
-                                  PM_HASH | PM_SPECIAL | PM_READONLY);
+                                  PM_HASH | PM_SPECIAL | PM_READONLY | PM_HIDE | PM_HIDEVAL);
     pw.handlers = s::make_unique<ParamHandlers>();
     pw.handlers->get_hash = [ctxp]() {
       umap<str, str> h;
@@ -38,7 +38,7 @@ void register_zleparameter_module(ModuleManager& mm) {
 
     // $keymaps — array of keymap names.
     Param& pk = ctx.params.assign("keymaps", vec<str>{},
-                                  PM_ARRAY | PM_SPECIAL | PM_READONLY);
+                                  PM_ARRAY | PM_SPECIAL | PM_READONLY | PM_HIDE | PM_HIDEVAL);
     pk.handlers = s::make_unique<ParamHandlers>();
     pk.handlers->get_array = [ctxp]() {
       vec<str> v;

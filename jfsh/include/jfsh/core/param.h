@@ -258,6 +258,13 @@ struct ParamTable {
   bool in_current_scope(const Param& p) const noexcept;
   // Whether `p` lives in a command's prefix scope.
   bool in_prefix_scope(const Param& p) const noexcept;
+  // Whether assigning `name` would reach a private parameter it may not
+  // change: another scope's (with no outer one to see through to), or
+  // this scope's after an unset.
+  bool private_blocks(strv name) const noexcept;
+  // Makes `p` (a local of the current function) private, counted so that
+  // private_blocks costs nothing while there are none.
+  void mark_private(Param& p) noexcept;
 
   // Counts assignments to $PATH (and scopes ending with one), even those
   // that keep its text, so the command hash can be dropped on each, as zsh
@@ -300,6 +307,7 @@ private:
   umap<str, s::pair<vec<str>, str>> mShared;   // share_string: name → (group, storage)
   HashTable<Param>*     mCapture = nullptr;
   s::uint64_t           mPathGen = 0;
+  s::uint64_t           mPrivates = 0;   // live PM_PRIVATE parameters
 };
 
 // The type text ${(t)name} and $parameters give: "scalar", "array-local",

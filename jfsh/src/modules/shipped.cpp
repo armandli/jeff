@@ -135,7 +135,7 @@ void setup_shipped_modules(ExecContext& ctx) {
 
   // zsh's autoloadable features, for those jfsh's modules have.  The
   // conditions go in the order that gives zsh's `zmodload -ac` listing.
-  mm.autoload_features("zsh/compctl", {"b:compctl"});
+  mm.autoload_features("zsh/compctl", {"b:compcall", "b:compctl"});
   mm.autoload_features("zsh/complete", {"b:compadd", "b:compset", "c:prefix", "c:suffix",
                                         "c:between", "c:after"});
   mm.autoload_features("zsh/computil", {"b:comparguments", "b:compdescribe", "b:compfiles",

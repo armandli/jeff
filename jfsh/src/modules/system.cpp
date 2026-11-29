@@ -534,14 +534,6 @@ bool interrupted(const ExecContext& ctx) {
   return ctx.aborting or ctx.returning or ctx.break_level;
 }
 
-// zsh's movefd: the descriptor moved to 10 or above.
-int movefd(int fd) {
-  if (fd < 0 or fd >= 10) return fd;
-  int nfd = ::fcntl(fd, F_DUPFD, 10);
-  ::close(fd);
-  return nfd;
-}
-
 // sysread [-c countvar] [-i infd] [-o outfd] [-s bufsize] [-t timeout]
 // [param]: 0 read, 1 bad arguments, 2 a read error, 3 a write error, 4 a
 // timeout, 5 end of file.

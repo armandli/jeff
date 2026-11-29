@@ -11,6 +11,7 @@ add_executable(jfsh_tests
   computil_test.cpp
   compound_test.cpp
   cond_test.cpp
+  curses_m11_review_test.cpp
   editor_test.cpp
   emulate_test.cpp
   exec_test.cpp
@@ -23,6 +24,9 @@ add_executable(jfsh_tests
   modules_test.cpp
   modules_m10_review_test.cpp
   modules_m11_test.cpp
+  modules_m11_review_test.cpp
+  zftp_m11_review_test.cpp
+  compctl_m11_review_test.cpp
   params_test.cpp
   parser_test.cpp
   prompt_test.cpp

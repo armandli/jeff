@@ -44,8 +44,7 @@ int LexInput::next_char() {
     auto& top = mPushed.back();
     if (top.pos < top.text.size()) {
       mInAlias = top.alias or top.names;
-      mFromRaw.push_back(false);
-      if (mFromRaw.size() > 32) mFromRaw.erase(mFromRaw.begin());
+      mFromRaw.push(false);
       return static_cast<unsigned char>(top.text[top.pos++]);
     }
     char last = top.text.empty() ? '\0' : top.text.back();
@@ -53,17 +52,12 @@ int LexInput::next_char() {
     mPushed.pop_back();
   }
   mInAlias = false;
-  mFromRaw.push_back(true);
-  if (mFromRaw.size() > 32) mFromRaw.erase(mFromRaw.begin());
+  mFromRaw.push(true);
   return mRaw.next_char();
 }
 
 void LexInput::unget(int c) {
-  bool raw = true;
-  if (not mFromRaw.empty()) {
-    raw = mFromRaw.back();
-    mFromRaw.pop_back();
-  }
+  bool raw = mFromRaw.pop();
   if (c == -1) return;
   if (not raw and not mPushed.empty() and mPushed.back().pos > 0) {
     --mPushed.back().pos;
@@ -261,33 +255,85 @@ static bool read_numeric_range(InputSource& src, str& text) {
 
 // After `name` and a `[` just read: the rest of a subscript up to its `]`,
 // when `=` or `+=` follows it, appended to `text` with the brackets.
-// Otherwise everything read is given back and nothing is appended.
-static bool read_assign_subscript(InputSource& src, str& text) {
+// Otherwise everything read is given back and nothing is appended.  As
+// zsh's lexer counts them (bct, pct): inside parentheses (or `${…}`,
+// quotes, `$(…)`) a blank or `|` belongs to the subscript, outside them it
+// ends the word, so it is no assignment (`h[a b]=1` is a bad pattern,
+// `h[(a b)]=1` sets the key); `;`, `&`, `>` and `<` end it anywhere.
+static bool read_assign_subscript(LexInput& src, str& text) {
   str seen = "[";
-  int depth = 1;
-  int c;
-  while (depth > 0 and (c = src.next_char()) != -1 and c != '\n') {
+  int depth = 1, parens = 0, braces = 0;
+  char quote = 0;
+  int c = 0;
+  while (depth > 0 and (c = src.next_char()) != -1) {
+    if (quote) {
+      seen += static_cast<char>(c);
+      if (c == quote) quote = 0;
+      else if (c == '\\' and quote == '"') {
+        int e = src.next_char();
+        if (e == -1) { c = -1; break; }
+        seen += static_cast<char>(e);
+      }
+      continue;
+    }
+    // `;`, `&`, `>` and a `<` that starts no <n-m> range end the word even
+    // inside parentheses (zsh's lexer then reports the `)`); blanks, `|`
+    // and `)` only outside them.
+    if (braces == 0 and (c == ';' or c == '&' or c == '>' or c == '\n')) break;
+    if (braces == 0 and c == '<') {
+      int d = src.next_char();
+      src.unget(d);
+      if (not ((d >= '0' and d <= '9') or d == '-' or d == '>')) break;
+    }
+    if (parens == 0 and braces == 0 and (c == ' ' or c == '\t' or c == '|' or c == ')')) break;
     seen += static_cast<char>(c);
+    // `$(…)`: the whole command substitution, as the word lexer takes it
+    // (`$(case a in a) …;; esac)`).
+    if (c == '$') {
+      int d = src.next_char();
+      if (d == '(') {
+        seen += '(';
+        if (not slurp_nested(src, seen, '(', ')')) { c = -1; break; }
+        continue;
+      }
+      // Only `${` opens a brace that holds blanks (zsh counts no other).
+      if (d == '{') {
+        seen += '{';
+        ++braces;
+        continue;
+      }
+      src.unget(d);
+      continue;
+    }
     if (c == '\\') {
       int e = src.next_char();
-      if (e == -1) break;
+      if (e == -1) { c = -1; break; }
       seen += static_cast<char>(e);
-    } else if (c == '[') {
+    } else if (c == '\'' or c == '"' or c == '`') {
+      quote = static_cast<char>(c);
+    } else if (c == '(') {
+      ++parens;
+    } else if (c == ')') {
+      --parens;
+    } else if (c == '}' and braces > 0) {
+      --braces;
+    } else if (braces == 0 and c == '[') {
       ++depth;
-    } else if (c == ']') {
-      --depth;
+    } else if (braces == 0 and c == ']') {
+      --depth;   // (inside parentheses too: `h[(]=1` ends there)
     }
   }
-  int n = depth == 0 ? src.next_char() : -1;
-  if (depth != 0 and c == '\n') seen += '\n';
-  bool ok = depth == 0 and (n == '=' or n == '+');
-  if (depth == 0) src.unget(n);
-  if (ok) {
+  int n = depth == 0 ? src.next_char() : c;
+  if (depth == 0 and (n == '=' or n == '+')) {
+    src.unget(n);
     text += seen;
     return true;
   }
-  for (auto it = seen.rbegin(); it != seen.rend(); ++it)
-    if (it + 1 != seen.rend()) src.unget(static_cast<unsigned char>(*it));
+  // Given back whole, however long (a character at a time, where each came
+  // from — the input or an alias's text — would be needed for all of it).
+  if (n != -1) seen += static_cast<char>(n);
+  else src.unget(-1);
+  src.push_back_text(seen.substr(1));
   return false;
 }
 
@@ -709,6 +755,13 @@ LexToken Lexer::read_word(int first_char, str prefix) {
         }
         mSrc.unget(n);
       }
+      // `name[sub]=value`: the subscript up to its `]`, as one piece.
+      if (c == '[' and is_assignment_prefix(text + '=') and not (mFlags & LEX_COND)
+          and read_assign_subscript(mSrc, text)) {
+        all_digits_so_far = false;
+        c = mSrc.next_char();
+        continue;
+      }
       // `name=(…)` is an array assignment, and inside a word `(…)` is a
       // glob group or qualifier (`*.(c|h)`, `*(.)`).  `name()` is left
       // alone: it is a function definition.
@@ -724,13 +777,6 @@ LexToken Lexer::read_word(int first_char, str prefix) {
           c = mSrc.next_char();
           continue;
         }
-      }
-      // `name[sub]=value`: the subscript may hold blanks (`h[a b]=1`).
-      if (c == '[' and is_assignment_prefix(text + '=') and not (mFlags & LEX_COND)
-          and read_assign_subscript(mSrc, text)) {
-        all_digits_so_far = false;
-        c = mSrc.next_char();
-        continue;
       }
       if (c == '<' and not text.empty() and read_numeric_range(mSrc, text)) {
         all_digits_so_far = false;

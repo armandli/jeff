@@ -7,6 +7,7 @@
 #include <cstdint>
 
 #include <optional>
+#include <bitset>
 #include <string>
 #include <utility>
 #include <vector>
@@ -128,9 +129,29 @@ private:
     sptr<const vec<str>> names;
     bool                 alias = true;
   };
+  // Where recent characters came from (input or alias text), for unget:
+  // a ring of the last SIZE.  Text read ahead further than a character or
+  // two (a subscript) is given back whole with push_back_text instead.
+  struct RawHistory {
+    static constexpr s::size_t SIZE = 2048;
+    void push(bool raw) noexcept {
+      bits[(head + count) % SIZE] = raw;
+      if (count < SIZE) ++count;
+      else head = (head + 1) % SIZE;
+    }
+    // The newest, taken off; true (the input) when there is none.
+    bool pop() noexcept {
+      if (count == 0) return true;
+      --count;
+      return bits[(head + count) % SIZE];
+    }
+    s::bitset<SIZE> bits;
+    s::size_t       head = 0, count = 0;
+  };
+
   InputSource&  mRaw;
   vec<Pushed>   mPushed;
-  vec<bool>     mFromRaw;      // where recent characters came from
+  RawHistory    mFromRaw;
   bool          mBlankDone = false;
   bool          mInAlias   = false;
 };

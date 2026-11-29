@@ -5,8 +5,9 @@
 // Contributes `zcurses`, windows on an (n)curses screen: init, end,
 // addwin, delwin, refresh, touch, move, clear, position, char, string,
 // border, attr, bg, scroll, input, timeout, mouse, querychar and resize;
-// plus $ZCURSES_COLORS, $ZCURSES_COLOR_PAIRS and the $zcurses_windows,
-// $zcurses_attrs and $zcurses_colors arrays.
+// plus the readonly specials $ZCURSES_COLORS, $ZCURSES_COLOR_PAIRS and the
+// $zcurses_windows, $zcurses_attrs, $zcurses_colors and $zcurses_keycodes
+// arrays.  Ported from zsh 5.9's Src/Modules/curses.c.
 
 #include <jfsh/modules/module.h>
 

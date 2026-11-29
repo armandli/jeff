@@ -642,6 +642,35 @@ struct Chars {
                        // every character is one byte
 };
 
+// subscript_search over a scalar whose characters are `cs`.
+s::int64_t search_in(const SubscriptSearch& q, const vec<str>* arr, const Chars& cs, strv text,
+                     const CompiledPattern& pat, bool ksh) {
+  strv scalar = cs.s;
+  s::int64_t n = static_cast<s::int64_t>(arr ? arr->size() : cs.size());
+  // (k) and (K) are (r) and (R) on anything but an association.
+  auto hit_at = [&](s::int64_t k) {   // k is 1-based
+    if (arr) {
+      const str& e = (*arr)[static_cast<s::size_t>(k - 1)];
+      return q.exact ? e == text : pat.matches(e);
+    }
+    // As zsh's getarg: each tail is a string of its own, so (#s) is
+    // where it starts.
+    strv rest = scalar.substr(cs.pos(static_cast<s::size_t>(k - 1)));
+    return q.exact ? rest.starts_with(text) : pat.match_prefix(rest, true) != strv::npos;
+  };
+  bool backward = q.backward();
+  s::int64_t from = backward ? n : 1;
+  if (q.begin) {
+    from = *q.begin + (ksh ? 1 : 0);
+    if (from < 0) from += n + 1;
+    from = s::clamp<s::int64_t>(from, backward ? 0 : 1, backward ? n : n + 1);
+  }
+  s::int64_t left = s::max<s::int64_t>(q.nth < 0 ? -q.nth : q.nth, 1);
+  for (s::int64_t k = from; backward ? k >= 1 : k <= n; k += backward ? -1 : 1)
+    if (hit_at(k) and --left == 0) return k;
+  return 0;
+}
+
 // Pads (or truncates) `s` to `w` characters: on the left for (l), keeping
 // the rightmost characters, on the right for (r), keeping the leftmost.
 // `once` goes next to the word, `fill` repeats in the rest of the room.
@@ -1647,6 +1676,20 @@ struct Scan {
       auto e = find_close(text, 0);
       if (e == strv::npos) return s::unexpected(subst_error("bad subscript"));
       str flags(text.substr(1, e - 1));
+      // An (i)/(I) search, an index already, can't start a range.  The
+      // kind is the last of r R i I k K, past n/b/s's arguments.
+      if (comma != strv::npos and text.data() == sub.data()) {
+        char kind = 0;
+        for (s::size_t k = 0; k < flags.size(); ++k) {
+          char c = flags[k];
+          if (c == 'n' or c == 'b' or c == 's') {
+            if (not read_delimited(flags, k)) break;
+          } else if (strv("rRiIkK").find(c) != strv::npos) {
+            kind = c;
+          }
+        }
+        if (kind == 'i' or kind == 'I') return s::unexpected(subst_error("invalid subscript"));
+      }
       for (char& c : flags) c = c == 'r' ? 'i' : c == 'R' ? 'I' : c;
       Value copy = v;
       if (auto r = subscript_flags(copy, flags, text.substr(e + 1), name); not r)
@@ -1806,32 +1849,10 @@ struct Scan {
     bool ksh = opts().get(OPT_KSH_ARRAYS);
     Chars cs{v.scalar, opts().multibyte()};
     s::int64_t n = static_cast<s::int64_t>(v.array ? v.arr.size() : cs.size());
-    auto hit_at = [&](s::int64_t k) {   // k is 1-based
-      if (v.array) {
-        const str& e = v.arr[static_cast<s::size_t>(k - 1)];
-        return kind == 'k' or kind == 'K'
-            ? CompiledPattern::compile(e, false, extended, opts().multibyte()).matches(text)
-            : test(e);
-      }
-      // As zsh's getarg: each tail is a string of its own, so (#s) is
-      // where it starts.
-      strv rest = strv(v.scalar).substr(cs.pos(static_cast<s::size_t>(k - 1)));
-      return exact ? rest.starts_with(text) : pat.match_prefix(rest, true) != strv::npos;
-    };
-    bool backward = kind == 'R' or kind == 'I' or kind == 'K';
-    s::int64_t from = backward ? n : 1;
-    if (begin) {
-      from = *begin + (ksh ? 1 : 0);
-      if (from < 0) from += n + 1;
-      from = s::clamp<s::int64_t>(from, backward ? 0 : 1, backward ? n : n + 1);
-    }
-    s::int64_t found = 0;
-    s::int64_t left = s::max<s::int64_t>(nth, 1);
-    for (s::int64_t k = from; backward ? k >= 1 : k <= n; k += backward ? -1 : 1)
-      if (hit_at(k) and --left == 0) { found = k; break; }
-
+    SubscriptSearch q{kind, exact, nth, begin};
+    s::int64_t found = search_in(q, v.array ? &v.arr : nullptr, cs, text, pat, ksh);
     if (kind == 'i' or kind == 'I') {
-      s::int64_t idx = found ? found : (kind == 'i' ? n + 1 : 0);
+      s::int64_t idx = found ? found : (q.backward() ? 0 : n + 1);
       if (ksh and idx >= 1) --idx;
       v.set = true;
       v.make_scalar(s::to_string(idx));
@@ -3800,6 +3821,11 @@ void brace_expand(const Field& f, bool ccl, bool mb, vec<Field>& out) {
 }
 
 }  // namespace
+
+s::int64_t subscript_search(const SubscriptSearch& q, const vec<str>* arr, strv scalar,
+                            strv text, const CompiledPattern& pat, bool ksh, bool multibyte) {
+  return search_in(q, arr, Chars{arr ? strv{} : scalar, multibyte}, text, pat, ksh);
+}
 
 // ---------------------------------------------------------------------------
 // Public helpers.

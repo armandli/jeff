@@ -3154,20 +3154,318 @@ Core support that came with them:
 36 new tests in `tests/modules_m11_test.cpp` (plus `Editor.DeltocharWidgets`
 in `editor_test.cpp`), 615 in all.
 
+**Review fixes** (branch `jfsh-m11-review`): each module compared with zsh 5.9
+by three-way probes (zsh, main, branch) and its builtins and parameters ported
+from zsh's C, with zsh's licence notice at the top of each file.
+- zsh/zselect: zsh's bin_zselect: ready fds go to `$reply` (or `-a array`) as
+  `-r 3 -w 4`, or to `-A assoc` as fd → "rw"; options and fds may be run
+  together (`-r3`, `-t5`); zsh's messages (expecting file descriptor, garbage
+  after …, number expected after -t, invalid array name, error on select); no
+  fds is no error.
+- zsh/net/socket: `-d fd` is the target descriptor (it closed one), refused
+  when the shell uses it ("in use by the shell"); a listener moves to 10 or
+  above; `-t` for `-a`; zsh's `-v` lines and messages; a long path is cut as
+  zsh's strncpy cuts it.  `movefd`, `note_module_fd` and `fd_in_use_by_shell`
+  are in `modules/support.h`, with `set_aparam` / `set_hparam`.
+- zsh/langinfo: zsh's item list and order; the hash isn't read-only but its keys
+  are (`langinfo[k]=v` and `unset 'langinfo[k]'` say "read-only variable: k",
+  `langinfo=(…)` and `unset langinfo` do nothing); PM_HIDE|PM_HIDEVAL; each
+  read brings the C locale up to `$LANG` / `$LC_ALL` / `$LC_*` (zsh's
+  setlang/lcsetfn; LC_NUMERIC stays C).  `ParamHandlers::readonly_elem` is now
+  honoured by `unset` and `ParamTable::unset_element` too.
+- zsh/zleparameter: `$widgets` / `$keymaps` are hide-hideval specials.
+- zsh/param/private: assigning a name only a caller's private holds, or one's
+  own private after `unset`, is "NAME: can't change parameter attribute"
+  (`ParamTable::private_blocks`); `private` of a name already local here or of
+  a special is "can't change scope of existing param"; at the top level it is
+  `typeset`; `${(t)}` shows `-hide-special`; `typeset -p` leaves privates out.
+- zsh/mapfile: keys are every name in the directory (values empty, as zsh's
+  scan); an empty, unreadable or directory element is unset; writing opens
+  O_RDWR|O_CREAT and an empty value leaves the file as it was; failures say
+  nothing; hide-hideval.
+- zsh/zprof: zsh's report layout (column widths, `[n]` after arcs, callers
+  sorted by time, callees in reverse), self time measured as zsh's (the
+  caller's start moves past its callees), `-c` while calls are in progress,
+  `too many arguments`.
+- zsh/terminfo, zsh/termcap: hide-hideval; a bad `$TERM` is a silent 1;
+  `$termcap` includes booleans that are off ("no") and empty strings;
+  `echotc` counts the % codes for its arguments (not enough / too many) and
+  takes row then column, as zsh; `echoti` passes string arguments to the
+  pfkey family.
+- zsh/attr: zsh's bin_getattr/setattr/delattr/listattr: argument counts and
+  messages, lower-case errno text, an empty value unsets the parameter,
+  `zdelattr` stops at the first failure, status 2 for a changed value.
+- zsh/cap: zsh's argument counts, "not available on this system".
+- zsh/clone: zsh's messages, `$$`/`$PPID` in the child, "could not make … my
+  controlling tty".
+- zsh/watch: `$watch` (array) and `$WATCH` (colon-separated scalar) share one
+  list, set from the start; `$LOGCHECK` an integer 60; `log` with an empty
+  `$watch` is 0; dowatch/watchlog/watchlog2 ported (utmpx mtime check, ucmp
+  order, pattern-or-prefix matching, `\` escapes, `%(x.a.b)` with any
+  separator, `%m` up to a dot not before a digit, `%T` as `%K:%M`, `%D{…}`).
+- zsh/nearcolor: zsh's CIELab nearest colour for 256- and 88-colour terminals;
+  any other count shows the default colour (the mapper may return "" for
+  `color_seq`'s default).
+- zsh/curses: zsh's curses.c ported: subcommand table with zsh's counts and
+  messages ("can't be used before `zcurses init'", "window undefined", a
+  duplicate or bad addwin name ends the line), windows in creation order,
+  subwindows (`subwin`, delwin refusing a parent), zsh's colour-pair logic and
+  messages, `bg` with `@char`, scroll/timeout/clear/resize argument checks,
+  mouse motion and masks, `input` with wide characters, key names and mouse
+  events filling the 4th parameter (the known gap), `querychar`,
+  `$zcurses_keycodes`; the parameters are read-only hide-hideval specials.
+  Tests in `tests/curses_m11_review_test.cpp` (`CursesM11Review.*`).
+- zsh/compctl: zsh's compctl.c ported for definitions and listings
+  (get_compctl, get_xcompctl, cc_assign, printcompctl, global `-M`
+  matchers): every flag, `-t` retry specs, `+` alternatives, `-x` conditions,
+  `-C`/`-D`/`-T` with their defaults (`compctl -C -c -tn` …), pattern names,
+  zsh's flag order in listings, filtering by flag, zsh's messages.  Completion
+  ports makecomplistcmd/or/ext and getcpat: `-T` first, then pattern
+  compctls, then the command's own, `+` alternatives when one gives nothing,
+  `-t` continuation, every `-x` condition type, and the match-producing flags.
+  `compcall` (autoloadable with `compctl`).  Tests in
+  `tests/compctl_m11_review_test.cpp` (`CompctlM11Review.*`).
+- zsh/zftp: zsh's zftp.c ported: command table, counts, flags and messages
+  (`zftp ls: not connected.`, `wrong no. of arguments for X` …), parameter
+  types (integer ZFTP_PORT/TMOUT/SIZE/COUNT, read-only ones), zsh's reply
+  reader (TELNET IAC, ZFTP_VERBOSE modes, 421/EOF), PASV/EPSV with
+  `$ZFTP_PREFS` (P, S, D) and the PORT/EPRT fallback (active mode), block mode
+  (`mode B`), REST, ASCII conversion, `test`/`remote`/`local`/`params` output
+  (one `*` per password character), login's prompts, the zftp_chpwd and
+  zftp_progress hooks, sessions in list order with the status file that
+  carries a subshell's changes back.  Tests in `tests/zftp_m11_review_test.cpp`
+  (`ZftpM11Review.*`), against an in-process fake server.
+- zsh/zpty: zsh's option-combination check and messages, `checkptycmd` (a
+  byte read ahead, `fin`), `-t` returns fin, a finished command's `-r`/`-w`
+  is 2, `-r` with a pattern keeps what it read on a dry non-blocking pty, `-m`,
+  `too many arguments`, listings newest first with `(finished)` and quoted
+  words.
+- zsh/net/tcp: zsh 5.9's IPv4 `ztcp` (no port 0, listener on 0.0.0.0 moved to
+  10+, `-<`/`<-`/`->` listing with host names, telnet port by default) and its
+  messages.
+- zsh/db/gdbm: zsh's ztie/zuntie/zgdbmpath options and messages, an existing
+  parameter unset first, the path made absolute.
+- Core: `name[sub]=v` no longer takes blanks in the subscript (`h[a b]=1` is a
+  bad pattern in zsh); `h[(e)key]=v` assigns the literal key, a search flag is
+  "attempt to set slice of associative array"; `typeset 'h[k]+=v'` is "not an
+  identifier" and ends the line.
+
+Already working: `zmodload -a` autoload on first use of a builtin, `h[k]=v cmd`
+prefix assignments and `typeset h[k]=v` (done in M10).  Deltochar matches
+zsh's deltochar.
+
+Tests: `tests/modules_m11_review_test.cpp` (`ModulesM11Review.*`); the M11 and
+M11a tests that encoded the old behaviour now expect zsh's.
+
+Round 1: `typeset -g`/`export`/`typeset -gi` of a name a caller holds private
+no longer crash (the failed set is reported and ends the line), nor do `[[ =~
+]]`'s integer sets or `getopts` (status 1); subscript flags are recognized only
+as written (`Assignment::subscript_flags`: `k='(e)x'; h[$k]=1` and `h[\(r\)x]=1`
+assign those keys), and a hash's flags follow zsh's getarg (e w f p s:x: are
+dropped, n/b keep the key, a search is "slice" when it matches or for I R K,
+else "set associative array to scalar"); zpty's checkptycmd finishes a
+command only when kill(pid, 0) fails, as zsh's; `$langinfo[RADIXCHAR]` and
+`[THOUSEP]` come from the LC_NUMERIC locale through newlocale/nl_langinfo_l;
+private_blocks costs nothing while no private parameter lives (a count in
+ParamTable); `typeset 'h[k]+=v'` in a function and `readonly 'x[1]=3'` get
+zsh's "can't create local/readonly array elements"; `unset 'h[k]'` does one
+lookup and goes through unset_element; zsh/watch's `$WATCHFMT` colours (%F %K
+%f %k, as the prompt's) and, in an interactive shell, attributes (%B %b %U %u
+%S %s); compctl's -j -r -z -m -w -d -e -H produce matches; loading zsh/zftp
+loads zsh/net/tcp (zsh's moddeps, through setup_); zftp's tests write in a
+temporary directory; private.cpp carries zsh's licence; member order, naming
+and long lines as format-cpp asks.  A math assignment to a caller's private
+(`(( x = 3 ))`) is reported with status 2 as other math assignment errors
+(a read-only one) are; zsh 5.9 crashes there (status 139), so there is no
+behaviour to follow past the message.
+
+Round 2: the lexer counts brackets in an assignment's subscript again (zsh's
+bct): a `(` there is literal, blanks still end the word, and a subscript with
+unbalanced parentheses is "not an identifier" (it used to open a glob group
+that swallowed the rest of the input); zpty's newptycmd handshake (the child
+sends a NUL once set up, the parent waits for it) and the command parsed
+before the fork, so `zpty -b` reads what is there; the subscript searches
+match the expanded pattern directly (it was expanded a second time, running
+`$(…)` in a key); a caller's private parameter also refuses a prefix
+assignment (`o=3 cmd`), `zparseopts -A`, `zstat -A/-H` (through
+set_aparam/set_hparam) and `typeset -A` on one's own ("can't change type of a
+special parameter"); readonly is checked before local for `typeset
+'x[1]=v'`; flags as written on a number (`i[(e)x]=5` is an invalid range, a
+search or a splitting flag leaves it alone) and on arrays and scalars (e w f
+p s drop off: `a[(e)2]=X`); after a failed assignment the builtin's status
+stands (getopts, select, `unset 'langinfo[k]'`) and getopts says no more;
+zprof indexes its functions and arcs and counts recursion per function;
+format-cpp's switch layout.  Kept as zsh does: loading zsh/zftp loads
+zsh/net/tcp without declaring a dependency, since zsh 5.9's `zmodload -Ld`
+shows none after `zmodload zsh/zftp` and `zmodload -u zsh/net/tcp` succeeds
+there.
+
+Round 3: the subscript of `name[…]=` is read ahead again (main's
+read_assign_subscript), counting blanks as zsh's lexer does: inside
+parentheses (or braces, quotes, `$(…)`) a blank or `|` belongs to it
+(`h[(a b)]=1`, `a[(r)(y|z)]=Q`), outside them a blank, `|` or `)` ends the
+word (and `;`, `&`, `<`, `>` anywhere, since round 5), so it is no assignment (`h[a b]=1` stays a bad pattern, `h[)]=1` a
+parse error); words that aren't assignments (`echo x[a(b|c)]`, `case`
+patterns, `for` lists) lex as before.  The unbalanced-paren check skips
+`$(…)` and `${…}` (quoted parentheses count, as in zsh) and runs for typeset
+arguments too.  The assignment searches share one helper with
+`${a[(i)…]}` (`subscript_search`, exec/subst.h): a scalar's characters
+(multibyte), KSH_ARRAYS, n and b, `(I)` with no match inserting before the
+first, a range whose bounds are searches (`a[(r)2,(r)3]=X`); the flags are
+parsed as zsh's getarg (`written_flags`: n/b/s with their delimited
+arguments, a malformed one making the subscript the key), so `h[(b:2:)ab]`
+assigns `ab`, `a[(n:2:)2]` indexes 2, `s[(w)2]` replaces a word (kept in
+range as zsh does), `(k)` takes keys as patterns with (e) too, and `typeset
+'h[(e)x]=1'` honours the flags; hash_flags_key returns the key.  The corpora
+drivers run the current build.
+
+Round 4: written subscript flags pair their delimiters as zsh's get_strarg
+(`(n(2))`, `(b[2])`, `(n{2})`, `(s(x))`); a number's subscript goes through
+the same parse (`i[(n:1:)1]=7`, an index of 0 refused); words of an empty
+scalar are an invalid range; the subscript look-ahead gives back end of
+input once and keeps 2048 characters of where-from history (a long alias
+subscript in a script lost characters at 32), giving up past 1024; (k)/(K)
+on an array are (r)/(R), for reads and assignments; an (i)/(I) search can't
+start a range ("invalid subscript", reads too); `a[(i)pat]+=v` appends to
+the index, as zsh's quirk does; zpty's checkptycmd looks before it reads
+(the blocking read waited for the command's output) and reaps the command,
+and a full pty is waited for with poll; the paren count skips `"…"` and
+`` `…` `` inside `$(…)`; the hash search compiles with MULTIBYTE as set; no
+copies of the hash, the array or the characters for a search
+(`search_in` takes subst.cpp's Chars).
+
+Round 5: a read range refuses only an (i)/(I) search as its first bound,
+the kind found as written (the last of r R i I k K, past s/n/b's
+arguments); s:x: doesn't count words, only w and f do; words at a
+separator skip empty fields (but for the last), as findword does; a
+negative (n:N:) searches the other way (SubscriptSearch::backward), its
+no-match fallback too; (p) reads the separator's escapes (GETKEYS_SEP,
+`unescape_sep`), and the written flags are kept out of the subscript's
+expansion; a flagged second bound with a plain first (`a[2,(i)z]`); (I)
+with no match and `+=` gives `0Q`; an empty index after flags on a number
+is "empty string"; in the look-ahead `;`, `&`, `>` and a `<` that starts
+no `<n-m>` end the word inside parentheses too, and `$(…)` is taken whole
+with the word lexer's scanner; zpty's look before reading treats an
+interrupted poll as nothing yet; the lexer's where-from history is a ring
+(bigf.zsh: 0.09 s, main 0.11 s; big.zsh: 0.28 s, main 0.33 s); no copy of
+a scalar for a search; ModulesM11.ZptyRunsWritesAndReads keeps its command
+waiting past the -t read.
+
+Round 6: a subscript read ahead and not taken is given back whole
+(push_back_text), not a character at a time, so an alias's subscript of any
+length can't lose track of where its characters came from (it looped
+forever past the lexer's 2048-character history); only `${` opens a brace
+in the look-ahead (`h[{a b}]=1` is a bad pattern); written flags are found
+without is_subscript_flags, so their arguments may hold `$(…)` or `$((…))`,
+kept unexpanded as zsh keeps them (`s[(ws:$(echo ,):)2]` splits at that
+text, `(rn:$(echo 2):)` is bad arithmetic); tests for round 5's look-ahead
+ends and command substitutions.
+
+Round 7: subscript flags are only those written: `Assignment::subscript_flags`
+(and `subscript_hi_flags` for a range's second bound) come from
+`written_flags_length` of the text as written, and nothing expanded is read
+as flags (`k=e; h[($k)x]=1` sets `(e)x`, `f=r; a[($f)b]=Q` is bad
+arithmetic, as in zsh; main took `($k)` as flags too); typeset's element
+arguments use the same test; LexInput::RawHistory sits with Pushed.
+
+Round 8: one helper, `note_written_subscript`, reads the shape of a
+subscript as written (flags, the first top-level comma outside quotes,
+`$(…)`, `${…}` and brackets, flags on the second bound, `@`/`*`) for
+assignments and for typeset/local/readonly's element arguments, so
+`typeset a[2,3]=Q`, `typeset a[$k]=Q` with `k=2,3`, `typeset a[2,(r)c]=Q`
+and `typeset a[(r)b,(r)c]=Q` assign ranges as zsh does; an element
+argument's assignment error ends the line with status 0 (1 for a
+read-only parameter), as zsh's zerr does.
+
+Round 9: a written comma counts quoted or escaped, as zsh's getarg finds it
+(`a["2,3"]=Q`, `a[2\,3]=Q`; round 8's scanner had skipped them); a bound
+left out after a search is "bad math expression: empty string"; one
+top-level-comma scan for the expanded subscript (`top_comma`, shared by
+split_comma and the plain range); typeset's element status comes from the
+parameter being read-only, not the message; the Assignment declarations
+and layout tidied (its bools together).
+
 **Left (non-blocking follow-ups):**
-- zftp: active-mode (PORT/EPRT) data connections and block mode (`mode B`)
-  aren't implemented; `$ZFTP_PREFS` is not read.
-- zcurses: mouse events are accepted but never reported; `input` doesn't
-  fill the mouse parameter.
-- nearcolor measures distance with a weighted RGB metric, not zsh's
-  CIELab; a few near-ties pick a different neighbour.
+- Subscripts with more than one comma: `a[(r)b,(r)c,4]=Q`, `a[1,2,3]=Q` and
+  `typeset a[1,2,3]=Q` give zsh `Q`, jfsh a range of the first two;
+  `a[2,$(echo 3,4)]=Q` gives zsh `a Q d e`, jfsh `a Q e`;
+  `a[${x:-1,2},3]=Q` and `a[2,${x:-3,4}]=Q` are "closing brace expected" in
+  zsh.
+- zpty: only `-t` on a finished command differs (`zpty P 'print a'; sleep
+  0.3; zpty -r P l; zpty -r P l; zpty -t P` gives `rc:1 t:1` in jfsh,
+  `rc:1 t:0` in zsh, whose checkptycmd sees a process it hasn't reaped yet);
+  jfsh reaps it, so `zpty P 'sleep 1'; sleep 1.3; zpty -t P` is 1 as in zsh
+  (main 0).
+- `s='a\b'; s[(pws:\\:)2]=Q`: zsh gives `Q` (its tokenized backslash in the
+  separator), jfsh `a\Q`.
+- `x=(1 2 3); x[2]\<newline>=Q`: zsh joins the line and assigns; jfsh's
+  subscript look-ahead doesn't skip a backslash-newline after `]` (as main).
+- `alias e='echo x[(a '; alias z=ZZ; e q)] z` (script, -s): zsh prints `z`,
+  jfsh `ZZ`: the alias's trailing blank still marks the next word an alias
+  candidate after the look-ahead read past the alias (as main).
+- `h[(a;b)]=1`, `h[(a&b)]=1`, `h[(a<b)]=1`, `a[(rn<2>)y]=Q`: zsh's lexer
+  ends the word at the `;` (and so on) and reports the `)` or `>`; jfsh's
+  word lexer takes a `(…)` in a word as one glob group, so these assign.
+- `$(case a in a) …;; esac)` is a parse error in jfsh anywhere (the word
+  lexer's command-substitution scanner balances the `)` of the case
+  pattern), so also as a subscript.
+- `s=abc; s[(I)z]=X`: zsh gives `abXabc`.
+- Read-side subscript flags (from main): `${s[(f)2]}` and `${a[(p)2]}` say
+  "unknown subscript flag"; `${s[(s(,))2]}` and `${s[(s: :)3]}` take words;
+  `${s[(ws:\t:)2]}` doesn't read the escape; `${s[(ws:,:)2]}` counts empty
+  fields; `a=(xi y z); ${a[(e)xi,3]}` (zsh `xi y z`) and `s='a)b)c';
+  ${s[(ws:):)2]}` (zsh "invalid subscript") say "bad subscript flags"; `${h[(i)a,b]}` and `${h[(k)a,b]}` are empty; `${(kv)h[(I)a]}`;
+  `h[()x]=2` should be "bad pattern: h[".
+- `a[$(echo ")")]=Q` and `h[$(echo "x)")]=1`: zsh reports an invalid range
+  and a slice (it reads the expanded subscript's parentheses); jfsh, like
+  main, does arithmetic on `)` and assigns the key `x)`.
+- `setopt nonomatch; echo x[a(b] y`: zsh prints `x[a(b] y`; jfsh's word
+  lexer opens a glob group at the `(` that takes the rest of the line (as on
+  main).
+- `a[$(echo '(')1]=Q`: zsh says "assignment to invalid subscript range",
+  jfsh (and main) "bad math expression: ')' expected".
+- `private` parses as typeset (`private -a o=(1 2)` assigns); in zsh 5.9 it is
+  a plain builtin, so the parentheses are a glob qualifier ("unknown file
+  attribute: 1").  Making it a plain builtin is a parser change.
+- GLOBAL_EXPORT isn't honoured: `f(){ typeset -x v=1; }; f; echo $v` is empty
+  in jfsh and 1 in zsh (for the typeset owner).
+- `a[(n2)2]=X`: zsh prints a second "bad math expression" message.
 - zsh/cap has only been compiled against libcap on Linux, not exercised
   by tests (the macOS dev host has no capabilities).
-- `zmodload -a` autoload marks still don't load a module on first use of
-  its builtin (ModuleManager::autoload_for_builtin is not consulted by
-  the executor), so e.g. `zpty` needs an explicit `zmodload zsh/zpty`.
-- Prefix assignments with a subscript in front of a command
-  (`h[k]=v cmd`) and `typeset h[k]=v` are not handled.
+- Subscripts keep their quotes in zsh (`h["x"]=1` makes the key `"x"`, and
+  `${h["x"]}` finds it); jfsh removes them.  A core subscript change.
+  The same holds for a comma: `a["2,(r)c"]=Q` gives zsh `a Q` (jfsh
+  `a Q d`), and
+  `a[2,"(r)c"]` and `a[2,\(r\)c]` report the quote or backslash in zsh's
+  message.
+- Hash key order is zsh's hash-table order in zsh (`${(k)h}`, `$keymaps`,
+  `${langinfo[(i)D*]}`); jfsh's is its own.
+- compctl: `-P` text isn't completed before any of it is typed (the
+  completion engine drops matches not starting with the word); pattern
+  compctls apply only to commands with one of their own, `-C`/`-D` only
+  through `compcall`; `-n` has no named directories to give (jfsh has no
+  `hash -d` table); `-X -Y -J -V -1 -2 -M -U -q -Q` (and `-s -l -h -y`) are
+  kept and listed but don't change completion, since they depend on the
+  completion listing UI (explanations, groups, matchers, insertion).
+- zftp: any numeric port is taken (zsh wants it in /etc/services, which
+  tests on ephemeral ports can't meet); no QUIT on exit (no exit hook);
+  active mode waits at most `$ZFTP_TMOUT` for the server.
+- zcurses: `mouse foo` crashes zsh 5.9 (jfsh says "unrecognised mouse
+  command"); `init` on an unusable terminal is an error, not an exit
+  (newterm); /bin/zsh's older ncurses ABI reports no attributes in
+  `querychar` and no mouse releases, where jfsh's reports them.
+- zsh/watch: a logout's time is now (zsh searches wtmp).
+- ztcp's listing shows "localhost" for `0.0.0.0` where zsh shows an empty
+  name, probably from zsh's two gethostbyaddr calls sharing one static
+  buffer; ztcp sessions aren't shared with zftp (`Z` sessions, `-f`).
+- zpty: a `zpty -r` in a pipeline stage still reads the pty (zsh's forked
+  stage has closed it).
+- zsh/newuser stays jfsh's own `zsh-newuser-install` builtin (zsh sources a
+  newuser script from its script directory).
+- The shell holds one more fd above 9 than zsh, so the first descriptor a
+  module moves up is 12 where zsh's is 11.
+- `${(t)IFS}` is empty (IFS isn't in the parameter table), so `private IFS` is
+  not refused.
 
 ### M12. Emulation modes [core/options], [exec/invocation]
 

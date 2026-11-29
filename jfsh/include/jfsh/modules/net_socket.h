@@ -2,13 +2,14 @@
 #define JFSH_MODULES_NET_SOCKET_H
 // jfsh/modules/net_socket.h — the `zsh/net/socket` module (M11 Phase 11a).
 //
-// Contributes `zsocket`: a shell binding for AF_UNIX socket(2) /
-// connect(2) / listen(2) / accept(2).
+// Contributes `zsocket`, UNIX-domain stream sockets, as zsh's:
 //
-//   zsocket -l path    — listen on a UNIX-domain socket; $REPLY = fd
-//   zsocket    path    — connect to a UNIX-domain socket;  $REPLY = fd
-//   zsocket -a fd      — accept on fd; $REPLY = client fd
-//   zsocket -d fd      — close fd
+//   zsocket [-v] [-d fd] path        — connect;  $REPLY = fd
+//   zsocket -l [-v] [-d fd] path     — listen;   $REPLY = fd (10 or above)
+//   zsocket -a [-tv] [-d fd] listenfd — accept;  $REPLY = fd
+//
+// `-d fd` puts the socket on that descriptor; `-t` accepts only when a
+// connection is waiting (1 otherwise).  Close one with `exec {fd}>&-`.
 
 #include <jfsh/modules/module.h>
 

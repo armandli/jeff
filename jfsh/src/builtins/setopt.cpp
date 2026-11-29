@@ -423,9 +423,18 @@ int builtin_getopts(vec<str>& args, ExecContext& ctx) {
   }
   char ch = (*word)[ctx.optcind++];
   str opt = (*word)[0] == '+' ? str{'+', ch} : str(1, ch);
-  auto set = [&](str v) { (void)ctx.params.set_scalar(var, s::move(v)); };
+  // A failed assignment (a caller's private name) is zsh's zerr: the line ends.
+  bool set_failed = false;
+  auto set = [&](str v) {
+    if (auto r = ctx.params.set_scalar(var, s::move(v)); not r) {
+      s::fprintf(stderr, "jfsh: %s\n", r.error().message.c_str());
+      ctx.aborting = ctx.abort_line = true;
+      set_failed = true;
+    }
+  };
   auto fail = [&](char kind) {
     set(quiet ? str(1, kind) : str("?"));
+    if (set_failed) return 0;   // the line ends; the builtin's status stands
     if (quiet) {
       ctx.optarg = opt;
     } else {
