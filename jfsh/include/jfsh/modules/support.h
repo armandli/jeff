@@ -17,15 +17,14 @@
 
 #include <jfsh/core/aliases.h>
 #include <jfsh/core/param.h>
+#include <jfsh/core/warn.h>
 #include <jfsh/exec/executor.h>
 
 namespace jfsh {
 
-// `jfsh: cmd: msg` on stderr; returns 1 for `return mod_error(…)`.
+// zsh's `jfsh:cmd:1: msg` (warn.h) on stderr; returns 1 for `return mod_error(…)`.
 inline int mod_error(strv cmd, strv msg) {
-  s::fprintf(stderr, "jfsh: %.*s: %.*s\n",
-             static_cast<int>(cmd.size()), cmd.data(),
-             static_cast<int>(msg.size()), msg.data());
+  zwarnnam(cmd, msg);
   return 1;
 }
 
@@ -87,7 +86,7 @@ inline bool set_iparam(ExecContext& ctx, const str& name, s::int64_t v) {
 // reported as zsh's zerr does, and ends the command line.
 inline bool set_aparam(ExecContext& ctx, const str& name, vec<str> value) {
   if (auto r = ctx.params.set_array(name, s::move(value)); not r) {
-    s::fprintf(stderr, "jfsh: %s\n", r.error().message.c_str());
+    zwarn(r.error().message);
     ctx.aborting = ctx.abort_line = true;
     return false;
   }
@@ -99,14 +98,14 @@ inline bool set_aparam(ExecContext& ctx, const str& name, vec<str> value) {
 inline bool set_hparam(ExecContext& ctx, const str& name, vec<str> pairs) {
   // A caller's private parameter: zsh's createparam refuses it.
   if (ctx.params.private_blocks(name)) {
-    s::fprintf(stderr, "jfsh: %s: can't change parameter attribute\n", name.c_str());
+    zwarnf("%s: can't change parameter attribute", name.c_str());
     ctx.aborting = ctx.abort_line = true;
     return false;
   }
   auto p = ctx.params.lookup(name);
   if (not p or not p->get().is_hash()) {
     if (p and p->get().is_readonly()) {
-      s::fprintf(stderr, "jfsh: read-only variable: %s\n", name.c_str());
+      zwarnf("read-only variable: %s", name.c_str());
       ctx.aborting = ctx.abort_line = true;
       return false;
     }

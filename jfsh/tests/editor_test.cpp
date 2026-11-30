@@ -291,7 +291,7 @@ TEST(Bindkey, BindUnbindAndMacros) {
   EXPECT_EQ(sh.run("bindkey -R 'a-c' beep; bindkey | grep beep").out, "\"a\"-\"c\" beep\n");
   EXPECT_EQ(sh.run("bindkey -v; bindkey -lL main").out, "bindkey -A viins main\n");
   EXPECT_EQ(sh.run("bindkey -N mine emacs; bindkey -M mine '^E'").out, "\"^E\" end-of-line\n");
-  EXPECT_EQ(sh.run("bindkey -M nosuch").err, "jfsh: bindkey: no such keymap `nosuch'\n");
+  EXPECT_EQ(sh.run("bindkey -M nosuch").err, "jfsh:bindkey:1: no such keymap `nosuch'\n");
   sh.run("bindkey -d");
   EXPECT_EQ(sh.run("bindkey -M emacs '^A'").out, "\"^A\" beginning-of-line\n");
 }
@@ -344,9 +344,9 @@ TEST(Zle, Builtin) {
   EXPECT_EQ(sh.run("zle -D foo bar bol; zle -l").out, "");
   EXPECT_EQ(sh.run("zle -l -a | grep -c '^vi-'").out.empty(), false);
   auto r = sh.run("zle beginning-of-line");
-  EXPECT_EQ(r.err, "jfsh: zle: widgets can only be called when ZLE is active\n");
+  EXPECT_EQ(r.err, "jfsh:zle:1: widgets can only be called when ZLE is active\n");
   EXPECT_EQ(r.rc, 1);
-  EXPECT_EQ(sh.run("vared nosuch").err, "jfsh: vared: no such variable: nosuch\n");
+  EXPECT_EQ(sh.run("vared nosuch").err, "jfsh:vared:1: no such variable: nosuch\n");
 }
 
 // ---- vi mode -----------------------------------------------------------------------
@@ -500,7 +500,8 @@ TEST(Completion, CompdefFunctions) {
   t.sh.run("_c() { _files -g '*.c' }; compdef _c cc1");
   EXPECT_EQ(t.line("cc1 " + t.d + "/alpi\t\r"), "cc1 " + t.d + "/alpine.c");
   EXPECT_EQ(t.sh.run("compdef").out, "cc1 _c\nmycmd _mycmd\nod _onlydirs\nwcmd _wc\n");
-  EXPECT_EQ(t.sh.run("compadd x").err, "jfsh: compadd: can only be called from completion function\n");
+  EXPECT_EQ(t.sh.run("compadd x").err,
+            "jfsh:compadd:1: can only be called from completion function\n");
 }
 
 TEST(CompletionEngine, Context) {
@@ -642,10 +643,10 @@ TEST(EditorM9Review, BindkeyAsBinBindkey) {
             "bindkey -R -M emacs \"\\M-^@\"-\"\\M-^?\" self-insert\n");
   EXPECT_EQ(sh.run("bindkey -lL | head -2").out, "bindkey -N command\nbindkey -N emacs\n");
   EXPECT_EQ(sh.run("bindkey -M .safe '^A'").out, "\"^A\" .self-insert\n");
-  EXPECT_EQ(sh.run("bindkey -M .safe x y").err, "jfsh: bindkey: keymap `.safe' is protected\n");
-  EXPECT_EQ(sh.run("bindkey -e -v").err, "jfsh: bindkey: incompatible keymap selection options\n");
+  EXPECT_EQ(sh.run("bindkey -M .safe x y").err, "jfsh:bindkey: keymap `.safe' is protected\n");
+  EXPECT_EQ(sh.run("bindkey -e -v").err, "jfsh:bindkey: incompatible keymap selection options\n");
   EXPECT_EQ(sh.run("bindkey -rR 'a-c'; bindkey a").out, "\"a\" undefined-key\n");
-  EXPECT_EQ(sh.run("bindkey a b c").err, "jfsh: bindkey: even number of arguments required\n");
+  EXPECT_EQ(sh.run("bindkey a b c").err, "jfsh:bindkey: even number of arguments required\n");
   EXPECT_EQ(sh.run("bindkey -M command").out,
             "\"^G\" send-break\n\"^J\" accept-line\n\"^M\" accept-line\n");
 }
@@ -656,9 +657,9 @@ TEST(EditorM9Review, ZleAsBinZle) {
   EXPECT_EQ(sh.run("zle -D forward-char; zle -la | grep -c '^forward-char$'").out, "0\n");
   EXPECT_EQ(sh.run("zle -la .forward-char").rc, 0);
   auto r = sh.run("zle -M hi");
-  EXPECT_EQ(r.err, "jfsh: zle: can only be called from widget function\n");
+  EXPECT_EQ(r.err, "jfsh:zle:1: can only be called from widget function\n");
   EXPECT_EQ(r.rc, 1);
-  EXPECT_EQ(sh.run("zle -N").err, "jfsh: zle: not enough arguments for -N\n");
+  EXPECT_EQ(sh.run("zle -N").err, "jfsh:zle:1: not enough arguments for -N\n");
   EXPECT_EQ(sh.run("zle -R").rc, 1);
   EXPECT_EQ(sh.run("zle").rc, 1);
   EXPECT_EQ(sh.run("zle -N .f g; zle -l").out, ".f (g)\n");

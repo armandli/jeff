@@ -46,6 +46,7 @@
 #include <jfsh/builtins/builtins.h>
 #include <jfsh/builtins/util.h>
 #include <jfsh/core/aliases.h>
+#include <jfsh/core/warn.h>
 #include <jfsh/exec/executor.h>
 
 namespace jfsh {
@@ -209,7 +210,7 @@ int builtin_read(vec<str>& args, ExecContext& ctx) {
           if (not rest.empty()) value = str(rest);
           else if (i + 1 < args.size()) value = args[++i];
           else {
-            s::fprintf(stderr, "jfsh: read: argument expected: -%c\n", c);
+            zwarnnamf("read", "argument expected: -%c", c);
             return 1;
           }
           if (c == 'd') {
@@ -226,10 +227,10 @@ int builtin_read(vec<str>& args, ExecContext& ctx) {
           break;
         }
         case 'z': case 'c': case 'l': case 'n': case 'p':
-          s::fprintf(stderr, "jfsh: read: -%c: not implemented\n", c);
+          zwarnnamf("read", "-%c: not implemented", c);
           return 1;
         default:
-          s::fprintf(stderr, "jfsh: read: bad option: -%c\n", c);
+          zwarnnamf("read", "bad option: -%c", c);
           return 1;
       }
     }
@@ -385,7 +386,7 @@ int builtin_read(vec<str>& args, ExecContext& ctx) {
     // A failed setaparam ends the line, but bin_read still returns its
     // own status.
     if (auto r = ctx.params.set_array(name, fields); not r) {
-      s::fprintf(stderr, "jfsh: %s\n", r.error().message.c_str());
+      zwarn(r.error().message);
       ctx.aborting = true;
     }
     return eof ? 1 : 0;

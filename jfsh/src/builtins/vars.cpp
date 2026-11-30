@@ -10,6 +10,7 @@
 #include <jfsh/builtins/math.h>
 #include <jfsh/builtins/util.h>
 #include <jfsh/core/aliases.h>
+#include <jfsh/core/warn.h>
 #include <jfsh/exec/executor.h>
 #include <jfsh/glob/glob.h>
 
@@ -52,8 +53,33 @@ vec<str> unique(vec<str> words) {
   return out;
 }
 
+// zsh's PM_READONLY_SPECIAL parameters that are names ($ARGC, $status and
+// $zsh_eval_context only in zsh's emulation, where they are special).
+static bool readonly_special(strv name, const ExecContext& ctx) {
+  for (strv n : {"HISTCMD", "LINENO", "PPID", "TTYIDLE", "ZSH_EVAL_CONTEXT", "ZSH_SUBSHELL"})
+    if (name == n) return true;
+  return ctx.zsh_params and (name == "ARGC" or name == "status" or name == "zsh_eval_context");
+}
+
 // Declares or updates one `name` / `name=value` argument of typeset.
+static int typeset_one_param(strv cmd, strv arg, const TypesetAttrs& attrs, ExecContext& ctx);
+
+// typeset_one_param, but a new local whose special's setter failed
+// (`local UID=1`) ends the line with the function's status 0, as zsh's
+// typeset_single does (elsewhere the failure makes the command's status 1).
 int typeset_one(strv cmd, strv arg, const TypesetAttrs& attrs, ExecContext& ctx) {
+  str name(arg.substr(0, arg.find('=')));
+  bool new_local = ctx.func_depth > 0 and not attrs.global
+               and not ctx.params.lookup_local(name);
+  auto failures = ctx.params.lookup_failures;
+  int rc = typeset_one_param(cmd, arg, attrs, ctx);
+  if (new_local and ctx.params.lookup_failures != failures and ctx.lookup_failing())
+    ctx.params.lookup_failures = failures;
+  return rc;
+}
+
+static int typeset_one_param(strv cmd, strv arg, const TypesetAttrs& attrs,
+                             ExecContext& ctx) {
   s::size_t eq = arg.find('=');
   bool has_value = eq != strv::npos;
   // `x+=v` is no assignment to typeset: `x+` is refused as a name below,
@@ -88,7 +114,7 @@ int typeset_one(strv cmd, strv arg, const TypesetAttrs& attrs, ExecContext& ctx)
       else if (name[i] == ')') --parens;
     }
     if (parens != 0) {
-      s::fprintf(stderr, "jfsh: not an identifier: %s\n", name.c_str());
+      zwarnf("not an identifier: %s", name.c_str());
       ctx.aborting = ctx.abort_line = true;
       return 1;
     }
@@ -105,17 +131,24 @@ int typeset_one(strv cmd, strv arg, const TypesetAttrs& attrs, ExecContext& ctx)
     if (auto r = ctx.executor->assign_expanded(a); not r) {
       // zsh's zerr from the assignment: the line ends; the status is 1
       // only for a read-only parameter (its error sets it), else 0.
-      s::fprintf(stderr, "jfsh: %s\n", r.error().message.c_str());
+      zwarn(r.error().message);
       ctx.aborting = ctx.abort_line = true;
       return readonly ? 1 : 0;
     }
     return 0;
   }
   if (not is_identifier(name)) {
+    // A value for one of the punctuation specials ($#, $?, …) is zsh's
+    // zerr: the line ends.
+    if (has_value and name.size() == 1 and strv("#?!$*@").find(name[0]) != strv::npos) {
+      zwarnf("not an identifier: %s", name.c_str());
+      ctx.aborting = ctx.abort_line = true;
+      return 1;
+    }
     // A subscript that isn't an element assignment (`h[k]+=v`) is zsh's
     // zerr from the assignment's parse: it ends the line.
     if (name.find('[') != str::npos) {
-      s::fprintf(stderr, "jfsh: not an identifier: %s\n", name.c_str());
+      zwarnf("not an identifier: %s", name.c_str());
       ctx.aborting = ctx.abort_line = true;
       return 1;
     }
@@ -146,26 +179,35 @@ int typeset_one(strv cmd, strv arg, const TypesetAttrs& attrs, ExecContext& ctx)
                and (ctx.params.lookup_raw(name)->get().flags & PM_AUTOLOAD);
   auto existing = attrs.global ? (tried ? ctx.params.lookup_raw(name) : ctx.params.lookup(name))
                                : ctx.params.lookup_local(name);
-  // `typeset +r` takes the attribute away, except from a special.
+  // `typeset +r` takes the attribute away, except from a special; a
+  // read-only special (a function's local of one too) keeps its type
+  // unless a number becomes another base (the type rule below).
+  bool ro_special_param = existing and existing->get().is_readonly()
+                      and (existing->get().flags & PM_SPECIAL);
+  if (ro_special_param and (attrs.off & PM_READONLY))
+    return builtin_error(cmd, name + ": can't change type of a special parameter");
   if (existing and existing->get().is_readonly()
-      and (has_value or attrs.type
-           or ((attrs.off & PM_READONLY) and (existing->get().flags & PM_SPECIAL)))) {
-    s::fprintf(stderr, "jfsh: read-only variable: %s\n", name.c_str());
+      and (has_value or (attrs.type and not ro_special_param))) {
+    zwarnf("read-only variable: %s", name.c_str());
     return 1;
   }
   Param* p = existing ? &existing->get() : nullptr;
+  bool created = not p;   // made below: a new local (or global)
   // Under POSIX_BUILTINS `export x` or `readonly x` of a name not set
   // leaves it unset (zsh's typeset_single).
   bool posix_unset = ctx.opts.get(OPT_POSIXBUILTINS) and not has_value
                      and (attrs.on & (PM_READONLY | PM_EXPORTED)) and (not p or not p->is_set());
   // A special keeps its type (zsh's typeset_single): no special becomes an
-  // array, and a string one ($PS1, $histchars) no number either.
+  // array, a string one ($PS1, $histchars) no number either, and an
+  // integer one (but $SECONDS) no float.
   if (attrs.type) {
     auto sp = existing ? existing : tried ? ctx.params.lookup_raw(name) : ctx.params.lookup(name);
     bool string = sp and not sp->get().is_integer() and not sp->get().is_float();
     // A private parameter is a special one in zsh (makeprivate).
     bool special = sp and (sp->get().scalar_special() or (sp->get().flags & PM_PRIVATE));
-    if (special and (attrs.type == 'a' or attrs.type == 'A' or string))
+    bool integer = sp and sp->get().is_integer() and name != "SECONDS";
+    if (special and (attrs.type == 'a' or attrs.type == 'A' or string
+                     or (integer and attrs.type == 'F')))
       return builtin_error(cmd, name + ": can't change type of a special parameter");
   }
   if (not p) {
@@ -176,7 +218,7 @@ int typeset_one(strv cmd, strv arg, const TypesetAttrs& attrs, ExecContext& ctx)
     if (attrs.global) {
       // A caller's private parameter can't be made global here: zsh's zerr.
       if (auto r = ctx.params.set_scalar(name, ""); not r) {
-        s::fprintf(stderr, "jfsh: %s\n", r.error().message.c_str());
+        zwarn(r.error().message);
         ctx.aborting = ctx.abort_line = true;
         return 1;
       }
@@ -189,13 +231,30 @@ int typeset_one(strv cmd, strv arg, const TypesetAttrs& attrs, ExecContext& ctx)
       Param* special = outer and (outer->get().flags & PM_SPECIAL) and outer->get().handlers
                            and not (attrs.on & PM_HIDE) and not (outer->get().flags & PM_HIDE)
                        ? &outer->get() : nullptr;
-      // zsh refuses a local $LINENO or $HISTCMD (its other read-only
-      // specials, $status, $PPID, …, may be made local).
-      if (special and special->is_readonly() and (name == "LINENO" or name == "HISTCMD")) {
-        s::fprintf(stderr, "jfsh: read-only variable: %s\n", name.c_str());
-        return 1;
+      // A value for a local of one of zsh's read-only specials
+      // (PM_READONLY_SPECIAL) is refused: the line ends, and the function
+      // with status 0 (typeset_single's zerr).  Without a value it is
+      // made, read-only, with the special's value and type ($PPID's,
+      // $LINENO's; not yet $ZSH_SUBSHELL's or $TTYIDLE's, which aren't
+      // parameters here).
+      // `+r` can't take the attribute away.  (-h makes a plain one.)
+      if (not (attrs.on & PM_HIDE) and readonly_special(name, ctx)) {
+        if (attrs.off & PM_READONLY) {
+          builtin_error(cmd, name + ": can't change type of a special parameter");
+          ctx.aborting = ctx.abort_line = true;
+          return 1;
+        }
+        if (has_value) {
+          zwarnf("read-only variable: %s", name.c_str());
+          ctx.aborting = ctx.abort_line = true;
+          return ctx.func_depth > 0 ? 0 : 1;
+        }
       }
-      bool settable = special and (special->handlers->set_scalar or special->handlers->set_array);
+      // $UID and its kin are the process's own: a local keeps the value,
+      // and only an assignment changes it (zsh's setuid).
+      bool own_id = name == "UID" or name == "EUID" or name == "GID" or name == "EGID";
+      bool settable = special and not own_id
+                  and (special->handlers->set_scalar or special->handlers->set_array);
       // The value to put back is the getter's (zsh's copyparam), even for
       // a name that is unset: a name of a shared string reads the string.
       ParamValue saved = special ? special->value : ParamValue{};
@@ -204,8 +263,24 @@ int typeset_one(strv cmd, strv arg, const TypesetAttrs& attrs, ExecContext& ctx)
       s::uint32_t kind = special ? special->flags & (PM_SCALAR | PM_INTEGER | PM_FLOAT | PM_ARRAY
                                                      | PM_HASH)
                                  : PM_SCALAR;
+      // (Its value, type and base are those of what it hides: the special
+      // or a caller's local of it.)
+      bool ro_special = not (attrs.on & PM_HIDE) and readonly_special(name, ctx);
+      Param* plain_special = ro_special and not special and outer ? &outer->get() : nullptr;
+      if (plain_special)
+        kind = plain_special->flags & (PM_SCALAR | PM_INTEGER | PM_FLOAT | PM_ARRAY | PM_HASH);
+      ParamValue plain_value = plain_special ? plain_special->value : ParamValue{};
+      int        base        = special ? special->base : plain_special ? plain_special->base : 0;
       p = &ctx.params.declare_local(name, kind | (ctx.func_depth ? +PM_LOCAL : 0));
-      if (special) {
+      // (An integer special shows its base, `typeset -i10 -r PPID=…`,
+      // unless -i gives none: `typeset -ir PPID=…`.)
+      bool base10 = (kind & PM_INTEGER) and (special or plain_special);
+      p->base = attrs.type == 'i' ? 0 : (base != 0 or not base10) ? base : 10;
+      if (ro_special) p->flags |= PM_READONLY;
+      if (plain_special) {
+        p->flags |= PM_SPECIAL;
+        p->value = s::move(plain_value);
+      } else if (special) {
         p->handlers = s::make_unique<ParamHandlers>(*special->handlers);
         p->flags |= PM_SPECIAL;
         p->value = special->value;
@@ -219,8 +294,8 @@ int typeset_one(strv cmd, strv arg, const TypesetAttrs& attrs, ExecContext& ctx)
         p->set(str{});
       }
     }
-    if (attrs.type == 'i' and not has_value) p->set(s::int64_t{0});
-    if (attrs.type == 'F' and not has_value) p->set(0.0);
+    if (attrs.type == 'i' and not has_value and not p->is_readonly()) p->set(s::int64_t{0});
+    if (attrs.type == 'F' and not has_value and not p->is_readonly()) p->set(0.0);
   } else if (not p->is_set() and not has_value and not (p->flags & PM_SPECIAL)) {
     // `local x` after `unset x` sets it again, empty (an unset special,
     // RPS1 at the start, stays unset: `export RPS1`).
@@ -234,8 +309,7 @@ int typeset_one(strv cmd, strv arg, const TypesetAttrs& attrs, ExecContext& ctx)
     mo.last_base = &last_base;
     auto v = math_eval(text, ctx.params, mo, &ctx.modules.math_funcs());
     if (not v) {
-      s::fprintf(stderr, "jfsh: %.*s: %s\n", static_cast<int>(cmd.size()), cmd.data(),
-                 v.error().message.c_str());
+      zwarn(v.error().message);
       return s::nullopt;
     }
     return *v;
@@ -287,8 +361,13 @@ int typeset_one(strv cmd, strv arg, const TypesetAttrs& attrs, ExecContext& ctx)
             p->handlers->set_scalar(p->is_integer() ? s::to_string(v->as_int()) : p->scalar());
           if (p->is_integer()) p->set(v->as_int());
           else                 p->set(v->as_float());
+        } else if (created and p->is_array() and (p->flags & PM_SPECIAL)) {
+          // A new local of a special array ($argv, $pipestatus) keeps its
+          // type: the value is its one element.
+          if (p->handlers and p->handlers->set_array) p->handlers->set_array({value});
+          p->set(vec<str>{s::move(value)});
         } else if (p->is_array() or p->is_hash()) {
-          s::fprintf(stderr, "jfsh: %s: inconsistent type for assignment\n", name.c_str());
+          zwarnnamf(cmd, "%s: inconsistent type for assignment", name.c_str());
           return 1;
         } else if (p->handlers and p->handlers->set_scalar) {
           p->handlers->set_scalar(s::move(value));
@@ -314,9 +393,10 @@ int typeset_one(strv cmd, strv arg, const TypesetAttrs& attrs, ExecContext& ctx)
 }
 
 // zsh's PM_RO_BY_DESIGN: a special that is always read-only can't be
-// restored, so `typeset -p` leaves it out.
+// restored, so `typeset -p` leaves it out (not a function's local of one).
 bool ro_by_design(const Param& p) {
   if (p.flags & PM_RO_BY_DESIGN) return true;
+  if (p.flags & PM_LOCAL) return false;
   // A module's (PM_HIDE) says so itself.
   return (p.flags & (PM_SPECIAL | PM_READONLY | PM_HIDE)) == (PM_SPECIAL | PM_READONLY);
 }
@@ -453,8 +533,7 @@ int typeset_list(const TypesetAttrs& attrs, const vec<str>& patterns, ExecContex
 // `array=(…)` value is given by the executor once this returns.
 int typeset_tie(strv cmd, const vec<str>& names, const TypesetAttrs& attrs, ExecContext& ctx) {
   auto fail = [&](strv msg) {
-    s::fprintf(stderr, "jfsh: %.*s: %.*s\n", static_cast<int>(cmd.size()), cmd.data(),
-               static_cast<int>(msg.size()), msg.data());
+    zwarnnam(cmd, msg);
     return 1;
   };
   if (names.size() < 2) return fail("-T requires names of scalar and array");
@@ -529,8 +608,7 @@ int typeset_common(vec<str>& args, ExecContext& ctx, strv implied) {
     for (s::size_t k = 1; k < a.size(); ++k) {
       if (a[0] == '+') plus += a[k];
       if (not apply(a[k], a[0] == '-')) {
-        s::fprintf(stderr, "jfsh: %.*s: bad option: %c%c\n",
-                   static_cast<int>(cmd.size()), cmd.data(), a[0], a[k]);
+        zwarnnamf(cmd, "bad option: %c%c", a[0], a[k]);
         return 1;
       }
       // -p takes an optional number, attached or as the next word: 1 puts
@@ -639,8 +717,7 @@ int typeset_common(vec<str>& args, ExecContext& ctx, strv implied) {
       if (not p and name.size() == 1 and strv("*@#?$!-").find(name[0]) != strv::npos)
         continue;
       if (not p) {
-        s::fprintf(stderr, "jfsh: %.*s: no such variable: %s\n",
-                   static_cast<int>(cmd.size()), cmd.data(), name.c_str());
+        zwarnnamf(cmd, "no such variable: %s", name.c_str());
         rc = 1;
         continue;
       }
@@ -736,8 +813,7 @@ int builtin_unset(vec<str>& args, ExecContext& ctx) {
         victims.push_back(name);
       } else if (not ctx.opts.get(OPT_POSIXBUILTINS)) {
         // (POSIX: unsetting what isn't there is no error.)
-        s::fprintf(stderr, "jfsh: %s: no such hash table element: %s\n", args[0].c_str(),
-                   name.c_str());
+        zwarnnamf(args[0], "no such hash table element: %s", name.c_str());
         rc = 1;
         continue;
       }
@@ -767,7 +843,7 @@ int builtin_unset(vec<str>& args, ExecContext& ctx) {
       // returnval is only for a bad pattern or no match.
       for (const auto& v : victims)
         if (auto r = ctx.params.unset(v); not r) {
-          s::fprintf(stderr, "jfsh: %s\n", r.error().message.c_str());
+          zwarn(r.error().message);
           abort.fatal = true;
         }
       continue;
@@ -783,7 +859,7 @@ int builtin_unset(vec<str>& args, ExecContext& ctx) {
           and (raw->get().handlers->unset_elem or raw->get().handlers->readonly_elem)) {
         if (auto r = ctx.params.unset_element(base, key); not r) {
           // zsh's zerr: the line ends, unset's status stays 0.
-          s::fprintf(stderr, "jfsh: %s\n", r.error().message.c_str());
+          zwarn(r.error().message);
           abort.fatal = true;
           continue;
         }
@@ -795,7 +871,7 @@ int builtin_unset(vec<str>& args, ExecContext& ctx) {
         auto v = math_eval(key, ctx.params, math_options(ctx), &ctx.modules.math_funcs());
         if (v and v->as_int() != 0) continue;
         str msg = v ? base + ": assignment to invalid subscript range" : v.error().message;
-        s::fprintf(stderr, "jfsh: %s\n", msg.c_str());
+        zwarn(msg);
         rc = 1;
         continue;
       }
@@ -803,7 +879,7 @@ int builtin_unset(vec<str>& args, ExecContext& ctx) {
       if (not p or not p->get().is_set()) continue;
       Param& prm = p->get();
       if (prm.is_readonly()) {
-        s::fprintf(stderr, "jfsh: read-only variable: %s\n", base.c_str());
+        zwarnf("read-only variable: %s", base.c_str());
         rc = 1;
         abort.fatal = true;
         continue;
@@ -816,7 +892,7 @@ int builtin_unset(vec<str>& args, ExecContext& ctx) {
         auto v = math_eval(key, ctx.params, math_options(ctx),
                            &ctx.modules.math_funcs());
         if (not v) {
-          s::fprintf(stderr, "jfsh: unset: %s\n", v.error().message.c_str());
+          zwarnnamf("unset", "%s", v.error().message.c_str());
           rc = 1;
           continue;
         }
@@ -831,13 +907,13 @@ int builtin_unset(vec<str>& args, ExecContext& ctx) {
       continue;
     }
     if (not is_identifier(name) and name != "0") {
-      s::fprintf(stderr, "jfsh: unset: %s: invalid parameter name\n", name.c_str());
+      zwarnnamf("unset", "%s: invalid parameter name", name.c_str());
       rc = 1;
       abort.fatal = true;
       continue;
     }
     if (auto r = ctx.params.unset(name); not r) {
-      s::fprintf(stderr, "jfsh: %s\n", r.error().message.c_str());
+      zwarn(r.error().message);
       // A read-only other side of a tie ends the line with status 0, as
       // zsh's error from inside the special's unset does.
       if (r.error().kind != ErrorKind::PermissionDenied) rc = 1;

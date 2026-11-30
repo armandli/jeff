@@ -39,12 +39,12 @@
 
 #include <jfsh/core/aliases.h>
 #include <jfsh/core/utf8.h>
+#include <jfsh/core/warn.h>
 
 namespace jfsh {
 
 int builtin_error(strv cmd, strv msg) {
-  s::fprintf(stderr, "jfsh: %.*s: %.*s\n", static_cast<int>(cmd.size()), cmd.data(),
-             static_cast<int>(msg.size()), msg.data());
+  zwarnnam(cmd, msg);
   return 1;
 }
 
@@ -173,8 +173,7 @@ bool parse_options(const vec<str>& args, strv letters, strv with_arg,
     for (s::size_t k = 1; k < a.size(); ++k) {
       char c = a[k];
       if (letters.find(c) == strv::npos and with_arg.find(c) == strv::npos) {
-        s::fprintf(stderr, "jfsh: %.*s: bad option: %c%c\n",
-                   static_cast<int>(cmd.size()), cmd.data(), a[0], c);
+        zwarnnamf(cmd, "bad option: %c%c", a[0], c);
         return false;
       }
       OptParse::Flag f{c, on, {}};
@@ -184,8 +183,7 @@ bool parse_options(const vec<str>& args, strv letters, strv with_arg,
         } else if (i + 1 < args.size()) {
           f.arg = args[++i];
         } else {
-          s::fprintf(stderr, "jfsh: %.*s: argument expected: %c%c\n",
-                     static_cast<int>(cmd.size()), cmd.data(), a[0], c);
+          zwarnnamf(cmd, "argument expected: %c%c", a[0], c);
           return false;
         }
         out.flags.push_back(s::move(f));
@@ -238,7 +236,7 @@ int zsh_options(const vec<str>& args, const char* optstr, int minargs, int maxar
         } else if (i + 1 < args.size()) {
           optarg = args[++i];
         } else {
-          s::fprintf(stderr, "jfsh: %s: argument expected: -%c\n", name.c_str(), c);
+          zwarnnamf(name, "argument expected: -%c", c);
           return -1;
         }
         if (optarg) {
@@ -250,8 +248,8 @@ int zsh_options(const vec<str>& args, const char* optstr, int minargs, int maxar
         }
       }
       if (k < args[i].size()) {
-        s::fprintf(stderr, "jfsh: %s: bad option: %c%c\n", name.c_str(), sense ? '-' : '+',
-                   args[i][k]);
+        zwarnnamf(name, "bad option: %c%c", sense ? '-' : '+',
+                  args[i][k]);
         return -1;
       }
       ++i;
@@ -263,8 +261,8 @@ int zsh_options(const vec<str>& args, const char* optstr, int minargs, int maxar
   }
   auto argc = static_cast<int>(args.size() - i);
   if (argc < minargs or (maxargs != -1 and argc > maxargs)) {
-    s::fprintf(stderr, "jfsh: %s: %s\n", name.c_str(),
-               argc < minargs ? "not enough arguments" : "too many arguments");
+    zwarnnam(name,
+             argc < minargs ? "not enough arguments" : "too many arguments");
     return -1;
   }
   return static_cast<int>(i);

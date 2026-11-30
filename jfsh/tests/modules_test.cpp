@@ -80,7 +80,7 @@ TEST(Modules, ZmodloadLoadUnknownModuleFails) {
   // A `-` isn't in a module name.
   r = sh.run("zmodload zsh/not-a-real-thing");
   EXPECT_EQ(r.rc, 1);
-  EXPECT_EQ(r.err, "jfsh: invalid module name `zsh/not-a-real-thing'\n");
+  EXPECT_EQ(r.err, "jfsh:1: invalid module name `zsh/not-a-real-thing'\n");
 }
 
 TEST(Modules, ZmodloadUnloadUnknownModuleFails) {
@@ -754,7 +754,7 @@ TEST(Modules, StatListsElementsWithDashL) {
             "device inode mode nlink uid gid rdev size atime mtime ctime blksize blocks link\n");
   auto r = sh.run("zstat +type /");
   EXPECT_EQ(r.rc, 1);
-  EXPECT_EQ(r.err, "jfsh: zstat: type: no such stat element\n");
+  EXPECT_EQ(r.err, "jfsh:zstat:1: type: no such stat element\n");
 }
 
 TEST(Modules, StatHashOutput) {
@@ -823,7 +823,7 @@ TEST(Modules, StatMissingFileFails) {
   sh.run("zmodload zsh/stat");
   auto r = sh.run("zstat +size /no/such/path");
   EXPECT_EQ(r.rc, 1);
-  EXPECT_EQ(r.err, "jfsh: zstat: /no/such/path: no such file or directory\n");
+  EXPECT_EQ(r.err, "jfsh:zstat:1: /no/such/path: no such file or directory\n");
 }
 
 TEST(Modules, StatOctalModeFlag) {
@@ -884,7 +884,7 @@ TEST(Modules, PcreCompileRejectsBadPattern) {
   sh.run("zmodload zsh/pcre");
   auto r = sh.run("pcre_compile '[unclosed'");
   EXPECT_EQ(r.rc, 1);
-  EXPECT_NE(r.err.find("pcre_compile: error in regex: "), str::npos);
+  EXPECT_NE(r.err.find("jfsh:pcre_compile:1: error in regex: "), str::npos);
 }
 
 TEST(Modules, PcreCompileDashICaseInsensitive) {
@@ -901,7 +901,7 @@ TEST(Modules, PcreMatchWithoutCompileFails) {
   sh.run("zmodload zsh/pcre");
   auto r = sh.run("pcre_match 'x'");
   EXPECT_EQ(r.rc, 1);
-  EXPECT_EQ(r.err, "jfsh: pcre_match: no pattern has been compiled\n");
+  EXPECT_EQ(r.err, "jfsh:pcre_match:1: no pattern has been compiled\n");
 }
 
 TEST(Modules, PcreMultipleCaptures) {
@@ -1000,7 +1000,7 @@ TEST(Modules, ZmodloadDashFDisablesABuiltin) {
       "zmodload -F zsh/example -b:example\n"
       "example; echo $?");
   EXPECT_EQ(r.out, "The example module has now been set up.\n127\n");
-  EXPECT_EQ(r.err, "jfsh: command not found: example\n");
+  EXPECT_EQ(r.err, "jfsh:3: command not found: example\n");
 }
 
 TEST(Modules, ZmodloadDashFReenablesFeature) {

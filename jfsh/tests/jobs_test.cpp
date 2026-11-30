@@ -385,8 +385,8 @@ TEST(Trap, UndefinedSignal) {
   Shell sh;
   auto r = sh.run("trap 'echo x' FOO");
   EXPECT_EQ(r.rc, 1);
-  EXPECT_EQ(r.err, "jfsh: trap: undefined signal: FOO\n");
-  EXPECT_EQ(sh.run("trap 'echo x' 99").err, "jfsh: trap: undefined signal: 99\n");
+  EXPECT_EQ(r.err, "jfsh:trap:1: undefined signal: FOO\n");
+  EXPECT_EQ(sh.run("trap 'echo x' 99").err, "jfsh:trap:1: undefined signal: 99\n");
 }
 
 TEST(Trap, RunsAfterTheBuiltinThatRaisedItWithTheOldStatus) {
@@ -554,7 +554,7 @@ TEST(Kill, ListsSignals) {
   EXPECT_EQ(out(sh, "kill -l 15 INT 130 TERM"), "TERM\n2\nINT\n15\n");
   auto r = sh.run("kill -l FOO; echo $?");
   EXPECT_EQ(r.out, "1\n");
-  EXPECT_EQ(r.err, "jfsh: kill: unknown signal: SIGFOO\n");
+  EXPECT_EQ(r.err, "jfsh:kill:1: unknown signal: SIGFOO\n");
 }
 
 TEST(Kill, Errors) {
@@ -563,13 +563,13 @@ TEST(Kill, Errors) {
                   "kill %1; echo $?; kill %foo; echo $?; kill abc; echo $?");
   EXPECT_EQ(r.out, "1\n1\n1\n1\n1\n1\n");
   EXPECT_EQ(r.err,
-            "jfsh: kill: kill 999999 failed: no such process\n"
-            "jfsh: kill: unknown signal: SIGFOO\n"
-            "jfsh: kill: type kill -l for a list of signals\n"
-            "jfsh: kill: not enough arguments\n"
-            "jfsh: kill: %1: no such job\n"
-            "jfsh: kill: job not found: foo\n"
-            "jfsh: kill: illegal pid: abc\n");
+            "jfsh:kill:1: kill 999999 failed: no such process\n"
+            "jfsh:kill:1: unknown signal: SIGFOO\n"
+            "jfsh:kill:1: type kill -l for a list of signals\n"
+            "jfsh:kill:1: not enough arguments\n"
+            "jfsh:kill:1: %1: no such job\n"
+            "jfsh:kill:1: job not found: foo\n"
+            "jfsh:kill:1: illegal pid: abc\n");
   EXPECT_EQ(out(sh, "kill -n 0 $$; echo $?; kill -0 $$; echo $?; kill -s 0 $$; echo $?"),
             "0\n0\n0\n");
 }
@@ -595,8 +595,8 @@ TEST(Wait, Statuses) {
   EXPECT_NE(r.err.find("is not a child of this shell"), str::npos);
   r = sh.run("wait 999999; echo $?; wait %1; echo $?");
   EXPECT_EQ(r.out, "127\n127\n");
-  EXPECT_EQ(r.err, "jfsh: wait: pid 999999 is not a child of this shell\n"
-                   "jfsh: wait: %1: no such job\n");
+  EXPECT_EQ(r.err, "jfsh:wait:1: pid 999999 is not a child of this shell\n"
+                   "jfsh:wait:1: %1: no such job\n");
   EXPECT_EQ(out(sh, "sleep 0.1 & sleep 0.1 & wait; echo $?"), "0\n");
 }
 
@@ -610,7 +610,7 @@ TEST(Jobs, ListsBackgroundJobs) {
   EXPECT_EQ(out(sh, "jobs | cat"), "");          // a subshell has no jobs
   auto r = sh.run("jobs -x");
   EXPECT_EQ(r.rc, 1);
-  EXPECT_EQ(r.err, "jfsh: jobs: bad option: -x\n");
+  EXPECT_EQ(r.err, "jfsh:jobs:1: bad option: -x\n");
 }
 
 TEST(Jobs, FinishedJobsAreListedOnce) {
@@ -624,10 +624,10 @@ TEST(Jobs, NoJobControlWithoutATerminal) {
   auto r = sh.run("fg; echo $?; bg; echo $?; fg %1; echo $?; disown; echo $?");
   EXPECT_EQ(r.out, "1\n1\n1\n1\n");
   EXPECT_EQ(r.err,
-            "jfsh: fg: no job control in this shell.\n"
-            "jfsh: bg: no job control in this shell.\n"
-            "jfsh: fg: no job control in this shell.\n"
-            "jfsh: disown: no current job\n");
+            "jfsh:fg:1: no job control in this shell.\n"
+            "jfsh:bg:1: no job control in this shell.\n"
+            "jfsh:fg:1: no job control in this shell.\n"
+            "jfsh:disown:1: no current job\n");
   EXPECT_EQ(out(sh, "sleep 1 & disown; echo $?; jobs; wait; echo $?"), "0\n0\n");
 }
 
@@ -638,17 +638,17 @@ TEST(JobsM6Review, KillListsAndTranslatesAsZsh) {
   // A number is an exit status as WIFSIGNALED / WTERMSIG read it.
   auto r = sh.run("kill -l 1000 -5 256 -1 ' 3' 3x; echo $?");
   EXPECT_EQ(r.out, "104\n123\n256\n-1\nQUIT\n1\n");
-  EXPECT_EQ(r.err, "jfsh: kill: unknown signal: SIGx\n");
+  EXPECT_EQ(r.err, "jfsh:kill:1: unknown signal: SIGx\n");
   // Names ignore case, but SIG must be upper case; errors are counted.
   r = sh.run("kill -l sigint Int SIGsigint; echo $?");
   EXPECT_EQ(r.out, "2\n2\n");
-  EXPECT_EQ(r.err, "jfsh: kill: unknown signal: SIGsigint\n"
-                   "jfsh: kill: unknown signal: SIGsigint\n");
+  EXPECT_EQ(r.err, "jfsh:kill:1: unknown signal: SIGsigint\n"
+                   "jfsh:kill:1: unknown signal: SIGsigint\n");
   // Only `-l` lists; `-L` is a signal name.
   r = sh.run("kill -L; echo $?");
   EXPECT_EQ(r.out, "1\n");
-  EXPECT_EQ(r.err, "jfsh: kill: unknown signal: SIGL\n"
-                   "jfsh: kill: type kill -l for a list of signals\n");
+  EXPECT_EQ(r.err, "jfsh:kill:1: unknown signal: SIGL\n"
+                   "jfsh:kill:1: type kill -l for a list of signals\n");
 }
 
 TEST(JobsM6Review, KillSignalSpecsAsZsh) {
@@ -656,14 +656,14 @@ TEST(JobsM6Review, KillSignalSpecsAsZsh) {
   auto r = sh.run("kill -s; echo $?; kill -n INT $$; echo $?; kill -q $$; echo $?; "
                   "kill - ; echo $?; kill -1x $$; echo $?; kill -s 30 $$; echo $?");
   EXPECT_EQ(r.out, "1\n1\n1\n1\n1\n1\n");
-  EXPECT_EQ(r.err, "jfsh: kill: -s: argument expected\n"
-                   "jfsh: kill: invalid signal number: INT\n"
-                   "jfsh: kill: unknown signal: SIGQ\n"
-                   "jfsh: kill: type kill -l for a list of signals\n"
-                   "jfsh: kill: -: signal name expected\n"
-                   "jfsh: kill: invalid signal number: -1x\n"
-                   "jfsh: kill: unknown signal: SIG30\n"
-                   "jfsh: kill: type kill -l for a list of signals\n");
+  EXPECT_EQ(r.err, "jfsh:kill:1: -s: argument expected\n"
+                   "jfsh:kill:1: invalid signal number: INT\n"
+                   "jfsh:kill:1: unknown signal: SIGQ\n"
+                   "jfsh:kill:1: type kill -l for a list of signals\n"
+                   "jfsh:kill:1: -: signal name expected\n"
+                   "jfsh:kill:1: invalid signal number: -1x\n"
+                   "jfsh:kill:1: unknown signal: SIG30\n"
+                   "jfsh:kill:1: type kill -l for a list of signals\n");
   // Any case, with or without SIG, for -s and -NAME; -n takes a number.
   EXPECT_EQ(out(sh, "trap 'echo g' USR1; kill -sigusr1 $$; kill -s usr1 $$; "
                     "kill -n " + s::to_string(SIGUSR1) + " $$; echo $?"),
@@ -675,20 +675,20 @@ TEST(JobsM6Review, KillTargetsAsZsh) {
   // The status counts the failures; a lone `-` after the signal is skipped.
   auto r = sh.run("kill -0 1x 2y; echo $?; kill -0 -; echo $?; kill -0 - $$; echo $?");
   EXPECT_EQ(r.out, "2\n1\n0\n");
-  EXPECT_EQ(r.err, "jfsh: kill: illegal pid: 1x\n"
-                   "jfsh: kill: illegal pid: 2y\n"
-                   "jfsh: kill: not enough arguments\n");
+  EXPECT_EQ(r.err, "jfsh:kill:1: illegal pid: 1x\n"
+                   "jfsh:kill:1: illegal pid: 2y\n"
+                   "jfsh:kill:1: not enough arguments\n");
   // A pid that doesn't fit is no process (zsh's atoi could make it -1).
   r = sh.run("kill -0 99999999999; echo $?");
   EXPECT_EQ(r.out, "1\n");
-  EXPECT_EQ(r.err, "jfsh: kill: kill 99999999999 failed: no such process\n");
+  EXPECT_EQ(r.err, "jfsh:kill:1: kill 99999999999 failed: no such process\n");
 }
 
 TEST(JobsM6Review, FinishedBackgroundJobsAreForgottenWithoutMonitor) {
   Shell sh;
   auto r = sh.run("sleep 0.1 & sleep 0.4; jobs; wait %1; echo $?");
   EXPECT_EQ(r.out, "127\n");
-  EXPECT_EQ(r.err, "jfsh: wait: %1: no such job\n");
+  EXPECT_EQ(r.err, "jfsh:wait:1: %1: no such job\n");
   // `wait $!` still has the status.
   EXPECT_EQ(out(sh, "(exit 3) & p=$!; sleep 0.3; jobs; wait $p; echo $?"), "3\n");
   EXPECT_EQ(out(sh, "sleep 5 & kill %1; sleep 0.3; jobs; echo e"), "e\n");
@@ -698,11 +698,11 @@ TEST(JobsM6Review, JobSpecErrorsInOrderWithStatus127) {
   Shell sh;
   auto r = sh.run("sleep 1 & jobs %1 %2; echo $?; disown %3; echo $?; jobs %; kill %1");
   EXPECT_EQ(r.out, "[1]  + running    sleep 1\n127\n127\n[1]  + running    sleep 1\n");
-  EXPECT_EQ(r.err, "jfsh: jobs: %2: no such job\njfsh: disown: %3: no such job\n");
+  EXPECT_EQ(r.err, "jfsh:jobs:1: %2: no such job\njfsh:disown:1: %3: no such job\n");
   // The missing current job is status 1.
   r = sh.run("wait; disown; echo $?; wait --; echo $?");
   EXPECT_EQ(r.out, "1\n0\n");
-  EXPECT_EQ(r.err, "jfsh: disown: no current job\n");
+  EXPECT_EQ(r.err, "jfsh:disown:1: no current job\n");
 }
 
 TEST(JobsM6Review, PercentQuestionIsAJobSpecNotAPattern) {
@@ -711,7 +711,7 @@ TEST(JobsM6Review, PercentQuestionIsAJobSpecNotAPattern) {
   EXPECT_EQ(r.out, "[1]  + running    sleep 0.3\n0\n%?ee\n");
   // Only the `?` right after a leading `%`.
   r = sh.run("echo %?ee*");
-  EXPECT_EQ(r.err, "jfsh: no matches found: %?ee*\n");
+  EXPECT_EQ(r.err, "jfsh:1: no matches found: %?ee*\n");
 }
 
 TEST(JobsM6Review, ManyBackgroundExternalsDontRefreshEverySpecial) {
@@ -802,7 +802,7 @@ TEST(TrapsM6Review, CommandIsParsedWhenSet) {
   Shell sh;
   auto r = sh.run("trap 'echo x |' INT; echo $?; trap");
   EXPECT_EQ(r.out, "1\n");
-  EXPECT_EQ(r.err, "jfsh:1: parse error near `|'\njfsh: trap: couldn't parse trap command\n");
+  EXPECT_EQ(r.err, "jfsh:1: parse error near `|'\njfsh:trap:1: couldn't parse trap command\n");
 }
 
 TEST(TrapsM6Review, ListingIsTheParsedTextQuotedAsZsh) {
@@ -824,7 +824,8 @@ TEST(TrapsM6Review, NamesAreUpperCaseAndErrIsListedAsErr) {
   Shell sh;
   auto r = sh.run("trap 'echo x' sigint SIGint; echo $?; trap");
   EXPECT_EQ(r.out, "1\n");
-  EXPECT_EQ(r.err, "jfsh: trap: undefined signal: sigint\njfsh: trap: undefined signal: SIGint\n");
+  EXPECT_EQ(r.err,
+            "jfsh:trap:1: undefined signal: sigint\njfsh:trap:1: undefined signal: SIGint\n");
   EXPECT_EQ(out(sh, "trap 'echo x' ERR; trap; trap y ZERR; trap"),
             "trap -- 'echo x' ERR\ntrap -- y ZERR\n");
 }

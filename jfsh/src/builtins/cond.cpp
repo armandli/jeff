@@ -46,6 +46,7 @@
 #include <jfsh/builtins/math.h>
 #include <jfsh/core/aliases.h>
 #include <jfsh/core/stack.h>
+#include <jfsh/core/warn.h>
 #include <jfsh/exec/executor.h>
 #include <jfsh/exec/subst.h>
 
@@ -77,9 +78,11 @@ int cond_numeric(strv op, const MathNum& l, const MathNum& r) noexcept {
 
 static int status(bool b) noexcept { return b ? 0 : 1; }
 
+// `who` is "test: " or "[: " for those builtins (zsh's zwarnnam), empty
+// for `[[ ]]` (zwarn).
 static void complain(strv who, strv msg) {
-  s::fprintf(stderr, "jfsh: %.*s%.*s\n", static_cast<int>(who.size()), who.data(),
-             static_cast<int>(msg.size()), msg.data());
+  if (who.ends_with(": ")) zwarnnam(who.substr(0, who.size() - 2), msg);
+  else zwarn(msg);
 }
 
 int cond_unary(strv op, const str& arg, ExecContext& ctx,
@@ -125,7 +128,7 @@ int cond_unary(strv op, const str& arg, ExecContext& ctx,
       // The descriptor is an arithmetic expression.
       auto fd = math_eval(arg, ctx.params, math_options(ctx), &ctx.modules.math_funcs());
       if (not fd) {
-        s::fprintf(stderr, "jfsh: %s\n", fd.error().message.c_str());
+        zwarn(fd.error().message);
         return 2;
       }
       s::int64_t n = fd->as_int();
@@ -207,7 +210,7 @@ int cond_regex(const str& l, const str& re, ExecContext& ctx,
   if (rc != 0) return 1;
   auto set_int = [&](const char* name, s::int64_t v) {
     if (auto r = ctx.params.set_scalar(name, {}); not r) {
-      s::fprintf(stderr, "jfsh: %s\n", r.error().message.c_str());
+      zwarn(r.error().message);
       ctx.aborting = ctx.abort_line = true;
       return;
     }
@@ -316,7 +319,7 @@ void Test::lex() {
 }
 
 int Test::cond_fail(strv msg) {
-  s::fprintf(stderr, "jfsh: %.*s\n", static_cast<int>(msg.size()), msg.data());
+  zwarn(msg);
   cond_error = true;
   return syntax_error();
 }

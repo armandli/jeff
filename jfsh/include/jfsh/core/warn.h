@@ -1,0 +1,47 @@
+#ifndef JFSH_CORE_WARN_H
+#define JFSH_CORE_WARN_H
+// jfsh/core/warn.h — error and warning messages with zsh's prefix.
+//
+// zsh's zwarning and zerrmsg (utils.c) start a message with the script,
+// sourced file or function running (`./s:3: `, `f: `, `(eval):1: `), or
+// with the shell's name for a -c string (`jfsh:1: `); a builtin's message
+// adds its name (`./s:cd:3: `).  An interactive shell names neither at the
+// top level (`cd: `, `jfsh: `).
+
+#include <cstdint>
+
+#include <jfsh/core/aliases.h>
+
+namespace jfsh {
+
+// What the prefix is made of, as the running shell has it.
+struct WarnState {
+  // zsh's scriptname, else its argzero: the script, sourced file or
+  // function running, `jfsh` for a -c string, else $0.
+  strv        name;
+  s::uint32_t lineno     = 0;      // $LINENO
+  bool        shinstdin  = false;  // SHIN_STDIN: commands read from stdin
+  bool        in_function = false; // zsh's locallevel
+};
+
+// Gives the shell's state to the messages; null until a shell runs, and
+// the messages then just say `jfsh: `.
+void set_warn_state(WarnState (*fn)()) noexcept;
+
+// The prefix of a message of the shell (zsh's zwarn and zerr).  `line`,
+// when not negative, is the line to name instead of $LINENO (a parse
+// error's; 0 names none).
+str warn_prefix(s::int64_t line = -1);
+
+// The whole message on stderr, with a newline: the shell's, or (zsh's
+// zwarnnam) one of a builtin or other named command.
+void zwarn(strv msg);
+// `tail` is printed as it is, after the message (text of zsh's own format
+// string, such as a newline, that nicezputs doesn't touch).
+void zwarnnam(strv cmd, strv msg, strv tail = {});
+[[gnu::format(printf, 1, 2)]] void zwarnf(const char* fmt, ...);
+[[gnu::format(printf, 2, 3)]] void zwarnnamf(strv cmd, const char* fmt, ...);
+
+}  // namespace jfsh
+
+#endif  // JFSH_CORE_WARN_H

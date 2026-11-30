@@ -32,6 +32,7 @@ add_library(jfsh_core STATIC
   src/core/string.cpp
   src/core/mem.cpp
   src/core/utils.cpp
+  src/core/warn.cpp
   src/core/sort.cpp
   src/core/utf8.cpp
 )

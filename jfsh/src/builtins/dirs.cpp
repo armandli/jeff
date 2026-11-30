@@ -44,6 +44,7 @@
 #include <jfsh/builtins/builtins.h>
 #include <jfsh/builtins/util.h>
 #include <jfsh/core/aliases.h>
+#include <jfsh/core/warn.h>
 #include <jfsh/exec/executor.h>
 #include <jfsh/exec/loop.h>
 
@@ -113,8 +114,8 @@ bool change_dir(strv cmd, const str& target, const CdOptions& o, ExecContext& ct
                     : err == ENOTDIR ? "not a directory"
                     : err == EACCES  ? "permission denied"
                                      : s::strerror(err);
-    s::fprintf(stderr, "jfsh: %.*s: %s: %s\n", static_cast<int>(cmd.size()), cmd.data(),
-               why, target.c_str());
+    zwarnnamf(cmd, "%s: %s",
+              why, target.c_str());
     return false;
   }
   str now = physical or ctx.opts.get(OPT_CHASEDOTS) ? physical_cwd() : lexical_clean(path);

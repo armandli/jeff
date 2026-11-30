@@ -468,16 +468,16 @@ TEST(ZftpM11Review, ArgumentAndConnectionErrors) {
                   "zftp open; print open:$?");
   EXPECT_EQ(r.out, "1\n1\ntest:1\nrm:1\nopen:1\n");
   EXPECT_EQ(r.err,
-            "jfsh: zftp: not enough arguments\n"
-            "jfsh: zftp: no such subcommand: -x\n"
-            "jfsh: zftp: wrong no. of arguments for cd\n"
-            "jfsh: zftp: wrong no. of arguments for cd\n"
-            "jfsh: zftp: wrong no. of arguments for session\n"
-            "jfsh: zftp: wrong no. of arguments for getat\n"
-            "jfsh: zftp ls: not connected.\n"
-            "jfsh: zftp close: not connected.\n"
-            "jfsh: zftp type: not connected.\n"
-            "jfsh: zftp open: no host specified\n");
+            "jfsh:zftp:2: not enough arguments\n"
+            "jfsh:zftp:3: no such subcommand: -x\n"
+            "jfsh:zftp:3: wrong no. of arguments for cd\n"
+            "jfsh:zftp:3: wrong no. of arguments for cd\n"
+            "jfsh:zftp:3: wrong no. of arguments for session\n"
+            "jfsh:zftp:3: wrong no. of arguments for getat\n"
+            "jfsh:zftp ls:4: not connected.\n"
+            "jfsh:zftp close:4: not connected.\n"
+            "jfsh:zftp type:4: not connected.\n"
+            "jfsh:zftp open:7: no host specified\n");
 }
 
 TEST(ZftpM11Review, OpenFailures) {
@@ -492,12 +492,12 @@ TEST(ZftpM11Review, OpenFailures) {
                   "zftp open 127.0.0.1:; zftp open host.invalid; print $?");
   EXPECT_EQ(r.out, "1\nunset unset\n1\n");
   EXPECT_EQ(r.err,
-            "jfsh: zftp open: connect failed: connection refused\n"
-            "jfsh: zftp open: Invalid host format: ::1\n"
-            "jfsh: zftp open: Invalid host format: ::1]x\n"
-            "jfsh: zftp open: Can't find port for service `nosuchsvc'\n"
-            "jfsh: zftp open: Can't find port for service `ftp'\n"
-            "jfsh: zftp open: host not found: host.invalid\n");
+            "jfsh:zftp open:2: connect failed: connection refused\n"
+            "jfsh:zftp open:4: Invalid host format: ::1\n"
+            "jfsh:zftp open:4: Invalid host format: ::1]x\n"
+            "jfsh:zftp open:4: Can't find port for service `nosuchsvc'\n"
+            "jfsh:zftp open:5: Can't find port for service `ftp'\n"
+            "jfsh:zftp open:5: host not found: host.invalid\n");
 }
 
 // zftp.mdd's moddeps: zsh/net/tcp is loaded first, as a plain load (no
@@ -523,7 +523,7 @@ TEST(ZftpM11Review, DefaultParameters) {
             "typeset ZFTP_PREFS=PS\n"
             "typeset -r ZFTP_SESSION=default\n"
             "unset unset\n");
-  EXPECT_EQ(r.err, "jfsh: read-only variable: ZFTP_SESSION\n");
+  EXPECT_EQ(r.err, "jfsh:4: read-only variable: ZFTP_SESSION\n");
 }
 
 TEST(ZftpM11Review, ParamsAndLocal) {
@@ -542,9 +542,9 @@ TEST(ZftpM11Review, ParamsAndLocal) {
             "1\nhost\nuser\n******\n?acct\n1\n1\nlocal:1\n"
             "3 20260102030405\nf1 3 20260102030405\nf2 5 20260102030405\nlocal:1\n");
   EXPECT_EQ(r.err,
-            "jfsh: zftp: wrong no. of arguments for params\n"
-            "jfsh: zftp: preference X not recognized\n"
-            "jfsh: zftp: preference Q not recognized\n");
+            "jfsh:zftp:5: wrong no. of arguments for params\n"
+            "jfsh:zftp:6: preference X not recognized\n"
+            "jfsh:zftp:6: preference Q not recognized\n");
 }
 
 TEST(ZftpM11Review, SessionsWithoutConnections) {
@@ -620,7 +620,7 @@ TEST(ZftpM11Review, VerboseRepliesAndCodes) {
             "welcome\n  second line\n"
             "211-first line\n continued text\n211-third\n211 end\n"
             "first line\n continued text\nthird\n"
-            "jfsh: zftp: delay expected, waiting: wait a bit\n");
+            "jfsh:zftp:8: delay expected, waiting: wait a bit\n");
 }
 
 TEST(ZftpM11Review, TransfersAsciiAndBinary) {
@@ -711,8 +711,8 @@ TEST(ZftpM11Review, PrefsPassiveFallbackAndSendPort) {
             "200 PORT command successful\n"
             "150 Opening BINARY mode data connection for hello.txt (12 bytes).\n"
             "226 Transfer complete\n"
-            "jfsh: zftp ls: only sendport mode available for data\n"
-            "jfsh: zftp ls: Must set preference S or P to transfer data\n");
+            "jfsh:zftp ls:11: only sendport mode available for data\n"
+            "jfsh:zftp ls:13: Must set preference S or P to transfer data\n");
 }
 
 TEST(ZftpM11Review, BlockMode) {
@@ -735,8 +735,8 @@ TEST(ZftpM11Review, BlockMode) {
   EXPECT_EQ(r.out, "mode:0 B\nB\nput:0\nblockdata\n1\n1\nS\nB\nA\n");
   EXPECT_EQ(r.err,
             "welcome\n  second line\n"
-            "jfsh: zftp mode: transfer mode X not recognised\n"
-            "jfsh: zftp mode: transfer mode Sb not recognised\n");
+            "jfsh:zftp mode:9: transfer mode X not recognised\n"
+            "jfsh:zftp mode:10: transfer mode Sb not recognised\n");
   EXPECT_EQ(srv.file("/b.txt"), "blockdata\n");
 }
 
@@ -797,7 +797,7 @@ TEST(ZftpM11Review, SessionsKeepTheirParameters) {
   EXPECT_EQ(r.out,
             "two unset\nls:1\nopen:0 nopass\ndefault anon /\ntwo nopass /sub\n"
             "scalar-readonly\ndefault\ntwo\nthree\nsame:0\n");
-  EXPECT_EQ(r.err, "welcome\n  second line\njfsh: zftp ls: not connected.\n");
+  EXPECT_EQ(r.err, "welcome\n  second line\njfsh:zftp ls:4: not connected.\n");
 }
 
 TEST(ZftpM11Review, RmsessionOfAnotherMarksTheCurrentClosed) {
@@ -814,7 +814,7 @@ TEST(ZftpM11Review, RmsessionOfAnotherMarksTheCurrentClosed) {
       "zftp session\n"
       "zftp ls; print ls:$? ${ZFTP_HOST-unset}", srv.port));
   EXPECT_EQ(r.out, "rm:0\ndefault\nls:1 unset\n");
-  EXPECT_EQ(r.err, "welcome\n  second line\njfsh: zftp ls: not connected.\n");
+  EXPECT_EQ(r.err, "welcome\n  second line\njfsh:zftp ls:8: not connected.\n");
 }
 
 TEST(ZftpM11Review, ServerClosesAndTimeouts) {
@@ -837,16 +837,16 @@ TEST(ZftpM11Review, ServerClosesAndTimeouts) {
   EXPECT_EQ(r.err,
             "welcome\n  second line\n"
             "421 closing down\n"
-            "jfsh: zftp: remote server has closed connection\n"
-            "jfsh: zftp ls: not connected.\n"
+            "jfsh:zftp:3: remote server has closed connection\n"
+            "jfsh:zftp ls:4: not connected.\n"
             "welcome\n  second line\n"
             "421 timeout, closing\n"
-            "jfsh: zftp: remote server has closed connection\n"
+            "jfsh:zftp:8: remote server has closed connection\n"
             "welcome\n  second line\n"
             "421 timeout, closing\n"
-            "jfsh: zftp: remote server has closed connection\n"
+            "jfsh:zftp:10: remote server has closed connection\n"
             "welcome\n  second line\n"
-            "jfsh: zftp: timeout getting response\n");
+            "jfsh:zftp:13: timeout getting response\n");
 }
 
 TEST(ZftpM11Review, Login) {
@@ -867,10 +867,10 @@ TEST(ZftpM11Review, Login) {
             "login:0 myacct\nWindows_NT A\nreopen:0 anon\n");
   EXPECT_EQ(r.err,
             "530 go away\n"
-            "jfsh: zftp login: login failed\n"
+            "jfsh:zftp login:3: login failed\n"
             "530 login incorrect\n"
-            "jfsh: zftp login: login failed\n"
-            "jfsh: zftp login: warning: 2 command arguments not used\n\n"
+            "jfsh:zftp login:4: login failed\n"
+            "jfsh:zftp login:5: warning: 2 command arguments not used\n\n"
             "welcome\n  second line\n"
             "welcome\n  second line\n");
 }
@@ -888,7 +888,7 @@ TEST(ZftpM11Review, SubshellChangesReachTheShell) {
       "print ${ZFTP_HOST-unset}\n"
       "zftp type; print $? ${ZFTP_HOST-unset}", srv.port));
   EXPECT_EQ(r.out, "I\nA\nA\n127.0.0.1\n1 unset\n");
-  EXPECT_EQ(r.err, "welcome\n  second line\njfsh: zftp type: not connected.\n");
+  EXPECT_EQ(r.err, "welcome\n  second line\njfsh:zftp type:8: not connected.\n");
   EXPECT_EQ(od(slurp(td.path / "o5")), "a\\nb\\nc\\r");
 }
 

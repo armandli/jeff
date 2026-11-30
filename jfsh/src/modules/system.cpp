@@ -43,6 +43,7 @@
 #include <jfsh/builtins/math.h>
 #include <jfsh/builtins/util.h>
 #include <jfsh/core/aliases.h>
+#include <jfsh/core/warn.h>
 #include <jfsh/exec/executor.h>
 #include <jfsh/modules/support.h>
 
@@ -560,7 +561,7 @@ int bin_sysread(vec<str>& args, ExecContext& ctx) {
   if (ops.isset('t')) {
     auto to = math_eval(ops.arg('t'), ctx.params, math_options(ctx), &ctx.modules.math_funcs());
     if (not to) {
-      s::fprintf(stderr, "jfsh: %s\n", to.error().message.c_str());
+      zwarn(to.error().message);
       return 1;
     }
     int to_int = to->is_float ? static_cast<int>(1000 * to->d) : 1000 * static_cast<int>(to->i);
@@ -673,7 +674,11 @@ int bin_sysopen(vec<str>& args, ExecContext& ctx) {
       auto o = s::find_if(table.rbegin(), table.rend(), [&](const OpenOpt& e) {
         return ::strcasecmp(e.name, word.c_str()) == 0;
       });
-      if (o == table.rend()) return mod_error(nam, "unsupported option: " + word + "\n");
+      if (o == table.rend()) {
+        // zsh's format text ends in a newline of its own.
+        zwarnnam(nam, "unsupported option: " + word, "\n");
+        return 1;
+      }
       flags |= o->oflag;
     }
   }
@@ -723,7 +728,7 @@ int bin_sysseek(vec<str>& args, ExecContext& ctx) {
   auto pos = math_eval(args[static_cast<s::size_t>(first)], ctx.params, math_options(ctx),
                        &ctx.modules.math_funcs());
   if (not pos) {
-    s::fprintf(stderr, "jfsh: %s\n", pos.error().message.c_str());
+    zwarn(pos.error().message);
     return 1;
   }
   return ::lseek(fd, static_cast<off_t>(pos->as_int()), w) == -1 ? 2 : 0;

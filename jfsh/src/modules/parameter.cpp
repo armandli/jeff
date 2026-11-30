@@ -33,6 +33,7 @@
 
 #include <jfsh/core/aliases.h>
 #include <jfsh/core/signals.h>
+#include <jfsh/core/warn.h>
 #include <jfsh/exec/executor.h>
 #include <jfsh/history/history.h>
 #include <jfsh/parser/parser.h>
@@ -182,7 +183,7 @@ opt<int> job_of(const ExecContext& ctx, const str& key) {
   if (*end) {
     auto r = ctx.jobs.find(key);
     if (not r) {
-      s::fprintf(stderr, "jfsh: %s\n", r.error().message.c_str());
+      zwarn(r.error().message);
       return s::nullopt;
     }
     job = *r;
@@ -207,7 +208,7 @@ void set_function(ExecContext& ctx, const str& name, const str& text, bool disab
   auto body = ctx.executor->parse_string(text);
   if (not body) ctx.executor->report_parse_error(body.error());
   if (not body or (*body)->empty()) {
-    s::fprintf(stderr, "jfsh: invalid function definition\n");
+    zwarnf("invalid function definition");
     return;
   }
   ctx.autoloads.erase(name);
@@ -223,15 +224,15 @@ void set_option(ExecContext& ctx, const str& name, const str& value) {
   bool negated = false;
   auto info = OptionState::find(name, &negated);
   if (value != "on" and value != "off") {
-    s::fprintf(stderr, "jfsh: invalid value: %s\n", value.c_str());
+    zwarnf("invalid value: %s", value.c_str());
   } else if (not info) {
-    s::fprintf(stderr, "jfsh: no such option: %s\n", name.c_str());
+    zwarnf("no such option: %s", name.c_str());
   } else {
     bool on = (value == "on") != negated;
     OptIndex i = info->get().index;
     if (i == OPT_INTERACTIVE or i == OPT_SHINSTDIN or i == OPT_SINGLECOMMAND
         or ((i == OPT_MONITOR or i == OPT_ZLE) and not ctx.opts.interactive()))
-      s::fprintf(stderr, "jfsh: can't change option: %s\n", name.c_str());
+      zwarnf("can't change option: %s", name.c_str());
     else
       ctx.opts.assign(i, on);
   }

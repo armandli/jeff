@@ -81,17 +81,17 @@ TEST(EmulateM12Review, ErrorsAreZshs) {
                   " echo end");
   EXPECT_EQ(r.out, "end\n");
   EXPECT_EQ(r.err,
-            "jfsh: emulate: not enough arguments\n"
-            "jfsh: emulate: not enough arguments\n"
-            "jfsh: emulate: bad option: -x\n"
-            "jfsh: emulate: too many arguments for -l\n"
-            "jfsh: emulate: option -L incompatible with -c\n"
-            "jfsh: emulate: unknown argument x\n"
-            "jfsh: emulate: string expected after -c\n"
-            "jfsh: emulate: string expected after -o\n"
-            "jfsh: emulate: no such option: nosuch\n"
-            "jfsh: emulate: bad option string: '--extendedglob'\n"
-            "jfsh: emulate: unknown argument -c\n");
+            "jfsh:emulate:1: not enough arguments\n"
+            "jfsh:emulate:1: not enough arguments\n"
+            "jfsh:emulate:1: bad option: -x\n"
+            "jfsh:emulate:1: too many arguments for -l\n"
+            "jfsh:emulate:1: option -L incompatible with -c\n"
+            "jfsh:emulate:1: unknown argument x\n"
+            "jfsh:emulate:1: string expected after -c\n"
+            "jfsh:emulate:1: string expected after -o\n"
+            "jfsh:emulate:1: no such option: nosuch\n"
+            "jfsh:emulate:1: bad option string: '--extendedglob'\n"
+            "jfsh:emulate:1: unknown argument -c\n");
 }
 
 TEST(EmulateM12Review, DashLListsTheEmulationOptions) {
@@ -137,8 +137,8 @@ TEST(EmulateM12Review, CantChangeOptionWarnsAndGoesOn) {
                   " setopt vi; [[ -o emacs ]] || echo noemacs; setopt emacs;"
                   " [[ -o vi ]] || echo novi");
   EXPECT_EQ(r.out, "ran\n1\nnoemacs\nnovi\n");
-  EXPECT_EQ(r.err, "jfsh: emulate: can't change option: -i\n"
-                   "jfsh: setopt: can't change option: vi\n");
+  EXPECT_EQ(r.err, "jfsh:emulate:1: can't change option: -i\n"
+                   "jfsh:setopt:1: can't change option: vi\n");
 }
 
 TEST(EmulateM12Review, PlainEmulateResetsOnlyTheEmulationOptions) {
@@ -285,10 +285,10 @@ TEST(EmulateM12Review, CshNullGlobFailsOnlyWhenNothingMatched) {
   str cd = "builtin cd " + dir.path.string() + "; ";
   auto r = sh.run("(" + cd + "setopt cshnullglob; echo nomatch* m*; echo nomatch*; echo after)");
   EXPECT_EQ(r.out, "m1\n");
-  EXPECT_EQ(r.err, "jfsh: no match\n");
+  EXPECT_EQ(r.err, "jfsh:1: no match\n");
   // It wins over NO_NOMATCH.
   EXPECT_EQ(sh.run("(" + cd + "setopt cshnullglob nonomatch; x=(nomatch*); echo ${#x})").err,
-            "jfsh: no match\n");
+            "jfsh:1: no match\n");
 }
 
 TEST(EmulateM12Review, CshJunkieQuotesEndAtANewline) {
@@ -328,7 +328,7 @@ TEST(EmulateM12Review, ShGlobParenthesesAreNoPatterns) {
                      + "\nsetopt shglob globsubst\nx='(ab|cd)'; echo $x\n"
                        "f() { echo fn; }; f\necho a<1-2>b\n");
   EXPECT_EQ(r.out, "(ab|cd)\nfn\n");
-  EXPECT_EQ(r.err, "jfsh: no matches found: a<1-2>b\n");
+  EXPECT_EQ(r.err, "jfsh:5: no matches found: a<1-2>b\n");
 }
 
 TEST(EmulateM12Review, PosixAliasesSkipReservedWords) {
@@ -373,7 +373,7 @@ TEST(EmulateM12Review, PosixBuiltinsCommandAndAssignments) {
   Shell sh;
   auto r = sh.run("setopt posixbuiltins; f() { echo f; }; command f");
   EXPECT_EQ(r.out, "");
-  EXPECT_EQ(r.err, "jfsh: command not found: f\n");
+  EXPECT_EQ(r.err, "jfsh:1: command not found: f\n");
   // Assignments before a function stay, exported.
   EXPECT_EQ(out(sh, "fn() { :; }; x=3 fn; echo ${x-unset}; env | grep ^x="), "3\nx=3\n");
   // `export x` of a name not set leaves it unset; -p is ignored with names.
@@ -534,8 +534,8 @@ TEST(EmulateM12Review, ShFileExpansionEqualsAndMagicEqualSubst) {
   // `=cmd` runs to the end of the word, its name as written; not found is
   // an error only under NOMATCH.
   auto r = sh.run("setopt shfileexpansion; echo =ls/x");
-  EXPECT_EQ(r.err, "jfsh: ls/x not found\n");
-  EXPECT_EQ(sh.run("setopt shfileexpansion; x=ls; echo =$x").err, "jfsh: $x not found\n");
+  EXPECT_EQ(r.err, "jfsh:1: ls/x not found\n");
+  EXPECT_EQ(sh.run("setopt shfileexpansion; x=ls; echo =$x").err, "jfsh:1: $x not found\n");
   EXPECT_EQ(out(sh, "setopt shfileexpansion nonomatch; echo =nosuchcmd_m12"),
             "=nosuchcmd_m12\n");
   EXPECT_EQ(out(sh, "setopt nonomatch; echo =nosuchcmd_m12"), "=nosuchcmd_m12\n");
@@ -619,10 +619,10 @@ TEST(EmulateM12Review, ErrReturnInATrapEndsOnlyTheTrap) {
 TEST(EmulateM12Review, ExecOptionErrors) {
   Shell sh;
   auto r = sh.run("exec -a; echo still");
-  EXPECT_EQ(r.err, "jfsh: exec requires a command to execute\n");
+  EXPECT_EQ(r.err, "jfsh:1: exec requires a command to execute\n");
   EXPECT_EQ(r.out, "");
-  EXPECT_EQ(sh.run("exec -a x; echo still").err, "jfsh: exec flag -a requires a parameter\n");
-  EXPECT_EQ(sh.run("exec -q ls; echo still").err, "jfsh: unknown exec flag -q\n");
+  EXPECT_EQ(sh.run("exec -a x; echo still").err, "jfsh:1: exec flag -a requires a parameter\n");
+  EXPECT_EQ(sh.run("exec -q ls; echo still").err, "jfsh:1: unknown exec flag -q\n");
 }
 
 TEST(EmulateM12Review, UnmatchedQuoteNamesTheLineItBegan) {

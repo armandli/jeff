@@ -46,6 +46,7 @@
 #include <jfsh/core/aliases.h>
 #include <jfsh/core/stack.h>
 #include <jfsh/core/utf8.h>
+#include <jfsh/core/warn.h>
 #include <jfsh/exec/executor.h>
 #include <jfsh/modules/module.h>
 
@@ -726,8 +727,12 @@ MathNum Arith::setmathvar(Entry& e, MathNum v, bool plain) {
       }
       Param& param = p->get();
       bool integer = param.is_integer(), fl = param.is_float();
-      if (param.handlers)   // $SECONDS, $RANDOM, …: their setter decides
+      if (param.handlers) {   // $SECONDS, $RANDOM, …: their setter decides
+        // A setter that failed ($UID's setuid) stops the evaluation.
+        auto failures = params.lookup_failures;
         check(params.set_scalar(name, format_math(v)));
+        if (params.lookup_failures != failures) halted = true;
+      }
       else if (integer) {
         param.set(v.as_int());
         take_base(param);
@@ -1539,8 +1544,8 @@ ParsedLong zstrtol(strv s, s::size_t pos, int base, bool underscore) {
     calc /= static_cast<U>(base);
   }
   if (trunc != strv::npos)
-    s::fprintf(stderr, "jfsh: number truncated after %zu digits: %.*s\n", trunc - inp,
-               static_cast<int>(s.size() - inp), s.data() + inp);
+    zwarnf("number truncated after %zu digits: %.*s", trunc - inp,
+           static_cast<int>(s.size() - inp), s.data() + inp);
   r.value = neg ? wneg(wrap(calc)) : wrap(calc);
   r.end   = pos;
   return r;

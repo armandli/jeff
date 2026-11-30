@@ -476,7 +476,7 @@ TEST(HistoryM9Review, FcListingAndStacks) {
   str file = (dir.path / "nodir" / "h").string();
   sh.run("SAVEHIST=10");
   auto r = sh.run("fc -W " + file);
-  EXPECT_EQ(r.err, "jfsh: locking failed for " + file + ": no such file or directory\n");
+  EXPECT_EQ(r.err, "jfsh:1: locking failed for " + file + ": no such file or directory\n");
   EXPECT_EQ(r.rc, 0);
   sh.ctx.history = nullptr;
 }
@@ -550,16 +550,16 @@ TEST(HistoryM9Review, FcWithoutACurrentLine) {
   HistoryManager h{HistOptions{}};
   sh.ctx.history = &h;
   auto r = sh.run("print -s 'echo hi'; fc -e -; echo rc $?");
-  EXPECT_EQ(r.err, "jfsh: fc: current history line would recurse endlessly, aborted\n");
+  EXPECT_EQ(r.err, "jfsh:fc:1: current history line would recurse endlessly, aborted\n");
   EXPECT_EQ(r.out, "rc 1\n");
   r = sh.run("print -s 'echo b'; fc -e - -1; echo rc $?");
-  EXPECT_EQ(r.err, "jfsh: fc: no such event: 0\n");
+  EXPECT_EQ(r.err, "jfsh:fc:1: no such event: 0\n");
   r = sh.run("r");
   EXPECT_EQ(r.out, "hi\n");
   EXPECT_EQ(sh.run("fc -l -1").out, "    1  echo hi\n    2  echo b\n    3  echo hi\n");
   EXPECT_EQ(sh.run("fc -l 2 1").out, "    2  echo b\n    1  echo hi\n");
   EXPECT_EQ(sh.run("fc -e - 2 1").err,
-            "jfsh: fc: history events can't be executed backwards, aborted\n");
+            "jfsh:fc:1: history events can't be executed backwards, aborted\n");
   str file = (dir.path / "hf").string();
   sh.run("SAVEHIST=10; fc -W " + file + "; fc -A " + file);
   EXPECT_FALSE(s::filesystem::exists(file));
@@ -812,7 +812,7 @@ TEST(HistoryM9Review, FcWriteReadAndTimes) {
   EXPECT_EQ(h.entries().back().text, "x");
   EXPECT_EQ(h.size(), 3u);
   EXPECT_EQ(sh.run("fc -lt '[%Y]' 1 1").out.find("[2"), 7u);
-  EXPECT_EQ(sh.run("fc -lt").err, "jfsh: fc: argument expected: -t\n");
+  EXPECT_EQ(sh.run("fc -lt").err, "jfsh:fc:1: argument expected: -t\n");
   sh.ctx.history = nullptr;
   // INC_APPEND_HISTORY's writes, line by line, add only the new entries.
   str inc = (dir.path / "inc").string();
@@ -878,7 +878,7 @@ TEST(HistoryM9Review, HistcharsAndOptionAliases) {
   // under the other name.
   EXPECT_EQ(sh.run("histchars=abcd; print -r -- $histchars $HISTCHARS").out, "abc abc\n");
   auto bad = sh.run("histchars=é; print -r -- $histchars");
-  EXPECT_EQ(bad.err, "jfsh: HISTCHARS can only contain ASCII characters\n");
+  EXPECT_EQ(bad.err, "jfsh:1: HISTCHARS can only contain ASCII characters\n");
   EXPECT_EQ(bad.out, "abc\n");
   EXPECT_EQ(sh.run("unset histchars; print -r -- \"[$HISTCHARS] ${+HISTCHARS} ${+histchars}\"").out,
             "[!^#] 1 0\n");

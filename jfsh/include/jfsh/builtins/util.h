@@ -18,7 +18,7 @@ namespace jfsh {
 
 struct ExecContext;
 
-// Prints `jfsh: cmd: msg` on stderr; returns 1 for `return builtin_error(…)`.
+// Prints zsh's `jfsh:cmd:1: msg` (warn.h) on stderr; returns 1 for `return builtin_error(…)`.
 int builtin_error(strv cmd, strv msg);
 
 // zsh's getkeystring with GETKEYS_SEP: the backslash escapes of a (p)

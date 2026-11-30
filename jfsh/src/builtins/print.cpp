@@ -46,6 +46,7 @@
 #include <jfsh/builtins/util.h>
 #include <jfsh/core/aliases.h>
 #include <jfsh/core/utf8.h>
+#include <jfsh/core/warn.h>
 #include <jfsh/exec/executor.h>
 #include <jfsh/glob/glob.h>
 #include <jfsh/history/history.h>
@@ -299,7 +300,7 @@ struct Printf {
                        &ctx.modules.math_funcs());
     if (not v) {
       // zsh's matheval reports it as a shell error, not printf's.
-      s::fprintf(stderr, "jfsh: %s\n", v.error().message.c_str());
+      zwarn(v.error().message);
       rc = 1;
       return MathNum::of(s::int64_t{0});
     }

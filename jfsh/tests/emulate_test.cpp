@@ -467,7 +467,7 @@ TEST(Emulate, CshNullCmdRejectsRedirectOnlyCommand) {
   auto r = sh.run("setopt cshnullcmd; (> /tmp/jfsh_cshnull_$$ 2>&1) || echo refused; echo after");
   EXPECT_EQ(r.rc, 0);
   EXPECT_EQ(r.out, "refused\nafter\n");
-  EXPECT_EQ(r.err, "jfsh: redirection with no command\n");
+  EXPECT_EQ(r.err, "jfsh:1: redirection with no command\n");
   r = sh.run("setopt cshnullcmd; > /dev/null || echo refused; echo not-here");
   EXPECT_EQ(r.rc, 1);
   EXPECT_EQ(r.out, "");

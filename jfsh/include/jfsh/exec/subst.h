@@ -43,13 +43,37 @@ struct Expander {
   // An unquoted `<(cmd)` or `>(cmd)` in the word as written, or `=(cmd)`
   // at its start, is a process substitution (Executor::procsubst); one
   // in quotes or in a parameter's value never is.
-  Result<vec<str>> words(const vec<str>& words);
+  // `assign`: the elements of an array assignment (zsh's PREFORK_ASSIGN:
+  // `~` and `=cmd` after each `:` too).
+  Result<vec<str>> words(s::span<const str> words, bool assign = false) {
+    vec<str> out;
+    if (auto r = words_into(words, out, assign); not r) return s::unexpected(r.error());
+    return out;
+  }
+  Result<vec<str>> words(const vec<str>& w, bool assign = false) {
+    return words(s::span<const str>(w), assign);
+  }
+  // words() appending to `out`.  `tokens`, when given, gets for each word
+  // appended whether its word kept an active glob character or a literal
+  // `-` until its globbing (zsh's has_token after prefork).
+  Result<void> words_into(s::span<const str> words, vec<str>& out, bool assign = false,
+                          vec<bool>* tokens = nullptr);
 
   // A word that stays one word: assignment values, here-strings, `>&N`
   // targets.  No splitting, braces or globbing; arrays are joined with
   // spaces.  With `assignment`, `~` also expands after `=` and `:`.
   // Process substitutions run as for words().
   Result<str> scalar(strv word, bool assignment = false);
+
+  // Whether the words to come have `~` and `=cmd` after their first `=`
+  // (PREFORK_TYPESET) in place of MAGIC_EQUAL_SUBST's say: true for those
+  // of a builtin with zsh's BINF_MAGICEQUALS (typeset, alias, hash, …)
+  // not parsed as the reserved word, false for the reserved word's.
+  void typeset_words(opt<bool> on) noexcept { mTypesetWords = on; }
+  // words() called for each word of one list: CSH_NULL_GLOB's "no match"
+  // is for the whole list, reported by csh_list_end.
+  void csh_list_begin() noexcept { mCshList = 0; }
+  Result<void> csh_list_end();
 
   // Text that isn't a word of the script ($mailpath messages): no process
   // substitution.
@@ -64,8 +88,12 @@ struct Expander {
   Result<str> heredoc(strv body);
 
   // A pattern for `case`, `[[ = ]]` and ${x#pat}: expansions done, and
-  // characters that were quoted come back backslash-escaped.
-  Result<str> pattern(strv word);
+  // characters that were quoted come back backslash-escaped.  For the
+  // alternatives of a case arm written as a group, `(a|b)`, zsh has one
+  // pattern: `group_rest` (the first alternative's) is the text of the
+  // others after it, `|`s and all; a later one has none of the `~` and
+  // `=cmd` expansion at its start (`filesub` false).
+  Result<str> pattern(strv word, strv group_rest = {}, bool filesub = true);
 
   // An arithmetic expression, as in `$((…))`: substitutions are expanded
   // first, then the text is evaluated.  Used by `(( ))`, `for ((;;))`,
@@ -85,19 +113,24 @@ struct Expander {
   void         note_subst_status(int rc) noexcept { mSubstStatus = rc; }
   bool         process_substitution() const noexcept { return mProcSubst; }
   // SH_FILE_EXPANSION's `~` and `=cmd` in a word as written (zsh's filesub
-  // in prefork): the word rewritten, the expansions quoted into it.
-  Result<str>  sh_file_expansion(const str& w, bool assign);
+  // in prefork): the word rewritten, the expansions quoted into it.  Also
+  // after the first `=` and the `:`s past it with `assign` (a
+  // MAGIC_EQUAL_SUBST word), after each `:` with `value` (an assignment's).
+  Result<str>  sh_file_expansion(const str& w, bool assign, bool value = false);
+  // The command `=name` stands for.
+  opt<str>     equals_path(const str& name);
 
 private:
   // What glob qualifiers run through the shell, made on first use.
   const GlobHooks& glob_hooks();
-  opt<str>         equals_path(const str& name);
 
   Executor&    mExec;
   ExecContext& mCtx;
   GlobHooks    mGlobHooks;
   opt<int>     mSubstStatus;
   bool         mProcSubst = true;
+  opt<bool>    mTypesetWords;   // see typeset_words
+  opt<int>     mCshList;   // see csh_list_begin
 };
 
 // Removes one level of shell quoting ('…', "…", $'…', backslash) from `w`

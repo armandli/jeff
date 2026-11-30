@@ -12,6 +12,7 @@
 #include <jfsh/builtins/builtins.h>
 #include <jfsh/builtins/util.h>
 #include <jfsh/core/aliases.h>
+#include <jfsh/core/warn.h>
 #include <jfsh/exec/executor.h>
 #include <jfsh/glob/glob.h>
 #include <jfsh/parser/parser.h>
@@ -323,7 +324,7 @@ int builtin_builtin(vec<str>& args, ExecContext& ctx) {
   if (args.size() < 2) return 0;
   vec<str> rest(args.begin() + 1, args.end());
   if (not ctx.executor->is_builtin(rest[0])) {
-    s::fprintf(stderr, "jfsh: no such builtin: %s\n", rest[0].c_str());
+    zwarnf("no such builtin: %s", rest[0].c_str());
     return 1;
   }
   return ctx.executor->call_builtin(rest[0], rest, ctx);
@@ -445,7 +446,7 @@ int builtin_alias(vec<str>& args, ExecContext& ctx) {
     auto eq = a.find('=');
     // `=x`: zsh's getasg has no name to give (a zerr: the line ends).
     if (eq == 0) {
-      s::fprintf(stderr, "jfsh: bad assignment\n");
+      zwarnf("bad assignment");
       ctx.aborting = true;
       return rc;
     }

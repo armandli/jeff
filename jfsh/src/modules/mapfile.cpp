@@ -36,6 +36,7 @@
 #include <unistd.h>
 
 #include <jfsh/core/aliases.h>
+#include <jfsh/core/warn.h>
 #include <jfsh/exec/executor.h>
 #include <jfsh/modules/support.h>
 
@@ -56,7 +57,7 @@ void write_file(const str& path, strv text) {
   if (fd < 0) return;
   if (not text.empty()) {
     if (::ftruncate(fd, static_cast<off_t>(text.size())) < 0)
-      s::fprintf(stderr, "jfsh: ftruncate failed: %s\n", errno_text(errno).c_str());
+      zwarnf("ftruncate failed: %s", errno_text(errno).c_str());
     off_t at = 0;
     while (not text.empty()) {
       ssize_t n = ::pwrite(fd, text.data(), text.size(), at);

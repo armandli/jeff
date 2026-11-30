@@ -185,7 +185,7 @@ TEST(Math, ArraySubscripts) {
   EXPECT_EQ(sh.run("typeset -A h; (( h[k] = 5, h[k] += 1 )); echo $h[k] $((h[k] * 2))").out,
             "6 12\n");
   EXPECT_EQ(sh.run("m=(1 2); echo $((m))").err,
-            "jfsh: bad math expression: operator expected at `2'\n");
+            "jfsh:1: bad math expression: operator expected at `2'\n");
 }
 
 TEST(Math, ThroughTheShell) {
@@ -201,7 +201,7 @@ TEST(Math, ThroughTheShell) {
             "0.5000000000\n1.0000000000\n1.5000000000\n");
   auto r = sh.run("readonly r=1; (( r = 2 )); echo $r");
   EXPECT_EQ(r.out, "1\n");
-  EXPECT_EQ(r.err, "jfsh: read-only variable: r\n");
+  EXPECT_EQ(r.err, "jfsh:1: read-only variable: r\n");
 }
 
 TEST(Math, TypesetNumbers) {
@@ -241,8 +241,8 @@ TEST(Math, LiteralsPastTheIntegerRangeAreTruncated) {
   Shell sh;
   auto r = sh.run("echo $((9223372036854775808)) $((0xffffffffffffffff))");
   EXPECT_EQ(r.out, "922337203685477580 1152921504606846975\n");
-  EXPECT_EQ(r.err, "jfsh: number truncated after 18 digits: 9223372036854775808\n"
-                   "jfsh: number truncated after 15 digits: ffffffffffffffff\n");
+  EXPECT_EQ(r.err, "jfsh:1: number truncated after 18 digits: 9223372036854775808\n"
+                   "jfsh:1: number truncated after 15 digits: ffffffffffffffff\n");
 }
 
 TEST(Math, DeepNestingFailsInsteadOfCrashing) {
@@ -320,7 +320,7 @@ TEST(MathM5Review, ConstantsAndBases) {
   // zsh's overflow check: 20 nines wrap where 19 fit in unsigned.
   Shell sh;
   EXPECT_EQ(all(sh, "echo $((99999999999999999999 + 1))"),
-            "0|-8446744073709551616\n|jfsh: number truncated after 19 digits: "
+            "0|-8446744073709551616\n|jfsh:1: number truncated after 19 digits: "
             "99999999999999999999 + 1\n");
 }
 
@@ -385,11 +385,11 @@ TEST(MathM5Review, ShellValuesAndFunctions) {
   EXPECT_EQ(out(sh, "set -- 5 6; echo $(( argv[2] + 1 ))"), "7\n");
   EXPECT_EQ(out(sh, "f() { return 3; }; f; echo $(( ? + 1 ))"), "4\n");
   EXPECT_EQ(out(sh, "echo $(( $ > 0 ))"), "1\n");
-  EXPECT_EQ(all(sh, "echo $(( nosuch(1) ))"), "1||jfsh: unknown function: nosuch\n");
+  EXPECT_EQ(all(sh, "echo $(( nosuch(1) ))"), "1||jfsh:1: unknown function: nosuch\n");
   EXPECT_EQ(all(sh, "echo $(( sqrt(1,2) ))"),
-            "1||jfsh: wrong number of arguments: sqrt(1,2)\n");
+            "1||jfsh:1: wrong number of arguments: sqrt(1,2)\n");
   EXPECT_EQ(all(sh, "echo $(( sqrt(4 2) ))"),
-            "1||jfsh: bad math expression: operator expected at `2'\n");
+            "1||jfsh:1: bad math expression: operator expected at `2'\n");
   EXPECT_EQ(out(sh, "echo $(( atan(1,1) ))"), "0.78539816339744828\n");
 }
 
@@ -407,7 +407,7 @@ TEST(MathM5Review, Subscripts) {
   EXPECT_EQ(out(sh, "a=(1 2 3); (( a[2,3] = 9 )); echo $a"), "1 9\n");
   EXPECT_EQ(out(sh, "a=(1 2 3); (( a[-4] = 5 )); echo $a"), "5 1 2 3\n");
   EXPECT_EQ(all(sh, "a=(1 2 3); echo $(( a[2,3] ))"),
-            "1||jfsh: bad math expression: operator expected at `3'\n");
+            "1||jfsh:1: bad math expression: operator expected at `3'\n");
   EXPECT_EQ(out(sh, "a=(x y); (( a[(r)y] = 5 )); echo $a $(( a[(i)5] ))"), "x 5 2\n");
   // Assignments outside arithmetic use the same rules.
   EXPECT_EQ(out(sh, "a=(1 2 3); a[-4,1]=5; echo $a; a[-9,2]=x; echo $a"), "5 2 3\nx 3\n");
@@ -434,8 +434,8 @@ TEST(MathM5Review, LetAndStatus) {
   Shell sh;
   // An error ends let with status 1 (zsh's errors in let are not fatal).
   EXPECT_EQ(all(sh, "let 'x=1' '1/0' 'y=2'; echo $? $x ${y-unset}"),
-            "0|1 1 unset\n|jfsh: division by zero\n");
-  EXPECT_EQ(all(sh, "let; echo $?"), "0|1\n|jfsh: let: not enough arguments\n");
+            "0|1 1 unset\n|jfsh:1: division by zero\n");
+  EXPECT_EQ(all(sh, "let; echo $?"), "0|1\n|jfsh:let:1: not enough arguments\n");
   EXPECT_EQ(out(sh, "let '\"1\"+2'; echo $?"), "0\n");
   EXPECT_EQ(out(sh, "(( 0 )); echo $?; (( 2 )); echo $?; (( 1/0 )); echo $?"), "1\n0\n2\n");
 }
@@ -470,9 +470,9 @@ TEST(MathM5Review2, LargeSubscriptsWrapAsZshsInt) {
   EXPECT_EQ(all(sh, "a=(1 2 3); a[1000000000000]=x; echo $? $a"), "0|0 x 1 2 3\n|");
   // Growing past 2^28 elements is refused (zsh tries to allocate them).
   EXPECT_EQ(all(sh, "a=(1 2 3); (( a[100000000000] = 1 )); echo $? ${#a}"),
-            "0|2 3\n|jfsh: a: assignment to invalid subscript range\n");
+            "0|2 3\n|jfsh:1: a: assignment to invalid subscript range\n");
   EXPECT_EQ(all(sh, "setopt ksharrays; a=(1 2); a[9223372036854775807]=x; echo $?"),
-            "1||jfsh: a: assignment to invalid subscript range\n");
+            "1||jfsh:1: a: assignment to invalid subscript range\n");
 }
 
 TEST(MathM5Review2, RangesAndAppends) {
@@ -480,7 +480,7 @@ TEST(MathM5Review2, RangesAndAppends) {
   EXPECT_EQ(out(sh, "a=(1 2 3); a[0,1]=x; echo $a; a=(1 2 3); a[0,2]=x; echo $a"),
             "x 2 3\nx 3\n");
   EXPECT_EQ(out(sh, "a=(1 2 3); (( a[0,1] = 9 )); echo $a"), "9 2 3\n");
-  EXPECT_EQ(all(sh, "a=(1 2 3); a[0]=x"), "1||jfsh: a: assignment to invalid subscript range\n");
+  EXPECT_EQ(all(sh, "a=(1 2 3); a[0]=x"), "1||jfsh:1: a: assignment to invalid subscript range\n");
   // `+=` adds a word to the last element and an array after it.
   EXPECT_EQ(out(sh, "a=(1 2 3); a[2,3]+=x; echo $a"), "1 2 3x\n");
   EXPECT_EQ(out(sh, "a=(1 2 3); a[1,2]+=x; echo $a"), "1 2x 3\n");
@@ -498,7 +498,7 @@ TEST(MathM5Review2, NumbersHaveNoElements) {
   EXPECT_EQ(out(sh, "integer i=123; (( i[2] = 9 )); typeset -p i"), "typeset -i i=9\n");
   EXPECT_EQ(out(sh, "float f=1.5; f[1]=7; typeset -p f"), "typeset -E f=7.000000000e+00\n");
   EXPECT_EQ(all(sh, "integer i=5; i[1]+=3"),
-            "1||jfsh: attempt to add to slice of a numeric variable\n");
+            "1||jfsh:1: attempt to add to slice of a numeric variable\n");
 }
 
 // ---- M5 review, round 3 ------------------------------------------------------
@@ -512,11 +512,11 @@ TEST(MathM5Review3, NumbersHaveNoElementsInArithmetic) {
   // The subscript is still evaluated, once.
   EXPECT_EQ(out(sh, "integer i=5; j=0; (( i[j++] += 1 )); echo $i $j"), "6 1\n");
   EXPECT_EQ(all(sh, "integer i=123; i[1]=(4 5)"),
-            "1||jfsh: i: attempt to assign array value to non-array\n");
+            "1||jfsh:1: i: attempt to assign array value to non-array\n");
   EXPECT_EQ(all(sh, "s=hello; s[2]=(a b); echo $s"),
-            "1||jfsh: s: attempt to assign array value to non-array\n");
+            "1||jfsh:1: s: attempt to assign array value to non-array\n");
   EXPECT_EQ(all(sh, "s=hello; s[2]+=(a b)"),
-            "1||jfsh: s: attempt to assign array value to non-array\n");
+            "1||jfsh:1: s: attempt to assign array value to non-array\n");
 }
 
 TEST(MathM5Review3, ScalarCharactersFollowMultibyte) {
@@ -592,12 +592,12 @@ TEST(MathM5Review5, WholeAssociativeArrays) {
             "yes\n7\n");
   EXPECT_EQ(out(sh, "typeset -A h; h=(a 1); echo $(( h[@] )) $(( h[*] + 1 ))"), "1 2\n");
   EXPECT_EQ(all(sh, "typeset -A h; h=(a 1 b 2); (( h[*] += 5 ))"),
-            "2||jfsh: bad math expression: operator expected at `2'\n");
+            "2||jfsh:1: bad math expression: operator expected at `2'\n");
   EXPECT_EQ(all(sh, "typeset -A h; h=(a 1); h[@]=5; echo $?"),
-            "1||jfsh: h: attempt to set slice of associative array\n");
+            "1||jfsh:1: h: attempt to set slice of associative array\n");
   EXPECT_EQ(out(sh, "typeset -p h"), "typeset -A h=( [a]=1 )\n");
   EXPECT_EQ(all(sh, "typeset -A h; h=(a 1); h[*]+=5"),
-            "1||jfsh: h: attempt to set slice of associative array\n");
+            "1||jfsh:1: h: attempt to set slice of associative array\n");
 }
 
 TEST(MathM5Review5, FlagErrorsReachArithmetic) {
@@ -663,12 +663,12 @@ TEST(MathM5Review6, WholeSubscriptAsWritten) {
   EXPECT_EQ(sh.run("a=(1 2 3); k=@; a[$k]=x").rc, 1);
   EXPECT_EQ(sh.run("integer i=1; k=@; i[$k]=5").rc, 1);
   EXPECT_EQ(all(sh, "integer i=1; j=0; i[j++]=4"),
-            "1||jfsh: i: assignment to invalid subscript range\n");
+            "1||jfsh:1: i: assignment to invalid subscript range\n");
   // In arithmetic the expansion comes first, so `@` is the whole array.
   EXPECT_EQ(out(sh, "typeset -A g; g=(a 1); k=@; (( g[$k] = 5 )); typeset -p g"),
             "typeset -A g=( [a]=1 )\n");
   EXPECT_EQ(all(sh, "typeset -A g; g=(a 1); g[@]=5"),
-            "1||jfsh: g: attempt to set slice of associative array\n");
+            "1||jfsh:1: g: attempt to set slice of associative array\n");
 }
 
 }  // namespace

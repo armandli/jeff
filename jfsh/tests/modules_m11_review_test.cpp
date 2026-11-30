@@ -42,11 +42,11 @@ TEST(ModulesM11Review, ZselectErrors) {
   auto r = sh.run("zmodload zsh/zselect; zselect -x 3; zselect -r 3x; zselect -t x\n"
                   "zselect -a 1x; zselect -r 9 -t 0; print $?");
   EXPECT_EQ(r.out, "1\n");
-  EXPECT_EQ(r.err, "jfsh: zselect: expecting file descriptor: x\n"
-                   "jfsh: zselect: garbage after file descriptor: x\n"
-                   "jfsh: zselect: number expected after -t\n"
-                   "jfsh: zselect: invalid array name: 1x\n"
-                   "jfsh: zselect: error on select: bad file descriptor\n");
+  EXPECT_EQ(r.err, "jfsh:zselect:1: expecting file descriptor: x\n"
+                   "jfsh:zselect:1: garbage after file descriptor: x\n"
+                   "jfsh:zselect:1: number expected after -t\n"
+                   "jfsh:zselect:2: invalid array name: 1x\n"
+                   "jfsh:zselect:2: error on select: bad file descriptor\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -62,11 +62,11 @@ TEST(ModulesM11Review, ZsocketListenConnectAndTargetFd) {
                   "zsocket -a -t $l; print $?; zsocket -a -t $l; print $?\n"
                   "zsocket -d 0 sk; zsocket nosuch; zsocket; zsocket -a");
   EXPECT_EQ(r.out, "high\nsk is now on fd 7\n0\n1\n0\n1\n");
-  EXPECT_EQ(r.err, "jfsh: zsocket: file descriptor 7 is in use by the shell\n"
-                   "jfsh: zsocket: 0 is an invalid argument to -d\n"
-                   "jfsh: zsocket: connection failed: no such file or directory\n"
-                   "jfsh: zsocket: zsocket requires an argument\n"
-                   "jfsh: zsocket: -a requires an argument\n");
+  EXPECT_EQ(r.err, "jfsh:zsocket:2: file descriptor 7 is in use by the shell\n"
+                   "jfsh:zsocket:4: 0 is an invalid argument to -d\n"
+                   "jfsh:zsocket:4: connection failed: no such file or directory\n"
+                   "jfsh:zsocket:4: zsocket requires an argument\n"
+                   "jfsh:zsocket:4: -a requires an argument\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -80,10 +80,10 @@ TEST(ModulesM11Review, LanginfoKeysAreReadOnlyTheWholeIsNot) {
                   "print -r -- ${+langinfo[ERA]} ${+langinfo[BOGUS]} ${langinfo[codeset]-x}\n"
                   "langinfo[NEW]=1");
   EXPECT_EQ(r.out, "association-hide-hideval-special\ntypeset -A langinfo\n0 55\n1 0 x\n");
-  EXPECT_EQ(r.err, "jfsh: read-only variable: NEW\n");
+  EXPECT_EQ(r.err, "jfsh:4: read-only variable: NEW\n");
   auto u = sh.run("unset 'langinfo[CODESET]'; print not reached");
   EXPECT_EQ(u.out, "");
-  EXPECT_EQ(u.err, "jfsh: read-only variable: CODESET\n");
+  EXPECT_EQ(u.err, "jfsh:1: read-only variable: CODESET\n");
 }
 
 TEST(ModulesM11Review, LanginfoFollowsLangAndLcAll) {
@@ -113,7 +113,7 @@ TEST(ModulesM11Review, PrivateCantBeAssignedFromACalledFunction) {
                   "f() { private x=1; g; print f:$x; }; g() { print g:${x-unset}; x=2; }; f\n"
                   "print not reached");
   EXPECT_EQ(r.out, "g:unset\n");
-  EXPECT_EQ(r.err, "jfsh: x: can't change parameter attribute\n");
+  EXPECT_EQ(r.err, "g: x: can't change parameter attribute\n");
   // With an outer one, the called function sees and sets that.
   auto o = sh.run("x=out; f() { private x=in; g; print $x; }\n"
                   "g() { print $x; x=new; }; f; print $x");
@@ -121,7 +121,7 @@ TEST(ModulesM11Review, PrivateCantBeAssignedFromACalledFunction) {
   // Unset in its own function, it can't be set again.
   auto u = sh.run("h() { private y=1; unset y; print ${y-unset}; y=3; }; h");
   EXPECT_EQ(u.out, "unset\n");
-  EXPECT_EQ(u.err, "jfsh: y: can't change parameter attribute\n");
+  EXPECT_EQ(u.err, "h: y: can't change parameter attribute\n");
 }
 
 TEST(ModulesM11Review, PrivateScopeTypeAndListing) {
@@ -132,8 +132,8 @@ TEST(ModulesM11Review, PrivateScopeTypeAndListing) {
                   "h() { private SECONDS=1; print $?; }; h\n"
                   "private y=2; k() { print ${y-unset}; }; k");
   EXPECT_EQ(r.out, "scalar-local-hide-special\nrc=0\n1\n1\n2\n");
-  EXPECT_EQ(r.err, "jfsh: private: can't change scope of existing param: x\n"
-                   "jfsh: private: can't change scope of existing param: SECONDS\n");
+  EXPECT_EQ(r.err, "g:private: can't change scope of existing param: x\n"
+                   "h:private: can't change scope of existing param: SECONDS\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -170,7 +170,7 @@ TEST(ModulesM11Review, ZprofReportLayout) {
                    " 1) 2 T T T% T T T% f\n 2) 1 T T T% T T T% g\n\n" + rule + "\n"
                    " 2) 1 T T T% T T T% g\n 2/2 T T T% T T f [1]\n\n" + rule + "\n"
                    " 2/2 T T T% T T g [2]\n 1) 2 T T T% T T T% f\n2\n");
-  EXPECT_EQ(r.err, "jfsh: zprof: too many arguments\n");
+  EXPECT_EQ(r.err, "jfsh:zprof:2: too many arguments\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -189,8 +189,8 @@ TEST(ModulesM11Review, TerminfoAndTermcapAsZsh) {
   EXPECT_EQ(r.out, "association-readonly-hide-hideval-special "
                    "association-readonly-hide-hideval-special\n"
                    "no\n033[6;3H\nno\n1\n1\n1\n");
-  EXPECT_EQ(r.err, "jfsh: echotc: not enough arguments\njfsh: echotc: too many arguments\n"
-                   "jfsh: echoti: no such terminfo capability: nosuch\n");
+  EXPECT_EQ(r.err, "jfsh:echotc:3: not enough arguments\njfsh:echotc:3: too many arguments\n"
+                   "jfsh:echoti:5: no such terminfo capability: nosuch\n");
 }
 #endif
 
@@ -205,11 +205,11 @@ TEST(ModulesM11Review, AttrMessagesAndArguments) {
                   "zmodload zsh/attr; touch f; zgetattr f user.nope; print $?\n"
                   "zgetattr nofile user.x; print $?; zgetattr; zsetattr f; zlistattr a b c");
   EXPECT_EQ(r.out, "1\n1\n");
-  EXPECT_EQ(r.err, "jfsh: zgetattr: f: attribute not found\n"
-                   "jfsh: zgetattr: nofile: no such file or directory\n"
-                   "jfsh: zgetattr: not enough arguments\n"
-                   "jfsh: zsetattr: not enough arguments\n"
-                   "jfsh: zlistattr: too many arguments\n");
+  EXPECT_EQ(r.err, "jfsh:zgetattr:1: f: attribute not found\n"
+                   "jfsh:zgetattr:2: nofile: no such file or directory\n"
+                   "jfsh:zgetattr:2: not enough arguments\n"
+                   "jfsh:zsetattr:2: not enough arguments\n"
+                   "jfsh:zlistattr:2: too many arguments\n");
 }
 
 TEST(ModulesM11Review, AttrEmptyValueUnsetsTheParameter) {
@@ -226,10 +226,10 @@ TEST(ModulesM11Review, CapAndCloneArguments) {
   auto r = sh.run("zmodload zsh/cap zsh/clone; cap a b; getcap; setcap x; clone; clone a b\n"
                   "clone /nonexistent; print $?");
   EXPECT_EQ(r.out, "1\n");
-  EXPECT_EQ(r.err, "jfsh: cap: too many arguments\njfsh: getcap: not enough arguments\n"
-                   "jfsh: setcap: not enough arguments\njfsh: clone: not enough arguments\n"
-                   "jfsh: clone: too many arguments\n"
-                   "jfsh: clone: /nonexistent: no such file or directory\n");
+  EXPECT_EQ(r.err, "jfsh:cap:1: too many arguments\njfsh:getcap:1: not enough arguments\n"
+                   "jfsh:setcap:1: not enough arguments\njfsh:clone:1: not enough arguments\n"
+                   "jfsh:clone:1: too many arguments\n"
+                   "jfsh:clone:2: /nonexistent: no such file or directory\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -281,15 +281,15 @@ TEST(ModulesM11Review, ZptyListingTestAndOptions) {
                   "zpty -rw p; zpty -wt p; zpty -nr p; zpty -de p; zpty -Lm\n"
                   "zpty p; zpty -r; zpty -t nosuch; zpty -d nosuch; print $?");
   EXPECT_EQ(r.out, "zpty -e q 'sleep 3'\nzpty -b p 'echo \"a b\"; sleep 3'\n1\n");
-  EXPECT_EQ(r.err, "jfsh: zpty: illegal option combination\n"
-                   "jfsh: zpty: illegal option combination\n"
-                   "jfsh: zpty: illegal option combination\n"
-                   "jfsh: zpty: illegal option combination\n"
-                   "jfsh: zpty: illegal option combination\n"
-                   "jfsh: zpty: missing command\n"
-                   "jfsh: zpty: missing pty command name\n"
-                   "jfsh: zpty: no such pty command: nosuch\n"
-                   "jfsh: zpty: no such pty command: nosuch\n");
+  EXPECT_EQ(r.err, "jfsh:zpty:3: illegal option combination\n"
+                   "jfsh:zpty:3: illegal option combination\n"
+                   "jfsh:zpty:3: illegal option combination\n"
+                   "jfsh:zpty:3: illegal option combination\n"
+                   "jfsh:zpty:3: illegal option combination\n"
+                   "jfsh:zpty:4: missing command\n"
+                   "jfsh:zpty:4: missing pty command name\n"
+                   "jfsh:zpty:4: no such pty command: nosuch\n"
+                   "jfsh:zpty:4: no such pty command: nosuch\n");
 }
 
 // A finished command is one whose process is gone (zsh's checkptycmd:
@@ -315,7 +315,7 @@ TEST(ModulesM11Review, ZptyReadsLinesAndPatterns) {
                   "zpty -r p line; print -r -- \"[${line%$'\\r\\n'}]\"; zpty -r p a b c; print $?\n"
                   "zpty -d p");
   EXPECT_EQ(r.out, "one\ntwo\n[]\n1\n");
-  EXPECT_EQ(r.err, "jfsh: zpty: too many arguments\n");
+  EXPECT_EQ(r.err, "jfsh:zpty:3: too many arguments\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -328,15 +328,15 @@ TEST(ModulesM11Review, ZtcpMessages) {
                   "ztcp -l; ztcp -l abc; ztcp -c 0; ztcp -d x -l 1; ztcp -a 5\n"
                   "ztcp 127.0.0.1 notaport; print $?");
   EXPECT_EQ(r.out, "1\n");
-  EXPECT_EQ(r.err, "jfsh: ztcp: host resolution failure: nosuchhost.invalid\n"
-                   "jfsh: ztcp: fd 99 not found in tcp table\n"
-                   "jfsh: ztcp: -a requires an argument\n"
-                   "jfsh: ztcp: -l requires an argument\n"
-                   "jfsh: ztcp: bad service name or port number\n"
-                   "jfsh: ztcp: 0 is an invalid argument to -c\n"
-                   "jfsh: ztcp: x is an invalid argument to -d\n"
-                   "jfsh: ztcp: fd 5 is not registered as a tcp connection\n"
-                   "jfsh: ztcp: connection failed: can't assign requested address\n");
+  EXPECT_EQ(r.err, "jfsh:ztcp:1: host resolution failure: nosuchhost.invalid\n"
+                   "jfsh:ztcp:1: fd 99 not found in tcp table\n"
+                   "jfsh:ztcp:1: -a requires an argument\n"
+                   "jfsh:ztcp:2: -l requires an argument\n"
+                   "jfsh:ztcp:2: bad service name or port number\n"
+                   "jfsh:ztcp:2: 0 is an invalid argument to -c\n"
+                   "jfsh:ztcp:2: x is an invalid argument to -d\n"
+                   "jfsh:ztcp:2: fd 5 is not registered as a tcp connection\n"
+                   "jfsh:ztcp:3: connection failed: can't assign requested address\n");
 }
 
 TEST(ModulesM11Review, ZtcpListenAcceptVerbose) {
@@ -356,9 +356,9 @@ TEST(ModulesM11Review, SubscriptAssignmentTakesNoBlanks) {
   Shell sh;
   auto r = sh.run("typeset -A h; h[a b]=1; print not reached");
   EXPECT_EQ(r.out, "");
-  EXPECT_EQ(r.err, "jfsh: bad pattern: h[a\n");
+  EXPECT_EQ(r.err, "jfsh:1: bad pattern: h[a\n");
   auto m = sh.run("a=(1 2 3); a[1 + 1]=x");
-  EXPECT_EQ(m.err, "jfsh: bad pattern: a[1\n");
+  EXPECT_EQ(m.err, "jfsh:1: bad pattern: a[1\n");
   auto q = sh.run("typeset -A g; g[\"a b\"]=1; g[$(print c d)]=2; print -r -- ${#g}");
   EXPECT_EQ(q.out, "2\n");
 }
@@ -371,8 +371,8 @@ TEST(ModulesM11Review, HashSubscriptFlagsInAssignment) {
   // A search: a slice when it finds something (or for I R K), else zsh's
   // "set associative array to scalar".
   auto msg = [&](const str& src) { return sh.run("typeset -A g; g=(a 1); " + src).err; };
-  str slice = "jfsh: g: attempt to set slice of associative array\n";
-  str scalar = "jfsh: g: attempt to set associative array to scalar\n";
+  str slice = "jfsh:1: g: attempt to set slice of associative array\n";
+  str scalar = "jfsh:1: g: attempt to set associative array to scalar\n";
   EXPECT_EQ(msg("g[(r)1]=3"), slice);
   EXPECT_EQ(msg("g[(k)a]=3"), slice);
   EXPECT_EQ(msg("g[(I)zz]=3"), slice);
@@ -395,7 +395,7 @@ TEST(ModulesM11Review, CallerPrivateRefusesOtherWriters) {
   for (const char* g : {"export x=3", "typeset -g x", "export x", "typeset -gi x=2"}) {
     auto r = sh.run(str("f() { private x=1; g; print after; }; g() { ") + g + "; print in; }; f");
     EXPECT_EQ(r.out, "") << g;
-    EXPECT_EQ(r.err, "jfsh: x: can't change parameter attribute\n") << g;
+    EXPECT_EQ(r.err, "g: x: can't change parameter attribute\n") << g;
     EXPECT_EQ(r.rc, 1) << g;
   }
 }
@@ -413,14 +413,14 @@ TEST(ModulesM11Review, LanginfoNumericItemsFollowLcNumeric) {
 TEST(ModulesM11Review, TypesetElementChecksForAppend) {
   Shell sh;
   auto r = sh.run("typeset -A h; f() { typeset 'h[k]+=v'; }; f");
-  EXPECT_EQ(r.err, "jfsh: typeset: h[k]+: can't create local array elements\n");
+  EXPECT_EQ(r.err, "f:typeset: h[k]+: can't create local array elements\n");
   auto l = sh.run("f() { local 'a[1]+=v'; }; f");
-  EXPECT_EQ(l.err, "jfsh: local: a[1]+: can't create local array elements\n");
+  EXPECT_EQ(l.err, "f:local: a[1]+: can't create local array elements\n");
   auto ro = sh.run("readonly 'x[1]+=3'; readonly 'x[1]=3'");
-  EXPECT_EQ(ro.err, "jfsh: readonly: x[1]+: can't create readonly array elements\n");
+  EXPECT_EQ(ro.err, "jfsh:readonly:1: x[1]+: can't create readonly array elements\n");
   auto ro2 = sh.run("readonly 'x[1]=3'; print not reached");
   EXPECT_EQ(ro2.out, "");
-  EXPECT_EQ(ro2.err, "jfsh: readonly: x[1]: can't create readonly array elements\n");
+  EXPECT_EQ(ro2.err, "jfsh:readonly:1: x[1]: can't create readonly array elements\n");
 }
 
 TEST(ModulesM11Review, WatchFormatColours) {
@@ -437,17 +437,17 @@ TEST(ModulesM11Review, TypesetSubscriptAppendIsNotAnIdentifier) {
   Shell sh;
   auto r = sh.run("typeset -A h; typeset 'h[j]+=x'; print not reached");
   EXPECT_EQ(r.out, "");
-  EXPECT_EQ(r.err, "jfsh: not an identifier: h[j]+\n");
+  EXPECT_EQ(r.err, "jfsh:1: not an identifier: h[j]+\n");
 }
 
 TEST(ModulesM11Review, UnbalancedSubscriptIsNoIdentifier) {
   Shell sh;
   auto r = sh.run("typeset -A h; h[(x]=1; print two");
   EXPECT_EQ(r.out, "");
-  EXPECT_EQ(r.err, "jfsh: not an identifier: h[(x]\n");
+  EXPECT_EQ(r.err, "jfsh:1: not an identifier: h[(x]\n");
   EXPECT_EQ(r.rc, 1);
   auto b = sh.run("typeset -A h; h[a(b]=1; print two");
-  EXPECT_EQ(b.err, "jfsh: not an identifier: h[a(b]\n");
+  EXPECT_EQ(b.err, "jfsh:1: not an identifier: h[a(b]\n");
   // A `(` in a subscript doesn't open a glob group that swallows the rest.
   auto e = sh.run("setopt nonomatch; print -r -- h[(]=2; print two; unsetopt nonomatch");
   EXPECT_EQ(e.out, "h[(]=2\ntwo\n");
@@ -459,7 +459,7 @@ TEST(ModulesM11Review, SearchPatternIsNotExpandedTwice) {
   Shell sh;
   auto r = sh.run("typeset -A h=(x 1); k='$(print INJECTED >&2)'; h[(r)$k]=2\n"
                   "a=(x y); a[(r)$k]=2; print -r -- $a");
-  EXPECT_EQ(r.err, "jfsh: h: attempt to set associative array to scalar\n");
+  EXPECT_EQ(r.err, "jfsh:1: h: attempt to set associative array to scalar\n");
   EXPECT_EQ(sh.run("a=(x y); k='$(print INJECTED >&2)'; a[(r)$k]=2; print -r -- $a").out,
             "x y 2\n");
   EXPECT_EQ(sh.run("a=(1 2 3 2); a[(R)2]=x; print -r -- $a").out, "1 2 3 x\n");
@@ -468,13 +468,13 @@ TEST(ModulesM11Review, SearchPatternIsNotExpandedTwice) {
 TEST(ModulesM11Review, NumberAndArraySubscriptFlags) {
   Shell sh;
   auto r = sh.run("integer i=1; k='(e)x'; i[$k]=5");
-  EXPECT_EQ(r.err, "jfsh: bad math expression: operator expected at `x'\n");
+  EXPECT_EQ(r.err, "jfsh:1: bad math expression: operator expected at `x'\n");
   EXPECT_EQ(sh.run("integer i=1; i[(e)x]=5").err,
-            "jfsh: i: assignment to invalid subscript range\n");
+            "jfsh:1: i: assignment to invalid subscript range\n");
   EXPECT_EQ(sh.run("integer i=1; i[(r)7]=5; print $i").out, "5\n");
   EXPECT_EQ(sh.run("integer i=5; i[(n:1:)1]=7; print $i; i[(b:1:)1]=8; print $i").out, "7\n8\n");
   for (const char* z : {"integer i=5; i[(n:1:)0]=7", "integer i=5; i[(n:1:)x]=7"})
-    EXPECT_EQ(sh.run(z).err, "jfsh: i: assignment to invalid subscript range\n") << z;
+    EXPECT_EQ(sh.run(z).err, "jfsh:1: i: assignment to invalid subscript range\n") << z;
   EXPECT_EQ(sh.run("a=(a b c); a[(e)2]=X; print -r -- $a; a[(w)3]=Y; print -r -- $a\n"
                    "s=abc; s[(e)2]=X; print -r -- $s").out,
             "a X c\na X Y\naXc\n");
@@ -486,10 +486,10 @@ TEST(ModulesM11Review, CallerPrivateRefusesPrefixesAndModules) {
   for (const char* g : {"o=3 true", "o=3 :", "zparseopts -A o a", "zstat -A o +size /"}) {
     auto r = sh.run(str("f() { private o=1; g; print after; }; g() { ") + g + "; print in; }; f");
     EXPECT_EQ(r.out, "") << g;
-    EXPECT_EQ(r.err, "jfsh: o: can't change parameter attribute\n") << g;
+    EXPECT_EQ(r.err, "g: o: can't change parameter attribute\n") << g;
   }
   auto t = sh.run("f() { private o2; typeset -A o2; print in; }; f");
-  EXPECT_EQ(t.err, "jfsh: typeset: o2: can't change type of a special parameter\n");
+  EXPECT_EQ(t.err, "f:typeset: o2: can't change type of a special parameter\n");
   EXPECT_EQ(t.out, "");
 }
 
@@ -497,7 +497,7 @@ TEST(ModulesM11Review, FailedAssignmentKeepsTheBuiltinsStatus) {
   Shell sh;
   sh.run("zmodload zsh/param/private zsh/langinfo");
   auto g = sh.run("f() { private o=1; g; }; g() { getopts a o -b; }; f");
-  EXPECT_EQ(g.err, "jfsh: o: can't change parameter attribute\n");   // no "bad option"
+  EXPECT_EQ(g.err, "g: o: can't change parameter attribute\n");   // no "bad option"
   EXPECT_EQ(g.rc, 0);
   auto u = sh.run("unset 'langinfo[CODESET]'; print not reached");
   EXPECT_EQ(u.out, "");
@@ -507,7 +507,7 @@ TEST(ModulesM11Review, FailedAssignmentKeepsTheBuiltinsStatus) {
 TEST(ModulesM11Review, ReadonlyElementCheckComesFirst) {
   Shell sh;
   auto r = sh.run("f() { readonly 'x[1]=3'; }; f");
-  EXPECT_EQ(r.err, "jfsh: readonly: x[1]: can't create readonly array elements\n");
+  EXPECT_EQ(r.err, "f:readonly: x[1]: can't create readonly array elements\n");
 }
 
 TEST(ModulesM11Review, ZptyNonBlockingReadsAfterTheHandshake) {
@@ -526,13 +526,13 @@ TEST(ModulesM11Review, SubscriptParensHoldBlanksAndBars) {
   EXPECT_EQ(r.out, "(a b)=2 (a|b)=1 a(b|c)=3 \nx Q z\nx Q z\n");
   EXPECT_EQ(r.err, "");
   auto g = sh.run("print -r -- x[a(b|c)]; print after");
-  EXPECT_EQ(g.err, "jfsh: no matches found: x[a(b|c)]\n");
+  EXPECT_EQ(g.err, "jfsh:1: no matches found: x[a(b|c)]\n");
   auto c = sh.run("case xb in x[a(b|c)]) print yes;; esac");
   EXPECT_EQ(c.out, "yes\n");
   EXPECT_EQ(sh.run("typeset -A h; h[)]=1").err, "jfsh:1: parse error near `)'\n");
-  EXPECT_EQ(sh.run("typeset -A h; h['a(b']=1").err, "jfsh: not an identifier: h['a(b']\n");
+  EXPECT_EQ(sh.run("typeset -A h; h['a(b']=1").err, "jfsh:1: not an identifier: h['a(b']\n");
   EXPECT_EQ(sh.run("typeset -A h; typeset 'h[a(b]=1'").err,
-            "jfsh: not an identifier: h[a(b]\n");
+            "jfsh:1: not an identifier: h[a(b]\n");
 }
 
 TEST(ModulesM11Review, SearchAssignmentOnScalarsAndOptions) {
@@ -553,7 +553,8 @@ TEST(ModulesM11Review, SearchAssignmentOnScalarsAndOptions) {
   EXPECT_EQ(one("a=(1 2 3); a[(I)9]=X; print -r -- $a"), "X 1 2 3\n");
   EXPECT_EQ(one("a=(1 2 3); a[(r)2,3]=X; print -r -- $a"), "1 X\n");
   EXPECT_EQ(one("a=(1 2 3 4); a[(r)2,(r)3]=X; print -r -- $a"), "1 X 4\n");
-  EXPECT_EQ(sh.run("a=(1 2 3); a[(R)9]=X").err, "jfsh: a: assignment to invalid subscript range\n");
+  EXPECT_EQ(sh.run("a=(1 2 3); a[(R)9]=X").err,
+            "jfsh:1: a: assignment to invalid subscript range\n");
 }
 
 TEST(ModulesM11Review, NonSearchFlagsFollowGetarg) {
@@ -566,8 +567,8 @@ TEST(ModulesM11Review, NonSearchFlagsFollowGetarg) {
   EXPECT_EQ(one("s='a b'; s[(w)3]=X; print -r -- $s"), "a X\n");
   EXPECT_EQ(one("typeset -A g2; typeset 'g2[(e)x]=1'; print -r -- ${(k)g2}"), "x\n");
   EXPECT_EQ(sh.run("typeset -A h=('*' 1); h[(ke)abc]=1").err,
-            "jfsh: h: attempt to set slice of associative array\n");
-  EXPECT_EQ(sh.run("a=(1 2 3); a[(e)]=X").err, "jfsh: bad math expression: empty string\n");
+            "jfsh:1: h: attempt to set slice of associative array\n");
+  EXPECT_EQ(sh.run("a=(1 2 3); a[(e)]=X").err, "jfsh:1: bad math expression: empty string\n");
   // get_strarg's delimiters: a bracket closes with its pair.
   EXPECT_EQ(one("a=(1 2 3); a[(rn(2))2]=X; print -r -- $a"), "1 2 3 X\n");
   EXPECT_EQ(one("a=(1 2 3); a[(n(2)r)[23]]=X; print -r -- $a"), "1 2 X\n");
@@ -578,7 +579,7 @@ TEST(ModulesM11Review, NonSearchFlagsFollowGetarg) {
   // Words of an empty scalar: none to assign to.
   for (const char* w : {"s=''; s[(w)1]=X", "s='  '; s[(w)1]=X", "s=; s[(ws:,:)1]=X",
                         "s=; s[(w)2]=X"})
-    EXPECT_EQ(sh.run(w).err, "jfsh: s: assignment to invalid subscript range\n") << w;
+    EXPECT_EQ(sh.run(w).err, "jfsh:1: s: assignment to invalid subscript range\n") << w;
 }
 
 TEST(ModulesM11Review, KeyFlagsOnArraysAndIndexRanges) {
@@ -594,16 +595,16 @@ TEST(ModulesM11Review, KeyFlagsOnArraysAndIndexRanges) {
   for (const char* r : {"a=(1 2 3); a[(i)2,3]=X", "a=(1 2 3); a[(I)2,3]=X",
                         "a=(1 2 3 4); a[(i)2,(i)3]=X", "a=(1 2 3); a[(i)2,-1]=",
                         "s=abc; s[(i)b,3]=X", "a=(1 2 3); print ${a[(i)2,3]}"})
-    EXPECT_EQ(sh.run(r).err, "jfsh: invalid subscript\n") << r;
+    EXPECT_EQ(sh.run(r).err, "jfsh:1: invalid subscript\n") << r;
   // zsh's quirk: += after an (i) search appends to the index.
   EXPECT_EQ(one("a=(x y z); a[(i)y]+=Q; print -r -- $a"), "x 2Q z\n");
   EXPECT_EQ(one("a=(x y z); a[(i)q]+=Q; print -r -- $a"), "x y z 4Q\n");
   // Without MULTIBYTE a byte is a character in the search.
   EXPECT_EQ(sh.run("setopt nomultibyte; typeset -A h; h=(k \xc3\xa9); h[(r)?]=X").err,
-            "jfsh: h: attempt to set associative array to scalar\n");
+            "jfsh:1: h: attempt to set associative array to scalar\n");
   EXPECT_EQ(sh.run("setopt nomultibyte; typeset -A h; h=(k \xc3\xa9); h[(r)??]=X\n"
                    "setopt multibyte").err,
-            "jfsh: h: attempt to set slice of associative array\n");
+            "jfsh:1: h: attempt to set slice of associative array\n");
 }
 
 TEST(ModulesM11Review, SubscriptLookaheadAtTheEndAndInAliases) {
@@ -621,7 +622,8 @@ TEST(ModulesM11Review, SubscriptLookaheadAtTheEndAndInAliases) {
     ::pclose(p);
     return out;
   };
-  EXPECT_EQ(run("setopt nonomatch; print -r -- a[[x]\\"), "a[[x]\\\n");
+  // (A backslash the input ends in is dropped, as zsh's.)
+  EXPECT_EQ(run("setopt nonomatch; print -r -- a[[x]\\"), "a[[x]\n");
   str as(46, 'a');
   str out = run("alias e='print a[" + as + " b]'\ne\n");
   EXPECT_NE(out.find("bad pattern: a[" + as + "\n"), str::npos) << out;
@@ -645,16 +647,16 @@ TEST(ModulesM11Review, LookaheadEndsAndCommandSubstitutions) {
   EXPECT_EQ(one("typeset -A h2; h2[$(print a | tr a b)]=1; print -r -- ${(kv)h2}"), "b 1\n");
   EXPECT_EQ(one("typeset -A h3; h3[$(print a >/dev/null; print c)]=1; print -r -- ${(kv)h3}"),
             "c 1\n");
-  EXPECT_EQ(sh.run("a[x&]=1").err, "jfsh: bad pattern: a[x\njfsh: command not found: ]=1\n");
+  EXPECT_EQ(sh.run("a[x&]=1").err, "jfsh:1: bad pattern: a[x\njfsh:1: command not found: ]=1\n");
   EXPECT_EQ(one("typeset -A h4; h4[<1-2>]=1; print -r -- ${(kv)h4}"), "<1-2> 1\n");
   EXPECT_EQ(one("typeset -A h5; h5[(<1-2>)]=1; print -r -- ${(kv)h5}"), "(<1-2>) 1\n");
   // Only `${` opens a brace that holds blanks.
-  EXPECT_EQ(sh.run("typeset -A h; h[{a b}]=1").err, "jfsh: bad pattern: h[{a\n");
+  EXPECT_EQ(sh.run("typeset -A h; h[{a b}]=1").err, "jfsh:1: bad pattern: h[{a\n");
   EXPECT_EQ(one("typeset -A h6; h6[${x:-a b}]=1; print -r -- ${(kv)h6}"), "a b 1\n");
   // Flag arguments are as written: no expansion.
   EXPECT_EQ(one("s='a,b,c'; s[(ws:$(print ,):)2]=Q; print -r -- $s"), "Q\n");
   EXPECT_EQ(sh.run("a=(x y z); a[(rn:$(print 2):)y]=Q").err,
-            "jfsh: bad math expression: operator expected at `(print 2)'\n");
+            "jfsh:1: bad math expression: operator expected at `(print 2)'\n");
 }
 
 TEST(ModulesM11Review, FlagsFromAnExpansionAreText) {
@@ -662,20 +664,20 @@ TEST(ModulesM11Review, FlagsFromAnExpansionAreText) {
   auto one = [&](const str& src) { return sh.run(src).out; };
   EXPECT_EQ(one("typeset -A h1; k=e; h1[($k)x]=1; print -r -- ${(kv)h1}"), "(e)x 1\n");
   EXPECT_EQ(one("typeset -A h2; k=i; h2[($k)x]=1; print -r -- ${(kv)h2}"), "(i)x 1\n");
-  str bad_b = "jfsh: bad math expression: operator expected at `b'\n";
+  str bad_b = "jfsh:1: bad math expression: operator expected at `b'\n";
   EXPECT_EQ(sh.run("a=(a b c); f=r; a[($f)b]=Q").err, bad_b);
   EXPECT_EQ(sh.run("a=(a b c); a[(`print r`)b]=Q").err, bad_b);
   EXPECT_EQ(sh.run("a=(a b c); k=r; a[(${k})b]=Q").err, bad_b);
   EXPECT_EQ(sh.run("integer i=5; f=r; i[($f)x]=7").err,
-            "jfsh: bad math expression: operator expected at `x'\n");
+            "jfsh:1: bad math expression: operator expected at `x'\n");
   EXPECT_EQ(sh.run("s='a b c'; f=w; s[($f)2]=Q").err,
-            "jfsh: bad math expression: operator expected at `2'\n");
+            "jfsh:1: bad math expression: operator expected at `2'\n");
   EXPECT_EQ(sh.run("a=(a b c d); k='(r)c'; a[2,$k]=Q").err,
-            "jfsh: bad math expression: operator expected at `c'\n");
+            "jfsh:1: bad math expression: operator expected at `c'\n");
   EXPECT_EQ(sh.run("a=(a b c d); k='(r)b'; a[$k,3]=Q").err,
-            "jfsh: bad math expression: operator expected at `b'\n");
+            "jfsh:1: bad math expression: operator expected at `b'\n");
   EXPECT_EQ(sh.run("a=(a b c); k='(r)b'; a[$k]+=Q").err,
-            "jfsh: bad math expression: operator expected at `b'\n");
+            "jfsh:1: bad math expression: operator expected at `b'\n");
   EXPECT_EQ(one("typeset -A h3; k='(e)x'; h3[$k]=v true; typeset -p h3"),
             "typeset -A h3=( ['(e)x']=v )\n");
 }
@@ -692,11 +694,11 @@ TEST(ModulesM11Review, TypesetElementRanges) {
   EXPECT_EQ(one("a=(a b c d); typeset a[(r)b,(r)c]=Q; print -r -- $a"), "a Q d\n");
   // An element assignment's error ends the line; typeset's status is 0.
   auto r = sh.run("typeset -A h; typeset h[@]=v; print not reached");
-  EXPECT_EQ(r.err, "jfsh: h: attempt to set slice of associative array\n");
+  EXPECT_EQ(r.err, "jfsh:1: h: attempt to set slice of associative array\n");
   EXPECT_EQ(r.rc, 0);
   // ... but 1 for a read-only parameter.
   auto ro = sh.run("readonly r=(1 2); typeset r[1]=v");
-  EXPECT_EQ(ro.err, "jfsh: read-only variable: r\n");
+  EXPECT_EQ(ro.err, "jfsh:1: read-only variable: r\n");
   EXPECT_EQ(ro.rc, 1);
 }
 
@@ -705,7 +707,7 @@ TEST(ModulesM11Review, RedirectionEndsTheSubscript) {
   TempDir td;
   // `>` ends the word: a bad pattern, which ends the line.
   auto r = run_in(sh, td.path, "a[(x)>f]=1; ls f");
-  EXPECT_EQ(r.err, "jfsh: bad pattern: a[(x)\n");
+  EXPECT_EQ(r.err, "jfsh:1: bad pattern: a[(x)\n");
   EXPECT_EQ(r.out, "");
 }
 
@@ -725,7 +727,7 @@ TEST(ModulesM11Review, SeparatorsWordsAndNegativeCounts) {
   EXPECT_EQ(one("s='a,b,c'; s[(s:,:)2]=Q; print -r -- $s"), "aQb,c\n");
   EXPECT_EQ(one("s=abc; s[(s:,:)2]=Q; print -r -- $s"), "aQc\n");
   EXPECT_EQ(sh.run("integer i=5; i[(s:x:)0]=7").err,
-            "jfsh: i: assignment to invalid subscript range\n");
+            "jfsh:1: i: assignment to invalid subscript range\n");
   // Words at a separator skip empty fields but the last.
   EXPECT_EQ(one("s='a,,b'; s[(ws:,:)2]=Q; print -r -- $s"), "a,,Q\n");
   EXPECT_EQ(one("s=',a,b'; s[(ws:,:)1]=Q; print -r -- $s"), ",Q,b\n");
@@ -742,7 +744,7 @@ TEST(ModulesM11Review, SeparatorsWordsAndNegativeCounts) {
   // Empty indexes after the flags.
   for (const char* e : {"integer i=5; i[(w)]=7", "integer i=5; i[(f)]=7",
                         "integer i=5; i[(s:x:)]=7"})
-    EXPECT_EQ(sh.run(e).err, "jfsh: bad math expression: empty string\n") << e;
+    EXPECT_EQ(sh.run(e).err, "jfsh:1: bad math expression: empty string\n") << e;
 }
 
 TEST(ModulesM11Review, FlaggedSecondBound) {
@@ -757,7 +759,7 @@ TEST(ModulesM11Review, FlaggedSecondBound) {
   // A bound left out after a search is bad arithmetic.
   for (const char* e : {"a=(a b c); a[(r)b,]=X", "s=abc; s[(r)b,]=X"}) {
     auto r = sh.run(e);
-    EXPECT_EQ(r.err, "jfsh: bad math expression: empty string\n") << e;
+    EXPECT_EQ(r.err, "jfsh:1: bad math expression: empty string\n") << e;
     EXPECT_EQ(r.rc, 1) << e;
   }
 }

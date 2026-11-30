@@ -113,6 +113,9 @@ struct AutoloadMark {
   // it loads (zsh's shfunc_set_sticky).
   sptr<const StickyEmulation> sticky{};
   str flags;   // zsh's "UtTkzc" letters, in that order
+  // `autoload +X` couldn't load it: a call runs nothing, status 0 (zsh's
+  // eval_autoload left dummy_eprog as its body), and it stays marked.
+  bool failed = false;
 };
 
 struct ExecContext {
@@ -336,6 +339,18 @@ struct EvalContextScope {
   ExecContext& ctx;
 };
 
+// Makes `name` what messages and %N name (zsh's scriptname) while it
+// lives: `(eval)` for an eval under EVAL_LINENO.
+struct ScriptNameScope {
+  ScriptNameScope(ExecContext& c, str name)
+      : ctx(c), saved(s::exchange(c.script_name, s::move(name))) {}
+  ~ScriptNameScope() { ctx.script_name = s::move(saved); }
+  ScriptNameScope(const ScriptNameScope&) = delete;
+  ScriptNameScope& operator=(const ScriptNameScope&) = delete;
+  ExecContext& ctx;
+  str          saved;
+};
+
 // Pushes a $funcstack frame for `name` while it lives.
 struct FuncFrame {
   using Frame = ExecContext::Frame;
@@ -480,6 +495,12 @@ struct Executor {
   // file becomes a body that, once run, calls what it defined
   // (CompiledProgram::run_after, zsh's EF_RUN).
   bool load_autoload(const str& name);
+  // load_autoload for a call: under FUNCTION_ARGZERO with $0 the name.
+  bool load_autoload_as_call(const str& name);
+  // The body of TRAPxxx function `name`, loaded first when it is marked
+  // with `autoload` (zsh's dotrap finds the undefined function); null
+  // when there is none.
+  ProgRef trap_function(const str& name);
   // Runs `args` as an external command, bypassing functions and builtins
   // (`command`), in the shell's current fds.
   int run_command(const vec<str>& args) {
@@ -508,6 +529,11 @@ struct Executor {
     ExecFlags flags = EF_NONE,
     vec<Assignment>  typeset_args = {},
     bool simple = false);
+  // exec_simple's work; it sets mFakeExec as it calls the builtin or
+  // function `exec` named, which exec_simple then ends the shell after.
+  // It takes (and may move from) exec_simple's own copies.
+  int exec_simple_command(vec<str>& args, vec<Assignment>& assigns, vec<Redirection>& redirs,
+                          ExecFlags flags, vec<Assignment>& typeset_args, bool simple);
 
   // Path to run for a command name: the name itself when it contains `/`,
   // otherwise a $PATH search (cached while HASH_CMDS is set).  Fails with
@@ -708,7 +734,8 @@ protected:
                       bool              may_fork    = false,
                       bool              noglob      = false,
                       bool              has_assigns = false,
-                      ForkKind*         kind        = nullptr);
+                      ForkKind*         kind        = nullptr,
+                      bool              typeset_cmd = false);
   // The precommand modifiers of a command (see parse_precommands).
   struct Precommands {
     enum class Only : s::uint8_t { Any, Builtin, External };
@@ -725,6 +752,12 @@ protected:
     bool via_command = false; // run through `command`: no longer special
   };
   Precommands parse_precommands(const vec<str>& args, bool noglob) const;
+  // What the words so far of a command name (see name_command).
+  // (ExecNoCommand, ExecNoParameter: exec's option words are followed by
+  // one that gave nothing, zsh's errors.)
+  enum class Naming : s::uint8_t { More, Plain, Magic, ExecNoCommand, ExecNoParameter };
+  Naming name_command(const vec<str>& words, const vec<bool>& tokens,
+                      const vec<s::size_t>& empties) const;
   // What a command of only `redirs` runs ($NULLCMD, $READNULLCMD, `:`), or
   // nothing: "redirection with no command".
   opt<str> null_command(const vec<Redirection>& redirs, bool prefixed) const;
@@ -810,6 +843,8 @@ private:
   };
 
   ExecContext& mCtx;
+  // The shell whose state messages named before this one (warn.h).
+  ExecContext* mPrevWarnCtx = nullptr;
   // The pipeline exec_pline is running, for current_job_text().
   const CompiledProgram* mPipeProg = nullptr;
   s::size_t              mPipePc   = 0;
@@ -861,6 +896,10 @@ private:
   // `( … )` there is reset as a subshell (exec_subsh).
   bool           mStageChild = false;
   bool           mHashFull  = false;   // fill_command_hash() since cleared
+  bool           mFakeExec  = false;   // see exec_simple_command
+  // The command exec_simple_cmd is about to run was parsed as the reserved
+  // word typeset (WC_TYPESET); exec_simple_command takes it.
+  bool           mTypesetCmd = false;
   s::uint8_t     mTrapChain = 0;   // run_trap handling what came during a trap
   str*           mCondTrace   = nullptr;   // xtrace text of the [[ ]] being run
   // `case` and `[[ = ]]` patterns compiled, by their text after expansion

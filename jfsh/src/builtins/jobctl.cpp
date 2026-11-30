@@ -16,6 +16,7 @@
 #include <jfsh/builtins/builtins.h>
 #include <jfsh/builtins/util.h>
 #include <jfsh/core/aliases.h>
+#include <jfsh/core/warn.h>
 #include <jfsh/exec/executor.h>
 #include <jfsh/parser/parser.h>
 
@@ -61,7 +62,7 @@ void for_each_named(const char* name, vec<str> specs, ExecContext& ctx, int& rc,
     if (not id) {
       // Under POSIX_BUILTINS without a word (zsh's getjob).
       if (not ctx.opts.get(OPT_POSIXBUILTINS))
-        s::fprintf(stderr, "jfsh: %s: %s\n", name, id.error().message.c_str());
+        zwarnnam(name, id.error().message);
       rc = implicit ? 1 : 127;
       continue;
     }
@@ -91,6 +92,9 @@ int builtin_trap(vec<str>& args, ExecContext& ctx) {
         str name = trap_function_name(sig);
         if (auto fn = ctx.functions.find(name); fn != ctx.functions.end())
           s::printf("%s\n", function_text(name, *fn->second).c_str());
+        else if (ctx.autoloads.contains(name))   // not loaded yet
+          s::printf("%s () {\n\t# undefined\n\t%s\n}\n", name.c_str(),
+                    autoload_stub_body(ctx, name).c_str());
         continue;
       }
       if (t.action != TrapAction::Command and t.action != TrapAction::Ignore) continue;
@@ -102,9 +106,14 @@ int builtin_trap(vec<str>& args, ExecContext& ctx) {
     return 0;
   }
 
+  // The TRAPxxx function goes with the trap, also one marked for autoload.
+  auto drop_function = [&](int sig) {
+    if (traps.get(sig).action != TrapAction::Function) return;
+    ctx.functions.erase(trap_function_name(sig));
+    ctx.autoloads.erase(trap_function_name(sig));
+  };
   auto reset = [&](int sig) {
-    if (traps.get(sig).action == TrapAction::Function)
-      ctx.functions.erase(trap_function_name(sig));
+    drop_function(sig);
     ctx.signals.set_trap(sig, TrapAction::Default);
   };
 
@@ -125,7 +134,7 @@ int builtin_trap(vec<str>& args, ExecContext& ctx) {
     auto parsed = ctx.executor->parse_string(action);
     if (not parsed) {
       ctx.executor->report_parse_error(parsed.error());
-      s::fprintf(stderr, "jfsh: trap: couldn't parse trap command\n");
+      zwarnnamf("trap", "couldn't parse trap command");
       return 1;
     }
     prog = s::move(*parsed);
@@ -135,7 +144,7 @@ int builtin_trap(vec<str>& args, ExecContext& ctx) {
   for (; i < args.size(); ++i) {
     auto sig = SignalTable::name_to_sig(args[i]);
     if (not sig) {
-      s::fprintf(stderr, "jfsh: trap: undefined signal: %s\n", args[i].c_str());
+      zwarnnamf("trap", "undefined signal: %s", args[i].c_str());
       rc = 1;
       continue;
     }
@@ -144,8 +153,7 @@ int builtin_trap(vec<str>& args, ExecContext& ctx) {
       continue;
     }
     // A trap set with `trap` replaces a TRAPxxx function.
-    if (traps.get(*sig).action == TrapAction::Function)
-      ctx.functions.erase(trap_function_name(*sig));
+    drop_function(*sig);
     if (action.empty()) ctx.signals.set_trap(*sig, TrapAction::Ignore);
     else                ctx.signals.set_trap(*sig, TrapAction::Command, action, prog,
                                          args[i] == "ERR" or args[i] == "SIGERR");
@@ -173,7 +181,7 @@ int builtin_jobs(vec<str>& args, ExecContext& ctx) {
         break; case 'r': running = true;
         break; case 's': stopped = true;
         break; default:
-          s::fprintf(stderr, "jfsh: jobs: bad option: -%c\n", c);
+          zwarnnamf("jobs", "bad option: -%c", c);
           return 1;
       }
     }
@@ -207,7 +215,7 @@ int builtin_jobs(vec<str>& args, ExecContext& ctx) {
 static int fg_bg(vec<str>& args, ExecContext& ctx, bool fg) {
   const char* name = fg ? "fg" : "bg";
   if (not ctx.signals.job_control()) {
-    s::fprintf(stderr, "jfsh: %s: no job control in this shell.\n", name);
+    zwarnnamf(name, "no job control in this shell.");
     return 1;
   }
   int rc = 0;
@@ -215,7 +223,7 @@ static int fg_bg(vec<str>& args, ExecContext& ctx, bool fg) {
     auto found = ctx.jobs.get(id);
     if (not found or ctx.aborting) return;
     if (not fg and found->get().is_running()) {
-      s::fprintf(stderr, "jfsh: bg: job already in background\n");
+      zwarnnamf("bg", "job already in background");
       rc = 1;
       return;
     }
@@ -299,7 +307,7 @@ static int wait_for(vec<str>& args, ExecContext& ctx) {
         rc = *st;
       } else {
         if (not ctx.opts.get(OPT_POSIXBUILTINS))
-          s::fprintf(stderr, "jfsh: wait: pid %s is not a child of this shell\n", arg.c_str());
+          zwarnnamf("wait", "pid %s is not a child of this shell", arg.c_str());
         rc = 127;
       }
       continue;
@@ -307,7 +315,7 @@ static int wait_for(vec<str>& args, ExecContext& ctx) {
     auto id = ctx.jobs.find(arg.starts_with('%') ? arg : "%" + arg);
     if (not id) {
       if (not ctx.opts.get(OPT_POSIXBUILTINS))
-        s::fprintf(stderr, "jfsh: wait: %s\n", id.error().message.c_str());
+        zwarnnamf("wait", "%s", id.error().message.c_str());
       rc = 127;
       continue;
     }
@@ -342,9 +350,9 @@ int builtin_disown(vec<str>& args, ExecContext& ctx) {
     auto found = ctx.jobs.get(id);
     if (not found) return;
     if (found->get().is_stopped())
-      s::fprintf(stderr,
-                 "jfsh: disown: warning: job is suspended, use `kill -CONT -%d' to resume\n",
-                 static_cast<int>(found->get().pgid));
+      zwarnnamf("disown",
+                "warning: job is suspended, use `kill -CONT -%d' to resume",
+                static_cast<int>(found->get().pgid));
     ctx.jobs.remove(id);
   });
   return rc;
@@ -395,9 +403,9 @@ opt<int> kill_signal_name(strv name, bool sig_any_case) {
 }
 
 int unknown_signal(strv name) {
-  s::fprintf(stderr, "jfsh: kill: unknown signal: SIG%.*s\n",
-             static_cast<int>(name.size()), name.data());
-  s::fprintf(stderr, "jfsh: kill: type kill -l for a list of signals\n");
+  zwarnnamf("kill", "unknown signal: SIG%.*s",
+            static_cast<int>(name.size()), name.data());
+  zwarnnamf("kill", "type kill -l for a list of signals");
   return 1;
 }
 
@@ -427,12 +435,12 @@ int kill_list(const vec<str>& args, s::size_t i) {
         continue;
       }
       strv rest = a.starts_with("SIG") ? a.substr(3) : a;
-      s::fprintf(stderr, "jfsh: kill: unknown signal: SIG%.*s\n",
-                 static_cast<int>(rest.size()), rest.data());
+      zwarnnamf("kill", "unknown signal: SIG%.*s",
+                static_cast<int>(rest.size()), rest.data());
       ++errors;
     } else if (not n.rest.empty()) {
-      s::fprintf(stderr, "jfsh: kill: unknown signal: SIG%.*s\n",
-                 static_cast<int>(n.rest.size()), n.rest.data());
+      zwarnnamf("kill", "unknown signal: SIG%.*s",
+                static_cast<int>(n.rest.size()), n.rest.data());
       ++errors;
     } else {
       // A number is an exit status, as WIFSIGNALED / WTERMSIG read it:
@@ -462,19 +470,19 @@ int builtin_kill(vec<str>& args, ExecContext& ctx) {
     if (a == "-l") return kill_list(args, i + 1);
     if (a == "-s" or a == "-n") {
       if (i + 1 >= args.size()) {
-        s::fprintf(stderr, "jfsh: kill: %s: argument expected\n", args[i].c_str());
+        zwarnnamf("kill", "%s: argument expected", args[i].c_str());
         return 1;
       }
       strv v = args[i + 1];
       if (a == "-n") {
         Number n = read_number(v);
         if (not n.rest.empty()) {
-          s::fprintf(stderr, "jfsh: kill: invalid signal number: %s\n", args[i + 1].c_str());
+          zwarnnamf("kill", "invalid signal number: %s", args[i + 1].c_str());
           return 1;
         }
         sig = static_cast<int>(n.value);
       } else if (v.empty()) {
-        s::fprintf(stderr, "jfsh: kill: -: signal name expected\n");
+        zwarnnamf("kill", "-: signal name expected");
         return 1;
       } else if (v == "0") {
         sig = 0;
@@ -488,14 +496,14 @@ int builtin_kill(vec<str>& args, ExecContext& ctx) {
     } else if (a != "--") {
       strv spec = a.substr(1);
       if (spec.empty()) {
-        s::fprintf(stderr, "jfsh: kill: -: signal name expected\n");
+        zwarnnamf("kill", "-: signal name expected");
         return 1;
       }
       if (s::isdigit(static_cast<unsigned char>(spec[0]))) {
         // A number goes to kill(2) as it is: `kill -99` fails there.
         Number n = read_number(spec);
         if (not n.rest.empty()) {
-          s::fprintf(stderr, "jfsh: kill: invalid signal number: %s\n", args[i].c_str());
+          zwarnnamf("kill", "invalid signal number: %s", args[i].c_str());
           return 1;
         }
         sig = static_cast<int>(n.value);
@@ -510,7 +518,7 @@ int builtin_kill(vec<str>& args, ExecContext& ctx) {
   }
   if (i < args.size() and (args[i] == "--" or args[i] == "-")) ++i;
   if (i >= args.size()) {
-    s::fprintf(stderr, "jfsh: kill: not enough arguments\n");
+    zwarnnamf("kill", "not enough arguments");
     return 1;
   }
 
@@ -521,14 +529,14 @@ int builtin_kill(vec<str>& args, ExecContext& ctx) {
       auto id = ctx.jobs.find(target);
       if (not id) {
         if (not ctx.opts.get(OPT_POSIXBUILTINS))
-          s::fprintf(stderr, "jfsh: kill: %s\n", id.error().message.c_str());
+          zwarnnamf("kill", "%s", id.error().message.c_str());
         ++errors;
         continue;
       }
       const Job& j = ctx.jobs.get(*id)->get();
       if (auto r = signal_job(j, sig); not r) {
-        s::fprintf(stderr, "jfsh: kill: kill %s failed: %s\n", target.c_str(),
-                   lower_first(s::strerror(errno)).c_str());
+        zwarnnamf("kill", "kill %s failed: %s", target.c_str(),
+                  lower_first(s::strerror(errno)).c_str());
         ++errors;
         continue;
       }
@@ -543,7 +551,7 @@ int builtin_kill(vec<str>& args, ExecContext& ctx) {
       return c == '-' or s::isdigit(static_cast<unsigned char>(c));
     });
     if (not anum) {
-      s::fprintf(stderr, "jfsh: kill: illegal pid: %s\n", target.c_str());
+      zwarnnamf("kill", "illegal pid: %s", target.c_str());
       ++errors;
       continue;
     }
@@ -555,8 +563,8 @@ int builtin_kill(vec<str>& args, ExecContext& ctx) {
     if (value < INT32_MIN or value > INT32_MAX) err = ESRCH;
     else if (::kill(static_cast<Pid>(value), sig) != 0) err = errno;
     if (err) {
-      s::fprintf(stderr, "jfsh: kill: kill %s failed: %s\n", target.c_str(),
-                 lower_first(s::strerror(err)).c_str());
+      zwarnnamf("kill", "kill %s failed: %s", target.c_str(),
+                lower_first(s::strerror(err)).c_str());
       ++errors;
     }
   }

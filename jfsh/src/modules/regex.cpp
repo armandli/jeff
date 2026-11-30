@@ -30,6 +30,7 @@
 #include <regex.h>
 
 #include <jfsh/core/aliases.h>
+#include <jfsh/core/warn.h>
 #include <jfsh/exec/executor.h>
 #include <jfsh/modules/support.h>
 
@@ -40,7 +41,7 @@ namespace {
 void regerrwarn(int r, const regex_t* re, strv msg) {
   char buf[512];
   ::regerror(r, re, buf, sizeof buf);
-  s::fprintf(stderr, "jfsh: %.*s: %s\n", static_cast<int>(msg.size()), msg.data(), buf);
+  zwarnf("%.*s: %s", static_cast<int>(msg.size()), msg.data(), buf);
 }
 
 // The characters in the first `len` bytes of `p` (zsh's MB_CHARLEN loop).

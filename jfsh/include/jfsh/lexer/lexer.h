@@ -223,7 +223,9 @@ struct Lexer {
   // After a `((` token (and with nothing peeked past it): the raw text up
   // to the `))` that closes it, with nested parentheses kept.  nullopt when
   // the input ends first.
-  opt<str> read_arith();
+  // At the end of the input it notes zsh's error, `parse error near` the
+  // text (with `for_parts`, `for ((…))`'s, its last part).
+  opt<str> read_arith(bool for_parts = false);
 
   // Inside [[ ]], after a `=`, `==`, `!=` or `=~` token (and with nothing
   // peeked past it): the pattern or regex operand as written.  Unlike a
@@ -249,6 +251,14 @@ struct Lexer {
   // The input ended inside a quote, after a trailing backslash, or before
   // a here-document's delimiter line: more input would continue it.
   bool incomplete() const noexcept { return mIncomplete; }
+  // zsh's error for the word the input ended inside (`unmatched "`,
+  // `closing brace expected`, …), with the line it ended on; none when it
+  // ended in no such word (a here-document, a backslash-newline).
+  const opt<ShellError>& word_error() const noexcept { return mWordError; }
+  // Inside a function definition's body zsh counts that error's line from
+  // the line the body starts on (par_funcdef sets lineno to 0); -1 outside.
+  int  func_line() const noexcept { return mFuncLine; }
+  void set_func_line(int line) noexcept { mFuncLine = line; }
   // The text of the last token consumed ("\n" for a newline), which zsh
   // names in a parse error at the end of the input; empty before any.
   const str& last_text() const noexcept { return mLastText; }
@@ -264,6 +274,7 @@ protected:
   LexToken newline_token();
   void     read_heredoc_bodies();
   bool     is_keyword(strv s) const noexcept;
+  void     note_word_error(strv text);
 
 private:
   struct HeredocSpec {
@@ -274,6 +285,7 @@ private:
 
   LexInput          mSrc;
   opt<LexToken>     mPeeked;
+  opt<ShellError>   mWordError;
   str               mLastText;
   // Captured as each token starts (see read_token).
   sptr<const vec<str>> mTokAliases;
@@ -281,15 +293,16 @@ private:
   vec<s::pair<s::size_t, s::size_t>>* mSpans = nullptr;
   s::size_t            mTokBegin = 0;
   const OptionState*   mOpts     = nullptr;
+  vec<LexFlags>        mStateStack;
+  vec<HeredocSpec>     mHeredocQueue;
+  vec<str>             mHeredocBodies;
+  int                  mFuncLine = -1;
+  LexFlags             mFlags    = LEX_NORMAL;
   bool                 mTokAfterBlank = false;
   bool                 mHadHeredoc    = false;
   bool                 mTokInAlias    = false;   // (spans) it began in alias text
-  LexFlags          mFlags       = LEX_NORMAL;
-  bool              mAliasExpand = true;
-  bool              mIncomplete  = false;
-  vec<LexFlags>     mStateStack;
-  vec<HeredocSpec>  mHeredocQueue;
-  vec<str>          mHeredocBodies;
+  bool                 mAliasExpand   = true;
+  bool                 mIncomplete    = false;
 };
 
 }  // namespace jfsh
