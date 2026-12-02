@@ -84,16 +84,22 @@ int zcond_regex_match(const str& lhstr, const str& rhre, ExecContext& ctx) {
     };
     vec<str> arr;
     for (s::size_t n = start; n <= re.re_nsub; ++n) arr.push_back(text(matches[n]));
+    // A parameter that can't be set (read-only) is zsh's zerr: told once,
+    // and the command line ends.
     if (bash) {
-      (void)ctx.params.set_array("BASH_REMATCH", s::move(arr));
+      (void)set_aparam(ctx, "BASH_REMATCH", s::move(arr));
     } else {
       int one = ctx.opts.get(OPT_KSH_ARRAYS) ? 0 : 1;
       const regmatch_t& m = matches[0];
-      (void)ctx.params.set_scalar("MATCH", text(m));
       s::int64_t offs = chars(lhstr.c_str(), static_cast<s::size_t>(m.rm_so), mb);
-      (void)set_iparam(ctx, "MBEGIN", offs + one);
-      offs += chars(lhstr.c_str() + m.rm_so, static_cast<s::size_t>(m.rm_eo - m.rm_so), mb);
-      (void)set_iparam(ctx, "MEND", offs + one - 1);
+      s::int64_t end  = offs + chars(lhstr.c_str() + m.rm_so,
+                                     static_cast<s::size_t>(m.rm_eo - m.rm_so), mb);
+      if (not ctx.executor->assign_var("MATCH", text(m))
+          or not set_iparam(ctx, "MBEGIN", offs + one)
+          or not set_iparam(ctx, "MEND", end + one - 1)) {
+        ::regfree(&re);
+        return ret;
+      }
       if (re.re_nsub) {
         vec<str> mbegin, mend;
         for (s::size_t n = 1; n <= re.re_nsub; ++n) {
@@ -108,9 +114,8 @@ int zcond_regex_match(const str& lhstr, const str& rhre, ExecContext& ctx) {
           o += chars(lhstr.c_str() + g.rm_so, static_cast<s::size_t>(g.rm_eo - g.rm_so), mb);
           mend.push_back(s::to_string(o + one - 1));
         }
-        (void)ctx.params.set_array("match", s::move(arr));
-        (void)ctx.params.set_array("mbegin", s::move(mbegin));
-        (void)ctx.params.set_array("mend", s::move(mend));
+        (void)(set_aparam(ctx, "match", s::move(arr)) and set_aparam(ctx, "mbegin", s::move(mbegin))
+               and set_aparam(ctx, "mend", s::move(mend)));
       }
     }
   } else if (r != REG_NOMATCH) {

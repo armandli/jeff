@@ -84,6 +84,13 @@ struct Expander {
   // Text that isn't a word of the script ($mailpath messages): no process
   // substitution.
   void no_process_substitution() noexcept { mProcSubst = false; }
+  // A `[[ ]]` run with no job of its own (a simple sublist, zsh's
+  // execsimple): a process substitution has nothing to wait for it there,
+  // and is zsh's "cannot be used here" error.
+  void process_substitution_needs_job() noexcept { mProcSubstNoJob = true; }
+  // The right side of `[[ a = b ]]`: a process substitution in the
+  // pattern runs, as zsh's cond_subst runs it.
+  void pattern_process_substitution() noexcept { mPatternProcSubst = true; }
 
   // The elements of `name=(…)`: `src` is the text between the parentheses,
   // split into shell words that are then expanded like arguments.
@@ -123,6 +130,7 @@ struct Expander {
   ExecContext& ctx()  noexcept { return mCtx; }
   void         note_subst_status(int rc) noexcept { mSubstStatus = rc; }
   bool         process_substitution() const noexcept { return mProcSubst; }
+  bool         process_substitution_no_job() const noexcept { return mProcSubstNoJob; }
   // SH_FILE_EXPANSION's `~` and `=cmd` in a word as written (zsh's filesub
   // in prefork): the word rewritten, the expansions quoted into it.  Also
   // after the first `=` and the `:`s past it with `assign` (a
@@ -140,6 +148,8 @@ private:
   GlobHooks    mGlobHooks;
   opt<int>     mSubstStatus;
   bool         mProcSubst = true;
+  bool         mProcSubstNoJob = false;
+  bool         mPatternProcSubst = false;
   opt<bool>    mTypesetWords;   // see typeset_words
   opt<int>     mCshList;   // see csh_list_begin
   opt<vec<str>> mGlobAssign;   // see glob_assign

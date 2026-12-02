@@ -5688,7 +5688,8 @@ Left after the M13 review:
 - `f() { … } > log` / `function f { … } 2>&1`: the redirections become
   part of the body (`{ … } > log` as its one command) and apply on every
   call; `functions f` prints them after the closing brace.
-- `f() {}` and `function g {}` define functions with an empty body.
+- `f() {}` defines a function with an empty body (`function g {}` is zsh's
+  definition of `g` and `{}`, see the review fixes).
 - `< <(cmd)`, `> >(cmd)` and `2> >(cmd)`: a process substitution as a
   redirection target joins the fd to the pipe.  (Since the M2 review
   `< =(cmd)` reads the file.)
@@ -5716,8 +5717,318 @@ Left after the M13 review:
 - 13 new tests in `tests/compound_test.cpp`, 9 in `tests/cond_test.cpp`.
 
 **Left**
-- xtrace of `=~` prints `lhs =~ rhs`; zsh prints its internal
-  `-regex-match` / `-pcre-match` form.
+- (Fixed in the review: xtrace of `=~` prints zsh's `-regex-match` /
+  `-pcre-match` form.)
+
+**Review fixes** (branch `jfsh-m14-review`), against zsh 5.9: 852 probes in
+the review's corpora (`c/*.txt` in the review harness, each run with `zsh -f`,
+main's jfsh and the branch's, as a -c string and as a script file), zsh's own
+A01grammar, A04redirect, A07control, C02cond, C04funcdef, D07multibyte,
+E02xtrace and V07pcre run under jfsh with zsh's harness, and the M10, M11 and
+M13 corpora (no regressions).  What M14 claimed is now as zsh has it, with
+these fixes:
+- **`if` is zsh's par_if**: after a `{ … }` branch comes `elif`, `else`, `fi`
+  or a separator, which ends the `if`, so `if c { a }` at the very end of a -c
+  string, `if c { a } | cat` and `f() { if c { a } }` are zsh's parse errors,
+  a newline then `else {` too, and `if c { a } fi` works; an `else` after a
+  braced branch takes `{ … }`, any other runs to `fi` (`if c { a } else b;
+  fi`); the token after a bad one is the one the error names, as zsh reads
+  past it.
+- **Short bodies are zsh's par_list1**: separators (`;` too) are skipped
+  before the body, and where no command starts the body is empty (`for i in a
+  b` then a newline or the end, `repeat 2`, `{ for i (a b) }`, `while true; {
+  … }` with the braces as the condition); read a line at a time (stdin, the
+  editor) the end of the line waits for the body (`is_incomplete`'s
+  `PARSE_MORE`), as zsh's lexer reads on.  `{` and `{}` where a command may
+  start are split as zsh's lexer splits them (`if c {}`, `else {}`, `always
+  {}`, `case w {}`).
+- **`for`/`foreach` are zsh's par_for**: `foreach name;` loops over `$@`;
+  separators may come between the words of `( … )`; `()` is no list (`for i
+  (); cmd` runs an anonymous function as the body); a `(` after a newline
+  opens none; `{` is a word of the list; `for (( … ))`'s parts keep no
+  leading blanks (`functions` prints `for ((i=0; i<2; i++))`).
+- **`case word { … }`**, zsh's other short form, with `}` or `esac` ending
+  the arms where a pattern would be.
+- **`function` is zsh's par_funcdef**: `-T` and then `--` are taken (the
+  tracing `-T` asks for is M17's), every word up to a lone `{` is a name
+  (`function g {}` defines `g` and `{}`, the next command its body), and a
+  short body after `function` is an optional sublist under SHORT_LOOPS;
+  `f()` at the end names `()` in its error.
+- **Function redirections**: `f() { … } > x` is marked in its wordcode
+  (`WC_FUNCDEF_REDIRS`, `CompiledProgram::redir_body`), so a body that is
+  itself a redirected group (`f() { { … } > x }`) and a nested definition
+  print as zsh prints them; an anonymous function's redirections, also among
+  its arguments (`() { … } > x arg`), are the call's.
+- **Process substitution targets** as zsh's par_redir and getpipe: `<>`
+  joins either kind (printed `< <(…)`); `>>`, `&>`, `>&`, `&>>`, `>>|` and
+  `> =(…)` take the path as a file; `> <(…)` and `< >(…)` are parse errors;
+  `< <(cmd)x` is "invalid syntax for process substitution in redirection".
+  The shell waits for the process of a redirection, and of a `>(…)`
+  argument or assignment, of a command it runs itself (zsh's auxiliary
+  processes of the job; `exec 3> >(…)` and a forked external don't), so `echo
+  out > >(cat); echo after` prints in order.  In a `[[ ]]` run as a simple
+  sublist a process substitution is zsh's "process substitution <(…) cannot
+  be used here"; in a pipeline, after `!` or in the background it runs.
+- **xtrace of `[[ ]]`, `(( ))` and `for (( ))`** as zsh's execcond, evalcond,
+  execarith and execfor: the line is written as it is evaluated (a pending
+  trace in `core/warn`, `xtrace_pending()`, which messages and trace lines
+  write out first and a forked command substitution writes as zsh's child
+  flushes the stderr buffer it inherited), so an error lands inside it
+  (`[[zsh:1: unknown condition: -n⏎ ]]`, `((  1/0 zsh:1: division by zero⏎
+  ))`); `=~` shows as `-regex-match`/`-pcre-match` with its words as
+  written, a module's condition as tracemodcond does (its name's `-` the
+  Dash token, as zsh prints it), `[[ word ]]` as `-n word`, numeric operands
+  expanded, the pattern of `=`, `==`, `!=` as quote_tokenized_output (an
+  empty one as nothing, `\$`, a leading `\=`) and expanded a second time,
+  as zsh does under xtrace; `for (( ))` traces its parts.
+- `[[ -x ]]` alone is par_cond_multi's condition with no arguments, printed
+  `[[ -x  ]]`; `||` goes on after `-o nosuchoption`'s status 3; a
+  read-only `$MATCH`/`$match`/`$BASH_REMATCH` is zsh's "read-only variable"
+  error that ends the line; PCRE2's compile errors and UTF-8 match errors are
+  given in the PCRE words and numbers zsh 5.9 prints (`missing )`, `nothing
+  to repeat`, `[-10]`).
+- A redirection of a compound command whose expansion fails (`{ … } >
+  $((1/0))`) ends the command line, as for a simple command.
+- The CHLD trap runs once for each background job that finishes or stops
+  (zsh's update_job, `job != thisjob`), not for every child: a foreground
+  command, a subshell, a command substitution or a process substitution the
+  shell now waits for runs none (`JobTable::take_child_events`).
+- Tests: `CompoundM14Review.*` (12) in `tests/compound_test.cpp`,
+  `CondM14Review.*` (7) in `tests/cond_test.cpp`, `TrapsM14Review.*` (1) in
+  `tests/jobs_test.cpp`.
+
+Round 1: a `( … )` subshell's redirection that fails to expand fails just
+the subshell (status 1, even `${x?}`), as zsh expands them in the child; the
+line goes on (the compound-command fix had ended it).  The CHLD trap runs
+once per job also when several end together: the runs held back while the
+trap ran are owed to SIGCHLD (`mChildOwed`), not lost when it is queued
+again; a job `wait` finds reaped already counts (`JobTable::mark_reaped`);
+and `wait` goes on after a CHLD trap, as zsh's waitjob (a trapped SIGCHLD
+no longer ends it).  `{fd}< <(cmd)` and `{fd}> >(cmd)` keep the name: the
+pipe goes to a new fd of 10 or more, left open, its process not waited
+for.  A compound command's here-documents are printed after its closing
+word and redirections (`} <<EOF`, `fi <<EOF`, `() { … } x <<EOF`), so
+`functions` output reads back.  `>>(cmd)` is `>` and `>(cmd)`; `always`
+where a command starts is a command word; a process substitution that
+"cannot be used here" leaves the condition going on with the word as
+written (`[[ -n <(x) ]]` is then 0, as in zsh), and an expansion that fails
+in the trace of a pattern shows the word as written (`[[ a = =a ]]`).
+Tests: `CompoundM14Review.SubshellRedirectionErrorFailsJustTheSubshell`,
+`…NamedFdForAProcessSubstitution`, `…HereDocumentsOfACompoundFollowItsEnd`,
+`…ZshLexingOfRedirectionsAndAlways`, `TrapsM14Review.ChldTrapRunsOncePerJob`.
+
+Round 2: a command whose words or redirections fail to expand sets `$?` to 1 as
+it returns, so a forked pipeline stage exits 1 (`{ … } 2> $((1/0)) | cat` gives
+`$pipestatus` `1 0`, PIPE_FAIL 1). `x<(cmd)` is one word in `[[ ]]` too; the
+pattern of `=`, `==`, `!=` runs a process substitution (zsh's cond_subst), so
+`[[ x = <(echo) ]]` as a simple sublist is "cannot be used here" with status 2
+and in a pipeline compares with `/dev/fd/N`. `<<(cmd)` is `<` and `<(cmd)`;
+`always` can be a loop's name. The "cannot be used here" error has an ErrorKind
+of its own (`ProcSubstNoJob`); `mCondNoJob` is saved and restored around each
+`[[ ]]`. While `wait` waits, a SIGCHLD reaps and runs the CHLD trap alone
+(`handle_child_signal` then, `children_ended` since Round 8), leaving other
+signals pending to end the wait (`wait $p` with a USR1 trap is 158 again); a
+job that ended and was forgotten while `wait` waited for another gives the
+status its last process left, not 127; and a trapped signal that came as the
+process ended still ends the wait (128 + it), as zsh's waitjob looks at the
+signal first.
+Tests: `CompoundM14Review.FailedRedirectionExpansionGivesTheStageStatus`,
+`…HereDocumentArrowBeforeAProcessSubstitution`,
+`CondM14Review.ProcessSubstitutionInsideACondWord`,
+`…ProcessSubstitutionInThePattern`,
+`TrapsM14Review.OtherTrappedSignalsStillEndWait`,
+`…WaitForAJobForgottenMeanwhile`.
+
+Round 3: the jobs that end while the CHLD trap waits for a command (its
+own `wait` too) are SIGCHLDs zsh drops there: `drop_trap_signals` now
+discards their count, so a trap that starts a job and waits for it no
+longer runs again (or for ever); `n=0; trap '((n++)); wait' CHLD; …; wait`
+is 1.  `wait $pid` for a job forgotten meanwhile gives the status it left.
+Under MONITOR `wait` reports the job it saw end (`[1]  + done  sleep 1`)
+before the CHLD trap, as zsh's update_job, with or without a trap (main
+printed it after the trap, or not at all).  `run_child_trap` serves both
+`handle_signals` and `wait` (now `children_ended`); `JobTable::clear` resets the
+count; `wait %N` checks the job is still the one it named (a trap may
+reuse the number).  Tests: `TrapsM14Review.ChldTrapThatWaitsRunsOnce`,
+`…WaitPidForAJobForgottenMeanwhile`,
+`InteractiveM14Review.WaitReportsTheJobThatEnded`.
+
+Round 4: `wait`'s report of a job follows zsh's zwaitjob and update_job:
+the job it names is reported first if it had changed already (under any
+NOTIFY setting); one that ends while it waits is reported only under
+NOTIFY (before the CHLD trap), and under NO_NOTIFY left for the next prompt
+(`drop_if_done` keeps it); only with job control (`Executor::job_control`,
+so not in a subshell or a command substitution); and on the terminal
+(`Executor::report_job`, the tty fd) rather than stderr, so `wait
+2>/dev/null` still shows it.  Tests:
+`InteractiveM14Review.WaitReportsAsNotifyAndJobControlSay`,
+`TrapsM14Review.WaitForAJobNumberStaysWithItsJob`.
+
+Round 5: under NO_NOTIFY `jobs`, `fg`, `bg`, `wait` and `disown` first
+report what was left for the prompt and drop the done jobs
+(`Executor::scan_jobs`, zsh's scanjobs at the start of bin_fg), so after
+`wait %1` a `fg` is "no current job" (1), a second `wait %1` or `disown
+%1` "no such job" (127), `wait $p; wait $p` "not a child of this shell",
+and a loop of `cmd & wait $!` reuses the job numbers.  The `[1] 4242` line
+of `cmd &` is written with job control only and on the terminal
+(`Executor::write_tty`), as zsh: not in `$(…)`, a subshell or under `set
++m`, and not hidden by `2>/dev/null`.  Test:
+`InteractiveM14Review.JobBuiltinsScanJobsUnderNoNotify`.
+
+Round 6: the job reports of `wait`, `jobs` and the scan follow
+LONG_LIST_JOBS (`[1]  + 4242 done  sleep 1`), and the prompt's report is
+the same scan (`Executor::report_jobs`), on the terminal as zsh writes it
+to shout, so `exec 2>/dev/null` no longer hides it; `jobs -y` says "bad
+option" before it reports anything.  Tests:
+`InteractiveM14Review.JobReportsFollowLongListJobs`, and in
+`…JobBuiltinsScanJobsUnderNoNotify` the `[1] PID` line matched exactly,
+`set +m` (no line) and `bg`/`jobs` after `wait %1`.
+
+Round 7: under NOTIFY a done job that `wait` reports while it waits for
+another goes at once, as zsh's printjob deletes it (it leaked into
+`$jobstates` and `fg`), and the prompt's report drops every done job
+(see Round 8 for what `wait` reaps while it waits).  ^Z's `suspended`
+line and fg/bg's `continued` go to the terminal (`write_tty`, which uses
+`write_all`), so `exec 2>/dev/null` no longer hides them.
+`JobTable::notify_changes` is gone (its test is
+`JobTable.ChangeIsTakenOnce`).  Tests:
+`InteractiveM14Review.JobsReportedDuringWaitGo`,
+`…SuspendedAndContinuedGoToTheTerminal`.
+
+Round 8: `wait` waits for any child (`waitpid(-1)`), as zsh's waitjob: every job
+that ends meanwhile, the waited-for one too, is reported under NOTIFY and
+dropped (so `sleep .6 & sleep .1 & wait %1; wait %2` reports `[2]` first and the
+second `wait` is "no such job", 127) and runs the CHLD trap as it ends
+(`Executor::children_ended`); a child another wait by pid looks for finds its
+status recorded in its job, as after `SignalManager::reap`. When the CHLD trap
+waits for a command, the jobs that ended meanwhile are reaped there and their
+SIGCHLDs dropped, as zsh's handler reaps them while the trap's command runs
+(`trap 'echo c; sleep .1' CHLD; … & … & wait` runs once). These reports, and the
+NO_NOTIFY scan of the job builtins, leave the foreground job alone
+(`report_jobs(true)`): a pipeline whose last stage runs in the shell and calls
+`wait` (`seq 3 | while …; do sleep .1 & wait $!; done`) is no longer reported,
+dropped and left for the shell to exit on.
+Tests:
+`InteractiveM14Review.WaitInAPipelineStageLeavesTheForegroundJob`,
+`…WaitReportsOtherJobsAsTheyEnd`.
+
+Round 9: ^Z while `wait` waits in a pipeline's last stage run in the
+shell (`cat | { sleep 1 & wait $!; }`) only says "job can't be
+suspended": `children_ended` continues the stopped stages before it
+reports, `report_jobs(true)` skips the shell's own pipeline job, and
+`JobTable::update` makes only a background job current when it stops (the
+executor does it for a foreground one where it reports the stop), so the
+later `[2]  + done` keeps its `+`.  While the last stage of a pipeline runs
+in the shell, the job of its forked stages is flagged `JOB_CURSH` and
+their end runs the CHLD trap, as zsh's (job != thisjob): `trap 'echo c'
+CHLD; (sleep .1; exit 3) | { sleep .3; echo in; }` gives `c in` (main `c c
+in`, Round 8 `in`); the flag goes before the final wait for them, so `true
+| true` and `sleep .1 | cat` still run no trap.  `handle_child_signal`,
+left without callers in Round 8, is gone.
+`TrapsM14Review.OtherTrappedSignalsStillEndWait` no longer depends on
+whether the CHLD trap of the sender job runs first.  Tests:
+`TrapsM14Review.ChldTrapForStagesOfAPipelineRunInTheShell`, a
+`drop_trap_signals` row in `…ChldTrapThatWaitsRunsOnce` (`trap 'echo c;
+sleep .2' CHLD; sleep .1 & sleep .15 & sleep .4 & wait %3` is `c c`),
+`InteractiveM14Review.SuspendInAPipelineStageWaitIsNoJob`,
+`JobTable.AForegroundJobDoesNotBecomeCurrentOnUpdate` (was
+`…OnlyBecomesCurrentWhenItStops`).
+
+**Left** (after the review)
+- `function -T` is parsed but the function isn't traced: function tracing
+  (`functions -t/-T`) is M17's.
+- `$ZSH_SUBSHELL` (M17).
+- With MULTIOS zsh concatenates input redirections (`cat < <(a) < <(b)`, `echo
+  a | cat - < <(b)`, `<<< x < <(y)`): the M2 Left item.
+- `cat <> >(cmd)`: zsh's `cat` reads the write end and fails (EBADF); jfsh's
+  gets end of file.
+- PCRE errors that PCRE2 finds at another place than PCRE does (`(?`, `(?<`,
+  `(?P`, `\g`) keep PCRE2's message.
+- Error tokens jfsh's lexer reads whole where zsh splits them: `function g {
+  } {}` names `{}` (zsh `{`), `case a in { (a)` names `(a)` (zsh `(`).
+- `test`/`[` with `<`, `>` and `-o option` keep the POSIX 2024 behaviour
+  (zsh 5.9 says "condition expected" and "too many arguments").
+- The assignment trace of `x=$(cmd)` doesn't repeat `x=` in the child's
+  trace as zsh's buffered stderr does (xtrace of assignments, not M14's).
+- Redirections are all expanded before any is made, so `cat {fd}<file
+  <&$fd` (`$fd` set by the first) is "file number expected" (as on main).
+- `() { … } {fd}>&1 arg`: zsh's anonymous-function argument loop takes
+  `{fd}` as an argument; jfsh takes the named-fd redirection.
+- A function defined with a redirection applies it inside the call, so an
+  error expanding it names the function (`f: division by zero`); zsh's
+  shf->redir names the caller.
+- `( kill -TERM $$; sleep .1; echo survived ) | cat`: zsh's `cat` dies with
+  the shell; jfsh's prints `survived` (also on main; timing-dependent).
+- A new fd for `{fd}<…` may be a different number from zsh's (12 for 11).
+- A `( … )`'s redirections are expanded in the parent, so their side
+  effects (`> ${x::=f}`, `> $((y=3))f`) stay; zsh makes them in the child
+  (also on main).
+- The CHLD trap: it waits for the end of a foreground command (zsh runs
+  it at once); `wait` with no arguments doesn't wait for jobs the trap
+  started; a signal sent from inside it during `wait`.
+- `trap 'trap - CHLD; (exit 9) &' CHLD; (sleep .1; exit 3) & wait %1`:
+  zsh waits on the job slot, which the trap's job takes, and gives 9; jfsh
+  stays with the job it named and gives 3 (as main).
+- Under NOTIFY zsh reports each job as it ends, also during a foreground
+  command; jfsh after that command, or at the prompt (while `wait` waits
+  it reports each job as it ends, as zsh).
+- `wait` with no arguments ends at a trapped signal (158); zsh's goes on
+  waiting.  Under load a CHLD trap for a job that ended with a signal sent
+  to the shell may run before that signal's trap (jfsh handles pending
+  signals by number, zsh in the order they came).
+- Without job control `wait %1 %2` gives %2's status where zsh, having
+  forgotten the job while it waited for %1, sometimes says `%2: no such
+  job` (127); for two jobs neither can name zsh stops at the first
+  message, jfsh reports both (as main).
+- Without job control `wait $p` for a process that gets stopped gives 0
+  (zsh 145); with it, zsh waits on until the job is continued, jfsh gives
+  145 (as main).
+- `kill -CONT %1; wait %1` after ^Z is "no such job": `JobTable::find`
+  takes only background or stopped jobs.
+- A bare `wait` in a pipeline's last stage run in the shell: zsh waits for
+  the pipeline's other stages too, and `$pipestatus` is then the last
+  stage's alone (`print -n | { sleep .1 & wait; }` is `0`, jfsh `0 0`).
+- A USR1 trap that runs `(exit 8) & wait $!` while `wait $p` waits: zsh's
+  outer `wait` goes on and gives 0, jfsh's ends with 158.
+- ^C during `cat | { sleep 1 & wait $!; echo w=$?; }`: zsh kills the
+  `sleep` and ends the line; jfsh prints `w=0`.
+  ^Z there: zsh says "job can't be suspended" twice and gives `w=146`;
+  jfsh says it once and gives `w=0` (as main).
+- Job numbers while a foreground command holds a job of its own (a
+  process substitution, a `wait` a trap interrupts): zsh's job for it
+  takes a number (`[2]`, `[4]`), jfsh's background job the lower one.
+- `zsh -f -m -c 'sleep 1 & wait'` and `setopt monitor` in -c: zsh turns
+  job control on and writes `[1] PID` to stdout; jfsh refuses the option,
+  and `write_tty` falls back to stderr where zsh falls back to stdout.
+- `(jobs)` and `$(jobs)` list the parent's jobs in zsh, none in jfsh.
+- A job started while another is suspended has its done line marked `+`
+  (zsh `-`), as on main.
+- Under NO_NOTIFY `seq 2 | while read i; do sleep .1; jobs; done`: zsh's
+  `jobs` lists the foreground job as `seq 2` (and `$pipestatus` is `1`);
+  jfsh lists nothing.
+- After `wait %2` under NO_NOTIFY zsh marks both prompt lines `+`; jfsh
+  marks the first `-` (all three as on main).
+- `kill %1` on a job that finished: zsh 0, jfsh 1; `wait %1 &` in a
+  subshell: zsh says "can't manipulate jobs in subshell"; under NOTIFY a
+  job that ends during a foreground command isn't reported at once, so
+  `fg` and `disown` still find it; reading `$jobstates` or `$jobtexts`
+  under NO_NOTIFY doesn't drop the done jobs as zsh's does (all as on
+  main).
+- `wait $p` for a job that is stopped: zsh returns 145 as it stops, jfsh
+  137 after the kill; an interactive `wait` interrupted by ^C returns 130
+  (zsh goes on waiting); `trap 'echo c; (sleep .05) &' CHLD` runs once
+  (zsh again for each job the trap started); the TERM/CHLD race around
+  `wait %1`; the token the `1<<(2)` parse error names (all as on main).
+- `{fd}< <(…)` with no command, `{1fd}`, and a read-only `fd` say jfsh's
+  words, not zsh's ("can't allocate file descriptor to readonly
+  parameter").
+- `[[ 1 -eq <(echo) ]]` adds a math error after "cannot be used here";
+  `set -x; [[ =a = a ]]` doesn't show `'=a' = a` after the error;
+  `[[ x = <(echo) ]]` under xtrace prints the error twice (zsh once).
+- `echo a >>(x` says "expected target after `>'" (zsh "parse error near
+  `>(x'"); `[[ a<b ]]` is a parse error (zsh compares; also on main);
+  `cat <<<(echo q)` (zsh: the here-string `(echo q)`) is an error (also on
+  main).
 
 **Short compound forms**
 - `if [[ … ]] { … }` / `if cond { … }` with `{ } else { } elif cond { }`.

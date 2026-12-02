@@ -295,6 +295,10 @@ inline constexpr WordCode WC_COND_MOD    = 6u;
 
 inline constexpr WordCode WC_FUNCDEF_NAMED = 0u;
 inline constexpr WordCode WC_FUNCDEF_ANON  = 1u;
+// Added to NAMED's type when the body is the `{ … } redirs` that `f() {
+// … } redirs` compiles to: the redirections are the function's, printed
+// after its `}` (zsh's shf->redir).
+inline constexpr WordCode WC_FUNCDEF_REDIRS = 2u;
 
 // Header of a compound command (see the layout above).
 constexpr WordCode make_wc_cmd(WordCode op, WordCode type, WordCode skip) noexcept {
@@ -327,6 +331,8 @@ struct CompiledProgram {
   // A ksh-style autoload file loaded as the body of its function (zsh's
   // EF_RUN): once it has run, the function it defined is called too.
   bool             run_after = false;
+  // The body is the `{ … } redirs` of `f() { … } redirs` (WC_FUNCDEF_REDIRS).
+  bool             redir_body = false;
   bool             keeps_patterns = false;   // see `patterns`
   // Loaded from its file for the call about to run it: that call runs it
   // in zsh's "loadautofunc" context ($ZSH_EVAL_CONTEXT).

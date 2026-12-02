@@ -48,6 +48,16 @@ void zwarnnam(strv cmd, strv msg, strv tail = {});
 // starts no character as `\M-…`.
 str nice_format(strv text);
 
+// What xtrace has written of a line not finished yet: zsh's buffered
+// stderr between printprompt4 and the end of a `[[ … ]]` or `(( … ))`
+// line, which the condition's parts are added to as they are evaluated.
+// A message (zwarn and the rest) or a trace line writes it out first, so
+// it shows in front of them, and a forked child (a command substitution
+// run meanwhile) writes the copy it inherits with its first one, as
+// zsh's child flushes the buffer it inherited.
+str& xtrace_pending() noexcept;
+void flush_xtrace_pending() noexcept;
+
 }  // namespace jfsh
 
 #endif  // JFSH_CORE_WARN_H

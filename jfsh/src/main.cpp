@@ -379,7 +379,7 @@ int main(int argc, char* argv[]) {
       }
       if (opts.monitor() and opts.get(jfsh::OPT_NOTIFY) and ctx.jobs.has_changes()) {
         if (not printed) ed.trash();
-        ctx.jobs.notify_changes();
+        executor.report_jobs();
         printed = true;
       }
       s::fflush(nullptr);
@@ -462,7 +462,7 @@ int main(int argc, char* argv[]) {
       jfsh::Signals.restore_shell_modes();
       // 1–2. Run traps, reap jobs and report the ones that changed.
       executor.handle_signals();
-      if (opts.monitor()) ctx.jobs.notify_changes();
+      if (opts.monitor()) executor.report_jobs();
       ctx.aborting = false;
       ctx.end_trap_abort();
       (void)executor.end_prompt_trap();

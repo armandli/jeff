@@ -268,7 +268,8 @@ struct SignalManager {
   // Takes the pending set and drains the self-pipe.
   SignalCounts take_pending() noexcept;
   // The first pending signal that has a trap, or 0.
-  int  pending_trapped() const noexcept;
+  // `except`: a signal not to count (the `wait` builtin's SIGCHLD).
+  int  pending_trapped(int except = 0) const noexcept;
 
   // Reaps every child whose state changed (WNOHANG, with stops and
   // continues) into `jobs`.  Safe to call anytime.

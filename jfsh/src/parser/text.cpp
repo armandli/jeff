@@ -342,8 +342,10 @@ struct Reader {
         }
 
         break; case WC_COND_MOD: {
-          out += next_str();
-          for (WordCode k = 1; k < wc_cmd_skip(w); ++k) out += " " + next_str();
+          // zsh's taddlist after the name and a blank: `[[ -n  ]]` for a
+          // condition with no arguments.
+          out += next_str() + " ";
+          for (WordCode k = 1; k < wc_cmd_skip(w); ++k) out += (k > 1 ? " " : "") + next_str();
         }
 
         break; case WC_COND_BINARY: {
@@ -595,7 +597,10 @@ struct Pretty : Reader {
 
   void command(int ind) {
     vec<str> redirs;
-    while (wc_code(peek()) == WC_REDIR) redirs.push_back(redir(&docs));
+    // A compound command's here-documents wait for the line its closing
+    // word and redirections end, not the first newline inside it.
+    vec<HereDoc> held;
+    while (wc_code(peek()) == WC_REDIR) redirs.push_back(redir(&held));
     WordCode op = wc_code(peek());
     if (op == WC_ASSIGN or op == WC_SIMPLE or op == WC_TYPESET) {
       str line;
@@ -624,6 +629,7 @@ struct Pretty : Reader {
       compound(ind);
     }
     for (auto& r : redirs) out += " " + r;
+    docs.insert(docs.end(), held.begin(), held.end());
   }
 
   // `do` on a line of its own, then the body, then `done`.
@@ -731,6 +737,21 @@ struct Pretty : Reader {
           out += "}";
           str args = words();
           if (not args.empty()) out += " " + args;
+        } else if (type & WC_FUNCDEF_REDIRS) {
+          // `{ … } redirs` (Parser::wrap_body_redirs): the redirections
+          // after the function's `}`.
+          out += words() + " () {";
+          pc += 3;   // list, sublist, pipe
+          vec<str> redirs;
+          vec<HereDoc> held;   // after the `}` and the redirections
+          while (wc_code(peek()) == WC_REDIR) redirs.push_back(redir(&held));
+          ++pc;      // the `{ … }`
+          nl(ind + 1);
+          body(ind + 1);
+          nl(ind);
+          out += "}";
+          for (auto& r : redirs) out += " " + r;
+          docs.insert(docs.end(), held.begin(), held.end());
         } else {
           out += words() + " () {";
           nl(ind + 1);
@@ -786,21 +807,6 @@ str sublist_text(const CompiledProgram& prog, s::size_t pc) {
 
 namespace jfsh {
 
-// A body that is one `{ … } redirs` command: what `f() { … } redirs`
-// compiles to (Parser::wrap_body_redirs).
-static bool redirected_body(const CompiledProgram& body) {
-  const auto& p = body.prog;
-  if (p.size() < 6 or wc_code(p[0]) != WC_LIST
-      or not (wc_list_flags(p[0]) & WC_LIST_END)
-      or 1 + wc_list_skip(p[0]) + 1 != p.size()
-      or wc_code(p[1]) != WC_SUBLIST or wc_sublist_flags(p[1]) != WC_SUBLIST_END
-      or wc_code(p[2]) != WC_PIPE or wc_pipe_count(p[2]) != 1)
-    return false;
-  s::size_t pc = 3;
-  while (pc < p.size() and wc_code(p[pc]) == WC_REDIR) pc += 2;
-  return pc > 3 and pc < p.size() and wc_code(p[pc]) == WC_CURSH;
-}
-
 // A function's name as zsh prints it: in single quotes when it has
 // characters a word would not keep (`'a b' () {`).
 static str name_text(strv name) {
@@ -827,7 +833,7 @@ str list_text(const CompiledProgram& prog, s::size_t pc) {
 
 str function_text(strv names, const CompiledProgram& body) {
   str head = name_text(names);
-  if (redirected_body(body)) {
+  if (body.redir_body) {
     Pretty pr{{body, 0}};
     pr.out = head + " () ";
     pr.body(0);

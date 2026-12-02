@@ -12,6 +12,7 @@
 
 #include <jfsh/core/aliases.h>
 #include <jfsh/exec/executor.h>
+#include <jfsh/parser/parser.h>
 #include <shell_fixture.h>
 
 namespace jfsh {
@@ -369,7 +370,7 @@ TEST(Compound, MultiLineScript) {
 
 TEST(CompoundM14, IfShortFormWithBraces) {
   Shell sh;
-  EXPECT_EQ(out(sh, "if [[ 1 == 1 ]] { echo yes }"), "yes\n");
+  EXPECT_EQ(out(sh, "if [[ 1 == 1 ]] { echo yes }\n"), "yes\n");
   EXPECT_EQ(out(sh, "if (( 0 )) {\n  echo a\n}\necho z"), "z\n");
 }
 
@@ -457,6 +458,224 @@ TEST(CompoundM14, SubshellInPipelineRunsInTheStageProcess) {
             "nofork\n");
   EXPECT_EQ(out(sh, "( trap 'echo sub' EXIT; echo in ) | cat; echo out"),
             "in\nsub\nout\n");
+}
+
+// ---- M14 review: zsh's par_if, par_for, par_case, par_funcdef ------------
+// Expected values are zsh 5.9's for the same -c string (or script).
+
+// "rc|out|err" of src.
+str rc_out_err(Shell& sh, strv src) {
+  auto r = sh.run(src);
+  return s::to_string(r.rc) + "|" + r.out + "|" + r.err;
+}
+
+TEST(CompoundM14Review, BraceBranchEndsAtASeparatorOrFi) {
+  Shell sh;
+  // After `}` comes elif, else, fi or a separator: at the very end of a
+  // -c string the `if` is a parse error, as in zsh.
+  EXPECT_EQ(rc_out_err(sh, "if [[ 1 = 1 ]] { echo a }"), "1||jfsh:1: parse error near `}'\n");
+  EXPECT_EQ(out(sh, "if [[ 1 = 1 ]] { echo a }\n"), "a\n");
+  EXPECT_EQ(out(sh, "if [[ 1 = 1 ]] { echo a } fi; echo b"), "a\nb\n");
+  EXPECT_EQ(rc_out_err(sh, "if [[ 1 = 1 ]] { echo a } | cat"),
+            "1||jfsh:1: parse error near `cat'\n");
+  EXPECT_EQ(rc_out_err(sh, "f() { if [[ 1 = 1 ]] { echo a } }"),
+            "1||jfsh:1: parse error near `}'\n");
+  // A newline after `}` ends the `if`: `else` on the next line is no part
+  // of it.
+  EXPECT_EQ(sh.run_script("if [[ 1 = 2 ]] {\n echo a\n}\nelse {\n echo b\n}\n").err,
+            "jfsh:4: parse error near `else'\n");
+}
+
+TEST(CompoundM14Review, ElseRunsToFiUnlessBraced) {
+  Shell sh;
+  EXPECT_EQ(out(sh, "if [[ a = b ]] { echo x } else echo y; fi"), "y\n");
+  EXPECT_EQ(out(sh, "if [[ a = b ]]; then echo x; else { echo y } fi"), "y\n");
+  EXPECT_EQ(out(sh, "if [[ a = b ]]; then echo x; elif [[ b = b ]] { echo y } fi"), "y\n");
+  EXPECT_EQ(rc_out_err(sh, "if [[ a = b ]] { echo x } else echo y"),
+            "1||jfsh:1: parse error near `y'\n");
+  EXPECT_EQ(out(sh, "if [[ a = b ]] {} else {}; echo $?"), "0\n");
+}
+
+TEST(CompoundM14Review, ShortLoopBodyMayBeEmpty) {
+  Shell sh;
+  // zsh's par_list1 finds no command: the loop has an empty body.
+  EXPECT_EQ(rc_out_err(sh, "for i in a b\n"), "0||");
+  EXPECT_EQ(rc_out_err(sh, "for i in a b; ;"), "0||");
+  EXPECT_EQ(rc_out_err(sh, "repeat 2\n"), "0||");
+  EXPECT_EQ(out(sh, "{ for i (a b) }; echo $i"), "b\n");
+  // The brace group is the condition; the body is empty.
+  EXPECT_EQ(out(sh, "while true; { echo x; break }"), "x\n");
+  EXPECT_EQ(out(sh, "f() { repeat 2; }; functions f"),
+            "f () {\n\trepeat 2\n\tdo\n\t\t\n\tdone\n}\n");
+}
+
+TEST(CompoundM14Review, ShortBodyAtTheEndOfALineWaitsForMore) {
+  // Read a line at a time (stdin, the editor), the body may be on the
+  // next line, as zsh's lexer reads on.
+  EXPECT_TRUE(is_incomplete("for i (1 2)\n"));
+  EXPECT_TRUE(is_incomplete("repeat 2\n"));
+  EXPECT_TRUE(is_incomplete("function g\n"));
+  EXPECT_TRUE(is_incomplete("if [[ a = a ]] {\n"));
+  EXPECT_TRUE(is_incomplete("case a {\n"));
+  EXPECT_FALSE(is_incomplete("if [[ a = a ]] { echo a }\n"));
+  EXPECT_FALSE(is_incomplete("for i (1 2) echo $i\n"));
+}
+
+TEST(CompoundM14Review, ForListForms) {
+  Shell sh;
+  // `()` is no list: an anonymous function is the body.
+  EXPECT_EQ(out(sh, "set -- x y; for i (); echo $i"), "x\ny\n");
+  EXPECT_EQ(out(sh, "f() { for i (); echo $i }; functions f"),
+            "f () {\n\tfor i\n\tdo\n\t\t() {\n\t\t\techo $i\n\t\t}\n\tdone\n}\n");
+  // Separators between the words; `{` is a word.
+  EXPECT_EQ(out(sh, "for i (a; b) echo $i; for i in a { b; echo $i"), "a\nb\na\n{\nb\n");
+  // A `(` after a newline opens no list.
+  EXPECT_EQ(sh.run_script("set -- x y; for i\n(a b) echo $i\n").err,
+            "jfsh:2: parse error near `echo'\n");
+  EXPECT_EQ(out(sh, "set -- x y; foreach i; echo $i; end"), "x\ny\n");
+  EXPECT_EQ(out(sh, "f() { for ((  i=0  ;  i<1  ;  i++  )) : }; functions f"),
+            "f () {\n\tfor ((i=0  ; i<1  ; i++  )) do\n\t\t:\n\tdone\n}\n");
+}
+
+TEST(CompoundM14Review, CaseWithBraces) {
+  Shell sh;
+  EXPECT_EQ(out(sh, "case b { (a) echo A;; (b) echo B;; }; case c { (c) echo C }"), "B\nC\n");
+  EXPECT_EQ(out(sh, "case a {}; echo $?; case x in (a) echo A;; }; echo $?"), "0\n0\n");
+  EXPECT_EQ(out(sh, "f() { case $1 { (a) echo A;; } }; functions f"),
+            "f () {\n\tcase $1 in\n\t\t(a) echo A ;;\n\tesac\n}\n");
+  EXPECT_EQ(rc_out_err(sh, "case a { (a) echo A } esac"), "1||jfsh:1: parse error near `esac'\n");
+  EXPECT_EQ(rc_out_err(sh, "case a {;;}"), "1||jfsh:1: parse error near `;;'\n");
+}
+
+TEST(CompoundM14Review, FunctionKeywordWords) {
+  Shell sh;
+  // Every word up to a lone `{` is a name, `{}` too; the body is the
+  // command after the separators.
+  EXPECT_EQ(sh.run_script("function g {}\necho body\nfunctions g '{}'\n").out,
+            "g () {\n\techo body\n}\n'{}' () {\n\techo body\n}\n");
+  // `-T` (trace it) is taken, not a name.
+  EXPECT_EQ(out(sh, "function -T h { echo h }; h; functions -- -T; echo $?"), "h\n1\n");
+  EXPECT_EQ(out(sh, "function -- g { echo g }; g; function -- -T { echo T }; -T"), "g\nT\n");
+  EXPECT_EQ(rc_out_err(sh, "f()"), "1||jfsh:1: parse error near `()'\n");
+}
+
+TEST(CompoundM14Review, FunctionRedirectionsBelongToTheDefinitionOnly) {
+  Shell sh;
+  // A body that is itself a redirected group stays one.
+  EXPECT_EQ(out(sh, "f() { { echo a } > /dev/null }; functions f; f"),
+            "f () {\n\t{\n\t\techo a\n\t} > /dev/null\n}\n");
+  EXPECT_EQ(out(sh, "f() { g() { echo } > /dev/null }; functions f"),
+            "f () {\n\tg () {\n\t\techo\n\t} > /dev/null\n}\n");
+  // An anonymous function's redirections are the call's, among its
+  // arguments too.
+  EXPECT_EQ(out(sh, "() { echo $1 } > /dev/null b; () { echo $1 } > /dev/stdout c"), "c\n");
+  EXPECT_EQ(out(sh, "g() { () { echo $1 } > /dev/stdout b }; functions g; g"),
+            "g () {\n\t() {\n\t\techo $1\n\t} b > /dev/stdout\n}\nb\n");
+}
+
+TEST(CompoundM14Review, ProcessSubstitutionTargets) {
+  Shell sh;
+  EXPECT_EQ(out(sh, "cat <> <(echo rw); cat 3<> <(echo q) <&3"), "rw\nq\n");
+  EXPECT_EQ(out(sh, "echo x >> >(cat); echo y &> >(cat); echo z >| >(cat)"), "x\ny\nz\n");
+  EXPECT_EQ(out(sh, "f() { cat <> <(echo rw); echo x >> >(cat); echo y &> >(cat) }; functions f"),
+            "f () {\n\tcat < <(echo rw)\n\techo x >> >(cat)\n\techo y &> >(cat)\n}\n");
+  EXPECT_EQ(rc_out_err(sh, "echo x > <(cat)"), "1||jfsh:1: parse error near `<(cat)'\n");
+  EXPECT_EQ(rc_out_err(sh, "cat < >(cat)"), "1||jfsh:1: parse error near `>(cat)'\n");
+  EXPECT_EQ(out(sh, "echo x > =(echo); echo $?"), "0\n");
+  // Text after the `)`: an error when the pipe is set up, which ends the
+  // line for a command run in the shell.
+  EXPECT_EQ(rc_out_err(sh, "{ echo x } > >(cat)b; echo next"),
+            "1||jfsh:1: invalid syntax for process substitution in redirection\n");
+}
+
+TEST(CompoundM14Review, ShellWaitsForProcessSubstitutionsOfItsCommands) {
+  Shell sh;
+  // zsh makes the process of `> >(cmd)` (and of a `>(cmd)` argument) one
+  // of the command's job, which the shell waits for when it runs the
+  // command itself.
+  EXPECT_EQ(out(sh, "echo out > >(sleep 0.2; cat); echo after"), "out\nafter\n");
+  EXPECT_EQ(out(sh, "f() { echo out }; f > >(sleep 0.2; cat); echo after"), "out\nafter\n");
+  EXPECT_EQ(out(sh, "echo >(sleep 0.2; echo late) > /dev/null; echo after"), "late\nafter\n");
+}
+
+TEST(CompoundM14Review, ProcessSubstitutionInASimpleCondition) {
+  Shell sh;
+  // With no job of its own a `[[ ]]` can't run one (zsh's thisjob == -1).
+  EXPECT_EQ(rc_out_err(sh, "[[ -p <(echo) ]] && echo y; echo next"),
+            "1||jfsh:1: process substitution <(echo) cannot be used here\n");
+  EXPECT_EQ(out(sh, "! [[ -p <(echo) ]]; echo $?; [[ -p <(echo) ]] | cat; echo $pipestatus"),
+            "1\n0 0\n");
+}
+
+TEST(CompoundM14Review, RedirectionExpansionErrorEndsTheLine) {
+  Shell sh;
+  EXPECT_EQ(rc_out_err(sh, "{ echo x } > $((1/0)); echo next"),
+            "1||jfsh:1: division by zero\n");
+}
+
+// ---- M14 review, round 1 ---------------------------------------------------
+
+TEST(CompoundM14Review, SubshellRedirectionErrorFailsJustTheSubshell) {
+  Shell sh;
+  // zsh expands a subshell's redirections in its child.
+  EXPECT_EQ(rc_out_err(sh, "( echo a ) > $((1/0)); echo next $?"),
+            "0|next 1\n|jfsh:1: division by zero\n");
+  EXPECT_EQ(out(sh, "for i in 1 2; do ( echo a ) > $((1/0)); echo in $i; done; echo after"),
+            "in 1\nin 2\nafter\n");
+  EXPECT_EQ(rc_out_err(sh, "( echo a ) > ${x?err}; echo next $?"), "0|next 1\n|jfsh:1: x: err\n");
+}
+
+TEST(CompoundM14Review, NamedFdForAProcessSubstitution) {
+  Shell sh;
+  EXPECT_EQ(out(sh, "exec {fd}> >(sed s/^/P:/); echo hi; echo to >&$fd; exec {fd}>&-; "
+                    "sleep 0.2"),
+            "hi\nP:to\n");
+  EXPECT_EQ(out(sh, "exec {fd}< <(echo in); read x <&$fd; echo x=$x $(( fd >= 10 ))"),
+            "x=in 1\n");
+  EXPECT_EQ(out(sh, "f() { : {fd}< <(echo a) }; functions f"),
+            "f () {\n\t: {fd}< <(echo a)\n}\n");
+}
+
+TEST(CompoundM14Review, HereDocumentsOfACompoundFollowItsEnd) {
+  Shell sh;
+  str def = "f() { cat } <<EOF\nbody\nEOF\n"
+            "k() { if true; then cat; fi <<EOF\nifdoc\nEOF\n}\n"
+            "g() { () { cat; echo $1 } <<EOF x\nanondoc\nEOF\n}\n";
+  str text = "f () {\n\tcat\n} <<EOF\nbody\nEOF\n"
+             "k () {\n\tif true\n\tthen\n\t\tcat\n\tfi <<EOF\nifdoc\nEOF\n}\n"
+             "g () {\n\t() {\n\t\tcat\n\t\techo $1\n\t} x <<EOF\nanondoc\nEOF\n}\n";
+  EXPECT_EQ(sh.run_script(def + "functions f k g\n").out, text);
+  // What is printed reads back as the same functions.
+  Shell again;
+  EXPECT_EQ(again.run_script(def + "eval \"$(functions f k g)\"; functions f k g; f; k; g\n").out,
+            text + "body\nifdoc\nanondoc\nx\n");
+}
+
+TEST(CompoundM14Review, ZshLexingOfRedirectionsAndAlways) {
+  Shell sh;
+  EXPECT_EQ(out(sh, "echo hi >>(cat); echo after"), "hi\nafter\n");
+  // `always` is a command word where a command starts.
+  EXPECT_EQ(rc_out_err(sh, "always { echo b }"), "1||jfsh:1: parse error near `}'\n");
+  EXPECT_EQ(rc_out_err(sh, "[[ -n <(echo b) ]]; echo $?"),
+            "0||jfsh:1: process substitution <(echo b) cannot be used here\n");
+}
+
+// ---- M14 review, round 2 ---------------------------------------------------
+
+TEST(CompoundM14Review, FailedRedirectionExpansionGivesTheStageStatus) {
+  Shell sh;
+  EXPECT_EQ(out(sh, "{ echo a } 2> $((1/0)) | cat; echo ${pipestatus[@]}"), "1 0\n");
+  EXPECT_EQ(out(sh, "if true; then echo a; fi > $((1/0)) | cat; echo ${pipestatus[@]}"),
+            "1 0\n");
+  EXPECT_EQ(out(sh, "echo a > $((1/0)) | cat; echo ${pipestatus[@]}"), "1 0\n");
+  EXPECT_EQ(out(sh, "setopt pipefail; { echo a } > ${~:-/no/*} | cat; echo rc=$?"), "rc=1\n");
+}
+
+TEST(CompoundM14Review, HereDocumentArrowBeforeAProcessSubstitution) {
+  Shell sh;
+  // `<<(cmd)` is `<` and `<(cmd)`, as `>>(cmd)` is `>` and `>(cmd)`.
+  EXPECT_EQ(out(sh, "cat <<(echo q)"), "q\n");
+  EXPECT_EQ(out(sh, "for always in 1; do echo $always; done"), "1\n");
 }
 
 // ---- M15c: shell features compsys needs ------------------------------------------

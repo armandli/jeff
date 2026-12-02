@@ -1,7 +1,9 @@
 // Parts of this file are derived from zsh 5.9's Src/exec.c: the option and
 // sticky emulation handling of doshfunc, the POSIX_BUILTINS `fatal` rule
-// of execcmd_exec, and execlist's ERR_EXIT and ZERR (donetrap).  zsh's
-// copyright and licence:
+// of execcmd_exec, execlist's ERR_EXIT and ZERR (donetrap), and the xtrace
+// of execcond, execarith, quote_tokenized_output and (from Src/cond.c and
+// Src/loop.c) evalcond, tracemodcond and execfor.  zsh's copyright and
+// licence:
 //
 // The Z Shell is copyright (c) 1992-2017 Paul Falstad, Richard Coleman,
 // Zoltán Hidvégi, Andrew Main, Peter Stephenson, Sven Wischnowsky, and
@@ -606,7 +608,8 @@ int Executor::exec_simple_command(vec<str>&         args,
   // line, as zsh's errflag does: a non-interactive shell exits.
   if (not expanded) {
     if (fatal) mCtx.aborting = mCtx.abort_line = true;
-    return 1;
+    // The status a forked pipeline stage exits with.
+    return mCtx.last_exit = 1;
   }
   // What a trap did during an expansion (`$(kill -USR1 $$)`), checked after
   // the words and again after the assignments in front of a builtin or
@@ -1151,8 +1154,8 @@ int Executor::exec_list(ExecState& es, ExecFlags flags) {
         p.status = ProcStatus::Running;
         mCtx.jobs.add_process(jid, s::move(p));
         mCtx.last_bg_pid = pid;
-        if (mCtx.opts.interactive())
-          s::fprintf(stderr, "[%d] %d\n", jid, static_cast<int>(pid));
+        // On the terminal, with job control only, as zsh (`[1] 4242`).
+        if (job_control()) write_tty("[" + s::to_string(jid) + "] " + s::to_string(pid) + "\n");
         rc = mCtx.last_exit = 0;
       }
     } else {
@@ -1467,10 +1470,10 @@ int Executor::exec_pline(ExecState& es, ExecFlags flags) {
                               s::move(text));
     for (s::size_t i = 0; i < pids.size(); ++i) add_process(jid, i, pids[i]);
     mCtx.last_bg_pid = pids.back();
-    if (mCtx.opts.interactive()) {
-      s::fprintf(stderr, "[%d]", jid);
-      for (pid_t p : pids) s::fprintf(stderr, " %d", static_cast<int>(p));
-      s::fprintf(stderr, "\n");
+    if (job_control()) {
+      str line = "[" + s::to_string(jid) + "]";
+      for (pid_t p : pids) line += " " + s::to_string(p);
+      write_tty(line + "\n");
     }
     return 0;
   }
@@ -1488,12 +1491,17 @@ int Executor::exec_pline(ExecState& es, ExecFlags flags) {
     PipeLast* outer      = s::exchange(mPipeLast, &last);
     Pid       outer_pgid = s::exchange(mCtx.pipeline_pgid, jc ? pgid : 0);
     int       outer_jid  = s::exchange(mCtx.pipeline_jid, jc ? jid : 0);
+    // While its last stage runs other commands in the shell, the job is
+    // not the one waited for: its stages' ends run the CHLD trap (zsh's
+    // job != thisjob), until the wait for them below.
+    if (auto j = mCtx.jobs.get(jid)) j->get().flags |= JOB_CURSH;
     ExecState se{es.prog, stages[n - 1].start};
     last_rc = exec_cmd(se, static_cast<ExecFlags>((flags & ~EF_NOFORK) | EF_PIPELAST));
     s::fflush(nullptr);
     mPipeLast          = outer;
     mCtx.pipeline_pgid = outer_pgid;
     mCtx.pipeline_jid  = outer_jid;
+    if (auto j = mCtx.jobs.get(jid)) j->get().flags &= ~JOB_CURSH;
   }
   // `exit` there doesn't wait for the other stages, as in zsh.
   if (mCtx.exiting) {
@@ -1583,7 +1591,18 @@ int Executor::exec_cmd(ExecState& es, ExecFlags flags) {
   vec<str>        no_args;
   opt<int>        subst_status;
   bool fatal = true;
-  if (not expand_command(no_args, redirs, subst_status, fatal)) return 1;
+  // A failed expansion ends the command line, as for a simple command;
+  // a subshell's redirections zsh expands in its child, so there it fails
+  // just the subshell (even `${x?}`), with 1, and the line goes on.
+  if (not expand_command(no_args, redirs, subst_status, fatal)) {
+    if (wc_code(es.peek()) == WC_SUBSH) {
+      mCtx.aborting = mCtx.abort_line = mCtx.hard_error = mCtx.lookup_error = false;
+      mCtx.exiting = mCtx.exit_now = false;
+      return mCtx.last_exit = 1;
+    }
+    if (fatal) mCtx.aborting = mCtx.abort_line = true;
+    return mCtx.last_exit = 1;
+  }
   // An error that ended the line in a redirection (an autoloaded parameter
   // its module didn't define): the command doesn't run, status 1.
   if (mCtx.aborting) return mCtx.last_exit = 1;
@@ -1611,7 +1630,13 @@ int Executor::exec_compound(ExecState& es, ExecFlags flags, bool simple) {
     case WC_REPEAT:   return loop_status(exec_repeat(es, head));
     case WC_SUBSH:    return exec_subsh(es, head, flags);
     case WC_FUNCDEF:  return exec_funcdef(es, head);
-    case WC_COND:     return exec_cond(es, head);
+    case WC_COND: {
+      // A `[[ ]]` run meanwhile (a math function, a trap) has its own.
+      bool outer = s::exchange(mCondNoJob, simple);
+      int rc = exec_cond(es, head);
+      mCondNoJob = outer;
+      return rc;
+    }
     case WC_ARITH:    return exec_arith(es, head);
     case WC_TRY:      return exec_always(es, head);
     case WC_CURSH: {
@@ -1803,8 +1828,18 @@ int Executor::exec_for_cond(ExecState& es, WordCode head) {
   str step(es.fetch_str());
   s::size_t body = es.pc;
   Expander ex{*this, mCtx};
-  auto eval = [&](const str& expr, bool& value) {
+  bool tracing = mCtx.opts.xtrace();
+  // Under XTRACE each part is shown with its substitutions done before it
+  // is evaluated, as zsh's execfor: the initialiser and the step even when
+  // empty, the condition only with something in it.
+  auto eval = [&](const str& raw, bool& value, bool always) {
     value = true;
+    str expr = raw;
+    if (tracing) {
+      if (auto t = ex.heredoc(raw)) expr = s::move(*t);
+      if (not always) expr.erase(0, s::min(expr.find_first_not_of(" \t"), expr.size()));
+      if (always or not expr.empty()) write_trace(trace_prompt() + expr, STDERR_FILENO);
+    }
     if (is_blank(expr)) return true;
     auto v = ex.math(expr);
     if (not v) {
@@ -1818,7 +1853,7 @@ int Executor::exec_for_cond(ExecState& es, WordCode head) {
   };
   int rc = 0;
   bool value = false;
-  if (not eval(init, value)) {
+  if (not eval(init, value, true)) {
     es.pc = end;
     return 1;
   }
@@ -1828,7 +1863,7 @@ int Executor::exec_for_cond(ExecState& es, WordCode head) {
   }
   ++mCtx.loop_depth;
   for (;;) {
-    if (not eval(cond, value)) {
+    if (not eval(cond, value, false)) {
       rc = 1;
       break;
     }
@@ -1836,7 +1871,7 @@ int Executor::exec_for_cond(ExecState& es, WordCode head) {
     es.pc = body;
     rc = exec_list(es, EF_NONE);
     if (loop_done()) break;
-    if (not eval(step, value)) {
+    if (not eval(step, value, true)) {
       rc = 1;
       break;
     }
@@ -2195,6 +2230,7 @@ int Executor::exec_funcdef(ExecState& es, WordCode head) {
   body->line_base = def_line;
   body->sticky    = mCtx.sticky;   // zsh's shfunc_set_sticky
   body->keeps_patterns = true;
+  body->redir_body = (wc_cmd_type(head) & WC_FUNCDEF_REDIRS) != 0;
   for (auto& name : *names) {
     // TRAPINT() { … } is the trap for SIGINT, and so on.
     if (name.starts_with("TRAP"))
@@ -2217,18 +2253,23 @@ int Executor::exec_funcdef(ExecState& es, WordCode head) {
 // of =~ an extended regex, and -eq … -ge compare arithmetic expressions.
 static str trace_quote(strv w);
 
-// Under XTRACE the parts of the condition that were evaluated are
-// collected (operands expanded) and printed as one `[[ … ]]` line.
+// Under XTRACE, as zsh's execcond and evalcond: PS4 and `[[` wait in the
+// pending trace (xtrace_pending), each part evaluated is added as it is,
+// operands expanded, and ` ]]` ends the line; a message on the way shows
+// in the middle of it, as in zsh.
 int Executor::exec_cond(ExecState& es, WordCode head) {
   int rc = 0;
   if (mCondTrace or not mCtx.opts.xtrace()) {
     rc = exec_cond_node(es, head);
   } else {
-    str text;
-    mCondTrace = &text;
+    xtrace_pending() += trace_prompt() + "[[";
+    mCondTrace = true;
     rc = exec_cond_node(es, head);
-    mCondTrace = nullptr;
-    trace_text("[[ " + text + " ]]");
+    mCondTrace = false;
+    // An error that exits the shell at once (`${x?}`) leaves the line as
+    // it is, as zsh's zexit does.
+    if (mCtx.exit_now) xtrace_pending().clear();
+    else write_trace(" ]]", STDERR_FILENO);
   }
   // A TRAPxxx that failed in a word leaves the test's status, the failed
   // substitution expanding to nothing, as zsh's.  A trap's `return` there:
@@ -2239,22 +2280,46 @@ int Executor::exec_cond(ExecState& es, WordCode head) {
   return rc;
 }
 
-// The right side of = == != as xtrace shows it: the pattern, with blanks
-// escaped.
+// The right side of = == != as xtrace shows it, zsh's
+// quote_tokenized_output: what is active in the pattern as it is, a
+// quoted special character (or blank) escaped, a quoted tab, newline or
+// carriage return as `$'\t'`, and so on.
 static str trace_pattern(strv pat) {
   str out;
-  for (char c : pat) {
-    if (c == ' ' or c == '\t') out += '\\';
+  for (s::size_t i = 0; i < pat.size(); ++i) {
+    char c = pat[i];
+    bool quoted = c == '\\' and i + 1 < pat.size();
+    if (quoted) c = pat[++i];
+    else if (c != ' ' and c != '\t' and c != '\n' and c != '\r' and c != '$'
+             and not (c == '=' and i == 0)) {
+      out += c;
+      continue;
+    }
+    switch (c) {
+      case '\t': out += "$'\\t'"; continue;
+      case '\n': out += "$'\\n'"; continue;
+      case '\r': out += "$'\\r'"; continue;
+      case '\\': case '<': case '>': case '(': case '|': case ')': case '^':
+      case '#': case '~': case '[': case ']': case '*': case '?': case '$':
+      case ' ':
+        out += '\\';
+
+      break; case '=':
+        if (i <= 1) out += '\\';
+
+      break; default: break;
+    }
     out += c;
   }
-  return out.empty() ? str("''") : out;
+  return out;
 }
 
-// `-x` alone, unquoted: zsh's par_cond_2 reads a two-character word
-// starting with `-` as a condition missing its operand (`[[ -foo ]]` is a
-// string test).
-static bool looks_like_cond_op(strv w) noexcept {
-  return w.size() == 2 and w[0] == '-';
+// A module condition's name as zsh's tracemodcond prints it: still
+// tokenized, each `-` its Dash token (0x9b).
+static str trace_mod_name(strv name) {
+  str out(name);
+  s::replace(out.begin(), out.end(), '-', '\x9b');
+  return out;
 }
 
 // `!`, `&&` and `||` go down their right side in a loop, so a long chain
@@ -2264,11 +2329,11 @@ int Executor::exec_cond_node(ExecState& es, WordCode head) {
   s::size_t end  = es.pc + wc_cmd_skip(head);
   bool      flip = false;   // under an odd number of `!`
   int       rc   = 0;
-  auto note = [&](strv s) { if (mCondTrace) *mCondTrace += s; };
+  auto note = [&](strv s) { if (mCondTrace) xtrace_pending() += s; };
   for (;;) {
     WordCode type = wc_cmd_type(head);
     if (type == WC_COND_NOT) {
-      note("! ");
+      note(" !");
       flip = not flip;
       head = es.fetch();
       continue;
@@ -2286,9 +2351,11 @@ int Executor::exec_cond_node(ExecState& es, WordCode head) {
     bool is_and = type == WC_COND_AND;
     rc = exec_cond(es, es.fetch());
     // `&&` and `||` stop at an error, but not at a failed TRAPxxx: zsh's
-    // evalcond has no errflag check there (cond.c).
-    if (rc != (is_and ? 0 : 1) or (interrupted() and not mCtx.trap_failed)) break;
-    note(is_and ? " && " : " || ");
+    // evalcond has no errflag check there (cond.c); `||` goes on after
+    // `-o` with no such option (3) as after a false test.
+    bool go_on = is_and ? rc == 0 : rc == 1 or rc == 3;
+    if (not go_on or (interrupted() and not mCtx.trap_failed)) break;
+    note(is_and ? " &&" : " ||");
     head = es.fetch();
   }
   es.pc = end;
@@ -2321,12 +2388,25 @@ static str pattern_as_written(strv w) {
   return out;
 }
 
+// A process substitution in a `[[ ]]` with no job (zsh's "cannot be used
+// here", from getproc) is zsh's zerr: told, the line ends, and the
+// condition goes on with the word as written.
+Result<str> Executor::no_job_procsubst(Result<str> r, strv word) {
+  if (r or r.error().kind != ErrorKind::ProcSubstNoJob) return r;
+  zwarn(r.error().message);
+  mCtx.aborting = mCtx.abort_line = true;
+  mCondNoJobFailed = true;
+  return str(word);
+}
+
 // A primary of `[[ ]]`: a string, a unary or binary test, or a module's
 // condition.
 int Executor::exec_cond_leaf(ExecState& es, WordCode head) {
   s::size_t leaf_at = es.pc;
   s::size_t end = es.pc + wc_cmd_skip(head);
   Expander ex{*this, mCtx};
+  if (mCondNoJob) ex.process_substitution_needs_job();
+  ex.pattern_process_substitution();
   // After a failed TRAPxxx zsh's prefork expands nothing, so the rest of
   // the condition sees its words as written (cond.c's singsub under
   // errflag): a string keeps its quotes, a pattern drops them.
@@ -2344,11 +2424,11 @@ int Executor::exec_cond_leaf(ExecState& es, WordCode head) {
       for (s::size_t k = 0; k < m->size(); ++k) out += (k ? " " : "") + (*m)[k];
       return out;
     }
-    return ex.scalar(w);
+    return no_job_procsubst(ex.scalar(w), w);
   };
   auto pattern = [&](strv w) -> Result<str> {
     if (as_written()) return pattern_as_written(w);
-    return ex.pattern(w);
+    return no_job_procsubst(ex.pattern(w), w);
   };
   // Status 2 is an error that ends the command line, as zsh's execcond
   // makes it.
@@ -2363,46 +2443,44 @@ int Executor::exec_cond_leaf(ExecState& es, WordCode head) {
     mCtx.aborting = mCtx.abort_line = true;
     return finish(1);
   };
-  auto note = [&](strv s) { if (mCondTrace) *mCondTrace += s; };
+  // zsh's evalcond under XTRACE: each part after a blank, the operands
+  // expanded (a module's condition shows its words as written).
+  auto note = [&](strv s) { if (mCondTrace) xtrace_pending() += s; };
   switch (wc_cmd_type(head)) {
     case WC_COND_STR: {
-      strv raw = es.fetch_str();
-      if (looks_like_cond_op(raw)) {
-        zwarnf("unknown condition: %.*s",
-               static_cast<int>(raw.size()), raw.data());
-        mCtx.aborting = true;
-        return finish(2);
-      }
-      auto word = scalar(raw);
+      // `[[ word ]]` is zsh's `-n word`.
+      auto word = scalar(es.fetch_str());
       if (not word) return fail(word.error());
-      note(trace_quote(*word));
+      note(" -n " + trace_quote(*word));
       return finish(word->empty() ? 1 : 0);
     }
     case WC_COND_UNARY: {
       str op(es.fetch_str());
       auto arg = scalar(es.fetch_str());
       if (not arg) return fail(arg.error());
-      note(op + " " + trace_quote(*arg));
+      note(" " + op + " " + trace_quote(*arg));
       return finish(cond_unary(op, *arg, mCtx, ""));
     }
     case WC_COND_MOD: {
       str op(es.fetch_str());
-      vec<str> args;
-      for (WordCode k = 1; k < wc_cmd_skip(head); ++k) {
-        // Patterns keep their quoting, as zsh hands them over tokenized.
-        auto arg = pattern(es.fetch_str());
-        if (not arg) return fail(arg.error());
-        args.push_back(s::move(*arg));
-      }
-      note(op);
-      for (const auto& a : args) note(" " + trace_quote(a));
+      vec<strv> raw;
+      for (WordCode k = 1; k < wc_cmd_skip(head); ++k) raw.push_back(es.fetch_str());
       // A module's prefix condition (zsh's COND_MOD), its module autoloaded.
       const CondDef* cd = op.size() > 1 and op[0] == '-'
                               ? mCtx.modules.find_cond(strv(op).substr(1), false) : nullptr;
-      auto argc = static_cast<int>(args.size());
+      auto argc = static_cast<int>(raw.size());
       if (not cd or argc < cd->min_args or (cd->max_args >= 0 and argc > cd->max_args)) {
         zwarnf("unknown condition: %s", op.c_str());
         return finish(2);
+      }
+      note(" " + trace_mod_name(op));
+      for (strv w : raw) note(" " + str(w));
+      vec<str> args;
+      for (strv w : raw) {
+        // Patterns keep their quoting, as zsh hands them over tokenized.
+        auto arg = pattern(w);
+        if (not arg) return fail(arg.error());
+        args.push_back(s::move(*arg));
       }
       return finish(cd->prefix_fn(args, mCtx));
     }
@@ -2412,36 +2490,82 @@ int Executor::exec_cond_leaf(ExecState& es, WordCode head) {
   strv lhs_word = es.fetch_str();
   strv rhs_word = es.fetch_str();
   if (cond_is_numeric(op)) {
-    note(str(lhs_word) + " " + op + " " + str(rhs_word));
     // The operands are words, expanded and then evaluated.  As in zsh, an
     // error ends the command line, the failed side counting as 0 in the
     // comparison that gives the status.
-    MathNum side[2];
     strv words[2] = {lhs_word, rhs_word};
-    bool error = false;
-    for (int k = 0; k < 2 and not error; ++k) {
+    str  texts[2];
+    for (int k = 0; k < 2; ++k) {
       auto text = scalar(words[k]);
       if (not text) return fail(text.error());
-      auto v = ex.eval_math(*text);
+      texts[k] = s::move(*text);
+    }
+    note(" " + trace_quote(texts[0]) + " " + op + " " + trace_quote(texts[1]));
+    MathNum side[2];
+    for (int k = 0; k < 2; ++k) {
+      auto v = ex.eval_math(texts[k]);
       if (v) {
         side[k] = *v;
         continue;
       }
       zwarn(v.error().message);
       mCtx.aborting = mCtx.abort_line = true;
-      error = true;
+      break;
     }
     // After a failed TRAPxxx, zsh's matheval gives 0 for every operand
     // while errflag is set.
     if (mCtx.aborting and mCtx.trap_failed) side[0] = side[1] = MathNum{};
     return finish(cond_numeric(op, side[0], side[1]));
   }
+  // `=~` is zsh/regex's -regex-match, or under RE_MATCH_PCRE zsh/pcre's
+  // -pcre-match (zsh's COND_REGEX), and `a -NAME b` a module's infix
+  // condition: shown as written, before their words are expanded.
+  bool regex = op == "=~";
+  const CondDef* module = nullptr;
+  str mod_name;
+  if (regex) {
+    bool pcre = mCtx.opts.get(OPT_REMATCHPCRE);
+    str name = pcre ? "pcre-match" : "regex-match";
+    (void)mCtx.modules.ensure_feature(pcre ? "zsh/pcre" : "zsh/regex", "C:", &name);
+    module = mCtx.modules.find_cond(name, true);
+    if (not module) {
+      zwarnf("-%s not available for regex", name.c_str());
+      mCtx.aborting = mCtx.abort_line = true;
+      return finish(2);
+    }
+    mod_name = "-" + name;
+  } else if (op.size() > 1 and op[0] == '-' and op != "-nt" and op != "-ot" and op != "-ef") {
+    module = mCtx.modules.find_cond(strv(op).substr(1), true);
+    if (not module) {
+      zwarnf("unknown condition: %s", op.c_str());
+      return finish(2);
+    }
+    mod_name = trace_mod_name(op);
+  }
+  if (module) note(" " + str(lhs_word) + " " + mod_name + " " + str(rhs_word));
   auto lhs = scalar(lhs_word);
   if (not lhs) return fail(lhs.error());
   if (op == "=" or op == "==" or op == "!=") {
+    // zsh expands the pattern once for the trace, after the left side and
+    // the operator are shown, and again to match it.
+    if (mCondTrace) {
+      note(" " + trace_quote(*lhs) + " " + op + " ");
+      auto shown = pattern(rhs_word);
+      if (not shown) {
+        // zsh shows the word as it is when its expansion fails.
+        zwarn(shown.error().message);
+        note(rhs_word);
+        mCtx.aborting = mCtx.abort_line = true;
+        return finish(1);
+      }
+      note(trace_pattern(*shown));
+    }
+    mCondNoJobFailed = false;
     auto pat = pattern(rhs_word);
     if (not pat) return fail(pat.error());
-    note(trace_quote(*lhs) + " " + op + " " + trace_pattern(*pat));
+    // A pattern that failed so is no pattern: 2, as zsh's patcompile under
+    // errflag.
+    if (s::exchange(mCondNoJobFailed, false)) return finish(2);
     // After a failed TRAPxxx, zsh's patmatch stops at errflag before any
     // glob operator matches: only a plain string can be equal.
     if (as_written()) {
@@ -2463,48 +2587,42 @@ int Executor::exec_cond_leaf(ExecState& es, WordCode head) {
   }
   auto rhs = scalar(rhs_word);
   if (not rhs) return fail(rhs.error());
-  note(trace_quote(*lhs) + " " + op + " " + trace_quote(*rhs));
-  if (op == "=~") return finish(cond_rematch(*lhs, *rhs));
+  // zsh/regex and zsh/pcre: $MATCH and the rest, or $BASH_REMATCH.
+  if (regex) return finish(module->fn(*lhs, *rhs, mCtx) == 0 ? 0 : 1);
+  if (module) return finish(module->fn(*lhs, *rhs, mCtx));
+  note(" " + trace_quote(*lhs) + " " + op + " " + trace_quote(*rhs));
   if (op == "<")  return finish(*lhs < *rhs ? 0 : 1);
   if (op == ">")  return finish(*lhs > *rhs ? 0 : 1);
-  if (op == "-nt" or op == "-ot" or op == "-ef") return finish(cond_file_binary(op, *lhs, *rhs));
-  // Module-provided conditions (M10 Phase 2c polish).  The parser accepts
-  // `-pcre-match` / `-regex-match` as binary ops whether or not the owning
-  // module is loaded; this dispatch runs the function if the module is
-  // loaded and reports a clear error otherwise.
-  if (op.size() > 1 and op[0] == '-')
-    if (auto* cd = mCtx.modules.find_cond(strv(op).substr(1), true))
-      return finish(cd->fn(*lhs, *rhs, mCtx));
-  zwarnf("unknown condition: %s", op.c_str());
-  return finish(2);
+  return finish(cond_file_binary(op, *lhs, *rhs));
 }
 
 // arith := WC_ARITH(0, 1) WC_STRING(expr).  Status 0 when the value is
 // non-zero, 1 when it is zero, 2 on an error.
-int Executor::cond_rematch(const str& lhs, const str& re) {
-  // zsh's COND_REGEX: the condition of zsh/regex, or with RE_MATCH_PCRE of
-  // zsh/pcre, which comes in for it (and sets $MATCH or $BASH_REMATCH).
-  bool pcre = mCtx.opts.get(OPT_REMATCHPCRE);
-  str name = pcre ? "pcre-match" : "regex-match";
-  (void)mCtx.modules.ensure_feature(pcre ? "zsh/pcre" : "zsh/regex", "C:", &name);
-  const CondDef* cd = mCtx.modules.find_cond(name, true);
-  if (not cd) {
-    zwarnf("-%s not available for regex", name.c_str());
-    mCtx.aborting = mCtx.abort_line = true;
-    return 2;
-  }
-  return cd->fn(lhs, re, mCtx) == 0 ? 0 : 1;
-}
-
 int Executor::exec_arith(ExecState& es, WordCode) {
   Expander ex{*this, mCtx};
   strv expr = es.fetch_str();
   str traced;
-  if (mCtx.opts.xtrace()) {
-    // zsh shows the expression with its substitutions done.
+  // As zsh's execarith under XTRACE: PS4 and `((` wait in the pending
+  // trace while the substitutions run, then the expression with them done
+  // follows, then any error evaluating it, then ` ))`.
+  struct EndTrace {
+    ~EndTrace() {
+      if (not on) return;
+      if (ctx.exit_now) xtrace_pending().clear();
+      else write_trace(" ))", STDERR_FILENO);
+    }
+    const ExecContext& ctx;
+    bool on;
+  } end_trace{mCtx, mCtx.opts.xtrace()};
+  if (end_trace.on) {
+    xtrace_pending() += trace_prompt() + "((";
     auto t = ex.heredoc(expr);
-    traced = t ? *t : str(expr);
-    trace_text("(( " + traced + " ))");
+    if (not t) {
+      zwarn(t.error().message);
+      return 2;
+    }
+    traced = s::move(*t);
+    xtrace_pending() += " " + traced;
     expr = traced;
   }
   auto v = ex.math(expr);
@@ -2736,7 +2854,7 @@ static void stdin_from_null() {
 // Fork a subshell that runs `src` with its stdout piped to a fresh fd.
 // Returns the read end for the parent to pass as /dev/fd/N.  On failure
 // returns -1.  Used for <(cmd).
-int Executor::procsubst_in(strv src) {
+int Executor::procsubst_in(strv src, Pid* child) {
   ++mProcSubsts;
   int pfd[2];
   if (not pipe_high(pfd)) return -1;
@@ -2759,13 +2877,14 @@ int Executor::procsubst_in(strv src) {
     mCtx.eval_context.emplace_back("outsubst");   // $ZSH_EVAL_CONTEXT
     exit_child(exec_string(src));
   }
+  if (child) *child = pid;
   ::close(pfd[1]);
   return keep_open(pfd[0]);
 }
 
 // Fork a subshell that runs `src` with its stdin piped from a fresh fd.
 // Returns the write end for the parent to pass as /dev/fd/N.
-int Executor::procsubst_out(strv src) {
+int Executor::procsubst_out(strv src, Pid* child) {
   ++mProcSubsts;
   int pfd[2];
   if (not pipe_high(pfd)) return -1;
@@ -2786,6 +2905,7 @@ int Executor::procsubst_out(strv src) {
     mCtx.eval_context.emplace_back("insubst");   // $ZSH_EVAL_CONTEXT
     exit_child(exec_string(src));
   }
+  if (child) *child = pid;
   ::close(pfd[0]);
   return keep_open(pfd[1]);
 }
@@ -3070,6 +3190,14 @@ bool Executor::apply_redirects(const vec<Redirection>& redirs,
           zwarnf("can't create temp file for here document: %s", errno_text(errno).c_str());
           return abandon();
         }
+      // `{fd}< <(cmd)`: the pipe stays open after the command, and its
+      // process isn't waited for.
+      break; case REDIR_PROC_IN:
+        fd = procsubst_in(r.target);
+        if (fd < 0) return report("process substitution");
+      break; case REDIR_PROC_OUT:
+        fd = procsubst_out(r.target);
+        if (fd < 0) return report("process substitution");
       break; default:
         zwarnf("redirection type %d not supported", static_cast<int>(r.type));
         return abandon();
@@ -3157,15 +3285,22 @@ bool Executor::apply_redirects(const vec<Redirection>& redirs,
         return place(fd, dst, false);
       }
 
+      // The command's job waits for the process (zsh's getpipe makes it
+      // an auxiliary process of the job), unless `exec` keeps the
+      // redirection: restore waits for it with the tees.
       break; case REDIR_PROC_IN: {
-        int fd = procsubst_in(r.target);
+        Pid pid = -1;
+        int fd = procsubst_in(r.target, &pid);
         if (fd < 0) return report("process substitution");
+        saved.tees.push_back(pid);
         return place(fd, dst, false);
       }
 
       break; case REDIR_PROC_OUT: {
-        int fd = procsubst_out(r.target);
+        Pid pid = -1;
+        int fd = procsubst_out(r.target, &pid);
         if (fd < 0) return report("process substitution");
+        saved.tees.push_back(pid);
         return place(fd, dst, true);
       }
 
@@ -3192,17 +3327,26 @@ str Executor::procsubst(char kind, strv body) {
     if (not path.empty()) res.tmp_files.push_back(path);
     return path;
   }
-  int fd = kind == '<' ? procsubst_in(body) : procsubst_out(body);
+  // zsh's getproc makes a `>(cmd)` an auxiliary process of the command's
+  // job, which waits for it; a `<(cmd)` it leaves alone.
+  Pid pid = -1;
+  int fd = kind == '<' ? procsubst_in(body) : procsubst_out(body, &pid);
   if (fd < 0) return {};
   res.open_fds.push_back(fd);
+  if (pid > 0) res.wait_pids.push_back(pid);
   return "/dev/fd/" + s::to_string(fd);
 }
 
 void Executor::procsubst_release(ProcSubstResources& res) noexcept {
   for (int fd : res.open_fds) ::close(fd);
   for (const auto& p : res.tmp_files) ::unlink(p.c_str());
+  for (Pid pid : res.wait_pids) {
+    int status;
+    while (::waitpid(pid, &status, 0) < 0 and errno == EINTR) {}
+  }
   res.open_fds.clear();
   res.tmp_files.clear();
+  res.wait_pids.clear();
 }
 
 
@@ -3319,6 +3463,12 @@ bool Executor::expand_command(vec<str>& args,
       break; case REDIR_CLOSE: case REDIR_PROC_IN: case REDIR_PROC_OUT:
         out.push_back(s::move(r));
       break; default: {
+        // `< <(cmd)x`: the pipe zsh's getpipe can't make of it.
+        if ((r.type == REDIR_READ or r.type == REDIR_WRITE or r.type == REDIR_CLOBBER
+             or r.type == REDIR_READWRITE)
+            and (r.target.starts_with("<(") or r.target.starts_with(">(")))
+          return fail(ShellError{ErrorKind::ExecError,
+                                 "invalid syntax for process substitution in redirection"});
         // Without MULTIOS the target is one word, as for a scalar: no
         // splitting, braces or globbing (`> a*` writes `a*`).
         if (not mCtx.opts.get(OPT_MULTIOS)) {
@@ -4208,8 +4358,13 @@ void Executor::trace_text(strv text, int fd) {
 }
 
 // Writes one xtrace line to `fd`, after anything stdio still holds for
-// stderr.
+// stderr and what a `[[ ]]` or `(( ))` line has written so far (or a
+// forked child inherited of one).
 static void write_trace(str line, int fd) {
+  if (not xtrace_pending().empty()) {
+    line.insert(0, xtrace_pending());
+    xtrace_pending().clear();
+  }
   line += '\n';
   s::fflush(stderr);
   for (s::size_t done = 0; done < line.size();) {
@@ -5005,10 +5160,14 @@ void Executor::enter_child(ChildKind kind) {
   sigset_t keep = mCtx.signals.child_reset(kind, mCtx.opts.get(OPT_POSIXTRAPS));
   mCtx.jobs.clear();
   mExitTrapRan = false;
+  // A `[[ ]]` the child runs (in a command substitution of the parent's)
+  // traces a line of its own, after what it inherited of the parent's.
+  mCondTrace = false;
   // The parent's running traps are not the child's: a trap it sets runs.
   if (kind != ChildKind::Stage) mInTrap = {};
   mQueued  = {};
   mBacklog = {};
+  mChildOwed = 0;
   mExitFromTrap  = -1;
   mTryEndedChild = false;
   // fork_child's block ends; only what child_reset keeps stays blocked.
@@ -5132,6 +5291,10 @@ void Executor::handle_signals() {
   }
   if (has(SIGWINCH)) update_window_size();
   for (int sig = 1; sig <= MAX_SIG; ++sig) {
+    if (sig == SIGCHLD) {
+      run_child_trap();
+      continue;
+    }
     auto n = counts[static_cast<s::size_t>(sig)];
     if (n == 0) continue;
     // (SIGINT whose trap did `trap - INT` acts at once, as zsh's handler.)
@@ -5156,6 +5319,74 @@ void Executor::handle_signals() {
       untrapped_signal(sig);
     }
   }
+}
+
+// What zsh's update_job does as background jobs end while the shell
+// waits: under NOTIFY each change is reported and a done job goes, as its
+// printjob deletes it (`wait` then takes the status its last process
+// left, as for any job forgotten meanwhile); then the CHLD trap.  The
+// foreground job (a pipeline whose last stage runs in the shell) is the
+// foreground waiter's to report.
+void Executor::children_ended() {
+  // (First: a stopped stage of the foreground pipeline is continued, not
+  // reported.)
+  continue_pipeline_stages();
+  if (mCtx.opts.get(OPT_NOTIFY)) report_jobs(true);
+  run_child_trap();
+}
+
+// zsh's scanjobs, which bin_fg runs first under NO_NOTIFY: every job
+// change not reported yet is reported, and the jobs that are done go, so
+// `fg`, `bg`, `jobs`, `wait` and `disown` don't find them.
+void Executor::scan_jobs() {
+  if (not mCtx.opts.get(OPT_NOTIFY)) report_jobs(true);
+}
+
+// zsh's scanjobs as the prompt runs it too: every job change not
+// reported yet, on the terminal; the jobs reported done go.
+void Executor::report_jobs(bool background) {
+  if (not job_control()) return;
+  // (A done job reported already, by `wait`, goes too.)
+  for (int id : mCtx.jobs.ids()) {
+    auto found = mCtx.jobs.get(id);
+    if (background and found
+        and (id == mCtx.pipeline_jid
+             or (not found->get().is_async() and not found->get().is_stopped())))
+      continue;
+    report_job(id);
+    if (auto j = mCtx.jobs.get(id); j and j->get().is_done()) mCtx.jobs.remove(id);
+  }
+}
+
+// A job's change (`[1]  + done  sleep 1`) on the terminal, as zsh's
+// printjob writes it to shout, when the shell has job control.
+void Executor::report_job(int id) {
+  if (not job_control()) return;
+  if (auto line = mCtx.jobs.take_change(id, mCtx.opts.get(OPT_LONGLISTJOBS)))
+    write_tty(*line + '\n');
+}
+
+// What zsh writes to shout: the terminal the shell has, else stderr.
+void Executor::write_tty(strv text) {
+  int fd = mCtx.signals.tty_fd() >= 0 ? mCtx.signals.tty_fd() : STDERR_FILENO;
+  s::fflush(stderr);
+  (void)write_all(fd, text.data(), text.size());
+}
+
+// SIGCHLD's trap runs once for each background job that finished or
+// stopped (zsh's update_job), not for every child; while it runs the jobs
+// wait for it to end (mQueued), and those that end while it waits for a
+// command are lost there (drop_trap_signals).
+void Executor::run_child_trap() {
+  auto n = static_cast<s::uint16_t>(mCtx.jobs.take_child_events() + s::exchange(mChildOwed, 0));
+  if (n == 0 or not mCtx.signals.traps().trapped(SIGCHLD)) return;
+  if (mCtx.signals.running_trap(SIGCHLD)) {
+    auto& q = mQueued[static_cast<s::size_t>(SIGCHLD)];
+    q = static_cast<s::uint16_t>(q + n);
+    return;
+  }
+  mBacklog[static_cast<s::size_t>(SIGCHLD)] = static_cast<s::uint16_t>(n - 1);
+  run_trap(SIGCHLD);
 }
 
 bool Executor::run_debug_trap() {
@@ -5211,6 +5442,14 @@ void Executor::drop_trap_signals(bool backlog) {
     if (not mCtx.signals.running_trap(sig)) continue;
     mQueued[static_cast<s::size_t>(sig)] = 0;
     if (backlog) mBacklog[static_cast<s::size_t>(sig)] = 0;
+    // The jobs that ended meanwhile (the CHLD trap's own ones too) are
+    // SIGCHLDs zsh drops there.
+    if (sig == SIGCHLD) {
+      // (zsh's handler reaps them all while the trap's command runs.)
+      mCtx.signals.reap(mCtx.jobs);
+      (void)mCtx.jobs.take_child_events();
+      if (backlog) mChildOwed = 0;
+    }
     if (not mCtx.signals.pending(sig)) continue;
     TrapAction now = mCtx.signals.traps().get(sig).action;
     if (now == TrapAction::Command or now == TrapAction::Function or now == TrapAction::Ignore) {
@@ -5342,7 +5581,11 @@ void Executor::run_trap(int sig) {
     auto queued = s::exchange(mQueued[i], 0) + s::exchange(mBacklog[i], 0);
     TrapAction now = mCtx.signals.traps().get(sig).action;
     if (queued > 0 and now != TrapAction::Ignore) {
-      if (now != TrapAction::Default or mCtx.signals.shell_handles(sig)) {
+      if (sig == SIGCHLD) {
+        // Its arrivals don't count the jobs: those still owed run then.
+        mChildOwed = static_cast<s::uint16_t>(mChildOwed + queued);
+        mCtx.signals.note(sig);
+      } else if (now != TrapAction::Default or mCtx.signals.shell_handles(sig)) {
         for (; queued > 0; --queued) mCtx.signals.note(sig);
       } else {
         mCtx.signals.raise_default(sig);

@@ -226,8 +226,8 @@ TEST(Parser, ForForms) {
   EXPECT_EQ(listing("for x; do b; done"),
             program(9, "FOR args skip=8\nWORDS 1\nSTRING \"x\"\n" + body("b")));
   EXPECT_EQ(listing("for ((i=0; i<2; i++)) { b }"),
-            program(10, "FOR_COND skip=9\nSTRING \"i=0\"\nSTRING \" i<2\"\n"
-                        "STRING \" i++\"\n" + body("b")));
+            program(10, "FOR_COND skip=9\nSTRING \"i=0\"\nSTRING \"i<2\"\n"
+                        "STRING \"i++\"\n" + body("b")));
   // Reserved words in the value list are values (bug B7).
   EXPECT_NE(listing("for x in do done; do b; done")
                 .find("WORDS 2\nSTRING \"do\"\nSTRING \"done\"\n"),

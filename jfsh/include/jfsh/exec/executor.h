@@ -557,6 +557,18 @@ struct Executor {
   // and SIGHUP into an exit, and follows SIGWINCH into $COLUMNS/$LINES.
   // Called between commands, and by the REPL at the prompt.
   void handle_signals();
+  void run_child_trap();
+  // Writes job `id`'s change, if it has one to report, to the terminal.
+  void report_job(int id);
+  // Writes `text` where zsh's shout goes: the terminal, else stderr.
+  void write_tty(strv text);
+  // Reports and drops what NO_NOTIFY left for the prompt (zsh's scanjobs).
+  void scan_jobs();
+  // The prompt's report: every job change, on the terminal; done jobs go.
+  // `background`: not the foreground job (one being run or waited for).
+  void report_jobs(bool background = false);
+  // Jobs were reaped while the shell waits: their reports, the CHLD trap.
+  void children_ended();
   // Runs the trap for `sig` (a real or pseudo-signal), keeping $?.
   void run_trap(int sig);
   // After waiting for a command: drops a signal whose trap is running, as
@@ -632,9 +644,8 @@ protected:
   int exec_cond    (ExecState& es, WordCode head);
   int exec_cond_node(ExecState& es, WordCode head);
   int exec_cond_leaf(ExecState& es, WordCode head);
-  // `[[ s =~ re ]]`: PCRE under REMATCH_PCRE, else a POSIX ERE; with
-  // BASH_REMATCH the match goes to $BASH_REMATCH alone.
-  int cond_rematch(const str& lhs, const str& re);
+  // A ProcSubstNoJob error of an operand: told, and the word as written.
+  Result<str> no_job_procsubst(Result<str> r, strv word);
   int exec_arith   (ExecState& es, WordCode head);
   int exec_always  (ExecState& es, WordCode head);
 
@@ -714,15 +725,17 @@ protected:
                        SavedFds& saved, ExecFlags flags = EF_NONE);
   // Process-substitution helpers.  <(cmd) → read-end fd; >(cmd) → write-end fd.
   // =(cmd) → path to a tmp file.  All fork a subshell internally.
-  int procsubst_in (strv src);
-  int procsubst_out(strv src);
+  int procsubst_in (strv src, Pid* child = nullptr);
+  int procsubst_out(strv src, Pid* child = nullptr);
   str procsubst_eq (strv src);
   // What the process substitutions among a command's words left behind:
   // the fds behind their /dev/fd/N paths, kept open while the command
-  // runs, and the files of `=(cmd)`, removed afterwards.
+  // runs, the files of `=(cmd)`, removed afterwards, and the `>(cmd)`
+  // processes, waited for then.
   struct ProcSubstResources {
     vec<int> open_fds;
     vec<str> tmp_files;
+    vec<Pid> wait_pids;
   };
   void procsubst_release(ProcSubstResources& res) noexcept;
   // Expands the words, then the redirection targets, of a simple command
@@ -911,7 +924,10 @@ private:
   // word typeset (WC_TYPESET); exec_simple_command takes it.
   bool           mTypesetCmd = false;
   s::uint8_t     mTrapChain = 0;   // run_trap handling what came during a trap
-  str*           mCondTrace   = nullptr;   // xtrace text of the [[ ]] being run
+  s::uint16_t    mChildOwed   = 0;   // CHLD trap runs held back while it ran
+  bool           mCondTrace   = false;     // the [[ ]] being run is traced
+  bool           mCondNoJob   = false;     // it runs as a simple sublist
+  bool           mCondNoJobFailed = false;   // an operand hit ProcSubstNoJob
   // `case` and `[[ = ]]` patterns compiled, by their text after expansion
   // and the options compile() takes (cached_pattern).
   HashTable<CompiledPattern> mPatterns;

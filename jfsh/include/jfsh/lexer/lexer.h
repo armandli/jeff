@@ -306,6 +306,7 @@ private:
   bool                 mTokInAlias    = false;   // (spans) it began in alias text
   bool                 mAliasExpand   = true;
   bool                 mIncomplete    = false;
+  bool                 mLastInout     = false;   // the last token was the `(` of `()`
 };
 
 }  // namespace jfsh
