@@ -663,9 +663,9 @@ SignalCounts SignalManager::take_pending() noexcept {
   return mPending.take();
 }
 
-int SignalManager::pending_trapped() const noexcept {
+int SignalManager::pending_trapped(int except) const noexcept {
   for (int sig = 1; sig <= MAX_SIG; ++sig)
-    if (mPending.test(sig) and mTraps.trapped(sig)) return sig;
+    if (sig != except and mPending.test(sig) and mTraps.trapped(sig)) return sig;
   return 0;
 }
 

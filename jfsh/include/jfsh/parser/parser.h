@@ -28,6 +28,10 @@ enum ParseFlags : s::uint32_t {
   PARSE_FUNCDEF     = 1 << 2,
   PARSE_COND        = 1 << 3,
   PARSE_ARITH       = 1 << 4,
+  // The input may go on past its end (is_incomplete): a short loop or
+  // `function` body the end leaves empty waits for more, as zsh's lexer
+  // reads on.
+  PARSE_MORE        = 1 << 5,
 };
 
 struct Parser {
@@ -80,22 +84,26 @@ protected:
   // `opened`: the `{` was taken already (split_open_brace).
   bool par_cursh(bool opened = false);
   bool par_funcdef();
-  bool par_anon_function();
+  bool par_anon_function(bool keyword);
   bool split_open_brace();
+  bool eat_open_brace();
   void split_array_span(strv text, s::size_t open);
   void split_for_cond_span(strv text);
-  bool par_funcdef_body(vec<str> names);
-  // `{ list }`, or any single command (`f() echo hi`).
-  bool par_function_body();
-  bool par_function_body_inner();
+  bool par_funcdef_body(vec<str> names, bool keyword = false);
+  // `{ list }`, or any single command (`f() echo hi`); after `function`
+  // (`keyword`) a list of one sublist or none.  `anon`: the redirections
+  // after `}` are the call's; for a named function they become part of
+  // the body (`*wrapped` says so).
+  bool par_function_body(bool keyword, bool anon, bool* wrapped = nullptr);
+  bool par_function_body_inner(bool keyword, bool anon);
   bool wrap_body_redirs(s::size_t start);
   bool par_cond();
   bool par_cond_expr();
   bool par_cond_primary();
-  // An operand inside [[ ]]: a word, or a reserved word used as one, but
-  // not the closing `]]`.
+  // An operand inside [[ ]]: a word, a reserved word used as one or a
+  // process substitution, but not the closing `]]`.
   bool at_cond_word() noexcept {
-    return at_word() and not (at(TokType::TK_WORD) and mLex.peek().text == "]]");
+    return at_list_word() and not (at(TokType::TK_WORD) and mLex.peek().text == "]]");
   }
   // Puts a header in front of the instructions from `start` on.
   void insert(s::size_t start, WordCode w) {
@@ -118,13 +126,14 @@ protected:
 
   // A nested program: list* WC_END.
   bool par_body();
-  // `do list done`, `{ list }`, or with SHORT_LOOPS a single sublist.
-  bool par_loop_body(bool repeat = false);
+  // `do list done`, `{ list }`, `list end` for foreach (`csh`) or under
+  // CSH_JUNKIE_LOOPS, or with SHORT_LOOPS a single sublist.
+  bool par_loop_body(bool repeat = false, bool csh = false);
   // One sublist wrapped as a body (`f() cmd`, `for x (a b) cmd`).
   bool par_sublist_body();
   // `for`/`select` after the keyword: names, then the value list.
   bool par_loop_names(vec<str>& names, bool one);
-  bool par_for_words(s::size_t head, WordCode op);
+  bool par_for_words(s::size_t head, WordCode op, bool csh = false);
   // Redirections after a compound command that starts at `start`, moved in
   // front of it once the whole input is parsed (apply_redir_moves), so
   // nesting doesn't move the same words again at each level.
@@ -144,6 +153,7 @@ protected:
   }
   bool   at(TokType t) const noexcept { return mLex.peek().type == t; }
   bool   at_list_terminator() const noexcept;
+  bool   at_command_end() const noexcept;
   // A word, or a reserved word used as one (`for x in do done`).
   bool   at_word() const noexcept;
   // A word of a `for` list: a process substitution is one too.

@@ -17,6 +17,16 @@
 
 namespace jfsh {
 
+// Where zsh's shout goes (Executor::write_tty), or stderr without one.
+static void to_tty(ExecContext& ctx, const str& text) {
+  if (ctx.executor) {
+    ctx.executor->write_tty(text);
+    return;
+  }
+  s::fputs(text.c_str(), stderr);
+  s::fflush(stderr);
+}
+
 static str pad9(str s) {
   if (s.size() < 9) s.append(9 - s.size(), ' ');
   return s;
@@ -85,10 +95,11 @@ int wait_foreground_job(ExecContext& ctx, int jid) {
     int stop = SIGTSTP;
     for (const auto& p : j.procs)
       if (p.stopped()) { stop = p.stop_sig; break; }
-    // The terminal echoed ^Z without a newline.
-    if (stop == SIGTSTP) s::fputc('\n', stderr);
-    s::fprintf(stderr, "jfsh: %s  %s\n", pad9(j.status_text()).c_str(), j.text.c_str());
-    s::fflush(stderr);
+    // The terminal echoed ^Z without a newline.  On the terminal, as
+    // zsh's printjob writes it to shout.
+    str line = (stop == SIGTSTP ? "\n" : "") + str("jfsh: ") + pad9(j.status_text()) + "  "
+             + j.text + "\n";
+    to_tty(ctx, line);
     ctx.jobs.set_current(jid);
     // Stopped inside a loop: give the prompt back rather than run the next
     // iteration in the foreground.  (zsh goes further and makes the rest
@@ -164,8 +175,7 @@ int resume_job(ExecContext& ctx, int jid, bool foreground) {
   // says `-`), as zsh's.
   str line = ctx.jobs.format_status(j, was_stopped ? "continued" : j.status_text());
   ctx.jobs.set_current(jid);
-  s::fprintf(stderr, "%s\n", line.c_str());
-  s::fflush(stderr);
+  to_tty(ctx, line + "\n");
 
   if (not foreground) {
     if (auto r = signal_job(j, SIGCONT); not r) {
@@ -197,22 +207,41 @@ int wait_background_process(ExecContext& ctx, int jid, s::size_t proc_index) {
     auto found = ctx.jobs.get(jid);
     if (not found or proc_index >= found->get().procs.size()) return 127;
     Process& p = found->get().procs[proc_index];
+    // A trapped signal ends the wait, and its trap runs right after, also
+    // when the process ended meanwhile (zsh's waitjob looks at the signal
+    // first); the CHLD trap runs as the jobs end, and the wait goes on
+    // (zsh makes an exception of SIGCHLD).
+    if (int s = ctx.signals.pending_trapped(SIGCHLD)) return 128 + s;
     if (p.done())    return p.exit_code;
     if (p.stopped()) return 128 + p.stop_sig;
-    // A trapped signal ends the wait, and its trap runs right after.
-    if (int s = ctx.signals.pending_trapped()) return 128 + s;
     if (jc and ctx.signals.pending(SIGINT)) return 128 + SIGINT;
+    // Any child, as zsh's waitjob takes them while it waits: each job
+    // that ends is reported (under NOTIFY) and runs the CHLD trap as it
+    // ends.  (A child someone waits for by its pid finds it
+    // reaped, with the status recorded in its job, as after
+    // SignalManager::reap.)
     int status = 0;
+    Pid target = p.pid;
     ctx.signals.let_kept_through(true);
-    pid_t pid = ::waitpid(p.pid, &status, jc ? WUNTRACED : 0);
+    pid_t pid = ::waitpid(-1, &status, jc ? WUNTRACED : 0);
     ctx.signals.let_kept_through(false);
     if (pid < 0) {
       if (errno == EINTR) continue;
-      // Reaped already, without a status we know.
-      p.status = ProcStatus::Done;
-      return p.exit_code;
+      // Reaped already, without a status we know (its job may finish, and
+      // count for the CHLD trap).
+      auto again = ctx.jobs.get(jid);
+      if (not again or proc_index >= again->get().procs.size()) return 127;
+      int code = again->get().procs[proc_index].exit_code;
+      ctx.jobs.mark_reaped(target);
+      return code;
     }
+    // The waited-for job too: zsh's update_job reports it (under NOTIFY)
+    // and runs the CHLD trap before the wait returns.
     ctx.jobs.update(pid, status);
+    if (ctx.executor) {
+      ctx.signals.clear_pending(SIGCHLD);
+      ctx.executor->children_ended();
+    }
   }
 }
 

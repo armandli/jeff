@@ -84,6 +84,12 @@ ShellError subst_error(str msg) {
   return ShellError{ErrorKind::BadSubstitution, s::move(msg)};
 }
 
+// Kept out of the scanner's frame, which recursion multiplies.
+[[gnu::noinline]] static ShellError procsubst_here_error(strv text) {
+  return ShellError{ErrorKind::ProcSubstNoJob,
+                    "process substitution " + str(text) + " cannot be used here"};
+}
+
 bool is_name_start(char c) noexcept {
   return s::isalpha(static_cast<unsigned char>(c)) or c == '_';
 }
@@ -1522,6 +1528,8 @@ struct Scan {
         // The command runs to the matching `)`, past quotes and nested
         // substitutions; without one, this is text.
         if (s::size_t j = find_close(w, i + 1); j != strv::npos) {
+          if (ex.process_substitution_no_job())
+            return s::unexpected(procsubst_here_error(w.substr(i, j - i + 1)));
           put(strv(ex.exec().procsubst(c, w.substr(i + 2, j - i - 2))), true);
           i = j + 1;
           continue;
@@ -7311,6 +7319,7 @@ Result<str> Expander::pattern(strv word, strv group_rest, bool filesub) {
   str written(word);
   if (not filesub) {
     Scan scan{*this, Mode::Scalar};
+    scan.top = mPatternProcSubst;
     if (auto r = scan.scan(written); not r) return s::unexpected(r.error());
     str out;
     for (s::size_t k = 0; k < scan.fields.size(); ++k) {
@@ -7344,6 +7353,7 @@ Result<str> Expander::pattern(strv word, strv group_rest, bool filesub) {
     written = s::move(*r);
   }
   Scan scan{*this, Mode::Scalar};
+  scan.top = mPatternProcSubst;
   if (auto r = scan.scan(written); not r) return s::unexpected(r.error());
   Field all;
   for (s::size_t k = 0; k < scan.fields.size(); ++k) {

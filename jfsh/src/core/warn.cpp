@@ -25,11 +25,13 @@
 
 #include <jfsh/core/warn.h>
 
+#include <cerrno>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cwchar>
 #include <cwctype>
+#include <unistd.h>
 
 #include <string>
 
@@ -100,7 +102,13 @@ str nice(strv text) {
   return out;
 }
 
-void put(const str& text) { s::fwrite(text.data(), 1, text.size(), stderr); }
+// See xtrace_pending().
+str PendingTrace;
+
+void put(const str& text) {
+  flush_xtrace_pending();
+  s::fwrite(text.data(), 1, text.size(), stderr);
+}
 
 // zwarning's name and zerrmsg's line number.
 str prefix(const strv* cmd, s::int64_t line) {
@@ -146,6 +154,21 @@ void zwarn(strv msg) {
 }
 
 str nice_format(strv text) { return nice(text); }
+
+str& xtrace_pending() noexcept { return PendingTrace; }
+
+void flush_xtrace_pending() noexcept {
+  if (PendingTrace.empty()) return;
+  str text = s::move(PendingTrace);
+  PendingTrace.clear();
+  s::fflush(stderr);
+  for (s::size_t done = 0; done < text.size();) {
+    auto n = ::write(STDERR_FILENO, text.data() + done, text.size() - done);
+    if (n < 0 and errno == EINTR) continue;
+    if (n <= 0) break;
+    done += static_cast<s::size_t>(n);
+  }
+}
 
 void zwarnnam(strv cmd, strv msg, strv tail) {
   put(prefix(&cmd, -1) + nice(msg) + str(tail) + '\n');

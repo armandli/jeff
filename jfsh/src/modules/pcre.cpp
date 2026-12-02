@@ -62,10 +62,31 @@ bool utf8_enabled(const ExecContext& ctx) {
   return ctx.opts.get(OPT_MULTIBYTE) and s::strcmp(::nl_langinfo(CODESET), "UTF-8") == 0;
 }
 
+// A compile error in the words of the PCRE library zsh 5.9 is built with,
+// where PCRE2 words the same error differently.
 str pcre_message(int errcode) {
   PCRE2_UCHAR msg[256];
   pcre2_get_error_message(errcode, msg, sizeof msg);
-  return reinterpret_cast<const char*>(msg);
+  static constexpr s::pair<strv, strv> Pcre1[] = {
+    {"missing closing parenthesis", "missing )"},
+    {"unmatched closing parenthesis", "unmatched parentheses"},
+    {"quantifier does not follow a repeatable item", "nothing to repeat"},
+    {"missing ) after (?# comment", "missing ) after comment"},
+    {"two named subpatterns have the same name (PCRE2_DUPNAMES not set)",
+     "two named subpatterns have the same name"},
+    {"unknown property after \\P or \\p", "unknown property name after \\P or \\p"},
+    {"character code point value in \\x{} or \\o{} is too large",
+     "character value in \\x{} or \\o{} is too large"},
+    {"(?R (recursive pattern call) must be followed by a closing parenthesis",
+     "(?R or (?[+-]digits must be followed by )"},
+    {"PCRE2 does not support \\F, \\L, \\l, \\N{name}, \\U, or \\u",
+     "PCRE does not support \\L, \\l, \\N{name}, \\U, or \\u"},
+    {"number after (?C is greater than 255", "number after (?C is > 255"},
+  };
+  strv text = reinterpret_cast<const char*>(msg);
+  for (auto [pcre2, pcre1] : Pcre1)
+    if (text == pcre2) return str(pcre1);
+  return str(text);
 }
 
 // pcre_compile [-aimxs] pattern
@@ -129,20 +150,24 @@ void get_substrings(ExecContext& ctx, const str& arg, const PCRE2_SIZE* ovec, in
     return b == PCRE2_UNSET ? str{} : arg.substr(b, e - b);
   };
   int nelem = captured - 1;
-  if (want_offset_pair)
-    (void)ctx.executor->assign_var("ZPCRE_OP", s::to_string(ovec[0]) + " " + s::to_string(ovec[1]));
-  if (matchvar) (void)ctx.executor->assign_var(matchvar, piece(0));
+  // A parameter that can't be set (read-only) is zsh's zerr: told once,
+  // and the command line ends.
+  if (want_offset_pair
+      and not ctx.executor->assign_var("ZPCRE_OP",
+                                       s::to_string(ovec[0]) + " " + s::to_string(ovec[1])))
+    return;
+  if (matchvar and not ctx.executor->assign_var(matchvar, piece(0))) return;
   if (substravar and (not want_begin_end or nelem)) {
     vec<str> matches;
     for (int i = matchedinarr ? 0 : 1; i < captured; ++i) matches.push_back(piece(i));
-    (void)ctx.params.set_array(substravar, s::move(matches));
+    if (not set_aparam(ctx, substravar, s::move(matches))) return;
   }
   if (want_begin_end) {
     int one = ctx.opts.get(OPT_KSH_ARRAYS) ? 0 : 1;
     s::int64_t offs = chars(arg.c_str(), ovec[0], mb);
-    (void)set_iparam(ctx, "MBEGIN", offs + one);
+    if (not set_iparam(ctx, "MBEGIN", offs + one)) return;
     offs += chars(arg.c_str() + ovec[0], ovec[1] - ovec[0], mb);
-    (void)set_iparam(ctx, "MEND", offs + one - 1);
+    if (not set_iparam(ctx, "MEND", offs + one - 1)) return;
     if (nelem) {
       vec<str> mbegin, mend;
       for (int i = 1; i <= nelem; ++i) {
@@ -153,10 +178,15 @@ void get_substrings(ExecContext& ctx, const str& arg, const PCRE2_SIZE* ovec, in
         o += chars(arg.c_str() + b, e - b, mb);
         mend.push_back(s::to_string(o + one - 1));
       }
-      (void)ctx.params.set_array("mbegin", s::move(mbegin));
-      (void)ctx.params.set_array("mend", s::move(mend));
+      (void)(set_aparam(ctx, "mbegin", s::move(mbegin)) and set_aparam(ctx, "mend", s::move(mend)));
     }
   }
+}
+
+// A match error as the number PCRE gives it: PCRE2's UTF-8 errors (each
+// with a number of its own) are PCRE's PCRE_ERROR_BADUTF8.
+int pcre1_error(int r) {
+  return r <= PCRE2_ERROR_UTF8_ERR1 and r >= PCRE2_ERROR_UTF8_ERR21 ? -10 : r;
 }
 
 // pcre_match [-b] [-v var] [-a arr] [-n offset] string
@@ -190,7 +220,7 @@ int bin_pcre_match(vec<str>& args, ExecContext& ctx, PcreState& st) {
                    receptacle.c_str(), ops.isset('b'), false, false);
     return_value = 0;
   } else if (ret != PCRE2_ERROR_NOMATCH) {
-    mod_error(nam, "error in pcre_exec [" + s::to_string(ret) + "]");
+    mod_error(nam, "error in pcre_exec [" + s::to_string(pcre1_error(ret)) + "]");
   }
   pcre2_match_data_free(md);
   return return_value;
@@ -227,7 +257,7 @@ int cond_pcre_match(const str& lhs, const str& rhs, ExecContext& ctx) {
                    bash ? "BASH_REMATCH" : "match", false, bash, not bash);
     ret = 0;
   } else if (r != PCRE2_ERROR_NOMATCH) {
-    zwarnf("pcre_exec() error [%d]", r);
+    zwarnf("pcre_exec() error [%d]", pcre1_error(r));
   }
   pcre2_match_data_free(md);
   pcre2_code_free(pat);

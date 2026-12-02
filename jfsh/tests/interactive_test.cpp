@@ -24,6 +24,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <regex>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -1338,4 +1339,141 @@ TEST(InteractiveM9Review, FcStringEventsAndTheCurrentLine) {
   sh.line("f() { print -s 'echo z'; fc -l echo; }; f");
   EXPECT_TRUE(sh.expect("    2  echo b\r\n    3  f() { print -s 'echo z'; fc -l echo; }; f\r\n"
                         "    4  echo z\r\n")) << sh.out;
+}
+
+// `wait` reports the job it saw end, before the CHLD trap runs, as zsh.
+TEST(InteractiveM14Review, WaitReportsTheJobThatEnded) {
+  Pty sh;
+  ASSERT_TRUE(sh.expect("% "));
+  sh.line("trap 'echo chld' CHLD; sleep 0.2 & wait; echo after");
+  EXPECT_TRUE(sh.expect("+ done       sleep 0.2\r\nchld\r\nafter")) << sh.out;
+  sh.line("trap - CHLD; sleep 0.2 & wait $!; echo after2");
+  EXPECT_TRUE(sh.expect("+ done       sleep 0.2\r\nafter2")) << sh.out;
+}
+
+// As zsh's update_job and zwaitjob: under NO_NOTIFY a job that ends while
+// `wait` waits is reported at the next prompt; the line goes to the
+// terminal, not to stderr; a subshell or command substitution (no job
+// control) reports nothing.
+TEST(InteractiveM14Review, WaitReportsAsNotifyAndJobControlSay) {
+  Pty sh;
+  ASSERT_TRUE(sh.expect("% "));
+  sh.line("setopt nonotify; trap 'echo c' CHLD; sleep .1 & sleep .2 &");
+  ASSERT_TRUE(sh.expect("% "));
+  sh.line("wait; echo rc=$?");
+  EXPECT_TRUE(sh.expect("c\r\nc\r\nrc=0\r\n")) << sh.out;
+  EXPECT_TRUE(sh.expect("+ done       sleep .2")) << sh.out;
+  sh.line("trap - CHLD; setopt notify; sleep .1 & wait >/dev/null 2>&1; echo end");
+  EXPECT_TRUE(sh.expect("+ done       sleep .1\r\nend")) << sh.out;
+  sh.line("f() { sleep .1 & wait }; x=$(f 2>&1); echo \"<${x//[^d]/}>\"; "
+          "(sleep .1 & wait; echo sub)");
+  EXPECT_TRUE(sh.expect("<>\r\n")) << sh.out;
+  EXPECT_TRUE(sh.expect("sub\r\n")) << sh.out;
+  EXPECT_EQ(sh.out.find("done", sh.out.rfind("<>")), std::string::npos) << sh.out;
+}
+
+// zsh's bin_fg runs scanjobs under NO_NOTIFY: what `wait` left for the
+// prompt is reported and the done jobs go before fg, bg, jobs, wait and
+// disown look.
+TEST(InteractiveM14Review, JobBuiltinsScanJobsUnderNoNotify) {
+  Pty sh;
+  ASSERT_TRUE(sh.expect("% "));
+  sh.line("setopt nonotify; sleep .1 & wait %1; fg; echo rc=$?");
+  EXPECT_TRUE(sh.expect("+ done       sleep .1\r\n")) << sh.out;
+  EXPECT_TRUE(sh.expect("fg: no current job\r\nrc=1\r\n")) << sh.out;
+  sh.line("sleep .1 & p=$!; wait $p; wait $p; echo rc=$?");
+  EXPECT_TRUE(sh.expect("is not a child of this shell\r\nrc=127\r\n")) << sh.out;
+  sh.line("sleep .1 & wait %1; disown %1; echo rc=$?");
+  EXPECT_TRUE(sh.expect("disown: %1: no such job\r\nrc=127\r\n")) << sh.out;
+  sh.line("sleep .1 & wait %1; bg; jobs; echo rc=$?");
+  EXPECT_TRUE(sh.expect("+ done       sleep .1\r\nbg: no current job\r\nrc=0\r\n")) << sh.out;
+  // The `[1] PID` line: on the terminal, and only with job control.
+  std::size_t from = sh.out.size();
+  sh.line("{ sleep .1 & } 2>/dev/null; wait; x=$(sleep .1 & wait); echo \"<$x>\"");
+  ASSERT_TRUE(sh.expect("<>\r\n")) << sh.out;
+  std::string seen = sh.out.substr(from, sh.mark - from);
+  // (NO_NOTIFY is still set: no done line from `wait`.)
+  EXPECT_TRUE(std::regex_search(seen, std::regex(R"(\n\[1\] \d+\r\n<>)"))) << seen;
+  from = sh.out.size();
+  sh.line("set +m; sleep .1 & echo a; set -m");
+  ASSERT_TRUE(sh.expect("a\r\n")) << sh.out;
+  EXPECT_EQ(sh.out.substr(from, sh.mark - from).find("[1]"), std::string::npos) << sh.out;
+}
+
+// LONG_LIST_JOBS reaches the reports of `wait` and of NO_NOTIFY's scan.
+TEST(InteractiveM14Review, JobReportsFollowLongListJobs) {
+  Pty sh;
+  ASSERT_TRUE(sh.expect("% "));
+  sh.line("setopt longlistjobs; sleep .1 & wait");
+  sh.line("setopt nonotify; sleep .1 & wait %1; jobs; echo E''ND");
+  std::regex long_done(R"(\[1\]  \+ \d+ done       sleep \.1\r\n)");
+  ASSERT_TRUE(sh.expect("END\r\n")) << sh.out;
+  std::string all = sh.out;
+  auto n = std::distance(std::sregex_iterator(all.begin(), all.end(), long_done),
+                         std::sregex_iterator());
+  EXPECT_EQ(n, 2) << all;
+}
+
+// A done job reported while `wait` waits for another goes at once, as
+// zsh's printjob deletes it: `fg` doesn't find it later.
+TEST(InteractiveM14Review, JobsReportedDuringWaitGo) {
+  Pty sh;
+  ASSERT_TRUE(sh.expect("% "));
+  sh.line("trap 'echo c' CHLD; sleep .5 & sleep .1 & sleep .1 & wait %1 %2");
+  sh.line("trap - CHLD; echo n=$#jobstates; fg; echo rc=$?");
+  EXPECT_TRUE(sh.expect("n=0\r\nfg: no current job\r\nrc=1\r\n")) << sh.out;
+  sh.line("sleep .5 & sleep .1 & p=$!; sleep .1 & wait %1 $p; echo w=$? n=$#jobstates");
+  EXPECT_TRUE(sh.expect("w=0 n=0\r\n")) << sh.out;
+}
+
+// ^Z's `suspended` line and fg/bg's `continued` go to the terminal.
+TEST(InteractiveM14Review, SuspendedAndContinuedGoToTheTerminal) {
+  Pty sh;
+  ASSERT_TRUE(sh.expect("% "));
+  sh.line("exec 2>/dev/null; sleep 5");
+  EXPECT_TRUE(sh.key_until("\x1a", "suspended  sleep 5")) << sh.out;
+  sh.line("bg");
+  EXPECT_TRUE(sh.expect("+ continued  sleep 5")) << sh.out;
+  sh.line("kill %1");
+}
+
+// The foreground job (a pipeline whose last stage runs in the shell) is
+// no background job `wait` reports or drops; the shell goes on.
+TEST(InteractiveM14Review, WaitInAPipelineStageLeavesTheForegroundJob) {
+  Pty sh;
+  ASSERT_TRUE(sh.expect("% "));
+  sh.line("seq 3 | while read i; do sleep .1 & wait $!; echo i=$i; done; echo ps=$pipestatus");
+  EXPECT_TRUE(sh.expect("i=3\r\nps=0 0\r\n")) << sh.out;
+  sh.line("sleep .5 & sleep .1 & p=$!; (sleep .2; exit 3) | wait %1 $p; echo ps=$pipestatus");
+  EXPECT_TRUE(sh.expect("ps=3 0\r\n")) << sh.out;
+  sh.line("echo al''ive");
+  EXPECT_TRUE(sh.expect("alive\r\n")) << sh.out;
+}
+
+// While `wait` waits for one job, another that ends is reported then (and
+// dropped, under NOTIFY), as zsh's waitjob.
+TEST(InteractiveM14Review, WaitReportsOtherJobsAsTheyEnd) {
+  Pty sh;
+  ASSERT_TRUE(sh.expect("% "));
+  sh.line("sleep .6 & sleep .1 & wait %1; wait %2; echo w2=$?");
+  EXPECT_TRUE(sh.expect("[2]  + done       sleep .1\r\n[1]  + done       sleep .6\r\n"
+                        "wait: %2: no such job\r\nw2=127\r\n")) << sh.out;
+  sh.line("trap 'echo c' CHLD; sleep .6 & sleep .1 & wait %1");
+  EXPECT_TRUE(sh.expect("[2]  + done       sleep .1\r\nc\r\n[1]  + done       sleep .6\r\nc\r\n"))
+      << sh.out;
+}
+
+// ^Z while `wait` waits in a pipeline's last stage run in the shell: the
+// pipeline is no job to report as suspended (zsh: only "job can't be
+// suspended").
+TEST(InteractiveM14Review, SuspendInAPipelineStageWaitIsNoJob) {
+  Pty sh;
+  ASSERT_TRUE(sh.expect("% "));
+  std::size_t from = sh.out.size();
+  sh.line("cat | { sleep 1 & wait $!; echo w=$?; }");
+  EXPECT_TRUE(sh.key_until("\x1a", "job can't be suspended")) << sh.out;
+  EXPECT_TRUE(sh.expect("[2]  + done       sleep 1\r\n")) << sh.out;
+  sh.send("\x04");
+  EXPECT_TRUE(sh.expect("w=")) << sh.out;
+  EXPECT_EQ(sh.out.find("suspended  cat", from), std::string::npos) << sh.out;
 }

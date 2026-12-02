@@ -55,7 +55,8 @@ enum JobFlags : s::uint32_t {
   JOB_DISOWNED = 0x0002,  // disown'd — no longer tracked
   JOB_NOHUP    = 0x0004,  // immune to SIGHUP
   JOB_NOTIFY   = 0x0008,  // report status changes
-  JOB_CURSH    = 0x0010,  // current shell's own job (not child)
+  JOB_CURSH    = 0x0010,  // forked stages of a pipeline whose last stage
+                          // runs in the shell, while it runs
   JOB_SUBSH    = 0x0020,  // running in a subshell
   JOB_TIMED    = 0x0040,  // `time` prefix — report timing
   JOB_CHANGED  = 0x0080,  // status changed since it was last reported
@@ -110,16 +111,26 @@ struct JobTable {
     mTable.clear();
     mCurrent = mPrevious = 0;
     mRemembered.clear();
+    mChildEvents = 0;
   }
 
   // Records a waitpid status.  Returns true if the pid belongs to a job.
-  // A job that stops becomes the current job.
+  // A background job that stops becomes the current job (the executor
+  // makes a stopped foreground job current where it reports the stop).
   bool update(Pid pid, int wait_status) noexcept;
+  // `pid` was reaped elsewhere, with a status not known: done, with the
+  // exit code it has, its job updated as by update().
+  void mark_reaped(Pid pid) noexcept;
+  // How many background jobs, or pipelines whose last stage runs in the
+  // shell (JOB_CURSH), finished or stopped since the last call:
+  // each runs the CHLD trap once, as zsh's update_job runs it for a job
+  // other than the one in the foreground (a command's own children, a
+  // command substitution or a process substitution run none).
+  int  take_child_events() noexcept { return s::exchange(mChildEvents, 0); }
 
-  // Prints, as zsh does before a prompt, every background job whose state
-  // changed and removes the ones that finished.  Returns how many lines it
-  // printed.
-  int  notify_changes(s::FILE* out = stderr);
+  // Job `id`'s status line if it changed since it was last reported (the
+  // change then counts as reported), else nothing.
+  opt<str> take_change(int id, bool long_format = false);
   // Removes finished and disowned jobs without printing.
   void reap();
   // Removes finished background jobs without printing, as a shell without
@@ -175,9 +186,10 @@ protected:
 
 private:
   vec<Job> mTable;    // sparse array indexed by job_id (slot 0 unused)
+  vec<s::pair<Pid,   int>> mRemembered;
   int      mCurrent  = 0;
   int      mPrevious = 0;
-  vec<s::pair<Pid,   int>> mRemembered;
+  int      mChildEvents = 0;   // see take_child_events
 };
 
 extern JobTable Jobs;

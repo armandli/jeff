@@ -707,7 +707,11 @@ LexToken Lexer::next_token() {
   } else {
     t = read_token();
   }
-  if (not t.is_eof()) mLastText = t.is_newline() ? "\\n" : t.text;
+  // `()` is one token to zsh, so its errors name it whole.
+  if (not t.is_eof())
+    mLastText = t.is_newline() ? "\\n"
+              : t.type == TokType::TK_RPAREN and mLastInout ? "()" : t.text;
+  mLastInout = t.type == TokType::TK_LPAREN and t.inout;
   return t;
 }
 
@@ -1109,8 +1113,9 @@ LexToken Lexer::read_word(int first_char, str prefix) {
         continue;
       }
       // `<(…)` or `>(…)` after other text is a process substitution in
-      // the word (`--file=<(cmd)`), which the expansion runs in place.
-      if ((c == '<' or c == '>') and not text.empty() and not (mFlags & LEX_COND)) {
+      // the word (`--file=<(cmd)`, in `[[ ]]` too), which the expansion
+      // runs in place.
+      if ((c == '<' or c == '>') and not text.empty()) {
         int n = mSrc.next_char();
         if (n == '(') {
           text += static_cast<char>(c);
@@ -1287,6 +1292,13 @@ LexToken Lexer::read_redir(int first_char) {
     clobber();
   } else if (first_char == '<') {
     if (take('<')) {
+      // `<<(cmd)` is `<` and `<(cmd)`, as zsh's gettok reads it.
+      int n = mSrc.next_char();
+      if (n == '(') {
+        mSrc.push_back_text("<(");
+        return {TokType::TK_REDIR, "<", mSrc.line()};
+      }
+      mSrc.unget(n);
       if (not take('-')) take('<');
     } else if (not take('>') and not take('&') and take('(')) {
       if (not slurp_nested(mSrc, text, '(', ')')) mIncomplete = true;
@@ -1294,6 +1306,13 @@ LexToken Lexer::read_redir(int first_char) {
   } else if (take('(')) {
     if (not slurp_nested(mSrc, text, '(', ')')) mIncomplete = true;
   } else if (take('>')) {
+    // `>>(cmd)` is `>` and `>(cmd)`, as zsh's gettok reads it.
+    int n = mSrc.next_char();
+    if (n == '(') {
+      mSrc.push_back_text(">(");
+      return {TokType::TK_REDIR, ">", mSrc.line()};
+    }
+    mSrc.unget(n);
     take('&');
     clobber();
   } else {

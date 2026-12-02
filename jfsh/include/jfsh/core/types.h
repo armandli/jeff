@@ -40,6 +40,9 @@ enum class ErrorKind : s::uint8_t {
   SyntaxError,
   BadSubstitution,
   BadPattern,
+  // A process substitution where nothing can wait for it (zsh's "cannot be
+  // used here", in a `[[ ]]` run as a simple sublist).
+  ProcSubstNoJob,
   ModuleError,
   RouterError,
   AgentError,

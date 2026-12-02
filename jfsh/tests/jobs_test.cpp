@@ -83,7 +83,10 @@ TEST(JobTable, CurrentAndPreviousFollowTheNewestJobs) {
   EXPECT_EQ(jobs.alloc(300, JOB_ASYNC, "x"), 2);
 }
 
-TEST(JobTable, AForegroundJobOnlyBecomesCurrentWhenItStops) {
+// (The executor makes a stopped foreground job current where it reports
+// the stop; a pipeline stage stopped while the shell runs the last stage
+// is continued instead.)
+TEST(JobTable, AForegroundJobDoesNotBecomeCurrentOnUpdate) {
   JobTable jobs;
   int bg = jobs.alloc(100, JOB_ASYNC, "sleep 1");
   int fg = jobs.alloc(200, 0, "vi", false);
@@ -91,6 +94,8 @@ TEST(JobTable, AForegroundJobOnlyBecomesCurrentWhenItStops) {
   EXPECT_EQ(jobs.current(), bg);
   EXPECT_FALSE(jobs.find("%2").has_value());   // not one the user can name
   EXPECT_TRUE(jobs.update(200, child_status(SIGTSTP, true)));
+  EXPECT_EQ(jobs.current(), bg);
+  jobs.set_current(fg);
   EXPECT_EQ(jobs.current(), fg);
   EXPECT_EQ(jobs.previous(), bg);
   EXPECT_EQ(jobs.get(fg)->get().status_text(), "suspended");
@@ -148,17 +153,19 @@ TEST(JobTable, LongFormatListsEachProcess) {
   EXPECT_EQ(jobs.format_status(j, "continued"), "[1]  + continued  sleep 31 | cat");
 }
 
-TEST(JobTable, NotifyReportsOnceAndDropsFinishedJobs) {
+TEST(JobTable, ChangeIsTakenOnce) {
   JobTable jobs;
   int id = jobs.alloc(100, JOB_ASYNC, "sleep 0.3");
   jobs.add_process(id, Process{.pid = 100});
   jobs.update(100, child_status(0));
   EXPECT_TRUE(jobs.has_changes());
-  s::FILE* f = s::tmpfile();
-  EXPECT_EQ(jobs.notify_changes(f), 1);
-  EXPECT_EQ(test::slurp(f), "[1]  + done       sleep 0.3\n");
-  EXPECT_FALSE(jobs.get(id).has_value());
-  // `wait $!` still finds the status afterwards, once.
+  EXPECT_EQ(jobs.take_change(id), "[1]  + done       sleep 0.3");
+  EXPECT_FALSE(jobs.take_change(id).has_value());
+  EXPECT_FALSE(jobs.has_changes());
+  jobs.get(id)->get().flags |= JOB_CHANGED;
+  EXPECT_EQ(jobs.take_change(id, true), "[1]  + 100 done       sleep 0.3");
+  // Once the job goes, `wait $!` still finds the status, once.
+  jobs.remove(id);
   EXPECT_EQ(jobs.take_remembered(100), 0);
   EXPECT_FALSE(jobs.take_remembered(100).has_value());
 }
@@ -1544,6 +1551,115 @@ TEST(BuiltinsM7Review, StdinScriptIsReadALineAtATime) {
     int status = 0;
     EXPECT_EQ(run_binary(pipe.c_str(), {}, status), c.out) << pipe;
     EXPECT_EQ(run_binary(file.c_str(), {}, status), c.file_out) << file;
+  }
+}
+
+// ---- M14 review: the CHLD trap, now that the shell waits for process
+// substitutions --------------------------------------------------------------
+
+// zsh's update_job runs the CHLD trap for a job other than the one in the
+// foreground: a foreground command, a subshell, a command substitution or
+// a process substitution runs none.
+TEST(TrapsM14Review, ChldTrapRunsForBackgroundJobsOnly) {
+  Shell sh;
+  EXPECT_EQ(out(sh, "trap 'echo chld' CHLD; /usr/bin/true; echo x; (exit 1); echo y; "
+                    "echo $(echo z); sleep 0.1 & wait; echo w; echo a > >(cat); echo b"),
+            "x\ny\nz\nchld\nw\na\nb\n");
+  EXPECT_EQ(out(sh, "trap 'echo chld' CHLD; sleep 0.1 | cat; read l < <(echo r); echo $l"), "r\n");
+}
+
+// Another trapped signal still ends `wait`; SIGCHLD doesn't.
+TEST(TrapsM14Review, OtherTrappedSignalsStillEndWait) {
+  Shell sh;
+  auto r = sh.run("trap 'echo u' USR1; trap 'echo c' CHLD; sleep 1 & p=$!; "
+                  "(sleep 0.2; kill -USR1 $$) & wait $p; echo $?");
+  // (Whether the CHLD trap of the `( … )` job runs first depends on load.)
+  EXPECT_NE(r.out.find("u\n158\n"), str::npos) << r.out;
+}
+
+// A job that ends, and is forgotten, while `wait` waits for another still
+// gives its status.
+TEST(TrapsM14Review, WaitForAJobForgottenMeanwhile) {
+  for (int round = 0; round < 3; ++round) {
+    Shell sh;
+    EXPECT_EQ(out(sh, "trap 'echo chld' CHLD; sleep 0.1 & (sleep 0.1; exit 3) & wait %1 %2; "
+                      "echo rc=$?"),
+              "chld\nchld\nrc=3\n");
+  }
+}
+
+// A CHLD trap that starts a job and waits for it: the SIGCHLDs of its own
+// wait are dropped (zsh's ZSIG_IGNORED queue), so it doesn't run again.
+TEST(TrapsM14Review, ChldTrapThatWaitsRunsOnce) {
+  Shell sh;
+  EXPECT_EQ(out(sh, "trap \"echo c; (sleep 0.05) & wait\" CHLD; (exit 1) & sleep 0.5; echo end"),
+            "c\nend\n");
+  EXPECT_EQ(out(sh, "trap \"echo c; (sleep 0.05) & wait \\$!\" CHLD; (exit 1) & wait; echo end"),
+            "c\nend\n");
+  EXPECT_EQ(out(sh, "trap '(sleep 0.1; exit 8) & wait $!; echo inner=$?' CHLD; (exit 1) & "
+                    "wait $!; echo rc=$?"),
+            "inner=8\nrc=1\n");
+  EXPECT_EQ(out(sh, "trap - CHLD; n=0; trap '((n++)); wait' CHLD; sleep 0.1 & sleep 0.2 & "
+                    "sleep 0.3 & wait; echo n=$n"),
+            "n=1\n");
+  EXPECT_EQ(out(sh, "trap - CHLD; pool() { sleep 0.05 & }; n=0; "
+                    "trap '((n++ < 5)) && { pool; wait; }' CHLD; pool; sleep 1; echo n=$n"),
+            "n=1\n");
+  // The jobs that end while the trap's own command runs are reaped and
+  // dropped there (zsh's handler reaps them meanwhile).
+  EXPECT_EQ(out(sh, "trap - CHLD; trap 'echo c; sleep .2' CHLD; sleep .1 & sleep .15 & "
+                    "sleep .4 & wait %3; echo e"),
+            "c\nc\ne\n");
+}
+
+// The forked stages of a pipeline whose last stage runs in the shell are
+// a job the shell isn't waiting for while that stage runs other commands:
+// their end runs the CHLD trap (zsh's job != thisjob); a plain foreground
+// pipeline's doesn't.
+TEST(TrapsM14Review, ChldTrapForStagesOfAPipelineRunInTheShell) {
+  Shell sh;
+  EXPECT_EQ(out(sh, "trap 'echo c' CHLD; (sleep .1; exit 3) | { sleep .3; echo in; }"),
+            "c\nin\n");
+  EXPECT_EQ(out(sh, "trap 'echo c' CHLD; seq 3 | while read i; do sleep .05 & wait $!; "
+                    "echo $i; done"),
+            "c\nc\n1\nc\n2\nc\n3\n");
+  EXPECT_EQ(out(sh, "trap 'echo c' CHLD; (sleep .1; exit 3) | { sleep .3 & wait $!; "
+                    "echo in$?; }"),
+            "c\nc\nin0\n");
+  EXPECT_EQ(out(sh, "trap 'echo c' CHLD; true | true; sleep .1 | cat; echo x"), "x\n");
+}
+
+// `wait %N` stays with the job it named when a CHLD trap starts another
+// while it waits (zsh waits on the slot and gives 9: in Left).
+TEST(TrapsM14Review, WaitForAJobNumberStaysWithItsJob) {
+  Shell sh;
+  EXPECT_EQ(out(sh, "trap 'trap - CHLD; (exit 9) &' CHLD; (sleep .1; exit 3) & wait %1; "
+                    "echo rc=$?"),
+            "rc=3\n");
+}
+
+// `wait $pid` for a job a CHLD trap's handling forgot meanwhile.
+TEST(TrapsM14Review, WaitPidForAJobForgottenMeanwhile) {
+  Shell sh;
+  EXPECT_EQ(out(sh, "trap 'for i in {1..300000}; do :; done' CHLD; (exit 1) & "
+                    "(sleep 0.1; exit 5) & wait $!; echo rc=$?"),
+            "rc=5\n");
+}
+
+// Once for each job, also when several end together, and `wait` goes on
+// after each (zsh's waitjob doesn't stop for SIGCHLD).
+TEST(TrapsM14Review, ChldTrapRunsOncePerJob) {
+  for (int round = 0; round < 3; ++round) {
+    Shell sh;
+    EXPECT_EQ(out(sh, "trap 'echo chld' CHLD; sleep 0.1 & sleep 0.2 & wait; echo end"),
+              "chld\nchld\nend\n");
+    EXPECT_EQ(out(sh, "trap 'echo chld' CHLD; for i in 1 2 3; do sleep 0.05 & done; wait; "
+                      "echo end"),
+              "chld\nchld\nchld\nend\n");
+    EXPECT_EQ(out(sh, "trap 'echo chld' CHLD; sleep 0.1 | sleep 0.1 & wait; echo end"),
+              "chld\nend\n");
+    EXPECT_EQ(out(sh, "trap 'echo chld' CHLD; sleep 0.1 & sleep 0.2 & sleep 0.5; echo end"),
+              "chld\nchld\nend\n");
   }
 }
 

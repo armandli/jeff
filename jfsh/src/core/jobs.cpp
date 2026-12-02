@@ -169,14 +169,19 @@ bool JobTable::update(Pid pid, int wait_status) noexcept {
       bool all_done = s::all_of(j.procs.begin(), j.procs.end(),
                                 [](const Process& q) { return q.done(); });
       if (all_done) {
-        if (not j.is_done()) j.flags |= JOB_DONE | JOB_CHANGED;
+        if (not j.is_done()) {
+          j.flags |= JOB_DONE | JOB_CHANGED;
+          if (j.is_async() or (j.flags & JOB_CURSH)) ++mChildEvents;
+        }
         j.status = j.procs.back().status == ProcStatus::Killed
                  ? JobStatus::Signalled : JobStatus::Done;
       } else if (j.settled()) {
         if (j.status != JobStatus::Stopped) {
           j.status = JobStatus::Stopped;
           j.flags |= JOB_CHANGED;
-          set_current(j.job_id);
+          if (j.is_async() or (j.flags & JOB_CURSH)) ++mChildEvents;
+          // A foreground job becomes current where its stop is reported.
+          if (j.is_async()) set_current(j.job_id);
         }
       } else {
         j.status = JobStatus::Running;
@@ -187,23 +192,22 @@ bool JobTable::update(Pid pid, int wait_status) noexcept {
   return false;
 }
 
-int JobTable::notify_changes(s::FILE* out) {
-  int printed = 0;
-  vec<int> all = ids();
-  // Every line first, then the finished jobs go: the marks are the ones
-  // the jobs had when they changed, as zsh reports each job as it is reaped.
-  for (int id : all) {
-    auto& j = mTable[static_cast<s::size_t>(id)];
-    if (not (j.flags & JOB_CHANGED)) continue;
-    j.flags &= ~JOB_CHANGED;
-    str line = format(j);
-    s::fprintf(out, "%s\n", line.c_str());
-    ++printed;
+void JobTable::mark_reaped(Pid pid) noexcept {
+  for (auto& j : mTable) {
+    if (not j.job_id) continue;
+    for (auto& p : j.procs)
+      if (p.pid == pid) {
+        (void)update(pid, (p.exit_code & 0xff) << 8);   // as WIFEXITED with it
+        return;
+      }
   }
-  for (int id : all)
-    if (auto j = get(id); j and j->get().is_done()) remove(id);
-  if (printed) s::fflush(out);
-  return printed;
+}
+
+opt<str> JobTable::take_change(int id, bool long_format) {
+  auto found = get(id);
+  if (not found or not (found->get().flags & JOB_CHANGED)) return s::nullopt;
+  found->get().flags &= ~JOB_CHANGED;
+  return format(found->get(), long_format);
 }
 
 void JobTable::reap() {

@@ -305,6 +305,96 @@ TEST(CondM14, XtraceShowsArithmetic) {
   EXPECT_EQ(r.err, "+> ((  x + 1  ))\n");
 }
 
+// ---- M14 review: zsh's evalcond tracing, COND_MOD, COND_OR ---------------
+// Expected values are zsh 5.9's for the same -c string.
+
+TEST(CondM14Review, XtraceShowsZshsForms) {
+  Shell sh;
+  // `=~` as the module condition it runs, its words as written; a single
+  // word as `-n`; numeric operands expanded; an empty pattern as nothing.
+  auto r = sh.run("PS4='+> '; set -x; [[ abc =~ (b)(c) ]]; x=abc; [[ $x =~ \"b\" ]]; "
+                  "[[ $x ]]; [[ $((1+1)) -eq 2 ]]; x=''; [[ $x = '' ]]; [[ a = \"$\" ]]");
+  EXPECT_EQ(r.err, "+> [[ abc -regex-match (b)(c) ]]\n+> x=abc \n+> [[ $x -regex-match \"b\" ]]\n"
+                   "+> [[ -n abc ]]\n+> [[ 2 -eq 2 ]]\n+> x='' \n+> [[ '' =  ]]\n"
+                   "+> [[ a = \\$ ]]\n");
+}
+
+TEST(CondM14Review, XtraceLineIsWrittenAsItIsEvaluated) {
+  // Each in a shell of its own, as xtrace stays on.
+  auto trace = [](strv src) {
+    Shell sh;
+    return sh.run("PS4='+> '; set -x; " + str(src)).err;
+  };
+  // A message comes in the middle of the line, as zsh's buffered stderr
+  // has it.
+  EXPECT_EQ(trace("[[ -n ]]"), "+> [[jfsh:1: unknown condition: -n\n ]]\n");
+  EXPECT_EQ(trace("(( 1/0 ))"), "+> ((  1/0 jfsh:1: division by zero\n ))\n");
+  // A command substitution's child writes what it inherited of the line.
+  EXPECT_EQ(trace("[[ $(echo a) = a ]]"), "+> [[+> echo a\n+> [[ a = a ]]\n");
+  EXPECT_EQ(trace("(( $(echo 3) ))"), "+> ((+> echo 3\n+> ((  3  ))\n");
+  // zsh expands the pattern once more for the trace.
+  Shell sh;
+  auto r = sh.run("PS4='+> '; set -x; i=0; [[ a = $((i++)) ]]; echo $i");
+  EXPECT_EQ(r.out, "2\n");
+  EXPECT_EQ(r.err, "+> i=0 \n+> [[ a = 0 ]]\n+> echo 2\n");
+}
+
+TEST(CondM14Review, XtraceShowsArithmeticForParts) {
+  Shell sh;
+  EXPECT_EQ(sh.run("PS4='+> '; set -x; for (( i=0; i<1; i++ )) :; for ((;;)) break").err,
+            "+> i=0\n+> i<1\n+> :\n+> i++ \n+> i<1\n+> \n+> break\n");
+}
+
+TEST(CondM14Review, OrGoesOnAfterNoSuchOption) {
+  Shell sh;
+  auto r = sh.run("[[ -o nosuchopt || -n x ]]; echo $?; [[ ! -o nosuchopt ]]; echo $?");
+  EXPECT_EQ(r.out, "0\n3\n");
+  EXPECT_EQ(r.err, "jfsh:1: no such option: nosuchopt\njfsh:1: no such option: nosuchopt\n");
+}
+
+TEST(CondM14Review, LoneDashWordIsAConditionWithNoArguments) {
+  Shell sh;
+  EXPECT_EQ(sh.run("f() { [[ -n ]]; [[ -z ]] }; functions f").out,
+            "f () {\n\t[[ -n  ]]\n\t[[ -z  ]]\n}\n");
+}
+
+TEST(CondM14Review, ReadOnlyMatchParameterEndsTheLine) {
+  Shell sh;
+  auto r = sh.run("typeset -r MATCH; [[ abc =~ b ]]; echo not reached");
+  EXPECT_EQ(r.out, "");
+  EXPECT_EQ(r.err, "jfsh:1: read-only variable: MATCH\n");
+}
+
+TEST(CondM14Review, PcreMessagesInZshsWords) {
+  Shell sh;
+  if (not have_pcre(sh)) GTEST_SKIP() << "built without PCRE2";
+  EXPECT_EQ(sh.run("setopt rematchpcre; [[ abc =~ '(' ]]; [[ abc =~ '*' ]]; "
+                   "[[ abc =~ ')' ]]").err,
+            "jfsh:1: failed to compile regexp /(/: missing )\n"
+            "jfsh:1: failed to compile regexp /*/: nothing to repeat\n"
+            "jfsh:1: failed to compile regexp /)/: unmatched parentheses\n");
+  EXPECT_EQ(sh.run("PS4='+> '; setopt rematchpcre; set -x; [[ abc =~ b ]]").err,
+            "+> [[ abc -pcre-match b ]]\n");
+}
+
+TEST(CondM14Review, ProcessSubstitutionInsideACondWord) {
+  Shell sh;
+  // `x<(cmd)` is one word in `[[ ]]` too.
+  EXPECT_EQ(sh.run("[[ -n x<(echo) ]] | cat; echo $?").out, "0\n");
+  EXPECT_EQ(sh.run("f() { [[ -n x$(echo)<(echo) ]] }; functions f").out,
+            "f () {\n\t[[ -n x$(echo)<(echo) ]]\n}\n");
+}
+
+TEST(CondM14Review, ProcessSubstitutionInThePattern) {
+  Shell sh;
+  auto r = sh.run("[[ x = <(echo) ]]; echo $?");
+  EXPECT_EQ(r.out, "");
+  EXPECT_EQ(r.rc, 2);
+  EXPECT_EQ(r.err, "jfsh:1: process substitution <(echo) cannot be used here\n");
+  // With a job of its own it runs.
+  EXPECT_EQ(sh.run("[[ /dev/fd/x = <(echo) ]] | cat; echo $pipestatus").out, "1 0\n");
+}
+
 // ---- M5 review --------------------------------------------------------------
 
 // "rc|out|err" of src.

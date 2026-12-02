@@ -168,7 +168,6 @@ int builtin_trap(vec<str>& args, ExecContext& ctx) {
 int builtin_jobs(vec<str>& args, ExecContext& ctx) {
   ctx.ran_jobs = true;
   ctx.signals.reap(ctx.jobs);   // list what is true now
-  if (not ctx.opts.monitor()) ctx.jobs.forget_finished_async();
   bool long_fmt = ctx.opts.get(OPT_LONGLISTJOBS);
   bool pgid = false, running = false, stopped = false;
   s::size_t i = 1;
@@ -186,6 +185,9 @@ int builtin_jobs(vec<str>& args, ExecContext& ctx) {
       }
     }
   }
+  // (After the options, as zsh's bin_fg runs scanjobs.)
+  if (ctx.executor) ctx.executor->scan_jobs();
+  if (not ctx.opts.monitor()) ctx.jobs.forget_finished_async();
   int rc = 0;
   auto list = [&](int id) {
     auto found = ctx.jobs.get(id);
@@ -214,6 +216,8 @@ int builtin_jobs(vec<str>& args, ExecContext& ctx) {
 
 static int fg_bg(vec<str>& args, ExecContext& ctx, bool fg) {
   const char* name = fg ? "fg" : "bg";
+  // zsh's bin_fg starts with scanjobs under NO_NOTIFY.
+  if (ctx.executor) ctx.executor->scan_jobs();
   if (not ctx.signals.job_control()) {
     zwarnnamf(name, "no job control in this shell.");
     return 1;
@@ -241,7 +245,7 @@ namespace {
 
 // A trapped signal (or Ctrl-C under job control) cut the wait short.
 bool wait_interrupted(const ExecContext& ctx) {
-  return ctx.signals.pending_trapped() != 0
+  return ctx.signals.pending_trapped(SIGCHLD) != 0
       or (ctx.signals.job_control() and ctx.signals.pending(SIGINT));
 }
 
@@ -251,7 +255,19 @@ bool wait_interrupted(const ExecContext& ctx) {
 void drop_if_done(ExecContext& ctx, int jid) {
   auto found = ctx.jobs.get(jid);
   if (not found or not found->get().is_done()) return;
+  // A change not reported yet (NO_NOTIFY) is for the next prompt.
+  if (ctx.executor and ctx.executor->job_control() and (found->get().flags & JOB_CHANGED))
+    return;
   ctx.jobs.remove(jid);
+}
+
+// zsh's zwaitjob reports the job if it changed before the wait began; as
+// it ends meanwhile, update_job reports it only under NOTIFY.
+void report_before_wait(ExecContext& ctx, int jid) {
+  if (ctx.executor) ctx.executor->report_job(jid);
+}
+void report_after_wait(ExecContext& ctx, int jid) {
+  if (ctx.executor and ctx.opts.get(OPT_NOTIFY)) ctx.executor->report_job(jid);
 }
 
 // Waits for every process of job `jid`; its status, or 128 + a signal.
@@ -259,15 +275,29 @@ int wait_job(ExecContext& ctx, int jid) {
   auto found = ctx.jobs.get(jid);
   if (not found) return 127;
   s::size_t n = found->get().procs.size();
+  Pid last = found->get().procs.empty() ? 0 : found->get().procs.back().pid;
+  // A job that finished and was forgotten meanwhile (a CHLD trap's
+  // handling, without MONITOR): the status its last process left.
+  auto gone = [&] {
+    auto st = ctx.jobs.take_remembered(last);
+    return st ? *st : 127;
+  };
+  // Still the job (a trap may have started another with its number).
+  auto same = [&] {
+    auto f = ctx.jobs.get(jid);
+    return f and not f->get().procs.empty() and f->get().procs.back().pid == last;
+  };
+  report_before_wait(ctx, jid);
   for (s::size_t i = 0; i < n; ++i) {
     int rc = wait_background_process(ctx, jid, i);
     if (wait_interrupted(ctx)) return rc;
+    if (not same()) return gone();
   }
   found = ctx.jobs.get(jid);
-  if (not found) return 127;
   int rc = found->get().is_stopped()
          ? 128 + found->get().procs.front().stop_sig
          : found->get().exit_status();   // the last process's, as zsh's wait
+  report_after_wait(ctx, jid);
   drop_if_done(ctx, jid);
   return rc;
 }
@@ -299,9 +329,13 @@ static int wait_for(vec<str>& args, ExecContext& ctx) {
           if (procs[k].pid == pid) { jid = id; idx = k; }
       }
       if (jid) {
+        report_before_wait(ctx, jid);
         rc = wait_background_process(ctx, jid, idx);
         if (wait_interrupted(ctx)) return rc;
-        (void)ctx.jobs.take_remembered(pid);
+        // Forgotten meanwhile (a CHLD trap's handling): what it left.
+        auto remembered = ctx.jobs.take_remembered(pid);
+        if (rc == 127 and remembered) rc = *remembered;
+        report_after_wait(ctx, jid);
         drop_if_done(ctx, jid);
       } else if (auto st = ctx.jobs.take_remembered(pid)) {
         rc = *st;
@@ -329,6 +363,7 @@ static int wait_for(vec<str>& args, ExecContext& ctx) {
 // and returns 0; otherwise returns the status of the last one named.
 // A trapped signal ends the wait with 128 + its number.
 int builtin_wait(vec<str>& args, ExecContext& ctx) {
+  if (ctx.executor) ctx.executor->scan_jobs();
   bool waits = args.size() > 1;
   for (int id : ctx.jobs.ids()) waits = waits or ctx.jobs.get(id)->get().is_async();
   int rc = wait_for(args, ctx);
@@ -345,6 +380,7 @@ int builtin_wait(vec<str>& args, ExecContext& ctx) {
 // disown [job …]: forget the jobs (the current one by default), so they
 // are not listed and get no SIGHUP when the shell exits.
 int builtin_disown(vec<str>& args, ExecContext& ctx) {
+  if (ctx.executor) ctx.executor->scan_jobs();
   int rc = 0;
   for_each_named("disown", {args.begin() + 1, args.end()}, ctx, rc, [&](int id) {
     auto found = ctx.jobs.get(id);
