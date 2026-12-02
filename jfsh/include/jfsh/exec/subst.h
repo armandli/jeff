@@ -32,6 +32,11 @@
 
 namespace jfsh {
 
+// Index of the character that closes the bracket at w[open] (`[`, `(` or
+// `{`), skipping quoted text and nested substitutions; npos when it is
+// never closed.  `dq`: inside a ${…} in double quotes.
+s::size_t find_close(strv w, s::size_t open, bool dq = false);
+
 struct Executor;
 struct ExecContext;
 
@@ -62,8 +67,9 @@ struct Expander {
   // A word that stays one word: assignment values, here-strings, `>&N`
   // targets.  No splitting, braces or globbing; arrays are joined with
   // spaces.  With `assignment`, `~` also expands after `=` and `:`.
-  // Process substitutions run as for words().
-  Result<str> scalar(strv word, bool assignment = false);
+  // Process substitutions run as for words().  With `glob_assign` (an
+  // assignment of the command line, not typeset's) GLOB_ASSIGN globs it.
+  Result<str> scalar(strv word, bool assignment = false, bool glob_assign = false);
 
   // Whether the words to come have `~` and `=cmd` after their first `=`
   // (PREFORK_TYPESET) in place of MAGIC_EQUAL_SUBST's say: true for those
@@ -82,6 +88,11 @@ struct Expander {
   // The elements of `name=(…)`: `src` is the text between the parentheses,
   // split into shell words that are then expanded like arguments.
   Result<vec<str>> array_elements(strv src);
+
+  // After scalar() of an assignment's value under GLOB_ASSIGN: the
+  // matches, when the value had wildcards (the parameter is then made
+  // anew, an array unless one matched).
+  const opt<vec<str>>& glob_assign() const noexcept { return mGlobAssign; }
 
   // A here-document body: substitutions and backslash before $ ` \ and
   // newline only; quotes are ordinary characters.
@@ -131,16 +142,39 @@ private:
   bool         mProcSubst = true;
   opt<bool>    mTypesetWords;   // see typeset_words
   opt<int>     mCshList;   // see csh_list_begin
+  opt<vec<str>> mGlobAssign;   // see glob_assign
 };
 
 // Removes one level of shell quoting ('…', "…", $'…', backslash) from `w`
 // without expanding anything; used by ${(Q)x}.
 str remove_quotes(strv w);
+// The quote `w` leaves open (`'` or `"`), or 0, as remove_quotes reads it.
+char unclosed_quote(strv w);
 
 // Splits `s` on the characters of `ifs` the way the shell splits unquoted
 // expansions: runs of IFS whitespace are one separator, and leading and
 // trailing whitespace makes no empty word.
-vec<str> ifs_split(strv s, strv ifs);
+// `multibyte`: the MULTIBYTE option (see ifs_char()).
+vec<str> ifs_split(strv s, strv ifs, bool multibyte = true);
+
+// The length of the character at s[k]: with `mb` (the MULTIBYTE option) in
+// a multibyte locale a UTF-8 one, else (or invalid) a byte.
+s::size_t char_len_at(strv s, s::size_t k, bool mb);
+// Whether the character s[k, k + len) is one of $IFS's (`ifs`), as zsh's
+// isep: an ASCII one, or with `mb` a whole valid character of it (in a
+// single-byte locale any byte).
+bool ifs_char(strv s, s::size_t k, s::size_t len, strv ifs, bool mb);
+// zsh's iwsep for $IFS (`ifs`): whether a blank or newline is IFS
+// whitespace, worked out once.  One that $IFS has only doubled in place
+// (`IFS='  '`) separates as other characters do.
+struct IfsWhite {
+  explicit IfsWhite(strv ifs);
+  bool operator()(char c) const noexcept {
+    return c == ' ' ? space : c == '\t' ? tab : c == '\n' and newline;
+  }
+
+  bool space, tab, newline;
+};
 
 // A subscript search (zsh's getarg with r R i I k K): what to look for.
 struct SubscriptSearch {
@@ -148,7 +182,10 @@ struct SubscriptSearch {
   bool            exact = false;   // (e): the text, not a pattern
   s::int64_t      nth   = 1;       // (n:N:); a negative one searches the
                                    // other way (zsh's getarg)
-  opt<s::int64_t> begin;           // (b:N:)
+  opt<s::int64_t> begin;           // (b:N:): N-1 from the start, or from
+                                   // the end when negative; going forward
+                                   // one past the end gives the count + 1,
+                                   // any other out of range 0
 
   // Whether the search goes from the end: R I K, flipped by a negative n.
   bool backward() const noexcept {
@@ -157,13 +194,14 @@ struct SubscriptSearch {
   }
 };
 
-// The 1-based position the search finds among the elements of `arr`, or
-// with no array among the characters of `scalar` (where the pattern must
-// match the start of the rest), 0 when there is none.  `text` is the
-// subscript, `pat` it compiled; (k)/(K) are (r)/(R) here.
-// Shared by ${a[(i)…]} and assignments to a[(r)…].
+// What the search finds among the elements of `arr`, or with no array
+// among the characters of `scalar` (where the pattern must match the start
+// of the rest), as zsh's getarg: the 1-based position of a hit, else 0 or,
+// searching forward, the count + 1 (see SubscriptSearch::begin for a start
+// out of range).  `text` is the subscript, `pat` it compiled; (k)/(K) are
+// (r)/(R) here.  Shared by ${a[(i)…]} and assignments to a[(r)…].
 s::int64_t subscript_search(const SubscriptSearch& q, const vec<str>* arr, strv scalar,
-                            strv text, const CompiledPattern& pat, bool ksh, bool multibyte);
+                            strv text, const CompiledPattern& pat, bool multibyte);
 
 }  // namespace jfsh
 

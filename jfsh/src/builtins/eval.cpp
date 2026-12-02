@@ -1,5 +1,34 @@
 // Builtins that run code or end it: `.`, source, eval, exit, return,
 // autoload and functions.
+//
+// The `enable -p` / `disable -p` listing and errors follow zsh 5.9's
+// pat_enables (Src/pattern.c).  zsh's copyright and licence:
+//
+// The Z Shell is copyright (c) 1992-2017 Paul Falstad, Richard Coleman,
+// Zoltán Hidvégi, Andrew Main, Peter Stephenson, Sven Wischnowsky, and
+// others.  All rights reserved.  Individual authors, whether or not
+// specifically named, retain copyright in all changes; in what follows, they
+// are referred to as `the Zsh Development Group'.  This is for convenience
+// only and this body has no legal status.  The Z shell is distributed under
+// the following licence; any provisions made in individual files take
+// precedence.
+//
+// Permission is hereby granted, without written agreement and without
+// licence or royalty fees, to use, copy, modify, and distribute this
+// software and to distribute modified versions of this software for any
+// purpose, provided that the above copyright notice and the following
+// two paragraphs appear in all copies of this software.
+//
+// In no event shall the Zsh Development Group be liable to any party for
+// direct, indirect, special, incidental, or consequential damages arising out
+// of the use of this software and its documentation, even if the Zsh
+// Development Group have been advised of the possibility of such damage.
+//
+// The Zsh Development Group specifically disclaim any warranties, including,
+// but not limited to, the implied warranties of merchantability and fitness
+// for a particular purpose.  The software provided hereunder is on an "as is"
+// basis, and the Zsh Development Group have no obligation to provide
+// maintenance, support, updates, enhancements, or modifications.
 
 #include <cctype>
 #include <cerrno>
@@ -427,15 +456,44 @@ int builtin_functions(vec<str>& args, ExecContext& ctx) {
 // enable/disable [-afmprs] [name …]: builtins (the default) and, with -f,
 // shell functions are skipped by command lookup while disabled; -m takes
 // patterns.  With no names, the disabled (enabled) ones are listed.
-// Pattern characters (-p) are always on in jfsh, so `enable -p` does
-// nothing and `disable -p` with names fails; aliases (-a, -s) and
+// With -p, pattern characters (zsh's pat_enables); aliases (-a, -s) and
 // reserved words (-r) can't be disabled yet.
 static int enable_common(vec<str>& args, ExecContext& ctx, bool on) {
   strv cmd = args[0];
   OptParse o;
   if (not parse_options(args, "afmprs", "", o)) return 1;
   vec<str> names(args.begin() + static_cast<s::ptrdiff_t>(o.next), args.end());
-  if (o.has('p') or o.has('a') or o.has('s') or o.has('r')) {
+  if (o.has('p')) {
+    // zsh's pat_enables: with no names the disabled (enabled) ones.
+    if (names.empty()) {
+      bool done = false;
+      for (s::size_t k = 0; k < s::size(PATTERN_DISABLE_NAMES); ++k) {
+        if (PATTERN_DISABLE_NAMES[k].empty()) continue;
+        if (((ctx.pattern_disables >> k) & 1u) == on) continue;
+        s::printf("%s'%.*s'", done ? " " : "", static_cast<int>(PATTERN_DISABLE_NAMES[k].size()),
+                  PATTERN_DISABLE_NAMES[k].data());
+        done = true;
+      }
+      if (done) s::printf("\n");
+      return 0;
+    }
+    int rc = 0;
+    for (const auto& name : names) {
+      s::size_t k = 0;
+      for (; k < s::size(PATTERN_DISABLE_NAMES); ++k)
+        if (not PATTERN_DISABLE_NAMES[k].empty() and PATTERN_DISABLE_NAMES[k] == name) break;
+      if (k == s::size(PATTERN_DISABLE_NAMES)) {
+        // zsh's zerrnam: the command line ends.
+        rc = builtin_error(cmd, "invalid pattern: " + name);
+        ctx.aborting = ctx.abort_line = true;
+        continue;
+      }
+      if (on) ctx.pattern_disables &= ~(1u << k);
+      else    ctx.pattern_disables |= 1u << k;
+    }
+    return rc;
+  }
+  if (o.has('a') or o.has('s') or o.has('r')) {
     if (on or names.empty()) return 0;
     return builtin_error(cmd, "only builtins and functions can be disabled");
   }

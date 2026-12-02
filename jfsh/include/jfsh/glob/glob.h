@@ -36,12 +36,21 @@ enum GlobFlags : s::uint32_t {
 };
 
 // What glob qualifiers need from the shell: running code (`e:code:`,
-// `+func`) and applying modifiers (`:t`, `:s/a/b/`).
+// `+func`, `oe:code:`), applying modifiers (`:t`, `:s/a/b/`) and
+// arithmetic (`[n,m]`).
 struct GlobHooks {
-  // Runs `code` (with `is_func`, calls the function it names) with $REPLY
-  // set to `file`.  Null when it fails; else the names to use instead
-  // ($reply, or $REPLY when changed), or none to keep `file`.
-  func<opt<vec<str>>(strv code, bool is_func, const str& file)> eval;
+  // Runs `code` with $REPLY set to `file` (zsh's qualsheval): whether it
+  // succeeded, with `inserts` set to the names to use instead: $reply (an
+  // empty array: none), or $REPLY; none when neither is set.
+  func<bool(strv code, const str& file, opt<vec<str>>& inserts)> eval;
+  // Whether the shell is on its way out (an `exit` in e:…:), which ends
+  // the glob at once.
+  func<bool()> exiting;
+  // Runs `code` with $REPLY set to `name`: what $REPLY is then, for
+  // sorting (none on an error).
+  func<opt<str>(strv code, const str& name)> sort_key;
+  // Evaluates an arithmetic expression (`[n,m]`).
+  func<Result<s::int64_t>(strv expr)> math;
   // Applies `modifiers` (`:t:r`, with the colons) to `file`.
   func<Result<str>(strv modifiers, const str& file)> modify;
   // zsh's badcshglob, for the word list being expanded: 2 is or'ed in
@@ -53,6 +62,10 @@ struct GlobHooks {
 struct GlobPattern {
   str                    raw;
   GlobFlags              flags = GLOB_NONE;
+  // The word as it stays when nothing matches (zsh's untokenized word),
+  // when it is not `raw` unescaped: a GLOB_SUBST value's backslashes are
+  // pattern syntax in `raw` but stay in the word.
+  str                    text;
 
   static GlobPattern compile(strv pat, GlobFlags flags = GLOB_NONE);
 };
@@ -100,6 +113,15 @@ struct PrefixSearch {
 // pattern, Vm the VM for every pattern without (#aN).
 enum class PatternEngine : s::uint8_t { Auto, Backtrack, Vm };
 
+// The globbing flags a file glob's path segments pass on, one to the
+// next (zsh's patglobflags across the patcompile calls of one path).
+struct PatternFlags {
+  bool nocase  = false;
+  bool lower   = false;
+  bool backref = false;
+  int  approx  = 0;
+};
+
 struct CompiledPattern {
   struct Node;
   struct Impl;
@@ -112,8 +134,26 @@ struct CompiledPattern {
                                  bool extended = false,
                                  bool multibyte = locale_multibyte());
 
+  // A path segment of a file glob (zsh's PAT_FILE): compiled with the
+  // flags `in`, with the flags the segment leaves for the next one.
+  struct Segment;
+  static Segment compile_segment(strv pattern, const PatternFlags& in, bool extended,
+                                 bool multibyte);
+
+  // The text, when the pattern is one plain string (zsh's PAT_PURES).
+  opt<str> pure_text() const;
+  // Whether a match may start with a literal `.`: a file name starting
+  // with one matches a pattern only so, unless GLOB_DOTS (zsh's
+  // P_NOTDOT; where only some ways of matching start so, the pattern
+  // decides).
+  bool leading_dot() const noexcept;
+
   // Whole-string match; `info` gets the backreferences.
   bool matches(strv text, PatternMatch* info = nullptr) const;
+  // A path segment's match with the (#aN) errors the path made before,
+  // `errs`, and with `force` >= 0 no more than that in all (zsh's
+  // errsfound and forceerrs): the errors made in all, none for no match.
+  opt<int> matches_file(strv name, int errs, int force) const;
   // Whether text[b, e) matches, with (#s) and (#e) still at the start and
   // end of the whole `text` (${x/a(#e)/…} tries each part of x); the
   // backreferences in `info` count from b.
@@ -157,8 +197,17 @@ struct CompiledPattern {
   CompiledPattern engine(PatternEngine e) const;
 
 private:
+  static CompiledPattern compile_with(strv pattern, const PatternFlags& in, bool extended,
+                                      bool multibyte, PatternFlags* out);
+
   sptr<const Impl> mImpl;
   PatternEngine    mEngine = PatternEngine::Auto;
+};
+
+// What compile_segment() gives: the pattern and the flags it leaves.
+struct CompiledPattern::Segment {
+  CompiledPattern pattern;
+  PatternFlags    flags;
 };
 
 // After `pat` matched `len` bytes of `text` from `start`: with (#b) sets
@@ -169,6 +218,10 @@ private:
 void set_match_params(ParamTable& params, const CompiledPattern& pat, strv text,
                       s::size_t start, s::size_t len, const PatternMatch& m,
                       bool ksh_arrays = false, s::size_t start_char = strv::npos);
+
+// Whether the escaped-form pattern `s` ends in a (#q…) qualifier list
+// (zsh's checkglobqual under EXTENDED_GLOB, as cond_subst asks it).
+bool ends_in_hash_q(strv s);
 
 // Expands `pat` against the file system.  `pat.raw` is in the escaped form
 // described above; zsh's glob qualifiers at the end (`(.)`, `(N-/)`,
@@ -195,15 +248,11 @@ bool ext_pattern_match(
   strv pattern,
   strv text) noexcept;
 
-// zsh's sort order (sort.c), for globs and the (o) flag: the locale's
-// collation, with runs of digits compared by value when `numeric`.  Ties
-// break by byte value, so different strings never compare equal.
+// zsh's zstrcmp (sort.c): the locale's collation, with runs of digits
+// compared by value when `numeric`; ties break by byte value, so
+// different strings never compare equal.  (Globs and the (o) flag sort as
+// zsh does, with zstrcmp and strmetasort under qsort.)
 int collate(const str& a, const str& b, bool numeric = false);
-// Sorts `v` in collate() order.
-void collate_sort(vec<str>& v, bool numeric = false);
-// The strxfrm() form of `s`: keys compare bytewise as collate() orders
-// their strings without `numeric`, ties aside.
-str collate_key(const str& s);
 
 // True when `s` contains an unescaped pattern character.
 bool has_glob_chars(strv s, bool extended = false) noexcept;
@@ -212,6 +261,19 @@ bool has_glob_chars(strv s, bool extended = false) noexcept;
 // patcompile reads them: under SH_GLOB `(` doesn't group and `<…>` is no
 // numeric range (zsh's zpc_special).  Without them, zsh's defaults.
 void set_pattern_options(const OptionState* opts) noexcept;
+
+// The shell's parameters, for zsh's own classes [[:IFS:]], [[:IFSSPACE:]]
+// and [[:WORD:]] ($IFS and $WORDCHARS); without them, zsh's defaults.
+void set_pattern_params(const ParamTable* params) noexcept;
+
+// `disable -p` (zsh's zpc_disables): one bit per entry of
+// PATTERN_DISABLE_NAMES; a disabled character is no pattern syntax.
+// Patterns read the shell's set through this pointer (none: all on).
+void set_pattern_disables(const s::uint32_t* bits) noexcept;
+// zsh's zpc_strings, in its order; empty entries name nothing.
+extern const strv PATTERN_DISABLE_NAMES[19];
+// `pattern` with each disabled pattern character escaped.
+str apply_pattern_disables(strv pattern, bool ksh_glob, bool extended);
 
 // Removes the `\` escapes of a pattern, leaving its literal text.
 str glob_unescape(strv s);

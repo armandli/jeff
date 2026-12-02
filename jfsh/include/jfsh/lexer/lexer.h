@@ -179,6 +179,9 @@ struct Lexer {
   const LexToken&  peek();
   void             consume();
   int              line() const noexcept { return mSrc.line(); }
+  // Where in the source the next character is read, less what was read
+  // ahead and put back.
+  s::size_t        pos() const noexcept { return mSrc.pos(); }
 
   void     push_state(LexFlags flags) {
     mStateStack.push_back(mFlags);

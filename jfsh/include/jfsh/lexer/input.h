@@ -24,6 +24,9 @@ struct StringInputSource : InputSource {
   void unget(int c) override;
   int  line() const noexcept override { return mLine; }
   s::size_t pos() const noexcept override { return mPos; }
+  // Reading goes on at `to`, for a new Lexer; line() is not kept and lines
+  // already passed to on_line() are not passed again.
+  void seek(s::size_t to) noexcept { mPos = to; }
 
   // Calls `fn` with each line (and its newline) as reading first reaches
   // it, as zsh's inputline echoes input under VERBOSE.

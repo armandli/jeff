@@ -141,7 +141,11 @@ void set_warn_state(WarnState (*fn)()) noexcept { StateFn = fn; }
 
 str warn_prefix(s::int64_t line) { return prefix(nullptr, line); }
 
-void zwarn(strv msg) { put(prefix(nullptr, -1) + nice(msg) + '\n'); }
+void zwarn(strv msg) {
+  if (not msg.empty()) put(prefix(nullptr, -1) + nice(msg) + '\n');
+}
+
+str nice_format(strv text) { return nice(text); }
 
 void zwarnnam(strv cmd, strv msg, strv tail) {
   put(prefix(&cmd, -1) + nice(msg) + str(tail) + '\n');

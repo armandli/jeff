@@ -602,19 +602,17 @@ TEST(MathM5Review5, WholeAssociativeArrays) {
 
 TEST(MathM5Review5, FlagErrorsReachArithmetic) {
   Shell sh;
-  // A flag the expander doesn't know fails instead of reading 0.
+  // (The M13 review: flags without a search leave an ordinary subscript,
+  // as zsh's getarg: a[(e)2] is a[2].)
   auto r = sh.run("a=(5 6 7); echo $(( a[(e)2] ))");
-  EXPECT_EQ(r.rc, 1);
-  EXPECT_EQ(r.out, "");
-  EXPECT_NE(r.err, "");
+  EXPECT_EQ(r.rc, 0);
+  EXPECT_EQ(r.out, "6\n");
   EXPECT_EQ(out(sh, "a=(5 6 7); echo $(( a[(i)6] )) $(( a[(r)6] ))"), "2 6\n");
-  // On the write path too, which leaves the array alone.
+  // On the write path too.
   r = sh.run("a=(5 6 7); (( a[(e)2] = 1 )); echo $?; echo $a");
-  EXPECT_EQ(r.out, "2\n5 6 7\n");
-  EXPECT_NE(r.err, "");
-  EXPECT_EQ(out(sh, "x=9; (( x = a[(e)2] )); echo $? $x"), "2 9\n");
-  // let has no expander: the flags are bad arithmetic.
-  EXPECT_EQ(sh.run("let 'a[(e)2]'").rc, 1);
+  EXPECT_EQ(r.out, "0\n5 1 7\n");
+  EXPECT_EQ(out(sh, "a=(5 6 7); x=9; (( x = a[(e)2] )); echo $? $x"), "0 6\n");
+  EXPECT_EQ(sh.run("a=(5 6 7); let 'a[(e)2]'").rc, 0);
 }
 
 // ---- M5 review, round 6 ------------------------------------------------------

@@ -31,6 +31,7 @@
 
 #include <algorithm>
 
+#include <jfsh/builtins/util.h>
 #include <jfsh/core/aliases.h>
 #include <jfsh/core/signals.h>
 #include <jfsh/core/warn.h>
@@ -229,12 +230,8 @@ void set_option(ExecContext& ctx, const str& name, const str& value) {
     zwarnf("no such option: %s", name.c_str());
   } else {
     bool on = (value == "on") != negated;
-    OptIndex i = info->get().index;
-    if (i == OPT_INTERACTIVE or i == OPT_SHINSTDIN or i == OPT_SINGLECOMMAND
-        or ((i == OPT_MONITOR or i == OPT_ZLE) and not ctx.opts.interactive()))
+    if (not dosetopt(info->get().index, on, ctx.opts, ctx))
       zwarnf("can't change option: %s", name.c_str());
-    else
-      ctx.opts.assign(i, on);
   }
 }
 

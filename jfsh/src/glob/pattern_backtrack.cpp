@@ -78,6 +78,9 @@ struct Matcher : Subject {
     errs       = t.errs;
     cur_approx = t.approx;
   }
+  // The errors that may be made: the (#aN) in force, or fewer when a
+  // glob forces fewer (zsh's forceerrs).
+  int room() const { return force >= 0 and force < cur_approx ? force : cur_approx; }
   // The (#aN) in force once n is reached, and reaching it.
   int approx(const Node& n) const { return n.reset ? n.approx : cur_approx; }
   void enter(const Node& n) const {
@@ -89,7 +92,7 @@ struct Matcher : Subject {
   // node is tried again after it.  As in zsh, the error counts even at
   // the end, where there is no character to take.
   bool skip(const Node& n, s::size_t pos, Cont k) const {
-    if (cur_approx <= errs) return false;
+    if (room() <= errs) return false;
     ++errs;
     if (pos >= lim) return false;
     s::size_t next = 0;
@@ -121,7 +124,7 @@ struct Matcher : Subject {
     if (j == len) return k(pos);
     // The string failed: zsh's exactend is its end now.
     exact_end = lits[0].run;
-    if (cur_approx <= errs) return false;
+    if (room() <= errs) return false;
     ++errs;
     // zsh puts its flags back before each try, the case flags a (#cN,M)
     // leaks too.
@@ -158,7 +161,7 @@ struct Matcher : Subject {
   // its tries at them using up the errors left.
   bool resume(const Node* lits, s::size_t len, s::size_t j, s::size_t pos, Cont k) const {
     if (exact_end > lits[0].run) {
-      errs = s::max(errs, cur_approx);
+      errs = s::max(errs, room());
       return false;
     }
     if (exact_end < lits[0].run) return k(pos);
@@ -450,7 +453,7 @@ struct Matcher : Subject {
     const Node& top = impl.main.front();
     for (s::size_t a = 0; a < top.alts.size(); ++a) {
       // Alternatives after the first start without (#aN), as in alt().
-      put({0, a > 0 ? 0 : impl.head_approx});
+      put({start_errs, a > 0 ? 0 : impl.head_approx});
       if (const auto& t = impl.tails[a]; tails and t) {
         if (seq(t->head, 0, b, [&](s::size_t x) { return tail_matches(*t, x); })) return true;
         continue;
@@ -458,7 +461,7 @@ struct Matcher : Subject {
       // zsh's P_END takes the extra characters one error at a time; it
       // compares a plain string (PAT_PURES) as a string.
       auto end = [&](s::size_t e) {
-        int approx = impl.pure ? 0 : cur_approx;
+        int approx = impl.pure ? 0 : room();
         if (within(e, approx - errs)) return true;
         errs = s::max(errs, approx);
         return false;
@@ -491,6 +494,10 @@ struct Matcher : Subject {
 
   mutable vec<s::pair<s::size_t, s::size_t>> caps;
   mutable int errs = 0;
+  // A file glob's errors made in the path before (zsh's errsfound as a
+  // match starts) and the most it may make in all (forceerrs, -1: none).
+  int start_errs = 0;
+  int force      = -1;
   // The (#aN) at run time: zsh sets its flags where Node::reset says and
   // at the ends of branches and groups (Node::alt_end_reset, restores),
   // and puts them back with the errors.
@@ -512,6 +519,14 @@ struct Matcher : Subject {
 };
 
 }  // namespace
+
+opt<int> backtrack_errors(const CompiledPattern::Impl& impl, strv text, int errs, int force) {
+  Matcher m{{text, text.size(), impl.multibyte, false, false, 0}, impl};
+  m.start_errs = errs;
+  m.force      = force;
+  if (not m.whole(impl, 0, true) or m.deep) return s::nullopt;
+  return m.errs;
+}
 
 Verdict backtrack(const CompiledPattern::Impl& impl, strv text, s::size_t b, s::size_t e,
                   PatternMatch* info, bool tails, bool notstart, bool notend, bool* spent) {

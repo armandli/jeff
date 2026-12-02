@@ -47,30 +47,6 @@
 
 namespace jfsh {
 
-namespace {
-
-// The name an option is listed under: `noX` when X is on by default.
-str display_name(const OptionInfo& info, const OptionState& opts) {
-  return opts.default_of(info) ? "no" + str(info.name) : str(info.name);
-}
-
-// `set -o`, and setopt under KSH_OPTION_PRINT: every option, on or off,
-// as zsh's ksh-style listing shows it.
-void print_ksh_style(const OptionState& opts) {
-  for (const auto& info : OPTION_INFO) {
-    bool shown_on = opts.get(info.index) != opts.default_of(info);
-    s::printf("%-22s%s\n", display_name(info, opts).c_str(), shown_on ? "on" : "off");
-  }
-}
-
-// `set +o`: commands that restore the current options.
-void print_restorable(const OptionState& opts) {
-  for (const auto& info : OPTION_INFO) {
-    bool shown_on = opts.get(info.index) != opts.default_of(info);
-    s::printf("set %co %s\n", shown_on ? '-' : '+', display_name(info, opts).c_str());
-  }
-}
-
 // zsh's dosetopt: sets option `idx` to `value` in `new_opts` (the live
 // options or a copy of them).  False when it can't be changed: INTERACTIVE,
 // SHINSTDIN and SINGLECOMMAND are the invocation's, MONITOR and ZLE need
@@ -102,6 +78,30 @@ bool dosetopt(OptIndex idx, bool value, OptionState& new_opts, ExecContext& ctx)
   }
   new_opts.assign(idx, value);
   return true;
+}
+
+namespace {
+
+// The name an option is listed under: `noX` when X is on by default.
+str display_name(const OptionInfo& info, const OptionState& opts) {
+  return opts.default_of(info) ? "no" + str(info.name) : str(info.name);
+}
+
+// `set -o`, and setopt under KSH_OPTION_PRINT: every option, on or off,
+// as zsh's ksh-style listing shows it.
+void print_ksh_style(const OptionState& opts) {
+  for (const auto& info : OPTION_INFO) {
+    bool shown_on = opts.get(info.index) != opts.default_of(info);
+    s::printf("%-22s%s\n", display_name(info, opts).c_str(), shown_on ? "on" : "off");
+  }
+}
+
+// `set +o`: commands that restore the current options.
+void print_restorable(const OptionState& opts) {
+  for (const auto& info : OPTION_INFO) {
+    bool shown_on = opts.get(info.index) != opts.default_of(info);
+    s::printf("set %co %s\n", shown_on ? '-' : '+', display_name(info, opts).c_str());
+  }
 }
 
 // Sets option `info` to `on` (already accounting for a `no` prefix).

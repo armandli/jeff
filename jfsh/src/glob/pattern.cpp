@@ -1,10 +1,40 @@
 // The pattern compiler and CompiledPattern: CompiledPattern handles
 // * ? [...] (a|b) a|b <n-m>, the globbing flags (#i #l #I #b #B #m #M #s #e
-// #aN #cN,M) and, under EXTENDED_GLOB, x# x## ^pat a~b.  The VM
-// (pattern_vm.cpp) matches them, and the backtracker (pattern_backtrack.cpp)
-// those with (#aN) or zsh quirks the VM does not follow.
+// #aN #cN,M) and, under EXTENDED_GLOB, x# x## ^pat a~b; under KSH_GLOB
+// @(…) *(…) +(…) ?(…) !(…).  The VM (pattern_vm.cpp) matches them, and the
+// backtracker (pattern_backtrack.cpp) those with (#aN) or zsh quirks the VM
+// does not follow.
 //
-// TODO(glob/kshglob): KSH_GLOB's `@(…)`, `*(…)`, `+(…)`, `?(…)`, `!(…)`.
+// The KSH_GLOB forms, zsh's own classes ([[:IDENT:]] and the like) and the
+// `disable -p` characters follow zsh 5.9's patcomppiece, patcompcharsset,
+// patmatchrange and pat_enables (Src/pattern.c).  zsh's copyright and
+// licence:
+//
+// The Z Shell is copyright (c) 1992-2017 Paul Falstad, Richard Coleman,
+// Zoltán Hidvégi, Andrew Main, Peter Stephenson, Sven Wischnowsky, and
+// others.  All rights reserved.  Individual authors, whether or not
+// specifically named, retain copyright in all changes; in what follows, they
+// are referred to as `the Zsh Development Group'.  This is for convenience
+// only and this body has no legal status.  The Z shell is distributed under
+// the following licence; any provisions made in individual files take
+// precedence.
+//
+// Permission is hereby granted, without written agreement and without
+// licence or royalty fees, to use, copy, modify, and distribute this
+// software and to distribute modified versions of this software for any
+// purpose, provided that the above copyright notice and the following
+// two paragraphs appear in all copies of this software.
+//
+// In no event shall the Zsh Development Group be liable to any party for
+// direct, indirect, special, incidental, or consequential damages arising out
+// of the use of this software and its documentation, even if the Zsh
+// Development Group have been advised of the possibility of such damage.
+//
+// The Zsh Development Group specifically disclaim any warranties, including,
+// but not limited to, the implied warranties of merchantability and fitness
+// for a particular purpose.  The software provided hereunder is on an "as is"
+// basis, and the Zsh Development Group have no obligation to provide
+// maintenance, support, updates, enhancements, or modifications.
 
 #include <jfsh/glob/glob.h>
 
@@ -27,6 +57,53 @@ namespace jfsh::pattern {
 
 namespace {
 
+const ParamTable* PatternParams = nullptr;
+
+bool has_char(strv set, char32_t c) {
+  if (c < 0x80) return set.find(static_cast<char>(c)) != strv::npos;
+  char buf[4];
+  s::size_t n = 0;
+  if (c < 0x800) {
+    buf[n++] = static_cast<char>(0xc0 | (c >> 6));
+  } else if (c < 0x10000) {
+    buf[n++] = static_cast<char>(0xe0 | (c >> 12));
+    buf[n++] = static_cast<char>(0x80 | ((c >> 6) & 0x3f));
+  } else {
+    buf[n++] = static_cast<char>(0xf0 | (c >> 18));
+    buf[n++] = static_cast<char>(0x80 | ((c >> 12) & 0x3f));
+    buf[n++] = static_cast<char>(0x80 | ((c >> 6) & 0x3f));
+  }
+  buf[n++] = static_cast<char>(0x80 | (c & 0x3f));
+  return set.find(strv(buf, n)) != strv::npos;
+}
+
+// Whether `c` is in a parameter's value (zsh's own classes), or in `dflt`
+// when it is unset.  The value is read in place where it is held as text.
+bool in_shell_chars(strv name, strv dflt, char32_t c) {
+  if (PatternParams)
+    if (auto p = PatternParams->lookup(name)) {
+      const Param& pm = p->get();
+      if (not pm.scalar_special())
+        if (auto* held = s::get_if<str>(&pm.value)) return has_char(*held, c);
+      return has_char(pm.scalar(), c);
+    }
+  return has_char(dflt, c);
+}
+
+// zsh's IIDENT, ISEP, IWORD (wcsitype) and iwsep; `c` is a code point.
+int is_ident(int c) {
+  if (c < 0x80) return s::isalnum(c) or c == '_';
+  return ::iswalnum(static_cast<wint_t>(c));
+}
+int is_ifs(int c) {
+  return in_shell_chars("IFS", strv(" \t\n\0", 4), static_cast<char32_t>(c));
+}
+int is_ifs_space(int c) { return (c == ' ' or c == '\t' or c == '\n') and is_ifs(c); }
+int is_word(int c) {
+  if (c < 0x80 ? s::isalnum(c) : ::iswalnum(static_cast<wint_t>(c))) return 1;
+  return in_shell_chars("WORDCHARS", "*?_-.[]~=/&;!#$%^(){}<>", static_cast<char32_t>(c));
+}
+
 int (*class_fn(strv name))(int) {
   if (name == "alpha")  return [](int c) { return s::isalpha(c); };
   if (name == "digit")  return [](int c) { return s::isdigit(c); };
@@ -40,6 +117,11 @@ int (*class_fn(strv name))(int) {
   if (name == "graph")  return [](int c) { return s::isgraph(c); };
   if (name == "cntrl")  return [](int c) { return s::iscntrl(c); };
   if (name == "xdigit") return [](int c) { return s::isxdigit(c); };
+  // zsh's own; class_has() passes them the code point.
+  if (name == "IDENT")    return is_ident;
+  if (name == "IFS")      return is_ifs;
+  if (name == "IFSSPACE") return is_ifs_space;
+  if (name == "WORD")     return is_word;
   return nullptr;
 }
 
@@ -116,7 +198,8 @@ struct PatternParser {
         if (close != strv::npos) {
           str name(p.substr(j + 2, close - j - 2));
           if (auto fn = class_fn(name)) {
-            n.classes.emplace_back(fn, ::wctype(name.c_str()));
+            n.classes.emplace_back(fn, s::isupper(static_cast<unsigned char>(name[0]))
+                                           ? wctype_t{} : ::wctype(name.c_str()));
             j = close + 2;
             continue;
           }
@@ -170,6 +253,7 @@ struct PatternParser {
       // start, as in zsh, without (#aN) and with the group's flags inside a
       // group, with those the branch ends with at the top level.
       auto alt = parse_seq(in_group, fl);
+      if (not in_group) top_end = alt.flags;
       n.alts.push_back(s::move(alt.seq));
       n.alt_end_reset.push_back(alt.end_reset);
       if (not same_flags(alt.flags, fl)) n.restores = in_group;
@@ -352,6 +436,35 @@ struct PatternParser {
     if (changed) out.push_back({&alt, alt.size(), g.nocase, g.lower});
   }
 
+  // KSH_GLOB's `*(x)` as (x)#, `+(x)` as (x)##, `?(x)` as (x|) and `!(x)`
+  // as (^(x)), for the group `g` (zsh's patcomppiece and patcompnot).
+  static Node ksh_piece(char op, Node g) {
+    Node n;
+    n.nocase = g.nocase;
+    n.lower  = g.lower;
+    n.approx = g.approx;
+    n.epoch  = g.epoch;
+    if (op == '*' or op == '+') {
+      n.kind = Kind::Repeat;
+      n.min  = op == '+';
+      n.sub  = s::make_shared<Node>(s::move(g));
+      return n;
+    }
+    n.kind        = Kind::Group;
+    n.negate      = op == '!';
+    n.entry_epoch = g.epoch;
+    n.alts.emplace_back();
+    n.alts.back().push_back(s::move(g));
+    n.alt_excludes.emplace_back();
+    n.alt_end_reset.push_back(-1);
+    if (op == '?') {
+      n.alts.emplace_back();
+      n.alt_excludes.emplace_back();
+      n.alt_end_reset.push_back(-1);
+    }
+    return n;
+  }
+
   // A branch: pieces up to a `|`, a `)` closing the group (`in_group`), a
   // `~` exclusion or the end.  `lead_tilde`: a `~` first is an exclusion
   // too, not text.
@@ -377,8 +490,12 @@ struct PatternParser {
           and p[i + 1] != '|' and p[i + 1] != ')' and p[i + 1] != '~')
         break;
       any = true;
-      if (ext and c == '(' and i + 1 < p.size() and p[i + 1] == '#') {
+      // Under KSH_GLOB `@(#…)` is globbing flags too.
+      bool at_flags = ext and ksh_glob and c == '@' and i + 2 < p.size() and p[i + 1] == '('
+                  and p[i + 2] == '#';
+      if (ext and ((c == '(' and i + 1 < p.size() and p[i + 1] == '#') or at_flags)) {
         bool first = i == 0;
+        if (at_flags) ++i;
         PatFlags before = fl;
         s::size_t anchors = seq.size();
         fl = parse_flags(fl, seq, can_count);
@@ -435,11 +552,28 @@ struct PatternParser {
       if (ext and c == '#') { bad = true; break; }
       int at = epoch;
       Node n;
-      if (c == '\\' and i + 1 < p.size()) {
+      char ksh = 0;   // the KSH_GLOB operator of the group read here
+      // (A quoted `!` still starts `!(…)`: zsh's ZPC_KSH_BANG2.)
+      if (ksh_glob and c == '\\' and i + 2 < p.size() and p[i + 1] == '!' and p[i + 2] == '(') {
+        c = '!';
+        ++i;
+      }
+      if (ksh_glob and strv("@*+?!").find(c) != strv::npos and i + 1 < p.size()
+          and p[i + 1] == '(') {
+        ++i;
+        if (parse_group(n, fl)) ksh = c;
+        else --i;
+        if (failed()) break;
+      }
+      if (ksh) {
+      } else if (c == '\\' and i + 1 < p.size()) {
         n = literal(i + 1);
       } else if (c == '*') {
         n.kind = Kind::Star;
-        while (i < p.size() and p[i] == '*') ++i;
+        // `**(x)` is a star before a KSH_GLOB `*(x)`.
+        while (i < p.size() and p[i] == '*'
+               and not (ksh_glob and i + 1 < p.size() and p[i + 1] == '('))
+          ++i;
       } else if (c == '?') {
         n.kind = Kind::Any;
         ++i;
@@ -462,7 +596,12 @@ struct PatternParser {
       n.epoch  = at;
       bool lit = n.kind == Kind::Lit;
       can_count = n.kind != Kind::Star;
-      if (ext and i < p.size() and p[i] == '#') {
+      if (ksh) {
+        // zsh repeats or counts no KSH_GLOB group: `@(a)#` is bad.
+        if (ext and i < p.size() and p[i] == '#') { bad = true; break; }
+        if (ksh != '@') n = ksh_piece(ksh, s::move(n));
+        can_count = false;
+      } else if (ext and i < p.size() and p[i] == '#') {
         // `*#` and `x###` are bad patterns in zsh.
         if (n.kind == Kind::Star) { bad = true; break; }
         Node rep;
@@ -501,9 +640,11 @@ struct PatternParser {
   s::size_t i  = 0;
   bool      mb = false;
   bool      sh_glob = false;   // SH_GLOB: `(` and `<…>` are literal
+  bool      ksh_glob = false;  // KSH_GLOB: `@(…)` and the like are groups
   bool      too_deep = false;
   bool      bad = false;
   int       epoch = 0;   // see Node::epoch
+  PatFlags  top_end{};   // the flags the last top-level branch ends with
   // The branches of the group being read changed the case flags.
   bool      level_flags = false;
 };
@@ -835,6 +976,7 @@ using pattern::backtrack;
 using pattern::backtracked;
 using pattern::backtracked_prefix;
 using pattern::approx_prefix;
+using pattern::backtrack_errors;
 using pattern::chars_in;
 using pattern::compile_vm;
 using pattern::Kind;
@@ -856,22 +998,189 @@ namespace {
 const OptionState* PatternOpts = nullptr;
 
 bool sh_glob() noexcept { return PatternOpts and PatternOpts->get(OPT_SHGLOB); }
+bool ksh_glob() noexcept { return PatternOpts and PatternOpts->get(OPT_KSH_GLOB); }
 
 }  // namespace
 
 void set_pattern_options(const OptionState* opts) noexcept { PatternOpts = opts; }
 
+void set_pattern_params(const ParamTable* params) noexcept { pattern::PatternParams = params; }
+
+namespace {
+
+const s::uint32_t* PatternDisables = nullptr;
+
+// zsh's ZPC_* indexes.
+enum : int {
+  ZPC_BAR = 2, ZPC_TILDE = 4, ZPC_INPAR = 5, ZPC_QUEST = 6, ZPC_STAR = 7, ZPC_INBRACK = 8,
+  ZPC_INANG = 9, ZPC_HAT = 10, ZPC_HASH = 11, ZPC_KSH_QUEST = 13, ZPC_KSH_STAR = 14,
+  ZPC_KSH_PLUS = 15, ZPC_KSH_BANG = 16, ZPC_KSH_BANG2 = 17, ZPC_KSH_AT = 18,
+};
+
+bool disabled(int k) { return PatternDisables and (*PatternDisables & (1u << k)); }
+
+}  // namespace
+
+const strv PATTERN_DISABLE_NAMES[19] = {
+  "", "", "|", "", "~", "(", "?", "*", "[", "<", "^", "#", "", "?(", "*(", "+(", "!(", "\\!(", "@(",
+};
+
+void set_pattern_disables(const s::uint32_t* bits) noexcept { PatternDisables = bits; }
+
+str apply_pattern_disables(strv p, bool ksh, bool extended) {
+  if (not PatternDisables or not *PatternDisables) return str(p);
+  str out;
+  out.reserve(p.size() + 8);
+  for (s::size_t i = 0; i < p.size(); ++i) {
+    char c = p[i];
+    bool paren = i + 1 < p.size() and p[i + 1] == '(';
+    if (c == '\\' and i + 1 < p.size()) {
+      // An escaped `!` still starts `!(…)` under KSH_GLOB (ZPC_KSH_BANG2).
+      if (ksh and p[i + 1] == '!' and i + 2 < p.size() and p[i + 2] == '('
+          and disabled(ZPC_KSH_BANG2)) {
+        out += "\\!";
+        i += 1;
+        continue;
+      }
+      out += c;
+      out += p[++i];
+      continue;
+    }
+    int k = -1;
+    if (ksh and paren) {
+      switch (c) {
+        case '?': k = ZPC_KSH_QUEST;
+        break; case '*': k = ZPC_KSH_STAR;
+        break; case '+': k = ZPC_KSH_PLUS;
+        break; case '!': k = ZPC_KSH_BANG;
+        break; case '@': k = ZPC_KSH_AT;
+        break; default: break;
+      }
+      // An enabled KSH_GLOB form keeps its character and its `(` whatever
+      // they are alone (zsh looks for its own Inpar).
+      if (k >= 0 and not disabled(k)) {
+        out += c;
+        out += p[++i];
+        continue;
+      }
+      // A disabled one is its character alone (escaped; `*(` and `?(`
+      // stay KSH_GLOB's then, with `*` and `?` still wildcards).
+      if (c == '*' or c == '?') k = -1;
+    }
+    if (k < 0) {
+      switch (c) {
+        case '|': k = ZPC_BAR;
+        break; case '~': k = extended ? ZPC_TILDE : -1;
+        break; case '(': k = ZPC_INPAR;
+        break; case '?': k = ZPC_QUEST;
+        break; case '*': k = ZPC_STAR;
+        break; case '[': k = ZPC_INBRACK;
+        break; case '<': k = ZPC_INANG;
+        break; case '^': k = extended ? ZPC_HAT : -1;
+        break; case '#': k = extended ? ZPC_HASH : -1;
+        break; default: break;
+      }
+    }
+    if (k >= 0 and disabled(k)) out += '\\';
+    out += c;
+  }
+  return out;
+}
+
 CompiledPattern CompiledPattern::compile(strv pattern, bool case_insensitive,
                                          bool extended, bool multibyte) {
+  PatternFlags fl;
+  fl.nocase = case_insensitive;
+  return compile_with(pattern, fl, extended, multibyte, nullptr);
+}
+
+CompiledPattern::Segment CompiledPattern::compile_segment(strv pattern, const PatternFlags& in,
+                                                          bool extended, bool multibyte) {
+  PatternFlags out = in;
+  CompiledPattern p = compile_with(pattern, in, extended, multibyte, &out);
+  return {s::move(p), out};
+}
+
+opt<str> CompiledPattern::pure_text() const {
+  if (not mImpl->pure or mImpl->bad or mImpl->main.empty()) return s::nullopt;
+  const Node& top = mImpl->main[0];
+  if (top.alts.size() != 1) return s::nullopt;
+  str out;
+  for (const auto& n : top.alts[0]) {
+    if (n.kind != Kind::Lit) return s::nullopt;
+    if (mImpl->multibyte and not n.bad) utf8_append(out, n.ch);
+    else out += static_cast<char>(n.ch);
+  }
+  return out;
+}
+
+namespace {
+
+// Whether the nodes [it, end) can start by matching a literal `.` (see
+// leading_dot()).
+bool seq_leading_dot(const Node* it, const Node* end) {
+  for (; it != end; ++it) {
+    const Node& n = *it;
+    switch (n.kind) {
+      case Kind::Lit: return n.ch == '.';
+      break; case Kind::AtStart: case Kind::AtEnd: continue;
+      break; case Kind::Group: {
+        if (n.negate) return false;
+        bool empty = false;
+        for (const auto& a : n.alts) {
+          if (seq_leading_dot(a.data(), a.data() + a.size())) return true;
+          empty = empty or a.empty();
+        }
+        if (not empty) return false;
+        continue;
+      }
+
+      break; case Kind::Repeat:
+        if (n.sub and seq_leading_dot(n.sub.get(), n.sub.get() + 1)) return true;
+        if (n.min > 0) return false;
+        continue;
+      break; default: return false;
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
+bool CompiledPattern::leading_dot() const noexcept {
+  const auto& m = mImpl->main;
+  return seq_leading_dot(m.data(), m.data() + m.size());
+}
+
+CompiledPattern CompiledPattern::compile_with(strv written, const PatternFlags& in,
+                                              bool extended, bool multibyte,
+                                              PatternFlags* out) {
+  str with_disables;
+  strv pattern = written;
+  if (PatternDisables and *PatternDisables) {
+    with_disables = apply_pattern_disables(written, ksh_glob(), extended);
+    pattern = with_disables;
+  }
   auto impl = s::make_shared<Impl>();
   impl->multibyte = multibyte;
   PatternParser pp{pattern, extended, *impl};
   pp.mb      = multibyte;
-  pp.sh_glob = sh_glob();
+  pp.sh_glob  = sh_glob();
+  pp.ksh_glob = ksh_glob();
   PatFlags fl;
-  fl.nocase = case_insensitive;
+  fl.nocase  = in.nocase;
+  fl.lower   = in.lower;
+  fl.backref = in.backref;
+  fl.approx  = in.approx;
+  // Flags a path's earlier segment left are this one's header flags.
+  impl->head_approx = fl.approx;
+  if (fl.approx > 0) impl->approx = true;
   Node top;
   pp.parse_alts(top, fl, false);
+  if (out) {
+    const PatFlags& e = pp.top_end;
+    *out = {e.nocase, e.lower, e.backref, e.approx};
+  }
   CompiledPattern cp;
   if (pp.bad) {
     auto bad = s::make_shared<Impl>();
@@ -891,7 +1200,7 @@ CompiledPattern CompiledPattern::compile(strv pattern, bool case_insensitive,
     all.alt_excludes.emplace_back();
     while (lp.i < pattern.size()) {
       Node n = lp.literal(lp.i);
-      n.nocase = case_insensitive;
+      n.nocase = in.nocase;
       all.alts[0].push_back(s::move(n));
     }
     all.alt_end_reset.push_back(-1);
@@ -921,6 +1230,12 @@ CompiledPattern CompiledPattern::engine(PatternEngine e) const {
 
 bool CompiledPattern::matches(strv text, PatternMatch* info) const {
   return matches(text, 0, text.size(), info);
+}
+
+opt<int> CompiledPattern::matches_file(strv name, int errs, int force) const {
+  const Impl& impl = *mImpl;
+  if (not impl.approx or impl.bad) return matches(name) ? opt<int>{errs} : s::nullopt;
+  return backtrack_errors(impl, name, errs, force);
 }
 
 bool CompiledPattern::matches(strv text, s::size_t b, s::size_t e, PatternMatch* info) const {
@@ -1071,7 +1386,17 @@ bool ext_pattern_match(strv pattern, strv text) noexcept {
   return pattern_match(pattern, text, false, true);
 }
 
-bool has_glob_chars(strv s, bool extended) noexcept {
+bool has_glob_chars(strv written, bool extended) noexcept {
+  str with_disables;
+  strv s = written;
+  if (PatternDisables and *PatternDisables) {
+    try {
+      with_disables = apply_pattern_disables(written, ksh_glob(), extended);
+    } catch (...) {
+      return false;
+    }
+    s = with_disables;
+  }
   for (s::size_t i = 0; i < s.size(); ++i) {
     char c = s[i];
     if (c == '\\') { ++i; continue; }
@@ -1086,6 +1411,10 @@ bool has_glob_chars(strv s, bool extended) noexcept {
       if (pp.parse_class(n)) return true;
     }
     if (c == '(' and not sh_glob() and s.find(')', i + 1) != strv::npos) return true;
+    // KSH_GLOB's `+(…)`, `@(…)` and `!(…)` (zsh's haswilds).
+    if (c == '(' and i > 0 and ksh_glob() and strv("?*+!@").find(s[i - 1]) != strv::npos
+        and (i < 2 or s[i - 2] != '\\'))
+      return true;
     if (c == '<') {
       CompiledPattern::Impl impl;
       PatternParser pp{s, false, impl, i};

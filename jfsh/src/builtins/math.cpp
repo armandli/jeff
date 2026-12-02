@@ -490,6 +490,28 @@ bool Arith::resolve(Entry& e, bool write) {
   if (name.size() == e.lval.size()) { e.slot = Slot::Whole; return true; }
   strv sub = lval_sub(e.lval);
   if (sub == "@" or sub == "*") { e.slot = Slot::All; return true; }
+  // Flags with no search (no r R i I k K) leave an ordinary subscript, as
+  // zsh's getarg (`a[(e)2]` is a[2]); (w), (s:…:) and (f) count words
+  // only when the expander reads them.
+  if (is_subscript_flags(sub) and (write or not opts.flagged_element)) {
+    s::size_t close = 1;
+    bool search = false;
+    for (; close < sub.size() and sub[close] != ')'; ++close) {
+      char c = sub[close];
+      if (c == 'n' or c == 'b' or c == 's') {
+        if (close + 1 >= sub.size()) break;
+        char open = sub[++close];
+        char delim = open == '(' ? ')' : open == '[' ? ']' : open == '{' ? '}'
+                   : open == '<' ? '>' : open;
+        auto end = sub.find(delim, close + 1);
+        if (end == strv::npos) break;
+        close = end;
+      } else if (strv("rRiIkK").find(c) != strv::npos) {
+        search = true;
+      }
+    }
+    if (not search and close < sub.size()) sub = sub.substr(close + 1);
+  }
   if (is_subscript_flags(sub) and opts.flagged_element) {
     if (not write) { e.slot = Slot::Flagged; return true; }
     // Through flags an associative array, like h[@], is left as it is.
