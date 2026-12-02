@@ -78,6 +78,49 @@ int cond_numeric(strv op, const MathNum& l, const MathNum& r) noexcept {
 
 static int status(bool b) noexcept { return b ? 0 : 1; }
 
+// Whether the subscript `sub` of a scalar covers its whole value, as
+// zsh's getindex leaves it (start 0, end -1): `@`, `*`, or a range from 1
+// (without KSH_ARRAYS) or 0 to -1.  None when a bound is no expression:
+// told (zsh's mathevalarg), and the line ends.
+static opt<bool> whole_value(Executor& exec, ExecContext& ctx, strv sub) {
+  if (sub == "@" or sub == "*") return true;
+  int depth = 0;
+  s::size_t comma = strv::npos;
+  for (s::size_t k = 0; k < sub.size(); ++k) {
+    if (sub[k] == '(' or sub[k] == '[') ++depth;
+    else if ((sub[k] == ')' or sub[k] == ']') and depth > 0) --depth;
+    else if (sub[k] == ',' and depth == 0) { comma = k; break; }
+  }
+  if (sub.empty() or sub[0] == '(') return false;
+  Expander ex{exec, ctx};
+  bool bad = false;
+  auto bound = [&](strv text) -> s::int64_t {
+    if (bad) return 0;
+    auto r = ex.scalar(text);
+    str msg;
+    if (not r) {
+      msg = r.error().message;
+    } else if (s::all_of(r->begin(), r->end(), [](char c) { return c == ' ' or c == '\t'; })) {
+      msg = r->empty() ? "bad math expression: empty string"
+                       : "bad math expression: operand expected at end of string";
+    } else if (auto v = math_eval(*r, ctx.params, math_options(ctx), &ctx.modules.math_funcs())) {
+      return v->as_int();
+    } else {
+      msg = v.error().message;
+    }
+    zwarn(msg);
+    bad = true;
+    return 0;
+  };
+  // One index is a slice, but still evaluated (a bad one is an error).
+  s::int64_t b = bound(sub.substr(0, comma));
+  if (comma == strv::npos) return bad ? opt<bool>{} : opt<bool>{false};
+  s::int64_t e = bound(sub.substr(comma + 1));
+  if (bad) return s::nullopt;
+  bool first = b == 0 or (b == 1 and not ctx.opts.get(OPT_KSH_ARRAYS));
+  return first and e == -1;
+}
+
 // `who` is "test: " or "[: " for those builtins (zsh's zwarnnam), empty
 // for `[[ ]]` (zwarn).
 static void complain(strv who, strv msg) {
@@ -116,11 +159,59 @@ int cond_unary(strv op, const str& arg, ExecContext& ctx,
       bool digits = not arg.empty() and s::all_of(arg.begin(), arg.end(), [](char c) {
         return c >= '0' and c <= '9';
       });
+      // zsh's issetvar: getvalue reads the name, then its subscript.
+      if (auto open = arg.find('['); open != str::npos) {
+        // No set parameter there (a positional one can take no
+        // subscript): false, the subscript not read.
+        str base = arg.substr(0, open);
+        // The special parameters are always set ($0 is one, $1 … are
+        // positional); $@ and $* are the positional ones as an array.
+        bool special = base.size() == 1 and strv("#?0$-!@*").find(base[0]) != strv::npos;
+        bool positional = not special and not base.empty()
+                      and s::all_of(base.begin(), base.end(), [](char c) {
+                            return c >= '0' and c <= '9';
+                          });
+        bool all_args = base == "@" or base == "*";
+        auto p = positional or special ? s::nullopt : ctx.params.lookup(base);
+        if (not special and (not p or not p->get().is_set())) return 1;
+        s::size_t close = find_close(arg, open);
+        if (close == strv::npos or close == open + 1) {
+          // zsh's zerr there: the line ends, the status 0 (1 for $@, whose
+          // getvalue fails before).
+          zwarn("invalid subscript");
+          ctx.aborting = ctx.abort_line = true;
+          return base == "@" ? 1 : 0;
+        }
+        // Text after the subscript is none.
+        if (close + 1 < arg.size()) return 1;
+        // A scalar's subscript is the variable only when it covers the
+        // whole value (zsh's slice test: start 0, end -1).
+        if ((special and not all_args)
+            or (p and not p->get().is_array() and not p->get().is_hash())) {
+          if (not ctx.executor) return 1;
+          auto whole = whole_value(*ctx.executor, ctx, strv(arg).substr(open + 1,
+                                                                        close - open - 1));
+          if (not whole) {
+            // A bad bound: the line ends, the status 1.
+            ctx.aborting = ctx.abort_line = true;
+            return 1;
+          }
+          return status(*whole);
+        }
+      }
       if ((digits or arg.find('[') != str::npos) and ctx.executor) {
         Expander ex{*ctx.executor, ctx};
         auto r = ex.scalar("${+" + arg + "}");
-        return status(r and *r == "1");
+        if (not r) {
+          // A bad subscript ($@'s math): told, and the line ends, status 1.
+          zwarn(r.error().message);
+          ctx.aborting = ctx.abort_line = true;
+          return 1;
+        }
+        return status(*r == "1");
       }
+      // The specials are set; zsh's issetvar finds no $@ alone.
+      if (arg.size() == 1 and strv("#?0$-!*").find(arg[0]) != strv::npos) return 0;
       auto p = ctx.params.lookup(arg);
       return status(p and p->get().is_set());
     }

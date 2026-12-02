@@ -913,8 +913,9 @@ LexToken Lexer::read_token_raw() {
       case ')': return {TokType::TK_RPAREN, ")", mSrc.line()};
       case '<':
       case '>': {
-        // `<3->` in a case pattern is a numeric range.
-        if (c == '<' and (mFlags & LEX_CASEPAT)) {
+        // `<3->` starting a word is a numeric glob, not a redirection
+        // (zsh's isnumglob).
+        if (c == '<') {
           str text;
           if (read_numeric_range(mSrc, text)) {
             int after = mSrc.next_char();

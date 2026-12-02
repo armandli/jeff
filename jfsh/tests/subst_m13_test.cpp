@@ -89,11 +89,12 @@ TEST(Subst13, VFlagEscapesNewline) {
   EXPECT_EQ(r.out, "one\\ntwo\n");
 }
 
-TEST(Subst13, VFlagRendersEmptyAsSingleQuotes) {
+// (The M13 review: zsh's nicedup leaves an empty string empty.)
+TEST(Subst13, VFlagLeavesEmptyEmpty) {
   Shell sh;
   auto r = sh.run("x=; echo \"[${(V)x}]\"");
   EXPECT_EQ(r.rc, 0);
-  EXPECT_EQ(r.out, "['']\n");
+  EXPECT_EQ(r.out, "[]\n");
 }
 
 TEST(Subst13, VFlagPassesPrintablesThrough) {
@@ -107,25 +108,27 @@ TEST(Subst13, VFlagPassesPrintablesThrough) {
 // (#) — arithmetic-evaluate each element.
 // ---------------------------------------------------------------------------
 
+// (The M13 review: (#) gives the character with that code, as zsh's
+// substevalchar.)
 TEST(Subst13, ArithFlagScalar) {
   Shell sh;
   auto r = sh.run("x='3+4'; echo \"${(#)x}\"");
   EXPECT_EQ(r.rc, 0);
-  EXPECT_EQ(r.out, "7\n");
+  EXPECT_EQ(r.out, "\a\n");
 }
 
 TEST(Subst13, ArithFlagArrayPerElement) {
   Shell sh;
-  auto r = sh.run("a=('1+1' '2*3' '10/2'); echo \"${(#)a}\"");
+  auto r = sh.run("a=('1+1' '2*3' '10/2'); echo ${(#)a}");
   EXPECT_EQ(r.rc, 0);
-  EXPECT_EQ(r.out, "2 6 5\n");
+  EXPECT_EQ(r.out, "\x02 \x06 \x05\n");
 }
 
-TEST(Subst13, ArithFlagBadExpressionGivesZero) {
+TEST(Subst13, ArithFlagUnsetNamesAreZero) {
   Shell sh;
   auto r = sh.run("x='not-math'; echo \"${(#)x}\"");
   EXPECT_EQ(r.rc, 0);
-  EXPECT_EQ(r.out, "0\n");
+  EXPECT_EQ(r.out, str("\0\n", 2));
 }
 
 // ---------------------------------------------------------------------------
@@ -134,16 +137,17 @@ TEST(Subst13, ArithFlagBadExpressionGivesZero) {
 
 TEST(Subst13, CountCScalar) {
   Shell sh;
-  auto r = sh.run("x=hello; echo \"${(c)x}\"");
+  // (The M13 review: (c), (w) and (W) count only with ${#…}.)
+  auto r = sh.run("x=hello; echo \"${(c)x}\" ${(c)#x}");
   EXPECT_EQ(r.rc, 0);
-  EXPECT_EQ(r.out, "5\n");
+  EXPECT_EQ(r.out, "hello 5\n");
 }
 
 TEST(Subst13, CountCArray) {
   Shell sh;
-  auto r = sh.run("a=(a bb ccc); echo \"${(c)a}\"");
+  auto r = sh.run("a=(a bb ccc); echo \"${(c)a}\" ${(c)#a}");
   EXPECT_EQ(r.rc, 0);
-  EXPECT_EQ(r.out, "1 2 3\n");
+  EXPECT_EQ(r.out, "a bb ccc 8\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -152,16 +156,16 @@ TEST(Subst13, CountCArray) {
 
 TEST(Subst13, CountWScalar) {
   Shell sh;
-  auto r = sh.run("x='one two three'; echo \"${(w)x}\"");
+  auto r = sh.run("x='one two three'; echo \"${(w)x}\" ${(w)#x}");
   EXPECT_EQ(r.rc, 0);
-  EXPECT_EQ(r.out, "3\n");
+  EXPECT_EQ(r.out, "one two three 3\n");
 }
 
 TEST(Subst13, CountWArray) {
   Shell sh;
-  auto r = sh.run("a=('a b' 'c' 'd e f'); echo \"${(w)a}\"");
+  auto r = sh.run("a=('a b' 'c' 'd e f'); echo \"${(w)a}\" ${(w)#a}");
   EXPECT_EQ(r.rc, 0);
-  EXPECT_EQ(r.out, "2 1 3\n");
+  EXPECT_EQ(r.out, "a b c d e f 6\n");
 }
 
 // ---------------------------------------------------------------------------

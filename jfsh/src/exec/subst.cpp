@@ -1,6 +1,10 @@
 // sh_file_expansion is derived from zsh 5.9's filesub, filesubstr and
-// equalsubstr in Src/subst.c, and the CSH_NULL_GLOB rule from globlist.
-// zsh's copyright and licence:
+// equalsubstr in Src/subst.c, and the CSH_NULL_GLOB rule from globlist;
+// apply_modifiers from modify() (subst.c) and subst()/convamps() (hist.c),
+// chabspath and chrealpath from hist.c, wordcount and the word subscripts
+// from utils.c's wordcount/findword and params.c's getarg, the flag parser's
+// errors and (#) from paramsubst and substevalchar, and ${a:^b} from
+// paramsubst.  zsh's copyright and licence:
 //
 // The Z Shell is copyright (c) 1992-2017 Paul Falstad, Richard Coleman,
 // Zoltán Hidvégi, Andrew Main, Peter Stephenson, Sven Wischnowsky, and
@@ -32,7 +36,6 @@
 
 #include <cctype>
 #include <cerrno>
-#include <climits>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -47,10 +50,12 @@
 #include <unordered_set>
 
 #include <jfsh/builtins/math.h>
+#include <jfsh/builtins/util.h>
 #include <jfsh/core/aliases.h>
 #include <jfsh/core/sort.h>
 #include <jfsh/core/stack.h>
 #include <jfsh/core/utf8.h>
+#include <jfsh/core/warn.h>
 #include <jfsh/exec/executor.h>
 #include <jfsh/glob/glob.h>
 #include <jfsh/lexer/input.h>
@@ -66,6 +71,9 @@ namespace {
 
 constexpr strv DEFAULT_IFS = strv(" \t\n\0", 4);
 constexpr strv PATTERN_CHARS = "*?[]()|<>^#~\\";
+// Those a quoted character of a pattern is escaped from: also `-` and `!`,
+// which are special inside `[…]`.
+constexpr strv QUOTED_PATTERN_CHARS = "*?[]()|<>^#~\\-!";
 
 // zsh's error for a pattern it cannot compile.
 ShellError bad_pattern(strv pat) {
@@ -85,8 +93,6 @@ bool is_name_char(char c) noexcept {
 bool is_special_param(char c) noexcept {
   return strv("?$!#-@*0").find(c) != strv::npos;
 }
-
-s::size_t find_close(strv w, s::size_t open, bool dq = false);
 
 // Set when find_close() gave up because the stack ran low.
 thread_local bool CloseTooDeep = false;
@@ -118,6 +124,25 @@ s::size_t dquote_end(strv w, s::size_t q) {
   }
   return strv::npos;
 }
+
+// Whether `w` leaves a `$(…)` or `$((…))` open, outside single quotes.
+bool unclosed_command_subst(strv w) {
+  for (s::size_t i = 0; i < w.size(); ++i) {
+    if (w[i] == '\\') {
+      ++i;
+    } else if (w[i] == '\'') {
+      i = w.find('\'', i + 1);
+      if (i == strv::npos) return false;
+    } else if (w[i] == '$' and i + 1 < w.size() and w[i + 1] == '(') {
+      auto e = find_close(w, i + 1);
+      if (e == strv::npos) return true;
+      i = e;
+    }
+  }
+  return false;
+}
+
+}  // namespace
 
 // Index of the character that closes the bracket at w[open], skipping
 // quoted text and nested substitutions; npos when it is never closed.
@@ -167,6 +192,8 @@ s::size_t find_close(strv w, s::size_t open, bool dq) {
   }
   return strv::npos;
 }
+
+namespace {
 
 void append_utf8(str& out, s::uint32_t cp) {
   if (cp < 0x80) {
@@ -369,7 +396,7 @@ str quote_minimal(strv s) {
 // (q+): like (q-), but text with unprintable characters becomes one
 // $'…' word with \C- and \M- for them, and text with a single quote has
 // every other part quoted.
-str quote_plus(strv s, bool mb) {
+str quote_plus(strv s, bool mb, bool rc_quotes = false) {
   if (s.empty()) return "''";
   bool unprintable = false;
   for (s::size_t i = 0, n = 0; i < s.size() and not unprintable; i += n ? n : 1)
@@ -396,6 +423,13 @@ str quote_plus(strv s, bool mb) {
   }
   if (s.find('\'') == strv::npos)
     return needs_quotes(s, true) ? "'" + str(s) + "'" : str(s);
+  // RC_QUOTES: one pair of quotes, a quote inside doubled (zsh's
+  // quotedzputs).
+  if (rc_quotes) {
+    str out = "'";
+    for (char c : s) out += c == '\'' ? str("''") : str(1, c);
+    return out + "'";
+  }
   str out;
   for (s::size_t b = 0;;) {
     auto e = s.find('\'', b);
@@ -435,12 +469,23 @@ str map_case(strv s, char how, bool mb) {
   return out;
 }
 
+// `words` joined with `sep` between them.
+str join_words(const vec<str>& words, strv sep) {
+  str out;
+  for (s::size_t k = 0; k < words.size(); ++k) {
+    if (k) out += sep;
+    out += words[k];
+  }
+  return out;
+}
+
 // A piece of text split on $IFS.  `keep` is false only for the empty
 // pieces that leading or trailing IFS whitespace leaves: they glue the
 // neighbouring text but vanish as words of their own.
 struct IfsPiece {
-  str  text;
-  bool keep = true;
+  str       text;
+  bool      keep = true;
+  s::size_t at   = 0;   // where it starts in the text split
 };
 
 // The parts of `s` between occurrences of `sep`, empty ones included.
@@ -468,31 +513,77 @@ str nice_text(strv s) {
   return out;
 }
 
+}  // namespace
+
+s::size_t char_len_at(strv s, s::size_t k, bool mb) {
+  if (static_cast<unsigned char>(s[k]) < 0x80 or not mb or MB_CUR_MAX == 1) return 1;
+  s::size_t len = 1;
+  (void)utf8_decode(s, k, len);
+  return s::max<s::size_t>(len, 1);
+}
+
+bool ifs_char(strv s, s::size_t k, s::size_t len, strv ifs, bool mb) {
+  // An ASCII character is one byte of $IFS (none of a multibyte one).
+  if (len == 1 and static_cast<unsigned char>(s[k]) < 0x80) return ifs.find(s[k]) != strv::npos;
+  // Otherwise only a whole valid character, as zsh's ifs_wide holds: none
+  // without MULTIBYTE, and never an undecodable byte.
+  if (not mb) return false;
+  // A single-byte locale's characters are its bytes.
+  if (MB_CUR_MAX == 1) return ifs.find(s[k]) != strv::npos;
+  if (len == 1) return false;
+  strv c = s.substr(k, len);
+  for (s::size_t i = 0; i < ifs.size();) {
+    s::size_t l = char_len_at(ifs, i, mb);
+    if (l > 1 and ifs.substr(i, l) == c) return true;
+    i += l;
+  }
+  return false;
+}
+
+// zsh's inittyptab: a blank is IFS whitespace unless every time $IFS has
+// it, the next byte is the same blank (that pair skipped).
+static bool blank_is_white(char c, strv ifs) {
+  for (s::size_t i = 0; i < ifs.size(); ++i) {
+    if (ifs[i] != c) continue;
+    if (i + 1 < ifs.size() and ifs[i + 1] == c) ++i;
+    else return true;
+  }
+  return false;
+}
+
+IfsWhite::IfsWhite(strv ifs)
+    : space{blank_is_white(' ', ifs)},
+      tab{blank_is_white('\t', ifs)},
+      newline{blank_is_white('\n', ifs)} {}
+
+namespace {
+
 // zsh's spacesplit(): a run of IFS whitespace with at most one other IFS
 // character in it is one separator, so two non-whitespace separators in a
 // row, or one at either end, leave an empty piece that is kept.
-vec<IfsPiece> ifs_pieces(strv s, strv ifs) {
-  auto is_sep  = [&](char c) { return ifs.find(c) != strv::npos; };
-  auto is_ws   = [&](char c) {
-    return (c == ' ' or c == '\t' or c == '\n') and is_sep(c);
-  };
-  auto is_hard = [&](char c) { return is_sep(c) and not is_ws(c); };
+vec<IfsPiece> ifs_pieces(strv s, strv ifs, bool mb) {
+  s::size_t n = s.size();
+  auto len_at  = [&](s::size_t k) { return char_len_at(s, k, mb); };
+  auto is_sep  = [&](s::size_t k) { return ifs_char(s, k, len_at(k), ifs, mb); };
+  IfsWhite white{ifs};
+  auto is_ws   = [&](s::size_t k) { return white(s[k]); };
+  auto is_hard = [&](s::size_t k) { return is_sep(k) and not is_ws(k); };
   vec<IfsPiece> out;
-  s::size_t i = 0, n = s.size();
-  auto skip_ws = [&] { while (i < n and is_ws(s[i])) ++i; };
+  s::size_t i = 0;
+  auto skip_ws = [&] { while (i < n and is_ws(i)) ++i; };
   skip_ws();
-  if (i < n and is_hard(s[i])) out.push_back({"", true});
-  else if (i != 0)             out.push_back({"", false});
+  if (i < n and is_hard(i)) out.push_back({"", true, 0});
+  else if (i != 0)          out.push_back({"", false, 0});
   s::size_t t = 0;
   while (i < n) {
-    if (is_hard(s[i])) { ++i; skip_ws(); }
+    if (is_hard(i)) { i += len_at(i); skip_ws(); }
     t = i;
-    while (i < n and not is_sep(s[i])) ++i;
-    out.push_back({str(s.substr(t, i - t)), true});
+    while (i < n and not is_sep(i)) i += len_at(i);
+    out.push_back({str(s.substr(t, i - t)), true, t});
     t = i;
     skip_ws();
   }
-  if (t != i) out.push_back({"", false});
+  if (t != i) out.push_back({"", false, i});
   return out;
 }
 
@@ -545,7 +636,7 @@ struct Field {
   str as_pattern() const {
     str out;
     for (s::size_t i = 0; i < text.size(); ++i) {
-      if (lit[i] and PATTERN_CHARS.find(text[i]) != strv::npos) out += '\\';
+      if (lit[i] and QUOTED_PATTERN_CHARS.find(text[i]) != strv::npos) out += '\\';
       out += text[i];
     }
     return out;
@@ -565,25 +656,43 @@ constexpr bool continuation_byte(char c) noexcept {
 
 // A parameter's value while ${…} is being worked on.
 struct Value {
-  bool     set   = false;
-  bool     array = false;
-  // The elements came from a quoted string (${~"${(@)a}"}): empty ones
-  // stay even unquoted.
-  bool     quoted_elems = false;
-  // In an assignment's value: the text is a ${x:-word} operand's whose
-  // `~`, `=` and `:` are still zsh's tokens, so the assignment's own
-  // filesub sees them (they go back into the word as active characters).
-  bool     assign_tokens = false;
+  // Per element: an empty word a ${=x} separator made (zsh's nulstring),
+  // a word even unquoted.  Kept only while it lines up with `arr`.
+  vec<bool>  nul_elems;
   // One place for each of the text's characters (its elements one after
   // another; a multibyte one is one): '1' at a `~` or `=` the operand
   // wrote unquoted, '0' at another one, '.' elsewhere.
-  str      token_mask;
-  vec<str> arr;
-  str              scalar;
+  str        token_mask;
+  vec<str>   arr;
+  str        scalar;
   // The words of a ${x:-word} operand with their quoting kept, so that
   // unquoted pattern characters in `word` still glob.  Only used while
   // the value's text is still exactly these words.
   vec<Field> words;
+  bool       set   = false;
+  bool       array = false;
+  // The elements came from a quoted string (${~"${(@)a}"}): empty ones
+  // stay even unquoted.
+  bool       quoted_elems = false;
+  // (e), (V), (Q) or (%) worked on the value: a later ${=x} split's empty
+  // words are not kept.
+  bool       nul_gone = false;
+  // In an assignment's value: the text is a ${x:-word} operand's whose
+  // `~`, `=` and `:` are still zsh's tokens, so the assignment's own
+  // filesub sees them (they go back into the word as active characters).
+  bool       assign_tokens = false;
+  // `words` were made from a value (:s's replacement, (~j)), not written
+  // in an operand: a split cuts them at every $IFS character, their marks
+  // only saying what globs.
+  bool       words_from_value = false;
+  // A :s that matched had a `$` or backquote in its replacement (here or
+  // in a nested ${…} or operand): an (e) leaves an element with one of
+  // its substitutions cut apart as text (zsh's tokens are broken there).
+  bool       subst_code : 1 = false;
+  bool       subst_esc : 1 = false;   // ... written escaped (no token)
+  // Such a value's cut pieces were joined again in double quotes: an (e)
+  // over it still leaves it as text (zsh's tokens stay broken).
+  bool       subst_cut : 1 = false;
 
   vec<str> list() const {
     if (array) return arr;
@@ -606,46 +715,68 @@ struct Value {
       for (s::size_t k = 0; k < w.text.size(); ++k)
         if (strv("~=:").find(w.text[k]) != strv::npos) w.lit[k] = true;
   }
-  void make_scalar(str s) { array = false; scalar = s::move(s); arr.clear(); }
-  void make_array(vec<str> a) { array = true; arr = s::move(a); scalar.clear(); }
+  void make_scalar(str s) {
+    array = false;
+    scalar = s::move(s);
+    arr.clear();
+    nul_elems.clear();
+  }
+  void make_array(vec<str> a) {
+    array = true;
+    arr = s::move(a);
+    scalar.clear();
+    nul_elems.clear();
+  }
+  bool nul_at(s::size_t k) const {
+    return nul_elems.size() == arr.size() and nul_elems[k] and arr[k].empty();
+  }
 };
 
 // The (flags) of ${(flags)name}.
 struct ParamFlags {
-  bool upper = false, lower = false, capitalize = false;
-  bool at = false, keys = false, values = false;
-  bool sort_asc = false, sort_desc = false, sort_nocase = false, sort_numeric = false;
-  bool unique = false, indirect = false, type = false, split_words = false;
-  bool unquote = false, escapes = false;
-  int  array_assign = 0;       // (A) count: ${(A)x::=…} makes an array, (AA) an association
-  str  z_opts;                 // (Z:opts:): c keeps comments, C strips them, n newlines as blanks
-  int  quote = 0;              // q count; -1 for (q-), -2 for (q+)
-  bool join = false, split = false;
-  str join_sep, split_sep;
-  // M13 Phase 13a additions:
-  bool visible = false;        // (V): escape unprintables; empty elems as ''
-  bool arith   = false;        // (#): arithmetic-eval each element
-  bool count_c = false;        // (c): length in characters (after flags)
-  bool count_w = false;        // (w): count words (after split)
-  bool dirabbr = false;        // (D): abbreviate $HOME as ~ in result
-  bool match_mode = false;     // (M): invert `:#pat` filter to keep matches
-  // M13 Phase 13b additions:
-  bool prompt  = false;        // (%): prompt-escape expansion
-  bool reeval  = false;        // (e): parameter/command/arith re-expansion
   struct Pad {
-    bool on = false;
     str  width;                // arithmetic expression
     str  fill = " ";           // repeated to fill
     str  once;                 // put once next to the word
+    bool on  = false;
+    bool tok = false;          // read after (~)
   };
-  Pad pad_l, pad_r;            // (l:n::fill::once:), (r:n::fill::once:)
-  bool glob_pat  = false;      // (~): the value is a pattern
+  str  z_opts;                 // (Z:opts:): c keeps comments, C strips them, n newlines as blanks
+  str  join_sep, split_sep;
+  // For # % / and :#: (I:n:) the nth match (see the m_ flags below).
+  str  nth;
+  opt<str> escapes_g;          // (g:opts:): getkeystring's escapes
+  Pad  pad_l, pad_r;           // (l:n::fill::once:), (r:n::fill::once:)
+  int  array_assign = 0;       // (A) count: ${(A)x::=…} makes an array, (AA) an association
+  int  quote = 0;              // q count; -1 for (q-), -2 for (q+), -3 q after (q+)
+  int  prompt  = 0;            // (%): prompt-escape expansion, (%%) with PROMPT_SUBST
+  bool upper = false, lower = false, capitalize = false;
+  bool at = false, keys = false, values = false;
+  bool sort_asc = false, sort_desc = false, sort_nocase = false, sort_numeric = false;
+  bool sort_signed = false;   // (-)
+  bool sort_index  = false;   // (a): in array order
+  bool unique = false, indirect = false, type = false, split_words = false;
+  bool unquote = false, escapes = false;
+  bool join = false, split = false;
+  bool visible = false;        // (V): escape unprintables; empty elems as ''
+  bool arith   = false;        // (#): each element's character code
+  bool report_errors = false;  // (X)
+  bool eglob = false;          // (*): EXTENDED_GLOB for its patterns
+  bool tok_join = false, tok_split = false;   // (j), (s) read after (~)
+  bool count_c = false;        // (c): length in characters (after flags)
+  bool count_w = false;        // (w): ${#…} counts words
+  bool count_W = false;        // (W): and empty words too
+  bool dirabbr = false;        // (D): abbreviate $HOME as ~ in result
+  bool match_mode = false;     // (M): invert `:#pat` filter to keep matches
+  bool reeval  = false;        // (e): parameter/command/arith re-expansion
   bool quote_pat = false;      // (b): backslash before pattern characters
   // For # % / and :#: (S) substrings, (B) (E) (N) the match's start, end
-  // and length, (R) the rest; (I:n:) the nth match.
+  // and length, (R) the rest.
   bool m_substr = false, m_begin = false, m_end = false, m_len = false, m_rest = false;
-  str  nth;
-  opt<str> escapes_g;          // (g:opts:): print's escapes
+  // (e), (Q), (%), (g) and (z): zsh's tokens go (a :s result doesn't glob).
+  bool untokenizes() const {
+    return reeval or unquote or prompt or escapes_g or split_words;
+  }
 };
 
 constexpr s::size_t NONE = static_cast<s::size_t>(-1);
@@ -662,6 +793,296 @@ opt<str> read_delimited(strv f, s::size_t& i) {
   str arg(f.substr(i + 1, e - i - 1));
   i = e;
   return arg;
+}
+
+// zsh's getkeystring for (g:…:): \a \n \b \t \v \f \r \e, \uXXXX and
+// \UXXXXXXXX, octal (`\0NNN`, with `o` also `\NNN`) and `\xHH`; with `e`
+// (GETKEY_EMACS) also \E, \M-x and \C-x; with `c` (GETKEY_CTRL) ^x.
+enum GetKey : int { GETKEY_OCTAL_ESC = 1, GETKEY_EMACS = 2, GETKEY_CTRL = 4 };
+str getkeystring(strv s, int how) {
+  str t;
+  bool meta = false, control = false;
+  int meta_order = 0;   // zsh's meta: 1, or 2 when after a \C-
+  for (s::size_t i = 0; i < s.size(); ++i) {
+    if (s[i] == '\\' and i + 1 < s.size()) {
+      char c = s[++i];
+      bool added = true;   // a pending \M- or \C- applies to what it gives
+      switch (c) {
+        case 'a': t += '\a';
+        break; case 'n': t += '\n';
+        break; case 'b': t += '\b';
+        break; case 't': t += '\t';
+        break; case 'v': t += '\v';
+        break; case 'f': t += '\f';
+        break; case 'r': t += '\r';
+        break; case 'E':
+          if (not (how & GETKEY_EMACS)) {
+            t += '\\';
+            --i;
+            continue;
+          }
+          t += '\033';
+
+        break; case 'e': t += '\033';
+        break; case 'M':
+          if (how & GETKEY_EMACS) {
+            if (i + 1 < s.size() and s[i + 1] == '-') ++i;
+            meta = true;
+            meta_order = control ? 2 : 1;
+          } else {
+            t += '\\';
+            --i;
+          }
+          added = false;
+        break; case 'C':
+          if (how & GETKEY_EMACS) {
+            if (i + 1 < s.size() and s[i + 1] == '-') ++i;
+            control = true;
+          } else {
+            t += '\\';
+            --i;
+          }
+          added = false;
+        break; case 'u': case 'U': {
+          char32_t w = 0;
+          for (int n = c == 'u' ? 4 : 8; n > 0 and i + 1 < s.size(); --n) {
+            char d = s[i + 1];
+            if (d >= '0' and d <= '9') w = w * 16 + static_cast<char32_t>(d - '0');
+            else if ((d >= 'a' and d <= 'f') or (d >= 'A' and d <= 'F'))
+              w = w * 16 + static_cast<char32_t>((d & 0x1f) + 9);
+            else break;
+            ++i;
+          }
+          utf8_append(t, w);
+          added = false;
+        }
+
+        break; default:
+          if ((c >= '0' and c <= '7') or c == 'x') {
+            if (not (how & GETKEY_OCTAL_ESC)) {
+              if (c == '0') {
+                ++i;
+              } else if (c != 'x') {
+                t += '\\';
+                --i;
+                continue;
+              }
+            }
+            // At most three characters, as zsh's s[3] cut.
+            s::size_t b = i < s.size() and s[i] == 'x' ? i + 1 : i;
+            s::size_t lim = s::min(s.size(), i + 3);
+            int base = i < s.size() and s[i] == 'x' ? 16 : 8;
+            long v = 0;
+            s::size_t k = b;
+            for (; k < lim; ++k) {
+              char d = s[k];
+              int dv = d >= '0' and d <= '9' ? d - '0'
+                     : base == 16 and d >= 'a' and d <= 'f' ? d - 'a' + 10
+                     : base == 16 and d >= 'A' and d <= 'F' ? d - 'A' + 10 : -1;
+              if (dv < 0 or dv >= base) break;
+              v = v * base + dv;
+            }
+            t += static_cast<char>(v);
+            i = k - 1;
+          } else {
+            if (not (how & GETKEY_EMACS) and c != '\\') t += '\\';
+            t += c;
+          }
+      }
+      if (not added) continue;
+    } else if (s[i] == '^' and not control and (how & GETKEY_CTRL) and i + 1 < s.size()) {
+      control = true;
+      continue;
+    } else {
+      t += s[i];
+    }
+    if (meta and meta_order == 2) {
+      t.back() = static_cast<char>(t.back() | 0x80);
+      meta = false;
+    }
+    if (control) {
+      t.back() = t.back() == '?' ? '\x7f' : static_cast<char>(t.back() & 0x9f);
+      control = false;
+    }
+    if (meta) {
+      t.back() = static_cast<char>(t.back() | 0x80);
+      meta = false;
+    }
+  }
+  return t;
+}
+
+// Where an unbraced reference that begins after a `$` at w[n] ends:
+// $name, $name[sub] (not under KSH_ARRAYS), $1 ($10 but under
+// KSH_ARRAYS), $?, $#name, $+name, $=name, $~name, $^name, and csh-style
+// modifiers ($x:h, $x:s/a/b/; not under KSH_ARRAYS).  npos when there is
+// none (a `$` as text).
+s::size_t unbraced_ref_end(strv w, s::size_t n, bool ksh_arrays, bool posix_identifiers) {
+  s::size_t j = n;
+  while (j < w.size() and (w[j] == '=' or w[j] == '~' or w[j] == '^')) ++j;
+  if (j < w.size() and (w[j] == '#' or w[j] == '+') and j + 1 < w.size()
+      and is_name_start(w[j + 1])) {
+    // $#name is a length, but under POSIX_IDENTIFIERS $# then `name`.
+    if (w[j] == '+' or not posix_identifiers) ++j;
+  } else if (j < w.size() and w[j] == '#' and j + 1 < w.size() and not posix_identifiers
+             and (s::isdigit(static_cast<unsigned char>(w[j + 1]))
+                  or strv("*@?$-").find(w[j + 1]) != strv::npos)) {
+    // $#1, $#*, $#?: the length of those too (zsh's paramsubst).
+    ++j;
+  }
+  if (j < w.size() and is_name_start(w[j])) {
+    while (j < w.size() and is_name_char(w[j])) ++j;
+    // Under KSH_ARRAYS a subscript needs the braces (zsh's getvalue).
+    if (j < w.size() and w[j] == '[' and not ksh_arrays) {
+      s::size_t e = find_close(w, j);
+      if (e != strv::npos) j = e + 1;
+    }
+  } else if (j < w.size() and s::isdigit(static_cast<unsigned char>(w[j]))) {
+    ++j;
+    if (not ksh_arrays)
+      while (j < w.size() and s::isdigit(static_cast<unsigned char>(w[j]))) ++j;
+  } else if (j < w.size() and is_special_param(w[j])) {
+    ++j;
+    // $@[2], $*[1,2], $#[1] take a subscript too (not $1[2]).
+    if (j < w.size() and w[j] == '[' and not ksh_arrays) {
+      s::size_t e = find_close(w, j);
+      if (e != strv::npos) j = e + 1;
+    }
+  } else {
+    return strv::npos;
+  }
+  // The modifiers: the g, w and W:sep: prefixes, then the modifier.
+  for (; not ksh_arrays;) {
+    s::size_t k = j;
+    if (k + 1 >= w.size() or w[k] != ':') break;
+    s::size_t at = k + 1;
+    bool bad = false;
+    while (at < w.size() and (w[at] == 'g' or w[at] == 'w' or w[at] == 'W')) {
+      if (w[at++] != 'W') continue;
+      if (at >= w.size()) { bad = true; break; }
+      s::size_t close = w.find(w[at], at + 1);
+      if (close == strv::npos) { bad = true; break; }
+      at = close + 1;
+    }
+    if (bad or at >= w.size()) break;
+    char m = w[at];
+    if (strv("htreulqQaAcP&").find(m) != strv::npos) {
+      j = at + 1;
+    } else if (m == 's') {
+      s::size_t d = at + 1;
+      if (d >= w.size()) break;
+      char delim = w[d];
+      s::size_t mid = w.find(delim, d + 1);
+      if (mid == strv::npos) break;
+      s::size_t end = w.find(delim, mid + 1);
+      j = end == strv::npos ? w.size() : end + 1;
+    } else {
+      break;
+    }
+  }
+  return j;
+}
+
+// (e)'s value as word text: its substitutions ($name, ${…}, $(…), $((…)),
+// $[…], `…`) as written, everything else quoted, so that scanning it
+// expands only those (zsh's parsestr tokenizes nothing else) and keeps
+// quotes and blanks as text.  A backslash quotes `$`, a backquote or
+// itself, as in double quotes.
+// An unclosed `${` gives nothing: zsh fails the (e) with "bad
+// substitution".
+opt<str> reeval_word(strv t, bool ksh_arrays, bool posix_identifiers) {
+  str w;
+  w.reserve(t.size() * 2);
+  for (s::size_t i = 0; i < t.size();) {
+    char c = t[i];
+    // The value's own backslash and newline go, as in double quotes.
+    if (c == '\\' and i + 1 < t.size() and t[i + 1] == '\n') {
+      i += 2;
+      continue;
+    }
+    if (c == '\\' and i + 1 < t.size() and strv("$`\\").find(t[i + 1]) != strv::npos) {
+      w += '\\';
+      w += t[i + 1];
+      i += 2;
+      continue;
+    }
+    if (c == '$' and i + 1 < t.size()) {
+      char n = t[i + 1];
+      s::size_t e = strv::npos;
+      if (n == '{' or n == '(' or n == '[') {
+        s::size_t close = find_close(t, i + 1);
+        if (close == strv::npos and n == '{') return s::nullopt;
+        if (close != strv::npos) e = close + 1;
+      } else {
+        // An unbraced reference as the scan reads it, subscripts and
+        // modifiers included.
+        e = unbraced_ref_end(t, i + 1, ksh_arrays, posix_identifiers);
+      }
+      if (e != strv::npos) {
+        w.append(t, i, e - i);
+        i = e;
+        continue;
+      }
+    }
+    if (c == '`') {
+      s::size_t e = t.find('`', i + 1);
+      if (e != strv::npos) {
+        w.append(t, i, e + 1 - i);
+        i = e + 1;
+        continue;
+      }
+    }
+    auto u = static_cast<unsigned char>(c);
+    if (c == '\n') w += "'\n'";   // (a backslash before it would join lines)
+    else if (not (s::isalnum(u) or c == '_' or u >= 0x80)) w += '\\', w += c;
+    else w += c;
+    ++i;
+  }
+  return w;
+}
+
+// zsh's wordcount(): the words of `s` split on `sep`, or without one on
+// $IFS (`ifs`); `mul` (the (W) flag) counts the empty words too.
+s::int64_t wordcount(strv s, const str* sep, bool mul, strv ifs, bool mb) {
+  auto clen = [&](s::size_t k) { return char_len_at(s, k, mb); };
+  auto isep = [&](s::size_t k) { return ifs_char(s, k, clen(k), ifs, mb); };
+  IfsWhite iwsep{ifs};
+  s::size_t k = 0;
+  s::int64_t r = 0;
+  if (sep) {
+    // findsep() with a separator: >0 when text came before it, -1 at the end.
+    auto findsep = [&]() -> int {
+      if (sep->empty()) {
+        if (k < s.size()) { k += clen(k); return 1; }
+        return -1;
+      }
+      for (int i = 0; k < s.size(); ++i) {
+        if (s.substr(k).starts_with(*sep)) return i > 0;
+        k += clen(k);
+      }
+      return -1;
+    };
+    r = 1;
+    s::size_t sl = sep->size();
+    for (int c; (c = findsep()) >= 0; k += sl)
+      if ((c or mul) and (sl or k + sl < s.size())) ++r;
+    return r;
+  }
+  auto skipwsep = [&] { while (k < s.size() and iwsep(s[k])) ++k; };
+  s::size_t t = k;
+  if (not mul) skipwsep();
+  if ((k < s.size() and isep(k)) or (mul and t != k)) ++r;
+  for (; k < s.size(); ++r) {
+    if (isep(k)) {
+      k += clen(k);
+      if (not mul) skipwsep();
+    }
+    while (k < s.size() and not isep(k)) k += clen(k);
+    t = k;
+    if (not mul) skipwsep();
+  }
+  if (mul and t != k) ++r;
+  return r;
 }
 
 // The characters of a scalar.  Under MULTIBYTE a UTF-8 character counts
@@ -699,9 +1120,14 @@ struct Chars {
                        // every character is one byte
 };
 
-// subscript_search over a scalar whose characters are `cs`.
+// subscript_search over a scalar whose characters are `cs`, as zsh's
+// getarg: a hit's 1-based position, else 0 or, searching forward, the
+// count + 1.  (b:N:) starts at N (from the end when negative; KSH_ARRAYS
+// changes nothing there): a start past the end going forward is the count
+// + 1, one before the start is 0.  `words`: the elements are a scalar's
+// words, where a miss is 0.
 s::int64_t search_in(const SubscriptSearch& q, const vec<str>* arr, const Chars& cs, strv text,
-                     const CompiledPattern& pat, bool ksh) {
+                     const CompiledPattern& pat, bool words) {
   strv scalar = cs.s;
   s::int64_t n = static_cast<s::int64_t>(arr ? arr->size() : cs.size());
   // (k) and (K) are (r) and (R) on anything but an association.
@@ -716,16 +1142,23 @@ s::int64_t search_in(const SubscriptSearch& q, const vec<str>* arr, const Chars&
     return q.exact ? rest.starts_with(text) : pat.match_prefix(rest, true) != strv::npos;
   };
   bool backward = q.backward();
-  s::int64_t from = backward ? n : 1;
-  if (q.begin) {
-    from = *q.begin + (ksh ? 1 : 0);
-    if (from < 0) from += n + 1;
-    from = s::clamp<s::int64_t>(from, backward ? 0 : 1, backward ? n : n + 1);
+  // No elements: an array's search gives 1 forward, 0 back; no characters
+  // 0 (the words go on below).
+  if (n == 0 and not words) return arr and not backward ? 1 : 0;
+  s::int64_t beg = q.begin ? (*q.begin > 0 ? *q.begin - 1 : *q.begin) : 0;
+  if (beg < 0) beg += n;
+  s::int64_t miss = backward or words ? 0 : n + 1;
+  if (arr) {
+    if (backward and beg < 0) return 0;
+    if (not backward and beg >= n) return n + 1;
+    if (beg < 0 or beg >= n) return 0;
   }
+  if (beg < 0 or beg >= n) return miss;
+  if (backward and not q.begin) beg = n - 1;
   s::int64_t left = s::max<s::int64_t>(q.nth < 0 ? -q.nth : q.nth, 1);
-  for (s::int64_t k = from; backward ? k >= 1 : k <= n; k += backward ? -1 : 1)
+  for (s::int64_t k = beg + 1; backward ? k >= 1 : k <= n; k += backward ? -1 : 1)
     if (hit_at(k) and --left == 0) return k;
-  return 0;
+  return miss;
 }
 
 // Pads (or truncates) `s` to `w` characters: on the left for (l), keeping
@@ -831,6 +1264,9 @@ vec<s::pair<s::size_t, s::size_t>> written_words(strv w, strv seps = " \t\n", bo
   return out;
 }
 
+// Which modifiers apply_modifiers() ran.
+enum : s::uint8_t { MOD_SUBST = 1, MOD_UNQUOTE = 2, MOD_SUBST_CODE = 4, MOD_SUBST_ESC = 8 };
+
 struct Scan {
   Expander& ex;
   Mode      mode;
@@ -842,6 +1278,14 @@ struct Scan {
   // After ${^x}, fields[rc_from..] are the copies of the word, one per
   // element; text that follows goes onto every one of them.
   s::size_t rc_from = NONE;
+  // The ${…} being expanded from its `{` to the end of the word, for
+  // "error in flags" messages (a view of the word being scanned).
+  strv flag_ctx;
+  // A :s result not expanded again, with its active characters marked,
+  // for (D).
+  vec<Field> subst_marks;
+  Field split_src;   // (see keep_split_marks())
+  s::uint8_t mods_applied = 0;    // apply_modifiers(): MOD_* of those run
   // Unquoted parameter values are pattern text, as in a subscript flag's
   // pattern: ${a[(r)$p]}.
   bool glob_values = false;
@@ -849,22 +1293,46 @@ struct Scan {
   // parentheses is text, as zsh's lexer leaves it; one from $~var still
   // separates alternatives.
   bool literal_bar = false;
+  // The (*) flag: the patterns of this ${…} are EXTENDED_GLOB's.
+  bool eglob = false;
+  // The ${…} being expanded is the inside of ${${(P)n}[…]}: its (P) gives
+  // the name, with its other flags applied to it, for the outer one to
+  // read (zsh's MULTSUB_PARAM_NAME).
+  bool param_name = false;
+  // The ${…} being expanded is nested in another in double quotes: zsh
+  // splits it (${=x}, (s), (f)) as it would unquoted text.
+  bool split_unquoted = false;
+  // The ${…} the scan is at has text beside it in the word; then a :s
+  // replacement's substitutions stay text in a scalar value (zsh rescans
+  // only a whole word's, or an array's words).
+  bool part_of_word : 1 = false;
+  // (These one-bit fields share two bytes; one Scan per nested
+  // substitution.)
+  bool subst_literal : 1 = false;     // no rescan at all
+  bool subst_two_words : 1 = false;   // a rescan only of two or more words
+  bool subst_unique : 1 = false;      // ... after (u)
+  bool subst_single : 1 = false;      // the word stays one word
+  bool subst_deferred : 1 = false;    // zsh expands it later (see below)
+  bool subst_untok : 1 = false;       // (e), (Q), (%), (g), (z) drop the tokens
+  bool subst_code_seen : 1 = false;   // a value spliced here had subst_code
+  bool subst_cut_seen : 1 = false;    // ... or subst_cut
+  bool subst_esc_seen : 1 = false;    // ... or subst_esc
   // Scanning a word as written (not the inside of ${…}): an unquoted
   // `<(…)` / `>(…)`, or `=(…)` at its start, is a process substitution.
-  bool top = false;
+  bool top : 1 = false;
   // The text is the operand of a ${…} in double quotes: there `\}` is an
   // escape too, and a `"` opens a nested double-quoted region instead of
   // ending the quotes, as in zsh.
-  bool brace_dq = false;
+  bool brace_dq : 1 = false;
   // An operand of a word that stays one word: SH_WORD_SPLIT is off.
-  bool no_shwordsplit = false;
+  bool no_shwordsplit : 1 = false;
   // An operand of ${=x:-…}: its expansions split even without SH_WORD_SPLIT.
-  bool force_split = false;
+  bool force_split : 1 = false;
   // The `=` operand of a result that will be split: no ${=…} splitting.
-  bool no_eq_split = false;
+  bool no_eq_split : 1 = false;
   // The text is an assignment's value: its operands' `~` and `=cmd` come
   // after each `:` too (zsh's PREFORK_ASSIGN).
-  bool in_assign = false;
+  bool in_assign : 1 = false;
 
   Scan(Expander& e, Mode m) : ex{e}, mode{m} {}
 
@@ -932,19 +1400,22 @@ struct Scan {
     if (p and p->get().is_set()) return p->get().scalar();
     return str(DEFAULT_IFS);
   }
+  // $IFS's first character, which joins words (a multibyte one whole).
   str ifs_first() {
     str s = ifs();
-    return s.empty() ? str{} : str(1, s[0]);
+    return s.empty() ? str{} : s.substr(0, char_len_at(s, 0, opts().get(OPT_MULTIBYTE)));
   }
 
   // Unquoted text split on $IFS: the first piece continues the current
   // word and each further piece starts one.  An empty piece between two
   // non-whitespace separators is a word of its own.
-  void splice_split(strv s, bool lit) {
-    auto pieces = ifs_pieces(s, ifs());
+  // `nul_gone`: (e), (V), (Q) or (%) worked on the value, and the empty
+  // words a separator makes go as any other (zsh's nulstring is gone).
+  void splice_split(strv s, bool lit, bool nul_gone = false) {
+    auto pieces = ifs_pieces(s, ifs(), opts().get(OPT_MULTIBYTE));
     for (s::size_t k = 0; k < pieces.size(); ++k) {
       if (k) new_field(false);
-      if (pieces[k].keep and pieces[k].text.empty()) mark_quoted();
+      if (pieces[k].keep and pieces[k].text.empty() and not nul_gone) mark_quoted();
       put(strv(pieces[k].text), lit);
     }
   }
@@ -966,7 +1437,7 @@ struct Scan {
           continue;
         }
         if (c == '$' or c == '`') {
-          if (auto r = substitution(w, i, true); not r) return r;
+          if (auto r = substitution(w, i, true); not r) return cut(r);
           // After a failed autoload the rest of the word is dropped (zsh's
           // stringsubst stops at errflag).
           if (ctx().lookup_failing()) return {};
@@ -1027,9 +1498,23 @@ struct Scan {
         }
       }
       if (c == '$' or c == '`') {
-        if (auto r = substitution(w, i, dq); not r) return r;
+        if (auto r = substitution(w, i, dq); not r) return cut(r);
         if (ctx().lookup_failing()) return {};   // the rest of the word goes
         continue;
+      }
+      // A numeric glob `<n-m>` is no process substitution's `>` (zsh's
+      // lexer reads it whole: `N<->(N)`).
+      if (not dq and c == '<') {
+        s::size_t j = i + 1;
+        while (j < w.size() and s::isdigit(static_cast<unsigned char>(w[j]))) ++j;
+        if (j < w.size() and w[j] == '-') {
+          ++j;
+          while (j < w.size() and s::isdigit(static_cast<unsigned char>(w[j]))) ++j;
+          if (j < w.size() and w[j] == '>') {
+            for (; i <= j; ++i) put(w[i], false);
+            continue;
+          }
+        }
       }
       if (top and not dq and i + 1 < w.size() and w[i + 1] == '('
           and (c == '<' or c == '>' or (c == '=' and i == 0))
@@ -1058,6 +1543,14 @@ struct Scan {
   }
 
   // `$…` or `` `…` `` at w[i]; advances i past it.
+  // A substitution zsh's paramsubst gave up on without an error (its
+  // noerrs, as (#) on bad arithmetic): the word ends there, as it is so far.
+  Result<void> cut(Result<void> r) {
+    if (r.error().kind != ErrorKind::BadSubstitution or not r.error().message.empty()) return r;
+    fields.back().quoted = true;
+    return {};
+  }
+
   Result<void> substitution(strv w, s::size_t& i, bool dq) {
     if (w[i] == '`') {
       str src;
@@ -1105,71 +1598,21 @@ struct Scan {
       s::size_t e = find_close(w, n, dq);
       if (e == strv::npos) return s::unexpected(unclosed_error());
       i = e + 1;
+      flag_ctx = w.substr(n);
+      part_of_word = n != 1 or e + 1 != w.size();
       return param(w.substr(n + 1, e - n - 1), dq);
     }
     // Unbraced: $name, $name[sub], $1, $?, $#name, $+name, $=name, $~name,
-    // $^name.
-    s::size_t j = n;
-    str expr;
-    while (j < w.size() and (w[j] == '=' or w[j] == '~' or w[j] == '^')) ++j;
-    if (j < w.size() and (w[j] == '#' or w[j] == '+') and j + 1 < w.size()
-        and is_name_start(w[j + 1])) {
-      // $#name is a length, but under POSIX_IDENTIFIERS $# then `name`.
-      if (w[j] == '+' or not opts().get(OPT_POSIXIDENTIFIERS)) ++j;
-    } else if (j < w.size() and w[j] == '#' and j + 1 < w.size()
-               and not opts().get(OPT_POSIXIDENTIFIERS)
-               and (s::isdigit(static_cast<unsigned char>(w[j + 1]))
-                    or strv("*@?$-").find(w[j + 1]) != strv::npos)) {
-      // $#1, $#*, $#?: the length of those too (zsh's paramsubst).
-      ++j;
-    }
-    expr = str(w.substr(n, j - n));
-    if (j < w.size() and is_name_start(w[j])) {
-      s::size_t s = j;
-      while (j < w.size() and is_name_char(w[j])) ++j;
-      expr += w.substr(s, j - s);
-      // Under KSH_ARRAYS a subscript needs the braces (zsh's getvalue).
-      if (j < w.size() and w[j] == '[' and not opts().get(OPT_KSH_ARRAYS)) {
-        s::size_t e = find_close(w, j);
-        if (e != strv::npos) {
-          expr += w.substr(j, e - j + 1);
-          j = e + 1;
-        }
-      }
-    } else if (j < w.size() and s::isdigit(static_cast<unsigned char>(w[j]))) {
-      // $10 is the tenth argument; under KSH_ARRAYS it is $1 then `0`.
-      s::size_t s = j++;
-      if (not opts().get(OPT_KSH_ARRAYS))
-        while (j < w.size() and s::isdigit(static_cast<unsigned char>(w[j]))) ++j;
-      expr += w.substr(s, j - s);
-    } else if (j < w.size() and is_special_param(w[j])) {
-      expr += w[j++];
-    } else {
+    // $^name, with csh-style modifiers.
+    s::size_t j = unbraced_ref_end(w, n, opts().get(OPT_KSH_ARRAYS),
+                                   opts().get(OPT_POSIXIDENTIFIERS));
+    if (j == strv::npos) {
       put('$', dq or mode != Mode::Word);
       ++i;
       return {};
     }
-    // csh-style modifiers on an unbraced parameter: $x:h, $0:t:r, $x:s/a/b/
-    // (under KSH_ARRAYS only in braces, zsh's paramsubst).
-    for (; not opts().get(OPT_KSH_ARRAYS);) {
-      s::size_t k = j;
-      if (k + 1 >= w.size() or w[k] != ':') break;
-      char m = w[k + 1];
-      if (strv("htreulqQaAcP").find(m) != strv::npos) {
-        j = k + 2;
-      } else if (m == 's' or (m == 'g' and k + 2 < w.size() and w[k + 2] == 's')) {
-        s::size_t d = k + (m == 'g' ? 3 : 2);
-        if (d >= w.size()) break;
-        char delim = w[d];
-        s::size_t mid = w.find(delim, d + 1);
-        if (mid == strv::npos) break;
-        s::size_t end = w.find(delim, mid + 1);
-        j = end == strv::npos ? w.size() : end + 1;
-      } else {
-        break;
-      }
-      expr += w.substr(k, j - k);
-    }
+    str expr{w.substr(n, j - n)};
+    part_of_word = n != 1 or j != w.size();
     i = j;
     return param(expr, dq);
   }
@@ -1295,6 +1738,10 @@ struct Scan {
   Result<s::int64_t> index(strv expr) {
     auto text = expand_scalar(expr, Mode::Arith);
     if (not text) return s::unexpected(text.error());
+    // An index is an expression (zsh's mathevalarg): none is an error.
+    if (text->empty()) return s::unexpected(subst_error("bad math expression: empty string"));
+    if (s::all_of(text->begin(), text->end(), [](char c) { return c == ' ' or c == '\t'; }))
+      return s::unexpected(subst_error("bad math expression: operand expected at end of string"));
     int depth = 0;
     for (s::size_t k = 0; k < text->size(); ++k) {
       char c = (*text)[k];
@@ -1324,7 +1771,129 @@ struct Scan {
     bool  split         = false;
     bool  glob          = false;
     bool  rc_expand     = false;   // ${^x}, RC_EXPAND_PARAM
+    // Asked for a name (see `param_name`), the value is one: the outer
+    // ${…} goes on as if it was written there.
+    bool  param_name    = false;
   };
+  // The marks of a :s result not expanded again, while `v` is still that
+  // result (not with a separator's empty words, which (D) skips).
+  [[gnu::noinline]] const vec<Field>* dirabbr_marks(const Value& v) const {
+    if (not v.nul_elems.empty()) return nullptr;
+    auto list = v.list();
+    if (subst_marks.size() != list.size()) return nullptr;
+    for (s::size_t k = 0; k < list.size(); ++k)
+      if (subst_marks[k].text != list[k]) return nullptr;
+    return &subst_marks;
+  }
+
+  // After this level's splits, an element holds a $(, ${ or backquote cut
+  // apart from its end.
+  [[gnu::noinline]] static bool has_cut_span(const Value& v, strv seps = "") {
+    if (not v.array) return cuts_a_span(v.scalar, seps, true);
+    return s::any_of(v.arr.begin(), v.arr.end(),
+                     [&](const str& w) { return cuts_a_span(w, seps, true); });
+  }
+  static void clear_subst_marks(Value& v) { v.subst_code = v.subst_esc = v.subst_cut = false; }
+
+  // Whether an (e) may expand `v` (zsh's tokens of a :s replacement's code
+  // aren't cut apart in it); a skipped one marks `v` for an outer (e), one
+  // that runs clears the marks.  Under SH_WORD_SPLIT zsh splits the words
+  // at $IFS first: an escaped replacement's substitution an IFS character
+  // would cut counts as cut too.
+  // `single`: a nested ${…}'s unsplit value in a word that stays one word
+  // (an assignment, [[ ]], case, a here-string), where zsh's nested split
+  // under SH_WORD_SPLIT still cuts an active replacement's substitution (it
+  // then fails), but not an escaped one's.
+  [[gnu::noinline]] bool reeval_allowed(Value& v, bool dq, bool single) {
+    bool sws = opts().get(OPT_SHWORDSPLIT);
+    bool cut = v.subst_cut
+            or (v.subst_code
+                and (has_cut_span(v)
+                     or (v.subst_esc and not dq and sws and has_cut_span(v, ifs()))
+                     or (single and not v.subst_esc and sws and has_cut_span(v, ifs()))));
+    if (cut) {
+      v.subst_cut = true;
+      return false;
+    }
+    clear_subst_marks(v);
+    return true;
+  }
+
+
+  // A value joined again in double quotes keeps its cut pieces' mark.
+  static void mark_cut_join(Value& v) {
+    if (v.subst_code and has_cut_span(v)) v.subst_cut = true;
+  }
+
+  // `text` split at `seps` (each character one, or the string `sep`)
+  // leaves a piece with an unclosed $(, ${ or backquote.
+  static bool cuts_a_span(strv text, strv seps, bool chars) {
+    vec<strv> pieces;
+    for (s::size_t b = 0;;) {
+      s::size_t e = chars ? text.find_first_of(seps, b) : text.find(seps, b);
+      pieces.push_back(text.substr(b, e == strv::npos ? strv::npos : e - b));
+      if (e == strv::npos) break;
+      b = e + (chars ? 1 : s::max<s::size_t>(seps.size(), 1));
+    }
+    for (strv p : pieces) {
+      int depth = 0;
+      bool bq = false;
+      for (s::size_t k = 0; k < p.size(); ++k) {
+        if (p[k] == '\\') { ++k; continue; }
+        if (p[k] == '`') bq = not bq;
+        else if (p[k] == '$' and k + 1 < p.size() and (p[k + 1] == '(' or p[k + 1] == '{'))
+          ++depth, ++k;
+        else if (depth and (p[k] == '(' or p[k] == '{')) ++depth;
+        else if (depth and (p[k] == ')' or p[k] == '}')) --depth;
+      }
+      if (depth > 0 or bq) return true;
+    }
+    return false;
+  }
+
+  // A :s result about to be split: its marks, so that the pieces glob as
+  // the whole word would (zsh's tokens survive the split).
+  [[gnu::noinline]] void keep_split_marks(const Value& v) {
+    split_src = {};
+    if (not v.array and v.words_from_value and v.words.size() == 1 and v.words_current())
+      split_src = v.words[0];
+  }
+  [[gnu::noinline]] void split_marks_to_words(Value& v) {
+    if (split_src.text.empty()) return;
+    vec<Field> words;
+    s::size_t at = 0;
+    for (const auto& piece : v.arr) {
+      s::size_t p = split_src.text.find(piece, at);
+      if (p == str::npos) return;
+      words.push_back(split_src.slice(p, p + piece.size()));
+      at = p + piece.size();
+    }
+    split_src = {};
+    v.words = s::move(words);
+    v.words_from_value = true;
+  }
+
+  // A scalar assignment's array joined (zsh's ssub); out of line, as the
+  // helpers below, since each nested ${…} costs param_value_at()'s frame.
+  [[gnu::noinline]] void assignment_join(Value& v, ParamResult& res) {
+    v.make_scalar(join_words(v.arr, ifs_first()));
+    res.keep_separate = false;
+  }
+  [[gnu::noinline]] bool ifs_unset_or_empty() {
+    auto ip = ctx().params.lookup("IFS");
+    return not ip or not ip->get().is_set() or ip->get().scalar().empty();
+  }
+
+  // A nested ${…} zsh gave up on without a message (its noerrs, as (#)
+  // on bad arithmetic): the outer one goes on with an empty value; only
+  // at the top does the word end there (cut()).
+  static Result<ParamResult> nested_or_empty(Result<ParamResult> r) {
+    if (r or r.error().kind != ErrorKind::BadSubstitution or not r.error().message.empty())
+      return r;
+    ParamResult empty;
+    empty.v.set = true;
+    return empty;
+  }
 
   str option_letters() { return opts().letters(); }
 
@@ -1430,7 +1999,7 @@ struct Scan {
       text.clear();
       for (s::size_t k = 0; k < v.arr.size(); ++k) text += (k ? sep : str{}) + v.arr[k];
     }
-    v.make_array(ifs_split(text, ifs()));
+    v.make_array(ifs_split(text, ifs(), opts().get(OPT_MULTIBYTE)));
     return v;
   }
 
@@ -1465,16 +2034,29 @@ struct Scan {
     return strv::npos;
   }
 
-  Result<ParamFlags> parse_flags(strv f) {
+  // zsh's "error in flags": the position counts from the `$` of the
+  // substitution, whose text (and the rest of the word after it) is
+  // flag_ctx.
+  ShellError flag_error(s::size_t pos) const {
+    return subst_error("error in flags near position " + s::to_string(pos) + " in '$"
+                       + str(flag_ctx) + "'");
+  }
+
+  // `f` is the text inside the flags' parentheses; `base` the position of
+  // its first character, for messages.
+  Result<ParamFlags> parse_flags(strv f, s::size_t base) {
     ParamFlags fl;
+    bool tok_arg = false;   // (~): the arguments after it are patterns
+    int  quotemod = 0;
     for (s::size_t i = 0; i < f.size(); ++i) {
       char c = f[i];
+      s::size_t at = i;   // where an error is reported
+      // zsh's get_strarg: the delimited argument starting at f[i + 1],
+      // `(…)` `[…]` `{…}` `<…>` or between two of one character.
       auto delimited = [&]() -> Result<str> {
-        // zsh takes no `{` as a delimiter: it would end the ${.
-        if (i + 1 < f.size() and f[i + 1] == '{')
-          return s::unexpected(subst_error("error in flags"));
+        at = i + 1;
         auto a = read_delimited(f, i);
-        if (not a) return s::unexpected(subst_error("error in flags"));
+        if (not a) return s::unexpected(flag_error(base + at));
         return *a;
       };
       // (l:n::fill::once:): the optional arguments repeat the delimiter.
@@ -1490,12 +2072,14 @@ struct Scan {
           if (not a) return s::unexpected(a.error());
           *arg = *a;
         }
+        if (tok_arg) p.tok = true;
         return {};
       };
       switch (c) {
-        case 'U': fl.upper = true;
-        break; case 'L': fl.lower = true;
-        break; case 'C': fl.capitalize = true;
+        // The last case flag wins (zsh's casmod).
+        case 'U': fl.upper = true, fl.lower = fl.capitalize = false;
+        break; case 'L': fl.lower = true, fl.upper = fl.capitalize = false;
+        break; case 'C': fl.capitalize = true, fl.upper = fl.lower = false;
         break; case '@': fl.at = true;
         break; case 'k': fl.keys = true;
         break; case 'v': fl.values = true;
@@ -1503,25 +2087,41 @@ struct Scan {
         break; case 'O': fl.sort_desc = true;
         break; case 'i': fl.sort_nocase = true;
         break; case 'n': fl.sort_numeric = true;
-        break; case '-': fl.sort_numeric = true;
+        break; case '-': fl.sort_signed = true;
+        break; case 'a': fl.sort_index = true;
         break; case 'u': fl.unique = true;
         break; case 'P': fl.indirect = true;
         break; case 't': fl.type = true;
         break; case 'z': fl.split_words = true;
-        break; case 'Q': fl.unquote = true;
+        break; case 'Q': --quotemod;
         break; case 'p': fl.escapes = true;
         break; case 'q':
-          if (i + 1 < f.size() and f[i + 1] == '-') { fl.quote = -1; ++i; }
-          else if (i + 1 < f.size() and f[i + 1] == '+') { fl.quote = -2; ++i; }
-          else if (fl.quote >= 0) ++fl.quote;
-        break; case '~': fl.glob_pat = true;
-        break; case 'b': fl.quote_pat = true;
+          // As zsh: no q after (b) or (q-), no q- or q+ after another q.
+          if (fl.quote_pat or fl.quote == -1 or fl.quote == 4)
+            return s::unexpected(flag_error(base + i));
+          if (i + 1 < f.size() and (f[i + 1] == '-' or f[i + 1] == '+')) {
+            if (quotemod) return s::unexpected(flag_error(base + i));
+            fl.quote = f[++i] == '-' ? -1 : -2;
+            quotemod = 1;
+          } else {
+            // A q after (q+) goes past zsh's quoting types: the text in
+            // single quotes as it is.
+            fl.quote = fl.quote <= -2 ? -3 : fl.quote + 1;
+            ++quotemod;
+          }
+        break; case '~': tok_arg = not tok_arg;
+        break; case '*': fl.eglob = true;
+        break; case 'b':
+          if (quotemod or fl.quote or fl.quote_pat) return s::unexpected(flag_error(base + i));
+          quotemod = 1;
+          fl.quote_pat = true;
         break; case 'S': fl.m_substr = true;
         break; case 'B': fl.m_begin = true;
         break; case 'E': fl.m_end = true;
         break; case 'N': fl.m_len = true;
         break; case 'R': fl.m_rest = true;
-        break; case 'm': case 'X':   // widths are counted in bytes; errors reported anyway
+        break; case 'm':   // widths are counted in bytes
+        break; case 'X': fl.report_errors = true;
         break; case 'I': {
           auto a = delimited();
           if (not a) return s::unexpected(a.error());
@@ -1530,6 +2130,8 @@ struct Scan {
         break; case 'g': {
           auto a = delimited();
           if (not a) return s::unexpected(a.error());
+          if (auto bad = a->find_first_not_of("eoc"); bad != str::npos)
+            return s::unexpected(flag_error(base + i - a->size() + bad));
           fl.escapes_g = *a;
         }
         break; case 'M': fl.match_mode = true;
@@ -1537,8 +2139,9 @@ struct Scan {
         break; case '#': fl.arith = true;
         break; case 'c': fl.count_c = true;
         break; case 'w': fl.count_w = true;
+        break; case 'W': fl.count_W = true;
         break; case 'D': fl.dirabbr = true;
-        break; case '%': fl.prompt = true;
+        break; case '%': ++fl.prompt;
         break; case 'e': fl.reeval = true;
         break; case 'l':
           if (auto r = padding(fl.pad_l); not r) return s::unexpected(r.error());
@@ -1550,8 +2153,8 @@ struct Scan {
         break; case 'Z': {
           auto a = delimited();
           if (not a) return s::unexpected(a.error());
-          if (a->find_first_not_of("cCn") != str::npos)
-            return s::unexpected(subst_error("error in flags"));
+          if (auto bad = a->find_first_not_of("cCn"); bad != str::npos)
+            return s::unexpected(flag_error(base + i - a->size() + bad));
           // zsh splits nothing with an empty option list.
           fl.split_words = not a->empty();
           fl.z_opts = *a;
@@ -1569,18 +2172,47 @@ struct Scan {
           fl.split = true;
           fl.split_sep = *a;
         }
+        break; case '_': {
+          // Reserved: only an empty argument.
+          auto a = delimited();
+          if (not a) return s::unexpected(a.error());
+          if (not a->empty()) return s::unexpected(flag_error(base + at + 1));
+        }
         break; default:
-          return s::unexpected(subst_error(str("error in flags: ") + c));
+          return s::unexpected(flag_error(base + i));
       }
+      // (~j.|.): the separator read after (~) is tokenized (zsh's
+      // untok_and_escape with tok_arg): a pattern where the joined value
+      // is one, a separator that pattern characters never split on.
+      if (tok_arg and c == 'j') fl.tok_join = true;
+      if (tok_arg and c == 's') fl.tok_split = true;
     }
     if (fl.escapes) {
-      fl.join_sep  = c_escapes(fl.join_sep);
-      fl.split_sep = c_escapes(fl.split_sep);
+      // zsh's untok_and_escape: an argument that is `$name` is the
+      // parameter's value, any other has print's escapes.
+      auto arg = [&](const str& a) {
+        if (a.size() > 1 and a[0] == '$'
+            and s::all_of(a.begin() + 1, a.end(), is_name_char)) {
+          // (One that isn't set leaves the text.)
+          auto p = ctx().params.lookup(strv(a).substr(1));
+          if (p and p->get().is_set()) return p->get().scalar();
+        }
+        return c_escapes(a);
+      };
+      fl.join_sep  = arg(fl.join_sep);
+      fl.split_sep = arg(fl.split_sep);
       for (auto* p : {&fl.pad_l, &fl.pad_r}) {
-        p->fill = c_escapes(p->fill);
-        p->once = c_escapes(p->once);
+        p->fill = arg(p->fill);
+        p->once = arg(p->once);
       }
     }
+    // zsh counts (q) and (b) up and (Q) down: what is left says which
+    // applies, and (Qq) is neither.
+    if (quotemod <= 0) {
+      fl.quote = 0;
+      fl.quote_pat = false;
+    }
+    fl.unquote = quotemod < 0;
     return fl;
   }
 
@@ -1676,6 +2308,9 @@ struct Scan {
     }
     Value v;
     v.set = true;
+    v.subst_code = sub.subst_code_seen;
+    v.subst_cut = sub.subst_cut_seen;
+    v.subst_esc = sub.subst_esc_seen;
     vec<str> out;
     vec<Field> words;
     for (auto& f : sub.fields) {
@@ -1704,7 +2339,10 @@ struct Scan {
       v.assign_tokens = any;
       if (any) v.token_mask = s::move(mask);
     }
-    if (mode == Mode::Word and not dq) v.words = s::move(words);
+    if (mode == Mode::Word and not dq) {
+      v.words = s::move(words);
+      v.words_from_value = false;
+    }
     return v;
   }
 
@@ -1744,7 +2382,25 @@ struct Scan {
       if (k) pat += ' ';
       pat += sub.fields[k].as_pattern();
     }
-    auto cp = CompiledPattern::compile(pat, false, opts().extended_glob(), opts().multibyte());
+    // An unclosed `(` is a bad pattern, as in a file glob (zsh's
+    // patcompile; under SH_GLOB a `(` is text).
+    if (not opts().get(OPT_SHGLOB)) {
+      int open = 0;
+      for (s::size_t k = 0; k < pat.size(); ++k) {
+        if (pat[k] == '\\') { ++k; continue; }
+        if (pat[k] == '[') {
+          s::size_t close = pat.find(']', k + 2);
+          if (close != str::npos) k = close;
+        } else if (pat[k] == '(') {
+          ++open;
+        } else if (pat[k] == ')' and open > 0) {
+          --open;
+        }
+      }
+      if (open > 0) return s::unexpected(bad_pattern(pat));
+    }
+    auto cp = CompiledPattern::compile(pat, false, opts().extended_glob() or eglob,
+                                       opts().multibyte());
     if (cp.bad()) return s::unexpected(bad_pattern(pat));
     return cp;
   }
@@ -1890,9 +2546,93 @@ struct Scan {
 
   // `keys`: (k), so an association's subscript gives the key; `values`
   // (v) with it, the key and the value.
+  // zsh's findword(): the [start, end) of each word of `s`, split on
+  // `sep` (empty words skipped, an empty `sep` making each character one)
+  // or on $IFS.
+  vec<s::pair<s::size_t, s::size_t>> find_words(strv s, const str* sep,
+                                                 s::size_t limit = strv::npos) {
+    vec<s::pair<s::size_t, s::size_t>> out;
+    str is = ifs();
+    s::size_t k = 0;
+    while (k < s.size() and out.size() < limit) {
+      if (sep and sep->empty()) {
+        s::size_t len = 1;
+        if (opts().multibyte()) utf8_decode(s, k, len);
+        out.emplace_back(k, k + s::max<s::size_t>(len, 1));
+        k += s::max<s::size_t>(len, 1);
+        continue;
+      }
+      if (sep) {
+        while (k < s.size() and s.substr(k).starts_with(*sep)) k += sep->size();
+        if (k >= s.size()) break;
+        s::size_t e = s.find(*sep, k);
+        if (e == strv::npos) e = s.size();
+        out.emplace_back(k, e);
+        k = e;
+      } else {
+        bool mb = opts().get(OPT_MULTIBYTE);
+        auto len_at = [&](s::size_t x) { return char_len_at(s, x, mb); };
+        while (k < s.size() and ifs_char(s, k, len_at(k), is, mb)) k += len_at(k);
+        if (k >= s.size()) break;
+        s::size_t e = k;
+        while (e < s.size() and not ifs_char(s, e, len_at(e), is, mb)) e += len_at(e);
+        out.emplace_back(k, e);
+        k = e;
+      }
+    }
+    return out;
+  }
+
+  // ${x[(w)n]} on a scalar: the nth word; ${x[(w)n,m]}, as zsh's getarg
+  // reads only the first bound's flags, the characters from the nth
+  // word's start to character m.  `sep` is (s:sep:)'s or (f)'s.
+  Result<void> word_subscript(Value& v, strv expr, const str* sep) {
+    bool mb = opts().multibyte();
+    s::size_t comma = strv::npos;
+    int depth = 0;
+    for (s::size_t k = 0; k < expr.size(); ++k) {
+      if (expr[k] == '(' or expr[k] == '[') ++depth;
+      else if ((expr[k] == ')' or expr[k] == ']') and depth > 0) --depth;
+      else if (expr[k] == ',' and depth == 0) { comma = k; break; }
+    }
+    auto r = index(expr.substr(0, comma));
+    if (not r) return s::unexpected(r.error());
+    s::int64_t n = *r;
+    if (opts().get(OPT_KSH_ARRAYS) and n >= 0) ++n;
+    const str text = v.scalar;
+    auto words = find_words(text, sep);
+    s::int64_t i = wordcount(text, sep, false, ifs(), opts().get(OPT_MULTIBYTE));
+    if (n < 0) n += i + 1;
+    if (n < 1) n = 1;
+    if (n > i) n = i;
+    if (text.empty() or n < 1 or static_cast<s::size_t>(n) > words.size()) {
+      v.set = false;
+      v.make_scalar("");
+      return {};
+    }
+    auto [wb, we] = words[static_cast<s::size_t>(n - 1)];
+    if (comma == strv::npos) {
+      v.make_scalar(text.substr(wb, we - wb));
+      return {};
+    }
+    auto h = index(expr.substr(comma + 1));
+    if (not h) return s::unexpected(h.error());
+    Chars cs{text, mb};
+    s::int64_t len = static_cast<s::int64_t>(cs.size());
+    s::int64_t a = static_cast<s::int64_t>(cs.index(wb)) + 1;
+    s::int64_t b = *h < 0 ? len + *h + 1 : *h;
+    b = s::min(b, len);
+    v.make_scalar(a > b ? str{} : cs.sub(static_cast<s::size_t>(a - 1),
+                                         static_cast<s::size_t>(b - a + 1)));
+    return {};
+  }
+
   Result<void> apply_subscript(Value& v, strv sub, strv name,
-                               bool& all, bool keys = false, bool values = false) {
-    if (sub == "@" or sub == "*") {
+                               bool& all, bool keys = false, bool values = false,
+                               bool no_flags = false) {
+    // (Once flags were read a `*` is no longer the whole array: getindex
+    // looks for it before them.)
+    if ((sub == "@" or sub == "*") and not no_flags) {
       all = sub == "@";
       if (not v.array and v.set) v.make_array({v.scalar});
       return {};
@@ -1908,10 +2648,12 @@ struct Scan {
       }
       return false;
     };
-    if (not sub.empty() and sub[0] == '(' and not top_comma()) {
+    if (not no_flags and not sub.empty() and sub[0] == '(') {
       auto e = find_close(sub, 0);
       if (e == strv::npos) return s::unexpected(subst_error("bad subscript"));
-      return subscript_flags(v, sub.substr(1, e - 1), sub.substr(e + 1), name, keys, values);
+      if (not top_comma() or is_word_flags(sub.substr(1, e - 1)))
+        return subscript_flags(v, sub.substr(1, e - 1), sub.substr(e + 1), name, keys, values,
+                               sub);
     }
     // Associative arrays are indexed by key.
     if (auto p = ctx().params.lookup(name); p and p->get().is_hash()) {
@@ -1928,13 +2670,14 @@ struct Scan {
     s::size_t comma = strv::npos;
     int depth = 0;
     for (s::size_t k = 0; k < sub.size(); ++k) {
+      if (sub[k] == '\\') { ++k; continue; }
       if (sub[k] == '(' or sub[k] == '[') ++depth;
       else if (sub[k] == ')' or sub[k] == ']') --depth;
       else if (sub[k] == ',' and depth == 0) { comma = k; break; }
     }
     // A bound may be a search: a[1,(i)--] ends at the first `--`.
     auto bound = [&](strv text) -> Result<s::int64_t> {
-      if (text.empty() or text[0] != '(') return index(text);
+      if (no_flags or text.empty() or text[0] != '(') return index(text);
       auto e = find_close(text, 0);
       if (e == strv::npos) return s::unexpected(subst_error("bad subscript"));
       str flags(text.substr(1, e - 1));
@@ -1952,6 +2695,11 @@ struct Scan {
         }
         if (kind == 'i' or kind == 'I') return s::unexpected(subst_error("invalid subscript"));
       }
+      // A scalar's search for the end of a range finds where a match
+      // ends.
+      if (text.data() != sub.data() and not v.array
+          and flags.find_first_of("rRiI") != str::npos and not is_word_flags(flags))
+        return search_end(v, flags, text.substr(e + 1));
       for (char& c : flags) c = c == 'r' ? 'i' : c == 'R' ? 'I' : c;
       Value copy = v;
       if (auto r = subscript_flags(copy, flags, text.substr(e + 1), name); not r)
@@ -2006,48 +2754,184 @@ struct Scan {
   // a scalar.
   // `keys`: the (k) flag, under which an association's (r) and (R) give
   // the keys of the values they find.
+  // A search subscript's text, and the pattern it is: parameter values in
+  // it are pattern characters unless quoted, unlike in ${x#$p}.  zsh's
+  // getarg reads the text a second time (parsestr), so a backslash that
+  // quoting left in it quotes the next character of the pattern: `\\\\?`
+  // is `\\?`.
+  Result<s::pair<str, str>> subscript_pattern(strv expr) {
+    Scan sub{ex, Mode::Scalar};
+    sub.glob_values = true;
+    if (auto r = sub.scan(expr); not r) return s::unexpected(r.error());
+    str text, pat_text;
+    for (s::size_t k = 0; k < sub.fields.size(); ++k) {
+      if (k) { text += ' '; pat_text += ' '; }
+      const Field& f = sub.fields[k];
+      text += f.text;
+      for (s::size_t c = 0; c < f.text.size(); ++c) {
+        char ch = f.text[c];
+        if (f.lit[c] and ch == '\\' and c + 1 < f.text.size()) {
+          pat_text += '\\';
+          pat_text += f.text[++c];
+          continue;
+        }
+        if (f.lit[c] and QUOTED_PATTERN_CHARS.find(ch) != strv::npos) pat_text += '\\';
+        pat_text += ch;
+      }
+    }
+    return s::pair{s::move(text), s::move(pat_text)};
+  }
+
+  // The second bound of a scalar's range when it is a search (zsh's getarg
+  // with a2): the end of the first (R: the last) prefix of the value that
+  // `*pat` matches, in characters; 0 when none.
+  Result<s::int64_t> search_end(const Value& v, strv flags, strv expr) {
+    bool down = false;
+    s::int64_t num = 1;
+    opt<s::int64_t> beg;
+    for (s::size_t k = 0; k < flags.size(); ++k) {
+      char c = flags[k];
+      if (c == 'R' or c == 'I' or c == 'K') down = true;
+      else if (c == 'r' or c == 'i' or c == 'k') down = false;
+      if (c == 'n' or c == 'b' or c == 's') {
+        auto a = read_delimited(flags, k);
+        if (not a) break;
+        if (c == 's') continue;
+        auto n = arith(*a);
+        if (not n) return s::unexpected(n.error());
+        if (c == 'n') num = *n ? *n : 1;
+        else beg = *n > 0 ? *n - 1 : *n;
+      }
+    }
+    if (num < 0) { down = not down; num = -num; }
+    auto sp = subscript_pattern(expr);
+    if (not sp) return s::unexpected(sp.error());
+    str pt = sp->second;
+    if (pt.empty() or pt[0] != '*') pt.insert(0, 1, '*');
+    bool mb = opts().multibyte();
+    auto pat = CompiledPattern::compile(pt, false, opts().extended_glob() or eglob, mb);
+    Chars cs{v.scalar, mb};
+    s::int64_t len = static_cast<s::int64_t>(cs.size());
+    if (v.scalar.empty()) return 0;
+    s::int64_t b = beg.value_or(0);
+    if (b < 0) b += len;
+    // Not found: 0 searching back, else past the end.
+    s::int64_t none = down ? 0 : static_cast<s::int64_t>(v.scalar.size()) + 1;
+    if (b < 0 or b >= len) return none;
+    if (down and not beg) b = len;
+    if (down) {
+      vec<s::int64_t> hits;
+      for (s::int64_t r = 0; r <= b; ++r)
+        if (pat.matches(cs.sub(0, static_cast<s::size_t>(r)))) hits.push_back(r);
+      if (static_cast<s::int64_t>(hits.size()) < num) return none;
+      return hits[hits.size() - static_cast<s::size_t>(num)];
+    }
+    for (s::int64_t r = b; r <= len; ++r)
+      if (pat.matches(cs.sub(0, static_cast<s::size_t>(r))) and not --num) return r;
+    return none;
+  }
+
+  // Whether subscript flags are (w), (s:…:) or (f) with no search: a
+  // word range then (word_subscript()).
+  static bool is_word_flags(strv flags) {
+    bool words = false;
+    for (s::size_t k = 0; k < flags.size(); ++k) {
+      char c = flags[k];
+      if (strv("rRiIkK").find(c) != strv::npos) return false;
+      if (c == 'w' or c == 'f') words = true;
+      if (c == 'n' or c == 'b' or c == 's') {
+        if (c == 's') words = true;
+        if (not read_delimited(flags, k)) return false;
+      }
+    }
+    return words;
+  }
+
   Result<void> subscript_flags(Value& v, strv flags, strv expr, strv name, bool want_keys = false,
-                               bool want_values = false) {
+                               bool want_values = false, strv whole = {}) {
     char kind = 0;
-    bool exact = false, words = false;
-    str sep, nth_expr, begin_expr;
+    bool exact = false, words = false, escapes = false;
+    opt<str> sep;
+    str nth_expr, begin_expr;
     for (s::size_t k = 0; k < flags.size(); ++k) {
       char c = flags[k];
       if (strv("rRiIkK").find(c) != strv::npos) { kind = c; continue; }
       if (c == 'e') { exact = true; continue; }
       if (c == 'w') { words = true; continue; }
+      if (c == 'f') { words = true; sep = "\n"; continue; }
+      if (c == 'p') { escapes = true; continue; }
       if (c == 'n' or c == 'b' or c == 's') {
         auto a = read_delimited(flags, k);
-        if (not a) return s::unexpected(subst_error("bad subscript flags"));
-        (c == 'n' ? nth_expr : c == 'b' ? begin_expr : sep) = *a;
-        if (c == 's') words = true;
+        // zsh's flagerr: the whole subscript, flags and all, is then an
+        // ordinary one.
+        if (not a) {
+          bool all = false;
+          return apply_subscript(v, whole, name, all, want_keys, want_values, true);
+        }
+        if (c == 's') sep = escapes ? unescape_sep(*a) : *a;
+        else (c == 'n' ? nth_expr : begin_expr) = *a;
         continue;
       }
-      return s::unexpected(subst_error(str("unknown subscript flag: ") + c));
+      bool all = false;
+      return apply_subscript(v, whole, name, all, want_keys, want_values, true);
     }
-    if (words) {
+    // Without a search the flags (but w, s and f on a scalar) change
+    // nothing: an ordinary subscript.
+    if (not kind) {
+      if (words and not v.array) return word_subscript(v, expr, sep ? &*sep : nullptr);
+      bool all = false;
+      return apply_subscript(v, expr, name, all, want_keys, want_values, true);
+    }
+    // A search of a scalar's words that finds none gives 0, either way
+    // (zsh's getarg).
+    bool word_search = words and not v.array;
+    str word_text;   // the scalar the words are of
+    vec<s::size_t> field_at;   // where each of its fields starts (bytes)
+    // Where each non-empty word starts, in characters + 1: (i) and (I)
+    // give it for the nth word found, (r) and (R) the text there (0 and
+    // nothing past them, as zsh's getarg).
+    vec<s::int64_t> word_at;
+    // Filled up to the word a hit is when needed: zsh's findword, which
+    // finds it again, passes empty words by.
+    bool word_mb = false;   // the scalar has characters past ASCII
+    auto find_word_starts = [&](s::size_t upto) {
+      strv text = word_text;
+      word_mb = opts().multibyte() and s::any_of(text.begin(), text.end(), [](char c) {
+        return static_cast<unsigned char>(c) >= 0x80;
+      });
+      for (auto [b, e] : find_words(text, sep ? &*sep : nullptr, upto)) {
+        s::size_t at = word_mb ? Chars{text.substr(0, b), true}.size() : b;
+        word_at.push_back(static_cast<s::int64_t>(at) + 1);
+      }
+    };
+    if (words and not v.array) {
       // The words of the scalar, then an ordinary numeric subscript.
-      str s = v.array ? str{} : v.scalar;
-      if (v.array)
-        for (s::size_t k = 0; k < v.arr.size(); ++k) s += (k ? " " : "") + v.arr[k];
+      const str& s = v.scalar;
       vec<str> ws;
-      if (sep.empty()) {
-        ws = ifs_split(s, ifs());
+      // Where the fields start, which only (i) and (I) need.
+      bool starts = kind == 'i' or kind == 'I';
+      if (not sep) {
+        for (auto& p : ifs_pieces(s, ifs(), opts().get(OPT_MULTIBYTE))) {
+          if (not p.keep) continue;
+          if (starts) field_at.push_back(p.at);
+          ws.push_back(s::move(p.text));
+        }
+      } else if (sep->empty()) {
+        // (s::): each character a word (zsh's sepsplit; none: one empty).
+        for (auto [b, e] : find_words(s, &*sep)) ws.emplace_back(s.substr(b, e - b));
+        if (s.empty()) ws.emplace_back();
       } else {
         for (s::size_t b = 0;;) {
-          auto e = s.find(sep, b);
+          auto e = s.find(*sep, b);
+          if (starts) field_at.push_back(b);
           ws.push_back(s.substr(b, e == str::npos ? str::npos : e - b));
           if (e == str::npos) break;
-          b = e + sep.size();
+          b = e + sep->size();
         }
       }
+      word_text = s::move(v.scalar);
       v.make_array(s::move(ws));
-      if (not kind) {
-        bool all = false;
-        return apply_subscript(v, expr, "", all);
-      }
     }
-    if (not kind) return s::unexpected(subst_error("bad subscript flags"));
 
     s::int64_t nth = 1;
     if (not nth_expr.empty()) {
@@ -2061,18 +2945,10 @@ struct Scan {
       if (not b) return s::unexpected(b.error());
       begin = *b;
     }
-    // The subscript text: parameter values in it are pattern characters
-    // unless quoted, unlike in ${x#$p}.
-    Scan sub{ex, Mode::Scalar};
-    sub.glob_values = true;
-    if (auto r = sub.scan(expr); not r) return s::unexpected(r.error());
-    str text, pat_text;
-    for (s::size_t k = 0; k < sub.fields.size(); ++k) {
-      if (k) { text += ' '; pat_text += ' '; }
-      text += sub.fields[k].text;
-      pat_text += sub.fields[k].as_pattern();
-    }
-    bool extended = opts().extended_glob();
+    auto sp = subscript_pattern(expr);
+    if (not sp) return s::unexpected(sp.error());
+    auto& [text, pat_text] = *sp;
+    bool extended = opts().extended_glob() or eglob;
     auto pat = CompiledPattern::compile(pat_text, false, extended, opts().multibyte());
     auto test = [&](const str& s) { return exact ? s == text : pat.matches(s); };
 
@@ -2100,6 +2976,10 @@ struct Scan {
       if (kind == 'R' or kind == 'I' or kind == 'K') {
         v.set = true;
         v.make_array(s::move(out));
+      } else if (want_keys and want_values and kind != 'i' and out.size() >= 2) {
+        // (kv) with (r): the first hit's key and value.
+        v.set = true;
+        v.make_array({out[0], out[1]});
       } else {
         v.set = not out.empty();
         v.make_scalar(out.empty() ? str{} : out.front());
@@ -2112,16 +2992,75 @@ struct Scan {
     Chars cs{v.scalar, opts().multibyte()};
     s::int64_t n = static_cast<s::int64_t>(v.array ? v.arr.size() : cs.size());
     SubscriptSearch q{kind, exact, nth, begin};
-    s::int64_t found = search_in(q, v.array ? &v.arr : nullptr, cs, text, pat, ksh);
+    s::int64_t found = search_in(q, v.array ? &v.arr : nullptr, cs, text, pat, word_search);
+    bool hit = found >= 1 and found <= n;
     if (kind == 'i' or kind == 'I') {
-      s::int64_t idx = found ? found : (q.backward() ? 0 : n + 1);
+      s::int64_t idx = found;
+      // A word found is the character it starts at: with no empty field
+      // before it where its field starts, else as findword finds it.
+      auto k = static_cast<s::size_t>(found - 1);
+      if (word_search and hit and k < field_at.size()
+          and s::none_of(v.arr.begin(), v.arr.begin() + static_cast<s::ptrdiff_t>(k + 1),
+                         [](const str& w) { return w.empty(); })) {
+        s::size_t at = field_at[k];
+        if (opts().multibyte()
+            and s::any_of(word_text.begin(), word_text.begin() + static_cast<s::ptrdiff_t>(at),
+                          [](char c) { return static_cast<unsigned char>(c) >= 0x80; }))
+          at = Chars{strv(word_text).substr(0, at), true}.size();
+        idx = static_cast<s::int64_t>(at) + 1;
+      } else if (word_search and hit) {
+        find_word_starts(static_cast<s::size_t>(found));
+        idx = k < word_at.size() ? word_at[k] : 0;
+      }
+      // Past the words the count + 1 is a byte offset (see below).
+      else if (word_search and found > n and opts().multibyte())
+        idx = static_cast<s::int64_t>(
+                  Chars{word_text, true}.index(static_cast<s::size_t>(found - 1))) + 1;
       if (ksh and idx >= 1) --idx;
       v.set = true;
       v.make_scalar(s::to_string(idx));
       return {};
     }
-    v.set = found != 0;
-    if (not found)    v.make_scalar("");
+    // A word found is, as zsh's getarg finds it again with findword, the
+    // nth non-empty word from where it starts, as long as the nth field
+    // (none past the non-empty ones).
+    if (word_search and hit) {
+      auto k = static_cast<s::size_t>(found - 1);
+      // With no empty field before it the nth field is the nth word.
+      if (s::none_of(v.arr.begin(), v.arr.begin() + static_cast<s::ptrdiff_t>(k + 1),
+                     [](const str& w) { return w.empty(); })) {
+        v.make_scalar(v.arr[k]);
+        return {};
+      }
+      find_word_starts(k + 1);
+      if (k < word_at.size()) {
+        auto at = static_cast<s::size_t>(word_at[k] - 1);
+        if (not word_mb) {
+          v.make_scalar(word_text.substr(at, v.arr[k].size()));
+        } else {
+          Chars text_chars{word_text, true};
+          v.make_scalar(text_chars.sub(at, Chars{v.arr[k], true}.size()));
+        }
+        return {};
+      }
+      found = 0;
+    }
+    // Past the words zsh's getarg gives the count + 1, which getindex then
+    // reads as a byte offset in the scalar.
+    if (word_search and found > n) {
+      Chars text_chars{word_text, opts().multibyte()};
+      s::size_t at = text_chars.index(static_cast<s::size_t>(found - 1));
+      bool in = static_cast<s::size_t>(found) <= word_text.size();
+      v.set = in;
+      v.make_scalar(in ? text_chars.sub(at, 1) : str{});
+      return {};
+    }
+    // 0, which KSH_ZERO_SUBSCRIPT reads as the first element (zsh's
+    // getindex).
+    if (found == 0 and n > 0 and opts().get(OPT_KSH_ZERO_SUBSCRIPT) and not ksh) found = 1;
+    hit = found >= 1 and found <= n;
+    v.set = hit;
+    if (not hit)      v.make_scalar("");
     else if (v.array) v.make_scalar(v.arr[static_cast<s::size_t>(found - 1)]);
     else              v.make_scalar(cs.sub(static_cast<s::size_t>(found - 1), 1));
     return {};
@@ -2216,93 +3155,545 @@ struct Scan {
     }
   }
 
-  // :h :t :r :e :u :l :q :Q :a :A :c :P, chained (`:t:r`), :s/pat/repl/
-  // (:gs for every match) and :& (the last :s again), applied to `v`;
-  // `mods` starts at the first colon.
-  Result<void> apply_modifiers(Value& v, strv mods) {
-    opt<str> last_pat, last_repl;
-    while (mods.size() >= 2 and mods[0] == ':') {
-      char m = mods[1];
-      bool global = false;
-      if (m == 'g' and mods.size() >= 3 and (mods[2] == 's' or mods[2] == '&')) {
-        global = true;
-        mods.remove_prefix(1);
-        m = mods[1];
-      }
-      if (m == 's' or m == '&') {
-        str pat_text, repl_text;
-        if (m == 's') {
-          if (mods.size() < 4) return s::unexpected(subst_error("bad substitution"));
-          char delim = mods[2];
-          s::size_t mid = mods.find(delim, 3);
-          if (mid == strv::npos)
-            return s::unexpected(subst_error("bad substitution"));
-          s::size_t end = mods.find(delim, mid + 1);
-          if (end == strv::npos) end = mods.size();
-          pat_text  = str(mods.substr(3, mid - 3));
-          repl_text = str(mods.substr(mid + 1, end - mid - 1));
-          last_pat  = pat_text;
-          last_repl = repl_text;
-          mods.remove_prefix(end < mods.size() ? end + 1 : mods.size());
-        } else {
-          // With no :s before it there is nothing to repeat, as in zsh.
-          if (not last_pat) {
-            mods.remove_prefix(2);
-            continue;
-          }
-          pat_text  = *last_pat;
-          repl_text = *last_repl;
-          mods.remove_prefix(2);
-        }
-        // The left side is plain text unless HIST_SUBST_PATTERN is set; even
-        // then a `|` outside parentheses is text, as in ${x/…}.
-        str lit;
-        int depth = 0;
-        bool pattern = opts().get(OPT_HISTSUBSTPATTERN);
-        for (s::size_t k = 0; k < pat_text.size(); ++k) {
-          char ch = pat_text[k];
-          if (pattern and ch == '\\' and k + 1 < pat_text.size()) {
-            lit += ch;
-            lit += pat_text[++k];
-            continue;
-          }
-          if (ch == '(') ++depth;
-          else if (ch == ')' and depth > 0) --depth;
-          if (not pattern ? PATTERN_CHARS.find(ch) != strv::npos : ch == '|' and depth == 0)
-            lit += '\\';
-          lit += ch;
-        }
-        pat_text = s::move(lit);
-        bool mb = opts().multibyte();
-        auto cp = CompiledPattern::compile(pat_text, false,
-                                           opts().get(OPT_EXTENDEDGLOB), mb);
-        if (cp.bad()) return s::unexpected(bad_pattern(pat_text));
-        bool g = global;
-        each(v, [&](const str& s) {
-          return replace(s, cp, repl_text, g, /*anchor=*/0, mb);
-        });
+  // One side of :s with its quoting resolved (zsh's hsubl and hsubr):
+  // quotes go (in `dq` a `'` is none), an escaped character is literal, and a character stays
+  // active (a token) unquoted, or as a `$` or backtick in double quotes.
+  // On the right a backslash before `&` or `\` is kept, for convamps.
+  struct SubstText {
+    str       text;
+    vec<bool> active;
+    void push(char c, bool a) { text += c; active.push_back(a); }
+  };
+  static SubstText subst_side(strv raw, bool right, bool dq) {
+    SubstText out;
+    char q = dq ? '"' : 0;
+    for (s::size_t k = 0; k < raw.size(); ++k) {
+      char c = raw[k];
+      // A backslash escapes what follows, quoted or not (zsh's modify()
+      // makes any one a Bnull).
+      if (c == '\\' and k + 1 < raw.size()) {
+        char n = raw[++k];
+        if (right and (n == '&' or n == '\\')) out.push('\\', false);
+        out.push(n, false);
         continue;
       }
-      if (strv("htreulqQaAcP").find(m) == strv::npos)
-        return s::unexpected(
-            subst_error("unrecognized modifier `" + str(1, m) + "'"));
-      mods.remove_prefix(2);
-      // :h2, :t3: a count of path components.
-      s::size_t count = 0;
-      if (m == 'h' or m == 't')
-        while (not mods.empty() and s::isdigit(static_cast<unsigned char>(mods[0]))) {
-          count = s::min<s::size_t>(count * 10 + static_cast<s::size_t>(mods[0] - '0'), 1u << 20);
-          mods.remove_prefix(1);
+      if (q == '\'') {
+        if (c == '\'') q = 0;
+        else out.push(c, false);
+        continue;
+      }
+      // A command substitution (or $((…))) is kept as written, its quotes
+      // included, as zsh keeps its text; it is one active span.
+      s::size_t e = strv::npos;
+      if (c == '$' and k + 1 < raw.size() and raw[k + 1] == '(') {
+        e = find_close(raw, k + 1);
+      } else if (c == '`') {
+        for (s::size_t j = k + 1; j < raw.size(); ++j) {
+          if (raw[j] == '\\') { ++j; continue; }
+          if (raw[j] == '`') { e = j; break; }
         }
-      if (m == 'c') {
-        // :c — the command's path, as `=cmd` would give.
-        each(v, [&](const str& s) { return ex.exec().find_command(s).value_or(s); });
+      }
+      if (e != strv::npos) {
+        for (s::size_t j = k; j <= e; ++j) out.push(raw[j], true);
+        k = e;
+        continue;
+      }
+      if (c == '"') { q = q ? 0 : '"'; continue; }
+      if (c == '\'' and not q) { q = '\''; continue; }
+      out.push(c, not q or c == '$' or c == '`');
+    }
+    return out;
+  }
+
+  // A `$` or backquote among the active characters of `text`.
+  static bool has_active_subst(const str& text, const vec<bool>& lit) {
+    for (s::size_t k = 0; k < text.size(); ++k)
+      if (not lit[k] and (text[k] == '$' or text[k] == '`')) return true;
+    return false;
+  }
+
+  // zsh's convamps: `&` is the left side, `\x` is x.
+  static SubstText convamps(const SubstText& out, strv in) {
+    SubstText r;
+    for (s::size_t k = 0; k < out.text.size(); ++k) {
+      char c = out.text[k];
+      if (c == '\\' and k + 1 < out.text.size()) {
+        r.push(out.text[++k], false);
+      } else if (c == '&') {
+        for (char ch : in) r.push(ch, false);
       } else {
-        bool mb = opts().multibyte();
-        each(v, [&](const str& s) { return modify(s, m, count, mb); });
+        r.push(c, out.active[k]);
       }
     }
-    if (not mods.empty()) return s::unexpected(subst_error("bad substitution"));
+    return r;
+  }
+
+  // zsh's chabspath (:a): absolute, with `.` and `..` removed as text.
+  static str chabspath(str s) {
+    if (s.empty()) return s;
+    if (s[0] != '/') {
+      char buf[PATH_MAX];
+      if (::getcwd(buf, sizeof buf)) {
+        str here(buf);
+        s = (here.back() == '/' ? here : here + "/") + s;
+      }
+    }
+    str d;
+    s::size_t c = 0;
+    for (;;) {
+      if (c < s.size() and s[c] == '/') {
+        d += s[c++];
+        while (c < s.size() and s[c] == '/') ++c;
+      } else if (c >= s.size()) {
+        while (d.size() > 1 and d.back() == '/') d.pop_back();
+        break;
+      } else if (s.compare(c, 2, "..") == 0 and (c + 2 == s.size() or s[c + 2] == '/')) {
+        if (c == 0 or d.empty()) {
+          d += "..";
+          c += 2;
+        } else if (d.size() > 2 and d.compare(d.size() - 3, 3, "../") == 0) {
+          d += "..";
+          c += 2;
+        } else if (d.size() > 1) {
+          s::size_t e = d.size() - 1;
+          while (e > 1 and d[e - 1] != '/') --e;
+          if (d[e - 1] != '/') --e;
+          d.resize(e);
+          c += 2;
+          if (c < s.size() and s[c] == '/') ++c;
+        } else {
+          c += 2;
+        }
+      } else if (s[c] == '.' and (c + 1 == s.size() or s[c + 1] == '/')) {
+        while (++c < s.size() and s[c] == '/') {}
+      } else {
+        while (c < s.size() and s[c] != '/') d += s[c++];
+      }
+    }
+    return d;
+  }
+
+  // zsh's chrealpath: :A is :a then this, :P this alone on an absolute
+  // path.  The longest leading part realpath() resolves, then the rest.
+  static str chrealpath(str s, char mode) {
+    if (s.empty()) return s;
+    if (mode == 'A') s = chabspath(s);
+    if (s[0] != '/') return s;
+    s::size_t cut = s.size();
+    for (;;) {
+      char buf[PATH_MAX];
+      str head = s.substr(0, cut);
+      if (::realpath(head.empty() ? "/" : head.c_str(), buf)) {
+        str real(buf);
+        str rest = s.substr(cut);
+        if (real == "/" and not rest.empty()) return rest;
+        return real + rest;
+      }
+      if (errno == EINVAL or errno == ENOMEM) return s;
+      if (cut == 0) return s;
+      s::size_t sl = s.rfind('/', cut - 1);
+      if (sl == str::npos) return s;
+      cut = sl;
+    }
+  }
+
+  // :h :t :r :e :u :l :q :Q :a :A :c :P, :s/l/r/ and :& (zsh's modify()):
+  // chained, each with the prefixes g (every match), w and W:sep: (word
+  // by word), f (until nothing changes) and F:n: (n times).  `mods`
+  // starts at the first colon.  Unquoted (not `dq`), the active
+  // characters a :s replacement brings stay active: its pattern
+  // characters glob and its `$` and backquotes are expanded in the
+  // result, as zsh's tokens are.
+  Result<void> apply_modifiers(Value& v, strv mods, bool dq = false, bool rescan = true) {
+    auto& c = ctx();
+    bool mb = opts().multibyte();
+    // Until a :s brings in active characters the modifiers work on `v`
+    // itself; from then on on `marked`.
+    vec<SubstText> marked;
+    bool tracking = false;
+    while (mods.size() >= 2 and mods[0] == ':') {
+      strv group = mods;
+      mods.remove_prefix(1);
+      bool gbal = false, wall = false;
+      s::int64_t rec = 1;
+      opt<str> sep;
+      char m = 0;
+      s::size_t count = 0;
+      while (not m and not mods.empty()) {
+        char ch = mods[0];
+        if (strv("aAcreluqQP").find(ch) != strv::npos) {
+          m = ch;
+        } else if (ch == 'h' or ch == 't') {
+          m = ch;
+          while (mods.size() > 1 and s::isdigit(static_cast<unsigned char>(mods[1]))) {
+            count = s::min<s::size_t>(count * 10 + static_cast<s::size_t>(mods[1] - '0'), 1u << 20);
+            mods.remove_prefix(1);
+          }
+        } else if (ch == 's') {
+          m = 's';
+          if (mods.size() < 2) return s::unexpected(subst_error("bad substitution"));
+          s::size_t dlen = 1;
+          if (mb) utf8_decode(mods, 1, dlen);
+          strv del = mods.substr(1, s::max<s::size_t>(dlen, 1));
+          auto find_del = [&](s::size_t from) {
+            for (s::size_t k = from; k < mods.size();) {
+              if (mods[k] == '\\' and k + 1 < mods.size()) { k += 2; continue; }
+              if (mods.substr(k).starts_with(del)) return k;
+              ++k;
+            }
+            return strv::npos;
+          };
+          s::size_t l0 = 1 + del.size();
+          s::size_t l1 = find_del(l0);
+          if (l1 == strv::npos) return s::unexpected(subst_error("bad substitution"));
+          s::size_t r0 = l1 + del.size();
+          s::size_t r1 = find_del(r0);
+          strv left = mods.substr(l0, l1 - l0);
+          strv right = mods.substr(r0, (r1 == strv::npos ? mods.size() : r1) - r0);
+          auto l = subst_side(left, false, dq);
+          if (not l.text.empty() or not left.empty()) {
+            if (not l.text.empty()) c.hsubl = l.text;
+          }
+          if (not c.hsubl) return s::unexpected(subst_error("no previous substitution"));
+          // Under HIST_SUBST_PATTERN the left side is a pattern: its
+          // active characters stay so.
+          if (not l.text.empty() and opts().get(OPT_HISTSUBSTPATTERN)) {
+            // zsh parses the text again (parse_subst_string), so what
+            // was quoted is pattern syntax too: `\*` is a star.  (A `|`
+            // outside parentheses is text, as in ${x/…}.)
+            str pat;
+            int depth = 0;
+            for (char lc : l.text) {
+              if (lc == '(') ++depth;
+              else if (lc == ')' and depth > 0) --depth;
+              if (lc == '|' and depth == 0) pat += '\\';
+              pat += lc;
+            }
+            c.hsubl = pat;
+          }
+          auto r = subst_side(right, true, dq);
+          c.hsubr = s::move(r.text);
+          c.hsubr_active = s::move(r.active);
+          // The final delimiter is optional.
+          mods.remove_prefix(r1 == strv::npos ? mods.size() - 1 : r1 + del.size() - 1);
+        } else if (ch == '&') {
+          m = 's';
+        } else if (ch == 'g') {
+          gbal = true;
+          mods.remove_prefix(1);
+          continue;
+        } else if (ch == 'w') {
+          wall = true;
+          mods.remove_prefix(1);
+          continue;
+        } else if (ch == 'W') {
+          wall = true;
+          s::size_t i = 0;
+          auto a = read_delimited(mods, i);
+          sep = a.value_or(str{});
+          mods.remove_prefix(a ? i + 1 : mods.size());
+          continue;
+        } else if (ch == 'f') {
+          rec = -1;
+          mods.remove_prefix(1);
+          continue;
+        } else if (ch == 'F') {
+          s::size_t i = 0;
+          auto a = read_delimited(mods, i);
+          if (not a) return s::unexpected(subst_error("bad substitution"));
+          auto n = arith(*a);
+          if (not n) return s::unexpected(n.error());
+          rec = *n < 0 ? -*n : *n;
+          mods.remove_prefix(i + 1);
+          continue;
+        } else {
+          break;
+        }
+      }
+      if (not m) {
+        // zsh's modify() stops at what it doesn't know; the caller
+        // reports it.
+        mods = group;
+        break;
+      }
+      mods_applied |= m == 's' ? MOD_SUBST : m == 'Q' ? MOD_UNQUOTE : 0;
+      // (:Q removes zsh's tokens: a replacement's code before it is text.)
+      // (Not under SH_WORD_SPLIT unquoted, where zsh's tokens stay cut.)
+      if (m == 'Q' and (dq or not opts().get(OPT_SHWORDSPLIT))) {
+        mods_applied &= static_cast<s::uint8_t>(~(MOD_SUBST_CODE | MOD_SUBST_ESC));
+        clear_subst_marks(v);
+      }
+      mods.remove_prefix(1);
+      // A :s on one string: the text with each character's activity.
+      auto subst_one = [&](const str& in_s, SubstText& outv) -> Result<bool> {
+        if (not c.hsubl or not c.hsubr) return false;
+        if (opts().get(OPT_HISTSUBSTPATTERN)) {
+          // As ${x/…}: anchored by a leading # or %, the longest match,
+          // the replacement expanded for each match.
+          str pat = *c.hsubl;
+          char anchor = 0;
+          if (not pat.empty() and pat[0] == '#') { anchor = '#'; pat.erase(0, 1); }
+          if (not pat.empty() and pat[0] == '%') { anchor = anchor ? 'B' : '%'; pat.erase(0, 1); }
+          auto pr = operand_pattern(pat, false);
+          if (not pr) return s::unexpected(pr.error());
+          const CompiledPattern& cp = *pr;
+          str repl;
+          for (s::size_t k = 0; k < c.hsubr->size(); ++k) {
+            char ch = (*c.hsubr)[k];
+            if (not c.hsubr_active[k] and strv("$`\\\"'").find(ch) != strv::npos) repl += '\\';
+            repl += ch;
+          }
+          Result<str> r = (cp.backrefs() or cp.sets_match())
+              ? replace_each(in_s, cp, repl, dq, gbal, anchor == 'B' ? 'w' : anchor, false, 1)
+              : [&]() -> Result<str> {
+                  auto rp = replacement(repl, dq);
+                  if (not rp) return s::unexpected(rp.error());
+                  return replace(in_s, cp, *rp, gbal, anchor == 'B' ? 'w' : anchor, mb);
+                }();
+          if (not r) return s::unexpected(r.error());
+          outv = {};
+          for (char ch : *r) outv.push(ch, false);
+          return true;
+        }
+        str in = *c.hsubl;
+        bool g = gbal;
+        if (in.empty()) { in = in_s; g = false; }
+        SubstText rep = convamps({*c.hsubr, c.hsubr_active}, in);
+        s::size_t at = in_s.find(in);
+        if (at == str::npos) return false;
+        outv = {};
+        s::size_t from = 0;
+        do {
+          for (s::size_t k = from; k < at; ++k) outv.push(in_s[k], false);
+          outv.text += rep.text;
+          outv.active.insert(outv.active.end(), rep.active.begin(), rep.active.end());
+          from = at + in.size();
+        } while (g and not in.empty() and (at = in_s.find(in, from)) != str::npos);
+        for (s::size_t k = from; k < in_s.size(); ++k) outv.push(in_s[k], false);
+        return true;
+      };
+      // A plain modifier on plain text (no :s has brought in active
+      // characters): directly.
+      auto plain_one = [&](const str& x) -> str {
+        if (m == 'c') return ex.exec().find_command(x).value_or(x);
+        if (m == 'a') return chabspath(x);
+        if (m == 'A') return chrealpath(x, 'A');
+        if (m == 'P') {
+          str y = x;
+          if (y.empty() or y[0] != '/') {
+            char buf[PATH_MAX];
+            if (::getcwd(buf, sizeof buf)) {
+              str here(buf);
+              y = (here.back() == '/' ? here : here + "/") + y;
+            }
+          }
+          return chrealpath(y, 'P');
+        }
+        return modify(x, m, count, mb);
+      };
+      if (not tracking and m != 's' and not wall and rec == 1) {
+        each(v, plain_one);
+        continue;
+      }
+      // Each element (or the scalar) with which of its characters are
+      // active: those a :s brought in.
+      if (not tracking) {
+        for (auto& e : v.array ? v.arr : vec<str>{v.scalar}) {
+          marked.emplace_back();
+          marked.back().text = s::move(e);
+          marked.back().active.assign(marked.back().text.size(), false);
+        }
+        tracking = true;
+      }
+      for (s::size_t e = 0; e < marked.size(); ++e) {
+        SubstText cur = s::move(marked[e]);
+        // `act`: x's active marks.  Another modifier keeps those of the
+        // characters it keeps: all where the length stays (:u, :l), those
+        // of a prefix (:h, :r) or of a suffix (:t, :e).
+        auto one = [&](const str& x, const vec<bool>& marks, s::size_t at,
+                       SubstText& outv) -> Result<void> {
+          auto act = [&](s::size_t q) { return bool(marks[at + q]); };
+          outv = {};
+          if (m == 's') {
+            auto r = subst_one(x, outv);
+            if (not r) return s::unexpected(r.error());
+            if (*r and c.hsubr and c.hsubr->find_first_of("$`") != str::npos) {
+              mods_applied |= MOD_SUBST_CODE;
+              // (An escaped one is no token: SH_WORD_SPLIT cuts it apart.)
+              for (s::size_t q = 0; q < c.hsubr->size() and q < c.hsubr_active.size(); ++q)
+                if (((*c.hsubr)[q] == '$' or (*c.hsubr)[q] == '`') and not c.hsubr_active[q])
+                  mods_applied |= MOD_SUBST_ESC;
+            }
+            if (not *r) for (s::size_t q = 0; q < x.size(); ++q) outv.push(x[q], act(q));
+            return {};
+          }
+          str y = plain_one(x);
+          // (:Q removes the tokens, as (Q) does.)
+          if (m == 'Q') {
+            for (char ch : y) outv.push(ch, false);
+            return {};
+          }
+          s::size_t from = str::npos;
+          if (y.size() == x.size() or x.compare(0, y.size(), y) == 0) from = 0;
+          else if (y.size() < x.size() and x.compare(x.size() - y.size(), y.size(), y) == 0)
+            from = x.size() - y.size();
+          for (s::size_t q = 0; q < y.size(); ++q)
+            outv.push(y[q], from != str::npos and act(from + q));
+          return {};
+        };
+        for (s::int64_t round = 0; rec < 0 or round < rec; ++round) {
+          SubstText next;
+          if (wall) {
+            // zsh's findword: words split on `sep`, or on $IFS.
+            const str& t = cur.text;
+            str is = ifs();
+            bool ifs_mb = opts().get(OPT_MULTIBYTE);
+            auto clen = [&](s::size_t x) { return char_len_at(t, x, ifs_mb); };
+            auto isep = [&](s::size_t x) { return ifs_char(t, x, clen(x), is, ifs_mb); };
+            s::size_t k = 0, t0 = 0;
+            for (;;) {
+              if (k >= t.size()) break;
+              s::size_t wb, we;
+              if (sep) {
+                if (sep->empty()) {
+                  wb = k;
+                  we = k + 1;
+                } else {
+                  wb = k;
+                  s::size_t f = t.find(*sep, k);
+                  while (f == k) { k += sep->size(); wb = k; f = t.find(*sep, k); }
+                  if (k >= t.size()) break;
+                  we = f == str::npos ? t.size() : f;
+                }
+              } else {
+                while (k < t.size() and isep(k)) k += clen(k);
+                if (k >= t.size()) break;
+                wb = k;
+                we = k;
+                while (we < t.size() and not isep(we)) we += clen(we);
+              }
+              for (s::size_t q = t0; q < wb; ++q) next.push(t[q], cur.active[q]);
+              SubstText w;
+              if (auto r = one(t.substr(wb, we - wb), cur.active, wb, w); not r) return r;
+              next.text += w.text;
+              next.active.insert(next.active.end(), w.active.begin(), w.active.end());
+              k = t0 = we;
+            }
+            for (s::size_t q = t0; q < t.size(); ++q) next.push(t[q], cur.active[q]);
+          } else {
+            if (auto r = one(cur.text, cur.active, 0, next); not r) return r;
+          }
+          bool same = next.text == cur.text;
+          cur = s::move(next);
+          if (rec < 0 and same) break;
+        }
+        marked[e] = s::move(cur);
+      }
+    }
+    // A glob qualifier's modifiers (not `rescan`) stop where modify()
+    // does, at an empty or unknown one, with nothing said (zglob ignores
+    // the rest); in ${…} the rest is the caller's error, before a :s
+    // replacement is expanded.
+    if (not mods.empty() and rescan) {
+      if (mods[0] == ':' and mods.size() >= 2)
+        return s::unexpected(subst_error("unrecognized modifier `" + str(1, mods[1]) + "'"));
+      // Text after a modifier, or a `:` with none (zsh's paramsubst).
+      return s::unexpected(subst_error("unrecognized modifier"));
+    }
+    if (tracking) {
+      bool any_active = false;
+      vec<str> texts;
+      for (auto& x : marked) {
+        texts.push_back(x.text);
+        any_active = any_active
+                  or s::find(x.active.begin(), x.active.end(), true) != x.active.end();
+      }
+      if (v.array) v.make_array(texts);
+      else v.make_scalar(texts[0]);
+      // With text beside the ${…}, only two or more words that stay apart
+      // are expanded again (zsh's prefork rescans new list nodes; one
+      // word goes into the word as text); (u) counts the distinct ones.
+      bool expand = not subst_literal;
+      bool deferred = subst_deferred;   // zsh expands the words later
+      if (subst_two_words) {
+        s::size_t n = texts.size();
+        if (subst_unique) n = uset<strv>(texts.begin(), texts.end()).size();
+        if (n < 2) expand = deferred = false;
+      }
+      if (any_active and rescan and not dq and expand) {
+        // zsh's tokens: the result is expanded again where they are.
+        vec<Field> words;
+        vec<str> out;
+        for (auto& x : marked) {
+          str w;
+          bool subst = false;
+          for (s::size_t k = 0; k < x.text.size(); ++k) {
+            auto ch = static_cast<unsigned char>(x.text[k]);
+            if (x.active[k]) {
+              subst = subst or ch == '$' or ch == '`';
+            } else if (ch == '\n') {
+              w += "'\n'";   // (a backslash before it would join lines)
+              continue;
+            } else if (not (s::isalnum(ch) or ch == '_' or ch >= 0x80)) {
+              // (Letters and digits stay bare: zsh reads a name on past
+              // the replacement's `$y` into the value, `$yc`.)
+              w += '\\';
+            }
+            w += x.text[k];
+          }
+          if (subst) {
+            // Each word the scan makes is a word of the value (zsh splits
+            // a command substitution's output there, as in the word).
+            // Where the word stays one word (an assignment, [[ ]], case, a
+            // here-string) the output isn't split, as (e)'s.
+            Scan sub{ex, subst_single ? Mode::Scalar : Mode::Word};
+            if (auto r = sub.scan(w); not r) return s::unexpected(r.error());
+            for (auto& f : sub.fields) {
+              out.push_back(f.text);
+              words.push_back(s::move(f));
+            }
+            continue;
+          }
+          Field f;
+          for (s::size_t k = 0; k < x.text.size(); ++k) f.put(x.text[k], not x.active[k]);
+          out.push_back(f.text);
+          words.push_back(s::move(f));
+        }
+        if (out.size() == 1 and not v.array) v.make_scalar(out[0]);
+        else v.make_array(out);
+        v.words = s::move(words);
+        v.words_from_value = true;
+      } else if (any_active and rescan and not subst_untok) {
+        // Not expanded again: the replacement's active characters are
+        // still zsh's tokens, which (D) leaves alone, and its pattern
+        // characters glob (a $(…)'s, ${…}'s or $[…]'s too, but not inside
+        // a $((…)) or backquoted span).
+        subst_marks.clear();
+        v.words.clear();
+        for (auto& x : marked) {
+          Field f, g;
+          for (s::size_t k = 0; k < x.text.size(); ++k) f.put(x.text[k], not x.active[k]);
+          vec<bool> lit(x.text.size());
+          for (s::size_t k = 0; k < x.text.size(); ++k) {
+            lit[k] = not x.active[k];
+            if (lit[k]) continue;
+            s::size_t e = strv::npos;
+            bool arith = k + 2 < x.text.size() and x.text[k + 1] == '(' and x.text[k + 2] == '(';
+            if (x.text[k] == '$' and arith) e = find_close(x.text, k + 1);
+            else if (x.text[k] == '`')
+              e = x.text.find('`', k + 1);
+            if (e == strv::npos) continue;
+            for (s::size_t q = k; q <= e; ++q) lit[q] = true;
+            k = e;
+          }
+          if (deferred and has_active_subst(x.text, lit)) lit.assign(lit.size(), true);
+          for (s::size_t k = 0; k < x.text.size(); ++k) g.put(x.text[k], lit[k]);
+          subst_marks.push_back(s::move(f));
+          v.words.push_back(s::move(g));
+        }
+        v.words_from_value = true;
+      }
+    }
     return {};
   }
 
@@ -2678,6 +4069,7 @@ struct Scan {
 
   // ${…}: `t` is the text between the braces.
   Result<void> param(strv t, bool dq) {
+    subst_marks.clear();   // (an earlier ${…}'s :s marks)
     s::size_t from_field = fields.size() - 1, from_char = fields.back().text.size();
     str mask;
     auto r = param_put(t, dq, mask);
@@ -2713,19 +4105,25 @@ struct Scan {
     // (PREFORK_SINGLE) also skips (s) and (f).
     auto r = param_value(t, dq, mode != Mode::Word or no_eq_split);
     if (not r) return s::unexpected(r.error());
-    auto& [v, keep_separate, split, glob, rc_expand] = *r;
+    auto& [v, keep_separate, split, glob, rc_expand, named] = *r;
+    if (v.subst_code) subst_code_seen = true;
+    if (v.subst_esc) subst_esc_seen = true;
+    if (v.subst_cut) subst_cut_seen = true;
+    (void)named;
     if (v.assign_tokens and not dq) mask = v.token_mask;
     if (mode != Mode::Word) {
       // Only a pattern (`case`, `[[ = ]]`) looks at what is literal: there
       // ${~x} and GLOB_SUBST make the value's characters active.
       bool literal = dq or not (glob or glob_values);
+      if (not v.array and v.words_current()) {
+        // The characters a (~j) separator made active stay so, in double
+        // quotes too.
+        for (s::size_t k = 0; k < v.words[0].text.size(); ++k)
+          put(v.words[0].text[k], literal and v.words[0].lit[k]);
+        return {};
+      }
       if (v.array) {
-        str sep = ifs_first(), joined;
-        for (s::size_t k = 0; k < v.arr.size(); ++k) {
-          if (k) joined += sep;
-          joined += v.arr[k];
-        }
-        put(joined, literal);
+        put(join_words(v.arr, ifs_first()), literal);
       } else {
         put(v.scalar, literal);
       }
@@ -2739,12 +4137,7 @@ struct Scan {
         if (v.arr.empty()) cur().empty_at = true;
         splice(v.arr, true, true);
       } else if (v.array) {
-        str sep = ifs_first(), joined;
-        for (s::size_t k = 0; k < v.arr.size(); ++k) {
-          if (k) joined += sep;
-          joined += v.arr[k];
-        }
-        put(joined, true);
+        put(join_words(v.arr, ifs_first()), true);
       } else {
         put(v.scalar, true);
       }
@@ -2759,13 +4152,18 @@ struct Scan {
       // Every piece, the empty ones that leading or trailing IFS
       // whitespace leaves included, as zsh keeps them under ${^…}.
       vec<str> parts;
-      for (auto& p : ifs_pieces(v.scalar, ifs())) parts.push_back(s::move(p.text));
+      for (auto& p : ifs_pieces(v.scalar, ifs(), opts().get(OPT_MULTIBYTE)))
+        parts.push_back(s::move(p.text));
       if (not parts.empty()) {
         rc_splice(parts, lit);
         return {};
       }
     }
     rc_expand = rc_expand and v.array;
+    // A :s result's marks count only in a word as written: inside an
+    // operand it is text (as in main; an outer split there cuts zsh's
+    // tokens apart where jfsh would not).
+    if (v.words_from_value and not top) v.words.clear();
     if (not rc_expand and split and v.words_current()) {
       // ${=x:-word}, or SH_WORD_SPLIT: the operand's words split at their
       // unquoted IFS characters (an expansion's value was split when the
@@ -2773,6 +4171,28 @@ struct Scan {
       // characters, so `a\ b` stays one word and `a*` still globs.
       str sep = ifs();
       bool first = true;
+      if (v.words_from_value) {
+        // Words made from a value split as the value would: joined with
+        // $IFS's first character, then zsh's spacesplit; the marks only
+        // say what globs.
+        Field joined;
+        for (s::size_t k = 0; k < v.words.size(); ++k) {
+          if (k) joined.put(ifs_first(), true);
+          for (s::size_t c = 0; c < v.words[k].text.size(); ++c)
+            joined.put(v.words[k].text[c], v.words[k].lit[c]);
+        }
+        for (auto& p : ifs_pieces(joined.text, sep, opts().get(OPT_MULTIBYTE))) {
+          if (not first) new_field(false);
+          first = false;
+          if (p.keep and p.text.empty() and not v.nul_gone) mark_quoted();
+          for (s::size_t c = p.at; c < p.at + p.text.size(); ++c) {
+            char ch = joined.text[c];
+            bool l = joined.lit[c];
+            put(ch, glob ? l and strv("{},").find(ch) != strv::npos : l);
+          }
+        }
+        return {};
+      }
       for (auto& wd : v.words) {
         s::size_t n = wd.text.size(), k = 0;
         auto is_sep = [&](s::size_t i) {
@@ -2823,7 +4243,7 @@ struct Scan {
     if (not rc_expand and v.words_current()) {
       for (s::size_t k = 0; k < v.words.size(); ++k) {
         if (k) new_field(v.words[k].quoted);
-        if (v.words[k].quoted) mark_quoted();
+        if (v.words[k].quoted or (v.array and v.nul_at(k))) mark_quoted();
         // ${~x:-word} makes the word's characters pattern syntax; its
         // braces and commas stay as written.
         for (s::size_t c = 0; c < v.words[k].text.size(); ++c) {
@@ -2834,23 +4254,17 @@ struct Scan {
       }
       return {};
     }
-    if (v.array and split and not rc_expand) {
-      // zsh joins the elements, then splits the result.
-      str sep = ifs_first(), joined;
-      for (s::size_t k = 0; k < v.arr.size(); ++k) {
-        if (k) joined += sep;
-        joined += v.arr[k];
-      }
-      splice_split(joined, lit);
+    // zsh joins the elements, then splits the result; with $IFS set and
+    // empty it keeps them apart (paramsubst's nojoin).
+    if (v.array and split and not rc_expand and not ifs().empty()) {
+      splice_split(join_words(v.arr, ifs_first()), lit);
       return {};
     }
     if (v.array and no_eq_split) {
       // Inside the `=` operand of a result that is to be split (zsh's
       // PREFORK_SINGLE) an array is its elements joined, empty ones
       // included, with no ${^…} product.
-      str sep = ifs_first(), joined;
-      for (s::size_t k = 0; k < v.arr.size(); ++k) joined += (k ? sep : str{}) + v.arr[k];
-      put(strv(joined), lit);
+      put(strv(join_words(v.arr, ifs_first())), lit);
       return {};
     }
     if (v.array) {
@@ -2861,7 +4275,7 @@ struct Scan {
         str sep = ifs();
         vec<str> words;
         for (auto& e : parts)
-          for (auto& w : ifs_split(e, sep)) words.push_back(w);
+          for (auto& w : ifs_split(e, sep, opts().get(OPT_MULTIBYTE))) words.push_back(w);
         parts = s::move(words);
       }
       if (rc_expand) {
@@ -2869,17 +4283,229 @@ struct Scan {
       } else if (v.quoted_elems) {
         mark_quoted();
         splice(parts, lit, true);
+      } else if (not split and v.nul_elems.size() == parts.size()) {
+        for (s::size_t k = 0; k < parts.size(); ++k) {
+          if (k) new_field(false);
+          if (v.nul_at(k)) mark_quoted();
+          put(parts[k], lit);
+        }
       } else {
         splice(parts, lit, false);
       }
       return {};
     }
-    if (split) splice_split(v.scalar, lit);
+    if (split) splice_split(v.scalar, lit, v.nul_gone);
     else       put(v.scalar, lit);
     return {};
   }
   // `single`: the outermost ${…} of a word that stays one word (an
   // assignment, a here-string, a pattern), where zsh does no splitting.
+  // Where the name and its subscripts end in `ref`, a (P) name's text:
+  // there the operators, if any, begin.
+  static s::size_t name_part_end(strv ref) {
+    s::size_t op = 0;
+    if (not ref.empty() and is_special_param(ref[0])
+        and not s::isdigit(static_cast<unsigned char>(ref[0])))
+      op = 1;
+    else
+      while (op < ref.size() and static_cast<unsigned char>(ref[op]) < 0x80
+             and is_name_char(ref[op]))
+        ++op;
+    while (op < ref.size() and ref[op] == '[') {
+      s::size_t close = find_close(ref, op);
+      if (close == strv::npos) break;
+      op = close + 1;
+    }
+    return op;
+  }
+
+  // Whether a subscript of the name in `ref` holds a `$` or backquote:
+  // code that a value would run.
+  static bool code_in_subscript(strv ref) {
+    strv name = ref.substr(0, name_part_end(ref));
+    return name.find_first_of("$`") != strv::npos;
+  }
+
+  // The text ${${(P)n}…} goes on with for n's value, as zsh's paramsubst
+  // reads it after the name.  The value is data, not code (zsh's is
+  // untokenized): in its subscripts quotes and backslashes are text
+  // (`h["k"]` is the key `"k"`), but for a `\]`, which zsh's getindex
+  // skips; after them its `$`, backquotes, quotes, backslashes and `}` are
+  // text too, and its pattern characters stay active.  (A `$` or backquote
+  // in a subscript never gets here: code_in_subscript().)
+  // `op`: where the name and its subscripts end in `ref`; `keyed`: the
+  // name is an association's, its first subscript a key.  Any other index
+  // without flags is math, which zsh reads with its double quotes
+  // removed: those stay quotes.
+  static str name_as_text(strv ref, s::size_t op, bool keyed) {
+    str out;
+    int depth = 0;
+    int subscripts = 0;
+    bool numeric = false;   // in an index that is math
+    for (s::size_t k = 0; k < ref.size(); ++k) {
+      char c = ref[k];
+      bool in_name = k < op;
+      if (in_name and c == '\\' and k + 1 < op and ref[k + 1] == ']') {
+        out += "\\]";
+        ++k;
+        continue;
+      }
+      if (in_name and c == '[' and depth++ == 0)
+        numeric = not (keyed and subscripts++ == 0)
+              and not (k + 1 < ref.size() and ref[k + 1] == '(');
+      else if (in_name and c == ']' and depth > 0)
+        --depth;
+      bool text = c == '\\' or c == '\'' or (c == '"' and not (numeric and depth > 0))
+               or (not in_name and (c == '$' or c == '`' or c == '}'));
+      if (text) out += '\\';
+      out += c;
+    }
+    return out;
+  }
+
+  // ${${(P)n}…}: the text the outer ${…} goes on with for the name `ref`
+  // gave, in `rebuilt` (and `t`, which then views it); `name_end` and
+  // `absent` as param_value_at() keeps them.  True when there is a name
+  // to read (else nothing is set).  Kept out of param_value_at(), whose
+  // frame each nested ${…} costs.
+  [[gnu::noinline]] Result<bool> read_name(strv ref, strv& t, s::size_t i, s::size_t e,
+                                           str& rebuilt, s::size_t& name_end,
+                                           bool& absent_name, bool& name_ended) {
+    // No name: nothing is set (zsh's fetchvalue finds none).  A `$` or
+    // backquote in a subscript there would run code from a value: none
+    // is set, as with ${(P)n} (indirect()).
+    if (not ref.empty() and not code_in_subscript(ref)) {
+      // zsh's fetchvalue reads a name, a number or a special there.
+      // One with a letter past ASCII is a parameter jfsh has none
+      // of, and so is none at all (the value starts with `[`):
+      // `absent`, its subscripts read to no value.
+      s::size_t k = 0;
+      bool absent = false;
+      if (is_special_param(ref[0]) and not s::isdigit(static_cast<unsigned char>(ref[0]))) {
+        k = 1;
+      } else {
+        while (k < ref.size()) {
+          auto c = static_cast<unsigned char>(ref[k]);
+          if (c < 0x80) {
+            if (not is_name_char(ref[k])) break;
+            ++k;
+            continue;
+          }
+          s::size_t len = 1;
+          char32_t w = utf8_decode(ref, k, len);
+          if (len < 2 or not ::iswalnum(static_cast<wint_t>(w)))
+            return s::unexpected(subst_error("bad substitution"));
+          absent = true;
+          k += len;
+        }
+        absent = absent or k == 0;
+      }
+      strv outer_rest = t.substr(e);
+      s::size_t op = k;
+      if (absent) {
+        auto skip_subscripts = [](strv x, s::size_t& j) {
+          while (j < x.size() and x[j] == '[') {
+            s::size_t close = find_close(x, j);
+            if (close == strv::npos) return false;
+            j = close + 1;
+          }
+          return true;
+        };
+        if (not skip_subscripts(ref, op))
+          return s::unexpected(subst_error("invalid subscript"));
+        if (op == ref.size()) {
+          s::size_t j = 0;
+          if (not skip_subscripts(outer_rest, j))
+            return s::unexpected(subst_error("invalid subscript"));
+          outer_rest.remove_prefix(j);
+        }
+        absent_name = true;
+      } else {
+        op = name_part_end(ref);
+      }
+      // A `}` where an operator would be read, after the name and
+      // its subscripts, ends the substitution, the rest and all
+      // (zsh's paramsubst stops there); elsewhere it is text.
+      bool ended = op < ref.size() and ref[op] == '}';
+      name_ended = op < ref.size();
+      strv kept = absent ? strv(ref).substr(op) : strv(ref);
+      if (ended) kept = absent ? strv{} : strv(ref).substr(0, op);
+      bool keyed = false;
+      if (not absent)
+        if (auto p = ctx().params.lookup(ref.substr(0, k))) keyed = p->get().is_hash();
+      str text = name_as_text(kept, absent ? 0 : op, keyed);
+      name_end = i + text.size();
+      rebuilt = str(t.substr(0, i)) + text + str(ended ? strv{} : outer_rest);
+      t = rebuilt;
+      return true;
+    }
+    return false;
+  }
+
+  // (j): the array `v` joined; with (~j) its words marked, only the
+  // separator's characters active.  (Out of param_value_at(), whose frame
+  // each nested ${…} costs, as the helpers below.)
+  [[gnu::noinline]] static void join_value(Value& v, const ParamFlags& fl) {
+    str joined;
+    Field marked;
+    for (s::size_t k = 0; k < v.arr.size(); ++k) {
+      if (k) {
+        joined += fl.join_sep;
+        if (fl.tok_join) marked.put(fl.join_sep, false);
+      }
+      joined += v.arr[k];
+      if (fl.tok_join) marked.put(v.arr[k], true);
+    }
+    v.make_scalar(joined);
+    if (fl.tok_join) {
+      v.words = {s::move(marked)};
+      v.words_from_value = true;
+    }
+  }
+
+  // (U), (L), (C) on `v`.  Words with their characters marked ((~j)'s
+  // separators) are mapped too, keeping the marks where the bytes keep
+  // their places.
+  [[gnu::noinline]] void map_value_case(Value& v, const ParamFlags& fl) {
+    char how = fl.upper ? 'U' : fl.lower ? 'L' : 'C';
+    bool mb = opts().multibyte();
+    bool marked = v.words_current();
+    each(v, [&](const str& s) { return map_case(s, how, mb); });
+    if (not marked) return;
+    for (auto& w : v.words) {
+      str mapped = map_case(w.text, how, mb);
+      if (mapped.size() != w.text.size()) {
+        v.words.clear();
+        return;
+      }
+      w.text = s::move(mapped);
+    }
+  }
+
+  // Drops the empty words between the first and the last.
+  static void erase_middle_empties(vec<str>& words) {
+    if (words.size() <= 2) return;
+    words.erase(s::remove_if(words.begin() + 1, words.end() - 1,
+                             [](const str& w) { return w.empty(); }),
+                words.end() - 1);
+  }
+
+  // ${(P)${…}[k]}: `v`, the inner value, becomes the parameter it names
+  // (`label` that name).  The subscript then goes with the value, not the
+  // parameter: an association's is one of its values as an array's (zsh
+  // fetches it with no subscript).  Kept out of param_value_at(), whose
+  // frame each nested ${…} costs.
+  [[gnu::noinline]] Result<void> deref_nested(Value& v, const ParamFlags& fl, ParamResult& res,
+                                              str& label) {
+    str ref = v.array ? (v.arr.empty() ? str{} : v.arr[0]) : v.scalar;
+    str name;
+    auto r = indirect(ref, fl, name, res);
+    if (not r) return s::unexpected(r.error());
+    v = s::move(*r);
+    label = s::move(ref);
+    return {};
+  }
+
   Result<ParamResult> param_value(strv t, bool dq, bool single = false) {
     // Nested ${…} past what the stack holds fails instead of crashing.
     if (stack_low()) return s::unexpected(subst_error("substitutions nested too deeply"));
@@ -2888,6 +4514,11 @@ struct Scan {
 
   Result<ParamResult> param_value_at(strv t, bool dq, bool single) {
     ParamResult res;
+    // Asked for a name; nested ${…} inside give values again.
+    bool name_mode = s::exchange(param_name, false);
+    bool nested_split = s::exchange(split_unquoted, false);
+    bool partial = part_of_word;
+    part_of_word = false;
     s::size_t i = 0;
     ParamFlags fl;
     // Under ksh emulation a leading `!` is (k) (zsh's paramsubst).
@@ -2896,12 +4527,22 @@ struct Scan {
       i = 1;
     } else if (i < t.size() and t[i] == '(') {
       auto e = flags_end(t, i);
-      if (e == strv::npos) return s::unexpected(subst_error("bad substitution"));
-      auto f = parse_flags(t.substr(i + 1, e - i - 1));
+      if (e == strv::npos) {
+        // Unclosed: zsh's parser stops where the flags go wrong.
+        auto f = parse_flags(t.substr(i + 1), i + 4);
+        return s::unexpected(f ? subst_error("bad substitution") : f.error());
+      }
+      auto f = parse_flags(t.substr(i + 1, e - i - 1), i + 4);
       if (not f) return s::unexpected(f.error());
       fl = *f;
       i = e + 1;
     }
+    struct EglobScope {
+      ~EglobScope() { flag = saved; }
+      bool& flag;
+      bool  saved;
+    } eglob_scope{eglob, eglob};
+    if (fl.eglob) eglob = true;
     bool length = false, plus = false;
     bool eq_split = (opts().get(OPT_SHWORDSPLIT) and not no_shwordsplit) or force_split;
     bool eq_given = false;   // ${=x}: splits even in double quotes
@@ -2939,21 +4580,59 @@ struct Scan {
     Value v;
     bool nested = false;
     bool subscripted = false;   // the first subscript is applied already
+    bool subject_nested = false;   // the value is a nested ${…}'s
+    str  rebuilt;               // ${${(P)n}[k]} read as ${name[k]}
+    s::size_t name_end = 0;     // … where n's value ends in it
+    bool absent_name = false;   // … which named no parameter jfsh can have
+    bool name_ended  = false;   // … with text after its subscripts
     if (i + 1 < t.size() and (t[i] == '$' or t[i] == '"')) {
       nested = true;
       s::size_t e = nested_end(t, i);
       strv inner = t.substr(i, e - i);
       if (inner.size() > 2 and inner[0] == '$' and inner[1] == '{') {
-        auto r = param_value(inner.substr(2, inner.size() - 3), dq);
+        strv outer = flag_ctx;
+        flag_ctx = inner.substr(1);
+        // ${${(P)n}[k]}: the inner (P) gives a name, which the subscript
+        // goes with.
+        param_name = e < t.size() and t[e] == '[';
+        split_unquoted = dq;
+        auto r = nested_or_empty(param_value(inner.substr(2, inner.size() - 3), dq));
+        param_name = split_unquoted = false;
+        flag_ctx = outer;
         if (not r) return s::unexpected(r.error());
         v = nested_value(*r, dq);
+        subject_nested = true;
+        if (r->param_name) {
+          if (v.array and v.arr.size() > 1)
+            return s::unexpected(subst_error("parameter name reference used with array"));
+          str ref = v.array ? (v.arr.empty() ? str{} : v.arr[0]) : v.scalar;
+          v = Value{};
+          if (auto rb = read_name(ref, t, i, e, rebuilt, name_end, absent_name, name_ended);
+              not rb)
+            return s::unexpected(rb.error());
+          else if (*rb)
+            nested = false;
+        }
         // Unquoted, the inner result's empty elements go, as when it is
         // a word list: ${#${a}}.
-        if (not dq and v.array and not v.quoted_elems)
-          s::erase_if(v.arr, [](const str& e) { return e.empty(); });
+        if (not dq and v.array and not v.quoted_elems) {
+          if (v.nul_elems.size() != v.arr.size()) {
+            s::erase_if(v.arr, [](const str& e) { return e.empty(); });
+          } else {
+            vec<str> kept;
+            vec<bool> nuls;
+            for (s::size_t k = 0; k < v.arr.size(); ++k) {
+              if (v.arr[k].empty() and not v.nul_at(k)) continue;
+              nuls.push_back(v.nul_at(k));
+              kept.push_back(s::move(v.arr[k]));
+            }
+            v.arr = s::move(kept);
+            v.nul_elems = s::move(nuls);
+          }
+        }
       } else if (inner.size() > 1 and inner[0] == '$'
                  and inner[1] != '(' and inner[1] != '[') {
-        auto r = param_value(inner.substr(1), dq);
+        auto r = nested_or_empty(param_value(inner.substr(1), dq));
         if (not r) return s::unexpected(r.error());
         v = nested_value(*r, dq);
       } else if (inner[0] == '"') {
@@ -2973,15 +4652,22 @@ struct Scan {
         if (not s) return s::unexpected(s.error());
         v.set = true;
         // ${(o)$(cmd)}: unquoted, the output is split into words.
-        if (not dq and inner.starts_with("$(")) v.make_array(ifs_split(*s, ifs()));
-        else                                    v.make_scalar(*s);
+        if (not dq and inner.starts_with("$("))
+          v.make_array(ifs_split(*s, ifs(), opts().get(OPT_MULTIBYTE)));
+        else
+          v.make_scalar(*s);
       }
-      i = e;
+      if (nested) i = e;
       // ${(P)${…}} and ${(tP)${…}} are resolved once the subscripts are
       // applied, by indirect() below.
-    } else {
+    }
+    if (not nested) {
       s::size_t s = i;
-      if (i < t.size() and is_name_start(t[i])) {
+      if (absent_name) {
+        // What follows the name it gave must be an operator.
+        if (i < t.size() and strv(":-+=?#%/").find(t[i]) == strv::npos)
+          return s::unexpected(subst_error("bad substitution"));
+      } else if (i < t.size() and is_name_start(t[i])) {
         while (i < t.size() and is_name_char(t[i])) ++i;
       } else if (i < t.size() and s::isdigit(static_cast<unsigned char>(t[i]))) {
         while (i < t.size() and s::isdigit(static_cast<unsigned char>(t[i]))) ++i;
@@ -2992,6 +4678,9 @@ struct Scan {
       }
       // No name at all, as in ${:-word}: an unset parameter.
       name = str(t.substr(s, i - s));
+      // `[]` in an inner (P)'s name is none, as in double quotes.
+      if (not rebuilt.empty() and i < name_end and t.substr(i).starts_with("[]"))
+        return s::unexpected(subst_error("invalid subscript"));
       if (fl.indirect) {
         v = get_param(name, ParamFlags{});
       } else if (fl.type) {
@@ -3003,6 +4692,13 @@ struct Scan {
         if (not *ev) return s::unexpected(ev->error());
         v = s::move(**ev);
       } else if (auto el = element_in_place(name, fl, t, i)) {
+        // A bad index of an inner (P)'s name is told, and nothing set
+        // (as in the subscripts below).
+        if (not *el and not rebuilt.empty() and not name_ended
+            and el->error().message.starts_with("bad math expression")) {
+          zwarn(el->error().message);
+          *el = Value{};
+        }
         if (not *el) return s::unexpected(el->error());
         v = s::move(**el);
         subscripted = true;
@@ -3012,8 +4708,26 @@ struct Scan {
       if (name == "@") res.keep_separate = true;
     }
 
+    // An inner (P)'s name with an unclosed subscript.
+    if (not rebuilt.empty()) {
+      s::size_t k = i;
+      while (k < t.size() and t[k] == '[') {
+        s::size_t close = find_close(t, k);
+        if (close == strv::npos) return s::unexpected(subst_error("invalid subscript"));
+        k = close + 1;
+      }
+    }
     // The parameter as error messages name it: `a[5]: parameter not set`.
     str label = name;
+    // ${(P)${…}[k]}: the parameter the inner value names, then its
+    // subscript (zsh fetches the name before the subscripts).
+    bool deref_first = false;
+    if (nested and fl.indirect and not name_mode and i < t.size() and t[i] == '[') {
+      if (auto r = deref_nested(v, fl, res, label); not r) return s::unexpected(r.error());
+      name.clear();
+      nested = false;
+      deref_first = true;
+    }
     if (not nested and not fl.indirect and (i >= t.size() or t[i] != '[')) ksh_hash_value(name, v);
     // KSH_ARRAYS: an array named without a subscript is its first element.
     if (opts().get(OPT_KSH_ARRAYS) and not nested and v.array and not fl.indirect
@@ -3021,12 +4735,17 @@ struct Scan {
       str first = v.arr.empty() ? str{} : v.arr[0];
       v.make_scalar(s::move(first));
     }
+    // A name the inner (P) gave is none zsh's messages show.
+    bool unnamed = not rebuilt.empty();
     // Subscripts, possibly several: ${a[2][1]}.
     s::size_t subscripts = i;
     while (i < t.size() and t[i] == '[') {
       CloseTooDeep = false;
       s::size_t e = find_close(t, i);
       if (e == strv::npos) return s::unexpected(unclosed_error());
+      // In double quotes `[]` is none (zsh's getindex); else it is an
+      // empty index or key.
+      if (e == i + 1 and dq) return s::unexpected(subst_error("invalid subscript"));
       label += t.substr(i, e - i + 1);
       if (subscripted) {   // done in place already
         subscripted = false;
@@ -3034,14 +4753,26 @@ struct Scan {
         continue;
       }
       bool all = false;
-      if (auto r = apply_subscript(v, t.substr(i + 1, e - i - 1), nested ? "" : name, all,
+      if (auto r = apply_subscript(v, t.substr(i + 1, e - i - 1),
+                                   nested or i != subscripts ? "" : name, all,
                                    fl.keys, fl.values);
-          not r)
-        return s::unexpected(r.error());
+          not r) {
+        // zsh tells a bad index of an inner (P)'s name and goes on with
+        // nothing (not when the name has text after its subscripts).
+        if (not unnamed or name_ended
+            or not r.error().message.starts_with("bad math expression"))
+          return s::unexpected(r.error());
+        zwarn(r.error().message);
+        v = Value{};
+      }
       if (all) res.keep_separate = true;
       i = e + 1;
     }
-    if (fl.indirect) {
+    if (unnamed) label.clear();
+    if (fl.indirect and name_mode) {
+      // The value is the name the outer ${…} reads.
+      res.param_name = true;
+    } else if (fl.indirect and not deref_first) {
       // (P): the value so far names the parameter, perhaps with a
       // subscript (`a[2]`).
       str ref = v.array ? (v.arr.empty() ? str{} : v.arr[0]) : v.scalar;
@@ -3068,17 +4799,13 @@ struct Scan {
     // NO_UNSET: special parameters are always set, except positional
     // parameters past the last.
     bool nounset_error = not v.set and not opts().get(OPT_UNSET) and not nested
-                     and not label.empty();
+                     and (not label.empty() or unnamed);
 
     // Double-quoted joining happens before the operators.
     auto join_dq = [&] {
       if (dq and v.array and not res.keep_separate and not length) {
-        str sep = fl.join ? fl.join_sep : ifs_first(), joined;
-        for (s::size_t k = 0; k < v.arr.size(); ++k) {
-          if (k) joined += sep;
-          joined += v.arr[k];
-        }
-        v.make_scalar(joined);
+        mark_cut_join(v);
+        v.make_scalar(join_words(v.arr, fl.join ? fl.join_sep : ifs_first()));
       }
     };
 
@@ -3092,6 +4819,9 @@ struct Scan {
       op = {};
     }
     if (not op.empty()) {
+      // The operators and modifiers, out of line: their locals would
+      // otherwise be in this frame, which each nested ${…} costs; those
+      // with a word (whose ${…} nest through here) apart from the rest.
       bool colon = op[0] == ':';
       strv rest = colon ? op.substr(1) : op;
       // ${x::=word} assigns unconditionally.
@@ -3108,306 +4838,483 @@ struct Scan {
       // Any other operation rebuilds the text (a nested value's tokens go).
       if (o != '-' and o != '+') v.drop_tokens();
       if (o == '-' or o == '=' or o == '?' or o == '+') {
-        strv word = rest.substr(1);
-        switch (o) {
-          case '-':
-            if (empty_test) {
-              auto w = operand(word, dq, eq_given and eq_split);
-              if (not w) return s::unexpected(w.error());
-              v = *w;
-              from_operand = true;
-              if (dq and eq_given and eq_split) res.keep_separate = true;
-            }
-          break; case '+':
-            if (empty_test) { v.set = true; v.make_scalar(""); }
-            else {
-              auto w = operand(word, dq, eq_given and eq_split);
-              if (not w) return s::unexpected(w.error());
-              v = *w;
-              from_operand = true;
-              if (dq and eq_given and eq_split) res.keep_separate = true;
-            }
-          break; case '=':
-            if (empty_test or force_assign) {
-              if (not nested and name.empty())
-                return s::unexpected(subst_error("not an identifier: "));
-              if (nested or special)
-                return s::unexpected(subst_error("can't set " + str(name)));
-              // When the result will be split (${=…}, or SH_WORD_SPLIT where
-              // words are made), zsh assigns the operand with no ${=…},
-              // SH_WORD_SPLIT, (s) or (f) splitting at its own top level
-              // (multsub with PREFORK_SINGLE); one level deeper they apply.
-              // With (A) its words are split instead.
-              bool will_split = eq_split and (eq_given or mode == Mode::Word);
-              auto w = operand(word, dq, false, true, will_split and not fl.array_assign);
-              if (not w) return s::unexpected(w.error());
-              if (eq_split and fl.array_assign) {
-                vec<str> parts;
-                for (auto& e : w->list())
-                  for (auto& p : ifs_split(e, ifs())) parts.push_back(s::move(p));
-                w->make_array(s::move(parts));
-              }
-              Result<void> r;
-              if (fl.array_assign) {
-                // (A): the words become an array; (AA): an association's
-                // key/value pairs.  An empty operand is an empty one.
-                vec<str> words = w->array ? w->arr
-                               : w->scalar.empty() ? vec<str>{} : vec<str>{w->scalar};
-                // (s:sep:) and (f) split the words before they are assigned.
-                if (fl.split and not fl.split_sep.empty()) {
-                  vec<str> parts;
-                  for (auto& wd : words)
-                    for (auto& part : split_on(wd, fl.split_sep))
-                      if (not part.empty()) parts.push_back(s::move(part));
-                  words = s::move(parts);
+        auto with_word = [&]() __attribute__((noinline)) -> Result<void> {
+            strv word = rest.substr(1);
+            switch (o) {
+              case '-':
+                if (empty_test) {
+                  auto w = operand(word, dq, eq_given and eq_split);
+                  if (not w) return s::unexpected(w.error());
+                  v = *w;
+                  from_operand = true;
+                  if (dq and eq_given and eq_split) res.keep_separate = true;
                 }
-                r = assign_array(name, words, fl.array_assign >= 2);
-                if (fl.array_assign >= 2) {
-                  vec<str> values;
-                  for (s::size_t k = 1; k < words.size(); k += 2) values.push_back(words[k]);
-                  words = s::move(values);
+              break; case '+':
+                if (empty_test) { v.set = true; v.make_scalar(""); }
+                else {
+                  auto w = operand(word, dq, eq_given and eq_split);
+                  if (not w) return s::unexpected(w.error());
+                  v = *w;
+                  from_operand = true;
+                  if (dq and eq_given and eq_split) res.keep_separate = true;
                 }
-                w->set = true;
-                w->make_array(s::move(words));
-              } else {
-                // zsh assigns, and goes on with, the words joined as one
-                // string; only that result is split by SH_WORD_SPLIT.
-                if (w->array) {
-                  str sep = ifs_first(), joined;
-                  for (s::size_t k = 0; k < w->arr.size(); ++k) joined += (k ? sep : str{}) + w->arr[k];
-                  w->make_scalar(s::move(joined));
+              break; case '=':
+                // An inner (P)'s name may not be assigned to (zsh's "not an
+                // identifier", the name used up).
+                if ((empty_test or force_assign) and unnamed)
+                  return s::unexpected(subst_error("not an identifier: "));
+                if (empty_test or force_assign) {
+                  // Out of line: its locals are not paid by each ${x:-${…}}.
+                  auto assign = [&]() __attribute__((noinline)) -> Result<void> {
+                    if (not nested and name.empty())
+                      return s::unexpected(subst_error("not an identifier: "));
+                    if (nested or special)
+                      return s::unexpected(subst_error("can't set " + str(name)));
+                    // When the result will be split (${=…}, or SH_WORD_SPLIT where
+                    // words are made), zsh assigns the operand with no ${=…},
+                    // SH_WORD_SPLIT, (s) or (f) splitting at its own top level
+                    // (multsub with PREFORK_SINGLE); one level deeper they apply.
+                    // With (A) its words are split instead.
+                    bool will_split = eq_split and (eq_given or mode == Mode::Word);
+                    auto w = operand(word, dq, false, true, will_split and not fl.array_assign);
+                    if (not w) return s::unexpected(w.error());
+                    if (eq_split and fl.array_assign) {
+                      vec<str> parts;
+                      for (auto& e : w->list())
+                        for (auto& p : ifs_split(e, ifs(), opts().get(OPT_MULTIBYTE)))
+                          parts.push_back(s::move(p));
+                      w->make_array(s::move(parts));
+                    }
+                    Result<void> r;
+                    if (fl.array_assign) {
+                      // (A): the words become an array; (AA): an association's
+                      // key/value pairs.  An empty operand is an empty one.
+                      vec<str> words = w->array ? w->arr
+                                     : w->scalar.empty() ? vec<str>{} : vec<str>{w->scalar};
+                      // (s:sep:) and (f) split the words before they are assigned.
+                      if (fl.split and not fl.split_sep.empty()) {
+                        vec<str> parts;
+                        for (auto& wd : words)
+                          for (auto& part : split_on(wd, fl.split_sep))
+                            if (not part.empty()) parts.push_back(s::move(part));
+                        words = s::move(parts);
+                      }
+                      r = assign_array(name, words, fl.array_assign >= 2);
+                      if (fl.array_assign >= 2) {
+                        vec<str> values;
+                        for (s::size_t k = 1; k < words.size(); k += 2) values.push_back(words[k]);
+                        words = s::move(values);
+                      }
+                      w->set = true;
+                      w->make_array(s::move(words));
+                    } else {
+                      // zsh assigns, and goes on with, the words joined as one
+                      // string; only that result is split by SH_WORD_SPLIT.
+                      if (w->array) w->make_scalar(join_words(w->arr, ifs_first()));
+                      w->words.clear();   // the result is a plain value now
+                      if (not subscript_text.empty()) {
+                        // ${h[key]:=word}: that element.
+                        strv inside = subscript_text.substr(1, subscript_text.size() - 2);
+                        auto key = expand_scalar(inside, Mode::Scalar);
+                        if (not key) return s::unexpected(key.error());
+                        Assignment as;
+                        as.name = name;
+                        as.value = w->scalar;
+                        as.subscript = *key;
+                        r = ex.exec().assign_expanded(as);
+                      } else {
+                        r = ctx().params.set_scalar(name, w->scalar);
+                      }
+                    }
+                    if (not r) return s::unexpected(r.error());
+                    v = *w;
+                    return {};
+                  };
+                  if (auto r = assign(); not r) return s::unexpected(r.error());
                 }
-                w->words.clear();   // the result is a plain value now
-                if (not subscript_text.empty()) {
-                  // ${h[key]:=word}: that element.
-                  auto key = expand_scalar(subscript_text.substr(1, subscript_text.size() - 2),
-                                           Mode::Scalar);
-                  if (not key) return s::unexpected(key.error());
-                  Assignment as;
-                  as.name = name;
-                  as.value = w->scalar;
-                  as.subscript = *key;
-                  r = ex.exec().assign_expanded(as);
-                } else {
-                  r = ctx().params.set_scalar(name, w->scalar);
+              break; default:  // '?'
+                if (empty_test) {
+                  // zsh 5.9 prints the word as written: no expansion, no
+                  // quote removal (`${x:?'boom'}` says `x: 'boom'`).
+                  str msg = word.empty() ? str("parameter not set") : nice_text(word);
+                  ctx().hard_error = true;
+                  // A shell that isn't interactive exits at once, as zsh's
+                  // does: `always` blocks don't run.
+                  if (not opts().interactive()) {
+                    ctx().exiting  = ctx().exit_now = true;
+                    ctx().exit_val = 1;
+                    // From a function zsh exits at once (zexit): the shell's
+                    // EXIT trap doesn't run.
+                    if (ctx().func_depth > 0) ex.exec().drop_exit_trap();
+                  }
+                  return s::unexpected(subst_error(label + ": " + msg));
                 }
-              }
-              if (not r) return s::unexpected(r.error());
-              v = *w;
             }
-          break; default:  // '?'
-            if (empty_test) {
-              // zsh 5.9 prints the word as written: no expansion, no
-              // quote removal (`${x:?'boom'}` says `x: 'boom'`).
-              str msg = word.empty() ? str("parameter not set") : nice_text(word);
-              ctx().hard_error = true;
-              // A shell that isn't interactive exits at once, as zsh's
-              // does: `always` blocks don't run.
-              if (not opts().interactive()) {
-                ctx().exiting  = ctx().exit_now = true;
-                ctx().exit_val = 1;
-                // From a function zsh exits at once (zexit): the shell's
-                // EXIT trap doesn't run.
-                if (ctx().func_depth > 0) ex.exec().drop_exit_trap();
-              }
-              return s::unexpected(subst_error(label + ": " + msg));
-            }
-        }
-        join_dq();
-      } else if (colon and o == '#') {
-        // ${x:#pat}: drop array elements matching pat (scalar→empty if
-        // it matches); ${(M)x:#pat}: keep matches instead.  Introduced
-        // in M13 Phase 13a.  The pattern operand is read with `dq=false`
-        // so glob characters stay active even when the whole
-        // substitution is in a double-quoted context.
-        join_dq();
-        auto pat = operand_pattern(rest.substr(1), /*dq=*/false);
-        if (not pat) return s::unexpected(pat.error());
-        bool refs = pat->backrefs() or pat->sets_match();
-        auto keep = [&](const str& s) {
-          PatternMatch pm;
-          bool m = pat->matches(s, &pm);
-          if (m and refs)
-            set_match_params(ctx().params, *pat, s, 0, s.size(), pm, opts().get(OPT_KSH_ARRAYS), 0);
-          return fl.match_mode ? m : not m;
+            join_dq();
+          return {};
         };
-        if (v.array) {
-          vec<str> out;
-          for (auto& e : v.arr) if (keep(e)) out.push_back(e);
-          v.make_array(s::move(out));
-        } else {
-          if (not keep(v.scalar)) v.make_scalar("");
-        }
-      } else if (colon and (o == '|' or o == '*')) {
-        // ${a:|b}: the elements of a not in array b; ${a:*b}: those in it.
-        uset<str> other;
-        if (auto p = ctx().params.lookup(rest.substr(1)); p and p->get().is_set())
-          for (auto& e : p->get().is_array() ? p->get().array() : vec<str>{p->get().scalar()})
-            other.insert(e);
-        vec<str> out;
-        for (auto& e : v.list())
-          if (other.contains(e) == (o == '*')) out.push_back(e);
-        if (v.array) v.make_array(s::move(out));
-        else         v.make_scalar(out.empty() ? str{} : out[0]);
-      } else if (not colon and (o == '#' or o == '%')) {
-        if (nounset_error)
-          return s::unexpected(subst_error(label + ": parameter not set"));
-        join_dq();
-        bool longest = rest.size() > 1 and rest[1] == o;
-        auto pat = operand_pattern(rest.substr(longest ? 2 : 1), false);
-        if (not pat) return s::unexpected(pat.error());
-        auto nth = nth_match(fl);
-        if (not nth) return s::unexpected(nth.error());
-        bool mb = opts().multibyte();
-        // (#b) and (#m) set $match and $MATCH to the match.
-        bool refs = pat->backrefs() or pat->sets_match();
-        each(v, [&](const str& s) {
-          HitFn set_refs = [&](s::size_t b, s::size_t e, s::size_t b_char,
-                               const PatternMatch& pm) -> Result<void> {
-            set_match_params(ctx().params, *pat, s, b, e - b, pm, opts().get(OPT_KSH_ARRAYS),
-                             b_char);
-            return {};
-          };
-          return get_match(s, *pat, o == '%', longest, fl, *nth, mb, refs ? &set_refs : nullptr);
-        });
-      } else if (o == '/') {
-        join_dq();
-        strv body = rest.substr(1);
-        bool global = false;
-        char anchor = colon ? 'w' : 0;
-        if (not colon and not body.empty() and body[0] == '/') {
-          global = true;
-          body.remove_prefix(1);
-        }
-        // `#` or `%` anchors, after `//` too (${y//#/Z} is Zabc, as zsh).
-        if (not body.empty() and (body[0] == '#' or body[0] == '%')) {
-          anchor = body[0];
-          body.remove_prefix(1);
-        }
-        s::size_t slash = strv::npos;
-        for (s::size_t k = 0; k < body.size(); ++k) {
-          if (body[k] == '\\') { ++k; continue; }
-          if (body[k] == '/') { slash = k; break; }
-        }
-        auto pat = operand_pattern(body.substr(0, slash), false);
-        if (not pat) return s::unexpected(pat.error());
-        auto nth = nth_match(fl);
-        if (not nth) return s::unexpected(nth.error());
-        strv repl_text = slash != strv::npos ? body.substr(slash + 1) : strv{};
-        if (pat->backrefs() or pat->sets_match()) {
-          // (#b) and (#m): the replacement is expanded for each match, with
-          // $match and $MATCH set to it.
-          opt<ShellError> err;
-          each(v, [&](const str& s) {
-            if (err) return s;
-            auto r = replace_each(s, *pat, repl_text, dq, global, anchor, fl.m_substr, *nth);
-            if (not r) {
-              err = r.error();
-              return s;
-            }
-            return *r;
-          });
-          if (err) return s::unexpected(*err);
-        } else {
-          str repl;
-          if (slash != strv::npos) {
-            auto r = replacement(repl_text, dq);
-            if (not r) return s::unexpected(r.error());
-            repl = s::move(*r);
+        if (auto r = with_word(); not r) return s::unexpected(r.error());
+      } else {
+        auto others = [&]() __attribute__((noinline)) -> Result<void> {
+          // A pattern operator makes a separator's empty words plain empty
+          // ones (zsh matches on their text), which go unquoted.
+          // So do a :s result's tokens (zsh matches on an untokenized copy;
+          // the result doesn't glob).
+          if (o == '#' or o == '%' or o == '/' or (colon and o == '^')) {
+            v.nul_elems.clear();
+            if (v.words_from_value) v.words.clear();
           }
-          bool mb = opts().multibyte();
-          each(v, [&](const str& s) {
-            return replace(s, *pat, repl, global, anchor, mb, fl.m_substr, *nth);
-          });
-        }
-      } else if (colon and o == 0) {
-        return s::unexpected(subst_error("unrecognized modifier"));
-      } else if (colon and (s::isdigit(static_cast<unsigned char>(o))
-                            or strv(" ($\"'").find(o) != strv::npos)) {
-        // ${x:offset} / ${x:offset:length}, 0-based.
-        join_dq();
-        s::size_t c2 = find_top_colon(rest);
-        auto off = arith(rest.substr(0, c2));
-        if (not off) return s::unexpected(off.error());
-        opt<s::int64_t> len;
-        if (c2 != strv::npos) {
-          auto l = arith(rest.substr(c2 + 1));
-          if (not l) return s::unexpected(l.error());
-          len = *l;
-        }
-        // [b, e) of n items.  n + x cannot overflow for n >= 0 and x < 0,
-        // and b + len is only formed when it stays below n.
-        s::int64_t b = 0, e = 0;
-        auto cut = [&](s::int64_t n) -> Result<void> {
-          b = *off < 0 ? s::max<s::int64_t>(0, n + *off) : s::min(*off, n);
-          if (not len)       e = n;
-          else if (*len < 0) e = n + *len;
-          else               e = *len >= n - b ? n : b + *len;
-          if (e < b) {
-            if (len and *len < 0)
-              return s::unexpected(subst_error("substring expression: "
-                  + s::to_string(e) + " < " + s::to_string(b)));
-            e = b;
+          if (colon and (o == '#' or o == '%')) {
+            // ${x:#pat} (and ${x:%pat}, ${x:%%pat}: zsh's colon makes any of
+            // them SUB_ALL): drop array elements matching pat (scalar→empty
+            // if it matches); ${(M)x:#pat}: keep matches instead.  The
+            // pattern operand is read with `dq=false` so glob characters
+            // stay active even when the whole substitution is in a
+            // double-quoted context.
+            if (nounset_error)
+              return s::unexpected(subst_error(label + ": parameter not set"));
+            join_dq();
+            strv word = rest.substr(o == '%' and rest.size() > 1 and rest[1] == '%' ? 2 : 1);
+            auto pat = operand_pattern(word, /*dq=*/false);
+            if (not pat) return s::unexpected(pat.error());
+            bool refs = pat->backrefs() or pat->sets_match();
+            auto matches = [&](const str& s) {
+              PatternMatch pm;
+              bool m = pat->matches(s, &pm);
+              if (m and refs)
+                set_match_params(ctx().params, *pat, s, 0, s.size(), pm,
+                                 opts().get(OPT_KSH_ARRAYS), 0);
+              return m;
+            };
+            if (fl.m_begin or fl.m_end or fl.m_len or (fl.match_mode and fl.m_rest)) {
+              // With (B), (E), (N), or (M) and (R) together, every element
+              // stays, as what zsh's get_match_ret makes of the whole match
+              // (one of length 0 at the start when there is none): (M) the
+              // matched text, (R) the rest, then the start, end and length.
+              bool mb = opts().multibyte();
+              each(v, [&](const str& s) {
+                bool m = matches(s);
+                s::size_t len = m ? Chars{s, mb}.size() : 0;
+                vec<str> parts;
+                if (fl.match_mode) parts.push_back(m ? s : str{});
+                if (fl.m_rest) parts.push_back(m ? str{} : s);
+                if (fl.m_begin) parts.push_back("1");
+                if (fl.m_end) parts.push_back(s::to_string(len + 1));
+                if (fl.m_len) parts.push_back(s::to_string(len));
+                str out;
+                for (s::size_t k = 0; k < parts.size(); ++k) out += (k ? " " : "") + parts[k];
+                return out;
+              });
+            } else if (v.array) {
+              vec<str> out;
+              for (auto& e : v.arr) if (matches(e) == fl.match_mode) out.push_back(e);
+              v.make_array(s::move(out));
+            } else {
+              if (matches(v.scalar) != fl.match_mode) v.make_scalar("");
+            }
+          } else if (colon and o == '^') {
+            // ${a:^b}: a and the array b zipped, as long as the shorter;
+            // ${a:^^b} as the longer, the shorter one repeating (zsh's paramsubst).
+            bool shortest = not (rest.size() > 1 and rest[1] == '^');
+            str zname(rest.substr(shortest ? 1 : 2));
+            if (not s::all_of(zname.begin(), zname.end(), is_name_char))
+              return s::unexpected(subst_error("not an identifier: " + zname));
+            if (nounset_error)
+              return s::unexpected(subst_error(label + ": parameter not set"));
+            if (v.set) {
+              auto p = ctx().params.lookup(zname);
+              opt<vec<str>> zip;
+              if (p and p->get().is_set())
+                zip = p->get().is_array() ? p->get().array() : vec<str>{p->get().scalar()};
+              // In double quotes the value was joined already, and the
+              // result stays words of their own.
+              if (dq and v.array and not res.keep_separate) {
+                join_dq();
+                res.keep_separate = true;
+              }
+              vec<str> a = v.list();
+              if (zip) {
+                s::size_t alen = a.size(), zlen = zip->size();
+                s::size_t outlen = (shortest != (alen > zlen)) ? alen : zlen;
+                if (not shortest and (alen == 0 or zlen == 0)) {
+                  if (zlen) a = *zip;
+                } else {
+                  vec<str> out;
+                  for (s::size_t k = 0; k < outlen; ++k) {
+                    out.push_back(a[k % alen]);
+                    out.push_back((*zip)[k % zlen]);
+                  }
+                  a = s::move(out);
+                }
+              } else if (not opts().get(OPT_UNSET)) {
+                return s::unexpected(subst_error(zname + ": parameter not set"));
+              }
+              v.make_array(s::move(a));
+            } else {
+              v.set = true;
+              v.make_scalar("");
+            }
+          } else if (colon and (o == '|' or o == '*')) {
+            // ${a:|b}: the elements of a not in array b; ${a:*b}: those in it
+            // (zsh's paramsubst).  b must be an array: with none, :* gives
+            // nothing and :| the value.  In double quotes (no (@)) the value
+            // is joined first.
+            str bname(rest.substr(1));
+            if (not s::all_of(bname.begin(), bname.end(), is_name_char))
+              return s::unexpected(subst_error("not an identifier: " + bname));
+            if (nounset_error)
+              return s::unexpected(subst_error(label + ": parameter not set"));
+            join_dq();
+            bool intersect = o == '*';
+            auto p = ctx().params.lookup(bname);
+            if (p and p->get().is_set() and p->get().is_array()) {
+              uset<str> other;
+              for (auto& e : p->get().array()) other.insert(e);
+              if (v.array) {
+                vec<str> out;
+                for (auto& e : v.arr)
+                  if (other.contains(e) == intersect) out.push_back(e);
+                v.make_array(s::move(out));
+              } else if (v.set and other.contains(v.scalar) != intersect) {
+                v.make_scalar("");
+              }
+            } else if (intersect and v.set) {
+              if (v.array) v.make_array({});
+              else v.make_scalar("");
+            }
+          } else if (not colon and (o == '#' or o == '%')) {
+            if (nounset_error)
+              return s::unexpected(subst_error(label + ": parameter not set"));
+            join_dq();
+            bool longest = rest.size() > 1 and rest[1] == o;
+            auto pat = operand_pattern(rest.substr(longest ? 2 : 1), false);
+            if (not pat) return s::unexpected(pat.error());
+            auto nth = nth_match(fl);
+            if (not nth) return s::unexpected(nth.error());
+            bool mb = opts().multibyte();
+            // (#b) and (#m) set $match and $MATCH to the match.
+            bool refs = pat->backrefs() or pat->sets_match();
+            each(v, [&](const str& s) {
+              HitFn set_refs = [&](s::size_t b, s::size_t e, s::size_t b_char,
+                                   const PatternMatch& pm) -> Result<void> {
+                set_match_params(ctx().params, *pat, s, b, e - b, pm, opts().get(OPT_KSH_ARRAYS),
+                                 b_char);
+                return {};
+              };
+              return get_match(s, *pat, o == '%', longest, fl, *nth, mb,
+                               refs ? &set_refs : nullptr);
+            });
+          } else if (o == '/') {
+            if (nounset_error)
+              return s::unexpected(subst_error(label + ": parameter not set"));
+            join_dq();
+            strv body = rest.substr(1);
+            bool global = false;
+            char anchor = colon ? 'w' : 0;
+            if (not colon and not body.empty() and body[0] == '/') {
+              global = true;
+              body.remove_prefix(1);
+            }
+            // `#` or `%` anchors, after `//` too (${y//#/Z} is Zabc, as zsh).
+            if (not body.empty() and (body[0] == '#' or body[0] == '%')) {
+              anchor = body[0];
+              body.remove_prefix(1);
+              // `#%`: both ends, the whole value.
+              if (anchor == '#' and not body.empty() and body[0] == '%') {
+                anchor = 'w';
+                body.remove_prefix(1);
+              }
+            }
+            s::size_t slash = strv::npos;
+            for (s::size_t k = 0; k < body.size(); ++k) {
+              if (body[k] == '\\') { ++k; continue; }
+              if (body[k] == '/') { slash = k; break; }
+            }
+            auto pat = operand_pattern(body.substr(0, slash), false);
+            if (not pat) return s::unexpected(pat.error());
+            auto nth = nth_match(fl);
+            if (not nth) return s::unexpected(nth.error());
+            strv repl_text = slash != strv::npos ? body.substr(slash + 1) : strv{};
+            if (pat->backrefs() or pat->sets_match()) {
+              // (#b) and (#m): the replacement is expanded for each match, with
+              // $match and $MATCH set to it.
+              opt<ShellError> err;
+              each(v, [&](const str& s) {
+                if (err) return s;
+                auto r = replace_each(s, *pat, repl_text, dq, global, anchor, fl.m_substr, *nth);
+                if (not r) {
+                  err = r.error();
+                  return s;
+                }
+                return *r;
+              });
+              if (err) return s::unexpected(*err);
+            } else {
+              str repl;
+              if (slash != strv::npos) {
+                auto r = replacement(repl_text, dq);
+                if (not r) return s::unexpected(r.error());
+                repl = s::move(*r);
+              }
+              bool mb = opts().multibyte();
+              each(v, [&](const str& s) {
+                return replace(s, *pat, repl, global, anchor, mb, fl.m_substr, *nth);
+              });
+            }
+          } else if (colon and o == 0) {
+            return s::unexpected(subst_error("unrecognized modifier"));
+          } else if (colon and (s::isdigit(static_cast<unsigned char>(o))
+                                or strv(" ($\"'").find(o) != strv::npos)) {
+            // ${x:offset} / ${x:offset:length}, 0-based.
+            if (nounset_error)
+              return s::unexpected(subst_error(label + ": parameter not set"));
+            join_dq();
+            s::size_t c2 = find_top_colon(rest);
+            auto off = arith(rest.substr(0, c2));
+            if (not off) return s::unexpected(off.error());
+            opt<s::int64_t> len;
+            if (c2 != strv::npos) {
+              auto l = arith(rest.substr(c2 + 1));
+              if (not l) return s::unexpected(l.error());
+              len = *l;
+            }
+            // [b, e) of n items.  n + x cannot overflow for n >= 0 and x < 0,
+            // and b + len is only formed when it stays below n.
+            s::int64_t b = 0, e = 0;
+            auto cut = [&](s::int64_t n) -> Result<void> {
+              b = *off < 0 ? s::max<s::int64_t>(0, n + *off) : s::min(*off, n);
+              if (not len)       e = n;
+              else if (*len < 0) e = n + *len;
+              else               e = *len >= n - b ? n : b + *len;
+              if (e < b) {
+                if (len and *len < 0)
+                  return s::unexpected(subst_error("substring expression: "
+                      + s::to_string(e) + " < " + s::to_string(b)));
+                e = b;
+              }
+              return {};
+            };
+            // $@ and $* count $0 as offset 0, as zsh (and bash) do.
+            if (v.array and not nested and (name == "@" or name == "*"))
+              v.arr.insert(v.arr.begin(), get_param("0", ParamFlags{}).scalar);
+            if (v.array) {
+              if (auto r = cut(static_cast<s::int64_t>(v.arr.size())); not r)
+                return s::unexpected(r.error());
+              v.make_array(vec<str>(v.arr.begin() + b, v.arr.begin() + e));
+            } else {
+              Chars cs{v.scalar, opts().multibyte()};
+              if (auto r = cut(static_cast<s::int64_t>(cs.size())); not r)
+                return s::unexpected(r.error());
+              v.make_scalar(cs.sub(static_cast<s::size_t>(b), static_cast<s::size_t>(e - b)));
+            }
+          } else if (colon and strv("htreulqQaAcPs&gwWfF").find(o) != strv::npos) {
+            if (nounset_error)
+              return s::unexpected(subst_error(label + ": parameter not set"));
+            join_dq();
+            // :h :t :r :e :u :l :q :Q :a :A :c :P modifiers, chained (`:t:r`),
+            // plus :s/pat/repl/ (and :gs/pat/repl/ for global), the
+            // history-style substitution modifier (M13 Phase 13a), and :& for
+            // "repeat the last :s".
+            // A separator's empty word goes through as a stand-in byte (zsh's
+            // Nularg): one left alone stays such a word; :e, :Q and the like
+            // make it a plain one.
+            auto nuls = v.nul_elems;
+            bool stand_in = v.array and nuls.size() == v.arr.size();
+            if (stand_in)
+              for (s::size_t k = 0; k < v.arr.size(); ++k)
+                if (v.nul_at(k)) v.arr[k] = "\x01";
+            // Never under (V) or (#); with text beside it, not where the
+            // words are joined (an assignment, [[ ]], case, (j)).  zsh
+            // expands the words again only after the later stages: where
+            // one of them changes the text (case, quoting, (D), padding, …)
+            // jfsh doesn't expand it at all, so it never runs a command zsh
+            // would not.
+            bool later_text = fl.upper or fl.lower or fl.capitalize or fl.quote or fl.unquote
+                           or fl.quote_pat or fl.dirabbr or fl.escapes_g or fl.prompt
+                           or fl.reeval or fl.pad_l.on or fl.pad_r.on or fl.split_words
+                           or fl.split or eq_split or fl.unique
+                           // (In an operand of a word that stays one word,
+                           // zsh's SH_WORD_SPLIT still cuts the tokens.)
+                           or (no_shwordsplit and opts().get(OPT_SHWORDSPLIT));
+            bool zsh_no_rescan = partial and (not v.array or single or fl.join);
+            subst_literal = fl.visible or fl.arith or later_text or zsh_no_rescan;
+            // (zsh would expand the words after those stages: a word with
+            // a substitution in it is left as main leaves it, not globbed.)
+            subst_deferred = not zsh_no_rescan;
+            subst_untok = fl.untokenizes();
+            subst_two_words = partial;
+            subst_unique = fl.unique;
+            subst_single = single or mode != Mode::Word;
+            mods_applied = 0;
+            auto r = apply_modifiers(v, op, dq);
+            subst_literal = subst_two_words = subst_unique = subst_single = subst_deferred =
+                subst_untok = false;
+            // (:Q removes a nested :s result's tokens.)
+            if (r and v.words_from_value and (mods_applied & MOD_UNQUOTE)) v.words.clear();
+            // (See Value::subst_code.)
+            if (r and (mods_applied & MOD_SUBST_CODE)) v.subst_code = true;
+            if (r and (mods_applied & MOD_SUBST_ESC)) v.subst_esc = true;
+            if (not r) return s::unexpected(r.error());
+            if (stand_in and v.array and nuls.size() == v.arr.size()) {
+              bool words = v.words.size() == v.arr.size();
+              // (:q leaves zsh's Nularg alone; :Q removes it.)
+              bool unquoted = op.find(":Q") != strv::npos;
+              for (s::size_t k = 0; k < v.arr.size(); ++k) {
+                if (not nuls[k]) continue;
+                if (v.arr[k] == "$'\\001'") v.arr[k] = "\x01";
+                nuls[k] = v.arr[k] == "\x01" and not unquoted;
+                s::erase(v.arr[k], '\x01');
+                if (not words) continue;
+                auto& w = v.words[k];
+                for (s::size_t c = w.text.size(); c-- > 0;)
+                  if (w.text[c] == '\x01') {
+                    w.text.erase(c, 1);
+                    w.lit.erase(w.lit.begin() + static_cast<s::ptrdiff_t>(c));
+                  }
+              }
+              v.nul_elems = s::move(nuls);
+            }
+          } else if (colon and s::isalpha(static_cast<unsigned char>(o))) {
+            return s::unexpected(
+                subst_error("unrecognized modifier `" + str(1, o) + "'"));
+          } else {
+            return s::unexpected(subst_error("bad substitution"));
           }
           return {};
         };
-        // $@ and $* count $0 as offset 0, as zsh (and bash) do.
-        if (v.array and not nested and (name == "@" or name == "*"))
-          v.arr.insert(v.arr.begin(), get_param("0", ParamFlags{}).scalar);
-        if (v.array) {
-          if (auto r = cut(static_cast<s::int64_t>(v.arr.size())); not r) return s::unexpected(r.error());
-          v.make_array(vec<str>(v.arr.begin() + b, v.arr.begin() + e));
-        } else {
-          Chars cs{v.scalar, opts().multibyte()};
-          if (auto r = cut(static_cast<s::int64_t>(cs.size())); not r) return s::unexpected(r.error());
-          v.make_scalar(cs.sub(static_cast<s::size_t>(b), static_cast<s::size_t>(e - b)));
-        }
-      } else if (colon and (strv("htreulqQaAcPs&").find(o) != strv::npos or o == 'g')) {
-        join_dq();
-        // :h :t :r :e :u :l :q :Q :a :A :c :P modifiers, chained (`:t:r`),
-        // plus :s/pat/repl/ (and :gs/pat/repl/ for global), the
-        // history-style substitution modifier (M13 Phase 13a), and :& for
-        // "repeat the last :s".
-        if (auto r = apply_modifiers(v, op); not r) return s::unexpected(r.error());
-      } else if (colon and s::isalpha(static_cast<unsigned char>(o))) {
-        return s::unexpected(
-            subst_error("unrecognized modifier `" + str(1, o) + "'"));
-      } else {
-        return s::unexpected(subst_error("bad substitution"));
+        if (auto r = others(); not r) return s::unexpected(r.error());
       }
     } else {
       if (nounset_error)
         return s::unexpected(subst_error(label + ": parameter not set"));
-      // M13 Phase 13a: don't pre-join arrays here — the (V)/(#)/(c)/(w)/
-      // (D) flags below work element-wise through each(), and the final
-      // dq-join at the end of this function still collapses the array
-      // into one word for the scalar `"..."` context.
+      // In double quotes an array without (@), [@] or $@ is joined as it
+      // is fetched (zsh's paramsubst, `qt && !getlen && isarr > 0`), so
+      // (q), (D), (V) and the like see one word; (j) and a split below
+      // join it themselves.
+      if (not (fl.join or fl.split or fl.split_words or (eq_split and eq_given))) join_dq();
     }
 
     if (length) {
       bool mb = opts().multibyte();
       s::size_t n = v.array ? v.arr.size() : Chars{v.scalar, mb}.size();
-      // (w) counts words and (c) characters, an array's elements being
-      // joined with spaces first.
-      if ((fl.count_w or fl.count_c) and (v.array or fl.count_w)) {
-        str all = v.scalar;
-        if (v.array) {
-          all.clear();
-          for (s::size_t k = 0; k < v.arr.size(); ++k) all += (k ? " " : "") + v.arr[k];
-        }
-        if (fl.count_c) {
-          n = Chars{all, mb}.size();
-        } else if (fl.split and not fl.split_sep.empty()) {
-          n = 0;
-          for (s::size_t b = 0;;) {
-            auto e = all.find(fl.split_sep, b);
-            if ((e == str::npos ? all.size() : e) > b) ++n;
-            if (e == str::npos) break;
-            b = e + fl.split_sep.size();
-          }
-        } else {
-          n = ifs_split(all, ifs()).size();
-        }
+      // (c) counts characters, an array's elements with a separator's
+      // length between them; (w) and (W) count words, an array's
+      // element by element (zsh's getlen 2, 3 and 4).
+      if (fl.count_c and v.array) {
+        s::size_t sl = fl.join ? Chars{fl.join_sep, mb}.size() : 1;
+        n = 0;
+        for (s::size_t k = 0; k < v.arr.size(); ++k)
+          n += (k ? sl : 0) + Chars{v.arr[k], mb}.size();
+      } else if (fl.count_w or fl.count_W) {
+        const str* sep = fl.split ? &fl.split_sep : nullptr;
+        str is = ifs();
+        s::int64_t words = 0;
+        bool ifs_mb = opts().get(OPT_MULTIBYTE);
+        if (v.array)
+          for (const auto& e : v.arr) words += wordcount(e, sep, fl.count_W, is, ifs_mb);
+        else
+          words = wordcount(v.scalar, sep, fl.count_W, is, ifs_mb);
+        n = static_cast<s::size_t>(words);
       }
       v.set = true;
       v.make_scalar(s::to_string(n));
@@ -3416,13 +5323,61 @@ struct Scan {
       return res;
     }
 
-    if (fl.join and v.array) {
-      str joined;
+    // (#) — each element evaluated as arithmetic, and the character with
+    // that code (zsh's substevalchar): above 127 under MULTIBYTE the
+    // UTF-8 character, else the byte.  An error ends the command without
+    // a message (zsh's noerrs), unless (X).
+    if (fl.arith) {
+      // (Out of line: each nested ${…} costs this function's frame.)
+      auto codes = [&]() __attribute__((noinline)) -> Result<void> {
+        opt<ShellError> err;
+        each(v, [&](const str& s) -> str {
+          if (err) return s;
+          auto r = math_eval(s, ctx().params, math_options(ctx()),
+                             &ctx().modules.math_funcs());
+          if (not r) {
+            err = fl.report_errors ? r.error() : ShellError{ErrorKind::BadSubstitution, ""};
+            return s;
+          }
+          s::int64_t n = r->as_int();
+          str out;
+          if (opts().multibyte() and n > 127)
+            utf8_append(out, static_cast<char32_t>(n & 0xffffffff));
+          else out += static_cast<char>(n);
+          return out;
+        });
+        if (err) return s::unexpected(*err);
+        return {};
+      };
+      if (auto r = codes(); not r) return s::unexpected(r.error());
+    }
+
+    // In a scalar assignment's value (zsh's ssub) an array is joined now,
+    // after the operators and (#), unless (@) keeps it apart or (j) joins
+    // it below; ${=x} and SH_WORD_SPLIT with $IFS empty or unset keep the
+    // elements apart (nojoin).  Nothing is split, sorted or made unique
+    // there.
+    if (single and v.array and not fl.at and not fl.join
+        and not (eq_split and ifs_unset_or_empty()))
+      assignment_join(v, res);
+
+    // Where an array a nested ${…} gave, joined here, had empty elements: an
+    // (s) or ${=x} piece there is a word of its own that a nested split
+    // keeps (zsh's MULTSUB_WS_AT_START/END).
+    vec<s::size_t> empty_elems;
+    auto note_empty_elems = [&](strv sep) {
+      // (One element alone is not joined: its empty word is a plain one.)
+      if (not subject_nested or fl.split_words or v.arr.size() < 2) return;
+      s::size_t at = 0;
       for (s::size_t k = 0; k < v.arr.size(); ++k) {
-        if (k) joined += fl.join_sep;
-        joined += v.arr[k];
+        if (k) at += sep.size();
+        if (v.arr[k].empty()) empty_elems.push_back(at);
+        at += v.arr[k].size();
       }
-      v.make_scalar(joined);
+    };
+    if (fl.join and v.array) {
+      note_empty_elems(fl.join_sep);
+      join_value(v, fl);
     }
     // Splitting (rule 11 of zsh's list).  An array is joined first unless
     // (@) keeps its elements apart.  In double quotes the pieces stay
@@ -3432,19 +5387,102 @@ struct Scan {
     // only its unquoted text; jfsh, like the base, splits none of it).
     bool dq_eq_split = dq and eq_split and eq_given and not from_operand;
     // (z) splits even where the word stays one word, as zsh's shsplit.
-    if (fl.split_words or ((fl.split or dq_eq_split) and not single)) {
-      if (v.array and not fl.at) {
-        str sep = ifs_first(), joined;
-        for (s::size_t k = 0; k < v.arr.size(); ++k) {
-          if (k) joined += sep;
-          joined += v.arr[k];
-        }
-        v.make_scalar(s::move(joined));
+    // A (~s:…:) separator with pattern characters is tokenized, and so
+    // never equals the value's text: nothing splits.
+    bool tok_nosplit = fl.tok_split and fl.split_sep.find_first_of("*?[]()|<>^#~") != str::npos;
+    char split_made = 0;   // 's' by (s), (f) or (z), '=' by ${=x}
+    bool split_empty_array = v.array and v.arr.empty();   // what a split here split
+    bool reorders = fl.sort_asc or fl.sort_desc or fl.sort_nocase or fl.sort_numeric
+                 or fl.sort_signed or fl.sort_index or fl.unique;
+    bool middle_empties = false;   // dq (s): drop the empty middle words last
+    vec<bool> null_pieces;   // ${=x}'s: which words IFS whitespace left
+    s::size_t split_count = 0;   // the words the split made, before (u)
+    vec<bool> kept_empties;  // (s)'s: empty words an empty element made
+    vec<bool> empty_pre_e;   // which words were empty before (e) expanded them
+    // Unquoted, ${=x} (or SH_WORD_SPLIT) splits before the words are
+    // sorted, made unique, padded or quoted with (q) and (D), every piece
+    // kept until then (an empty one quoted is `''`).
+    bool early_eq_split = not dq and eq_split
+                      and (fl.quote or fl.dirabbr or reorders or fl.pad_l.on or fl.pad_r.on
+                           // ((e) of a nested ${…}'s words works on them as
+                           // they are: the inner one split them.)
+                           or (fl.reeval and not (subject_nested and v.array)));
+    if (fl.split_words
+        or ((fl.split or dq_eq_split or early_eq_split) and not single and not tok_nosplit)) {
+      keep_split_marks(v);
+      // An array is joined first, for ${=x} even with (@) (zsh splits the
+      // words joined with $IFS's first character); (s) with (@) splits
+      // each element.
+      // With $IFS set and empty a ${=x} split keeps the elements apart
+      // (zsh's nojoin), but for (@).
+      bool eq_only = not fl.split and not fl.split_words;
+      bool nojoin = eq_only and not fl.at and ifs().empty();
+      bool of_array = v.array;
+      // Unquoted, (z) lexes each element on its own (zsh's bufferwords per
+      // element); in double quotes the joined value.
+      bool z_each = fl.split_words and not dq and not (fl.split and not single);
+      if (v.array and not nojoin and not z_each and (not fl.at or eq_only)) {
+        str sep = ifs_first();
+        note_empty_elems(sep);
+        v.make_scalar(join_words(v.arr, sep));
       }
+      s::size_t elem_at = 0;   // the next of empty_elems to reach
       vec<str> out;
+      vec<bool> nuls;          // early_eq_split's separator-made empties
       for (auto& s : v.list()) {
         if (not fl.split and not fl.split_words) {
-          for (auto& p : ifs_pieces(s, ifs())) out.push_back(s::move(p.text));
+          auto pieces = ifs_pieces(s, ifs(), opts().get(OPT_MULTIBYTE));
+          // An element kept apart is a word, empty or not (a real one,
+          // not a separator's).
+          bool whole_empty = nojoin and pieces.empty();
+          if (whole_empty) pieces.push_back({"", true, 0});
+          // An empty element of a nested array is an empty word, even
+          // where IFS whitespace around it leaves no piece (but not one
+          // glued to a piece's text).
+          vec<bool> elem_piece(pieces.size(), false);
+          for (s::size_t at : dq ? empty_elems : vec<s::size_t>{}) {
+            s::size_t k = 0;
+            while (k < pieces.size() and pieces[k].at + pieces[k].text.size() < at) ++k;
+            if (k < pieces.size() and pieces[k].at == at and pieces[k].text.empty()) {
+              elem_piece[k] = true;
+            } else if (k < pieces.size() and not pieces[k].text.empty() and pieces[k].at <= at) {
+              // glued
+            } else {
+              pieces.insert(pieces.begin() + static_cast<s::ptrdiff_t>(k), IfsPiece{"", true, at});
+              elem_piece.insert(elem_piece.begin() + static_cast<s::ptrdiff_t>(k), true);
+            }
+          }
+          for (s::size_t k = 0; k < pieces.size(); ++k) {
+            auto& p = pieces[k];
+            if (elem_piece[k]) {
+              kept_empties.resize(out.size() + 1);
+              kept_empties.back() = true;
+            }
+            // (In double quotes the element's word is zsh's nulstring.)
+            bool sep_empty = p.keep and p.text.empty() and not whole_empty;
+            nuls.push_back(elem_piece[k] ? dq : (early_eq_split or dq) and sep_empty);
+            out.push_back(s::move(p.text));
+            null_pieces.push_back(not p.keep and not elem_piece[k]);
+          }
+          continue;
+        }
+        // (In a word that stays one word nothing splits: (z) alone.)
+        if (fl.split_words and fl.split and not single) {
+          // (s)/(f) with (z): split at the separator, then (z) each piece
+          // (zsh's sepsplit, then bufferwords per piece).
+          vec<str> pieces;
+          if (fl.split_sep.empty()) {
+            Chars cs{s, opts().multibyte()};
+            for (s::size_t k = 0; k < cs.size(); ++k) pieces.push_back(cs.sub(k, 1));
+          } else {
+            for (s::size_t b = 0;;) {
+              auto e = s.find(fl.split_sep, b);
+              pieces.push_back(s.substr(b, e == str::npos ? str::npos : e - b));
+              if (e == str::npos) break;
+              b = e + fl.split_sep.size();
+            }
+          }
+          for (auto& p : pieces) z_words(p, fl.z_opts, out);
           continue;
         }
         if (fl.split_words) {
@@ -3456,54 +5494,100 @@ struct Scan {
           for (s::size_t k = 0; k < cs.size(); ++k) out.push_back(cs.sub(k, 1));
           continue;
         }
-        for (auto& part : split_on(s, fl.split_sep)) out.push_back(s::move(part));
+        for (s::size_t b = 0;;) {
+          auto e = s.find(fl.split_sep, b);
+          // Both go up: a cursor, not a search.
+          while (elem_at < empty_elems.size() and empty_elems[elem_at] < b) ++elem_at;
+          bool empty_piece = e == b or (e == str::npos and b == s.size());
+          bool at_elem = empty_piece and elem_at < empty_elems.size()
+                     and empty_elems[elem_at] == b;
+          if (at_elem) {
+            kept_empties.resize(out.size() + 1);
+            kept_empties.back() = true;
+          }
+          out.push_back(s.substr(b, e == str::npos ? str::npos : e - b));
+          if (e == str::npos) break;
+          b = e + fl.split_sep.size();
+        }
       }
-      if (not dq)
+      if (not dq and not early_eq_split) {
         s::erase_if(out, [](const str& p) { return p.empty(); });
-      else if (fl.split and not fl.at and out.size() > 2)
-        out.erase(s::remove_if(out.begin() + 1, out.end() - 1,
-                               [](const str& p) { return p.empty(); }),
-                  out.end() - 1);
-      if (dq and out.empty()) out.emplace_back();
-      v.make_array(s::move(out));
-      eq_split = false;
-      if (dq) res.keep_separate = true;
-    }
-    if (fl.upper or fl.lower or fl.capitalize) {
-      char how = fl.upper ? 'U' : fl.lower ? 'L' : 'C';
-      bool mb = opts().multibyte();
-      each(v, [&](const str& s) { return map_case(s, how, mb); });
-    }
-    // Sorting; (i) and (n) alone sort ascending too.
-    if (v.array and (fl.sort_asc or fl.sort_desc or fl.sort_nocase or fl.sort_numeric)) {
-      bool mb = opts().multibyte();
-      // Without (n) the strxfrm() keys compare bytewise, which is much
-      // cheaper than strcoll() per comparison.
-      vec<s::pair<str, s::size_t>> keys;
-      keys.reserve(v.arr.size());
-      for (s::size_t k = 0; k < v.arr.size(); ++k) {
-        str key = fl.sort_nocase ? map_case(v.arr[k], 'L', mb) : v.arr[k];
-        keys.emplace_back(fl.sort_numeric ? s::move(key) : collate_key(key), k);
+      } else if (dq and fl.split and not fl.at and out.size() > 2) {
+        // Those still empty once quoted and padded (zsh's paramsubst
+        // drops them last), here when the words keep their order.
+        if (reorders) erase_middle_empties(out);
+        else          middle_empties = true;
       }
-      s::stable_sort(keys.begin(), keys.end(), [&](const auto& a, const auto& b) {
-        if (not fl.sort_numeric) return a.first < b.first;
-        if (fl.sort_nocase and a.first == b.first) return false;
-        return collate(a.first, b.first, true) < 0;
+      // So does (q) of an early split that made no words (zsh quotes the
+      // empty value it split; with $IFS empty nothing was joined).
+      if ((dq or (early_eq_split and fl.quote and not nojoin)) and out.empty()) out.emplace_back();
+      if (early_eq_split and out.empty() and not fl.quote and not (of_array and nojoin)) {
+        // Nothing to sort or pad: the empty value (an array joined) stays,
+        // to split as late as before (nested, an outer ${…} still sees
+        // its empty word).
+        v.make_scalar({});
+      } else {
+        split_made = fl.split or fl.split_words ? 's' : '=';
+        split_count = out.size();
+        v.make_array(s::move(out));
+        v.words.clear();   // (an operand's or :s's words are split now)
+        split_marks_to_words(v);
+        if (nuls.size() == v.arr.size()) v.nul_elems = s::move(nuls);
+        eq_split = false;
+        if (dq) res.keep_separate = true;
+      }
+    }
+    if (fl.upper or fl.lower or fl.capitalize) map_value_case(v, fl);
+    if (fl.escapes_g or fl.prompt) {
+      // (g) and (%) (out of line, as the operators).
+      auto escapes = [&]() __attribute__((noinline)) {
+        if (fl.escapes_g) {
+          int how = (fl.escapes_g->find('o') != str::npos ? GETKEY_OCTAL_ESC : 0)
+                  | (fl.escapes_g->find('e') != str::npos ? GETKEY_EMACS : 0)
+                  | (fl.escapes_g->find('c') != str::npos ? GETKEY_CTRL : 0);
+          each(v, [how](const str& s) { return getkeystring(s, how); });
+        }
+        // (%) — prompt escapes, as `print -P` expands them; one (%) with
+        // PROMPT_PERCENT on and PROMPT_SUBST and PROMPT_BANG off, (%%) with the
+        // options as they are (zsh's presc).
+        if (fl.prompt) {
+          auto& o = ctx().opts;
+          bool sub = o.get(OPT_PROMPTSUBST), bang = o.get(OPT_PROMPTBANG),
+               pct = o.get(OPT_PROMPTPERCENT);
+          if (fl.prompt < 2) {
+            o.assign(OPT_PROMPTPERCENT, true);
+            o.assign(OPT_PROMPTSUBST, false);
+            o.assign(OPT_PROMPTBANG, false);
+          }
+          each(v, [&](const str& s) { return ex.exec().expand_prompt(s); });
+          o.assign(OPT_PROMPTSUBST, sub);
+          o.assign(OPT_PROMPTBANG, bang);
+          o.assign(OPT_PROMPTPERCENT, pct);
+        }
+      };
+      escapes();
+    }
+
+    if (fl.unquote) {
+      // A quote that is never closed leaves the word as it is (zsh's
+      // parse_subst_string fails); with (X) that is the error.
+      opt<ShellError> err;
+      each(v, [&](const str& s) -> str {
+        if (err) return s;
+        if (char q = unclosed_quote(s)) {
+          if (fl.report_errors) err = subst_error(str("unmatched ") + q);
+          return s;
+        }
+        // A backslash with nothing after it goes (zsh's parse_subst_string),
+        // but not inside an unclosed `$(` (`$(a \`).
+        s::size_t trailing = 0;
+        while (trailing < s.size() and s[s.size() - 1 - trailing] == '\\') ++trailing;
+        if (trailing % 2 and not unclosed_command_subst(s))
+          return remove_quotes(strv(s).substr(0, s.size() - 1));
+        return remove_quotes(s);
       });
-      vec<str> sorted;
-      sorted.reserve(keys.size());
-      for (auto& [_, k] : keys) sorted.push_back(s::move(v.arr[k]));
-      if (fl.sort_desc) s::reverse(sorted.begin(), sorted.end());
-      v.arr = s::move(sorted);
+      if (err) return s::unexpected(*err);
     }
-    if (v.array and fl.unique) {
-      uset<str> seen;
-      vec<str> out;
-      for (auto& e : v.arr) if (seen.insert(e).second) out.push_back(e);
-      v.arr = s::move(out);
-    }
-    if (fl.unquote) each(v, [](const str& s) { return remove_quotes(s); });
-    if (fl.escapes_g) each(v, [](const str& s) { return c_escapes(s); });
     if (fl.quote_pat) {
       each(v, [](const str& s) {
         str out;
@@ -3516,84 +5600,202 @@ struct Scan {
     }
     bool mb = opts().multibyte();
     // An empty word quotes as '' so that it survives being read back.
-    if (fl.quote == -1) each(v, [](const str& s) { return quote_minimal(s); });
-    else if (fl.quote == -2) each(v, [&](const str& s) { return quote_plus(s, mb); });
+    // Quoted, an empty array that is not kept apart ((@), [@], $@) is one
+    // empty word (zsh's quoting of its scalar form), but not under ${^…}
+    // or when an empty array was split here.
+    // (An early ${=x} split settled it above.)
+    if (fl.quote and v.array and v.arr.empty() and not res.keep_separate and not rc_expand
+        and not (split_made and split_empty_array) and not (early_eq_split and split_made))
+      v.make_array({str{}});
+    // (q), (q-), (q+) and (D) leave a separator's empty word empty (zsh
+    // quotes its nulstring as it is).
+    auto each_but_nul = [&](auto fn) {
+      if (not v.array or v.nul_elems.size() != v.arr.size()) return each(v, fn);
+      for (s::size_t k = 0; k < v.arr.size(); ++k)
+        if (not v.nul_at(k)) v.arr[k] = fn(v.arr[k]);
+    };
+    if (fl.quote == -3) each(v, [](const str& s) { return "'" + s + "'"; });
+    else if (fl.quote == -1) each_but_nul([](const str& s) { return quote_minimal(s); });
+    else if (fl.quote == -2) {
+      bool rc = opts().get(OPT_RCQUOTES);
+      each_but_nul([&](const str& s) { return quote_plus(s, mb, rc); });
+    }
     else if (fl.quote == 1)
-      each(v, [&](const str& s) { return s.empty() ? str("''") : quote_backslash(s, mb); });
+      each_but_nul([&](const str& s) { return s.empty() ? str("''") : quote_backslash(s, mb); });
     else if (fl.quote == 2) each(v, [](const str& s) { return quote_single(s); });
     else if (fl.quote == 3) each(v, [](const str& s) { return quote_double(s); });
     else if (fl.quote >= 4) each(v, [&](const str& s) { return quote_dollar(s, mb); });
 
-    // (D) — abbreviate home-relative paths as `~` / `~user`.  Only the
-    // shell's own $HOME is consulted; the named-dir table is M17.
+    // (D): $HOME as `~`, and the rest quoted with backslashes (zsh's
+    // substnamedir and quotestring).  Only the shell's own $HOME is
+    // consulted; the named-dir table is M17.
     if (fl.dirabbr) {
       str home;
       if (auto p = ctx().params.lookup("HOME"); p and p->get().is_set())
         home = p->get().scalar();
-      if (not home.empty()) {
-        each(v, [&](str s) -> str {
-          if (s.size() >= home.size() and s.compare(0, home.size(), home) == 0
-              and (s.size() == home.size() or s[home.size()] == '/'))
-            return "~" + s.substr(home.size());
-          return s;
-        });
-      }
-    }
-
-    // (V) — make non-printables visible: C-escapes, and an empty string
-    // becomes `''` so it survives splitting.
-    if (fl.visible) {
-      each(v, [](str s) -> str {
-        if (s.empty()) return "''";
+      // A :s replacement's active characters (zsh's tokens) stay as they
+      // are; the rest is quoted.
+      const vec<Field>* marks = dirabbr_marks(v);
+      s::size_t at = 0;
+      auto quote = [&](strv s, s::size_t from) {
+        const vec<bool>* lit = marks ? &(*marks)[at].lit : nullptr;
+        if (not lit or s::all_of(lit->begin(), lit->end(), [](bool l) { return l; }))
+          return quote_backslash(s, mb);
+        // Tokens: an active character but blanks, and the whole of an
+        // active `${…}`.
+        vec<bool> tok(s.size());
+        for (s::size_t k = 0; k < s.size(); ++k) {
+          tok[k] = not (*lit)[from + k] and s[k] != ' ' and s[k] != '\t' and s[k] != '\n';
+          // (A `${…}`, `$(…)` or backquoted group is one token.)
+          s::size_t e = strv::npos;
+          if (tok[k] and s[k] == '$' and k + 1 < s.size() and (s[k + 1] == '{' or s[k + 1] == '('))
+            e = find_close(s, k + 1);
+          else if (tok[k] and s[k] == '`')
+            e = s.find('`', k + 1);
+          if (e != strv::npos) {
+            for (s::size_t q = k + 1; q <= e; ++q) tok[q] = true;
+            k = e;
+          }
+        }
         str out;
-        for (char ch : s) {
-          auto c = static_cast<unsigned char>(ch);
-          if      (c == '\t') out += "\\t";
-          else if (c == '\n') out += "\\n";
-          else if (c == '\r') out += "\\r";
-          else if (c == '\\') out += "\\\\";
-          else if (c < 0x20 or c == 0x7f) {
-            char buf[8]; s::snprintf(buf, sizeof buf, "\\x%02x", c);
-            out += buf;
-          } else out += static_cast<char>(c);
+        for (s::size_t k = 0; k < s.size();) {
+          s::size_t e = k;
+          while (e < s.size() and tok[e] == tok[k]) ++e;
+          out += tok[k] ? str(s.substr(k, e - k)) : quote_backslash(s.substr(k, e - k), mb);
+          k = e;
         }
         return out;
+      };
+      each_but_nul([&](str s) -> str {
+        str r;
+        if (not home.empty() and s.size() >= home.size() and s.compare(0, home.size(), home) == 0
+            and (s.size() == home.size() or s[home.size()] == '/'))
+          r = "~" + quote(strv(s).substr(home.size()), home.size());
+        else
+          r = quote(s, 0);
+        ++at;
+        return r;
       });
+      subst_marks.clear();
     }
 
-    // (#) — arithmetic-evaluate each element.  Errors fall through to 0
-    // as zsh does when a non-numeric word appears in arithmetic context.
-    if (fl.arith) {
-      each(v, [&](const str& s) -> str {
-        auto r = math_eval(s, ctx().params, math_options(ctx()),
-                           &ctx().modules.math_funcs());
-        if (not r) return "0";
-        return format_math(*r);
-      });
+    // (V) — make non-printables visible, as zsh's nicedup.
+    if (fl.visible) {
+      each(v, [](const str& s) { return nice_format(s); });
+      v.words.clear();   // (zsh doesn't glob what (V) made)
     }
+    // Nor after (Q), (e), (%), (g) or (z): a :s result's tokens go.
+    if (v.words_from_value and fl.untokenizes()) v.words.clear();
+    // (Q), (%), (g) and (z) make a replacement's code plain text (zsh's
+    // tokens go): nothing is cut apart any more.
+    // (For an outer (e); this one's own runs before them, zsh's tokens
+    // still broken.)
+    // (Not under SH_WORD_SPLIT unquoted, where zsh's tokens stay cut.)
+    if ((fl.unquote or fl.prompt or fl.escapes_g or fl.split_words) and not fl.reeval
+        and (dq or not opts().get(OPT_SHWORDSPLIT)))
+      clear_subst_marks(v);
 
-    // (c) — replace each element with its character length (same semantic
-    // as ${#x}, but per-element for arrays).
-    if (fl.count_c) {
-      each(v, [&](const str& s) { return s::to_string(Chars{s, mb}.size()); });
+    // Sorting, as zsh's strmetasort, and (u): after the quoting, (D), (V),
+    // (#) and (%), before (e) and padding (zsh's order); (i), (n) and (-)
+    // alone sort ascending too.  Not in a scalar assignment's value (zsh's
+    // ssub), even with (@).
+    bool sortable = v.array and not single;
+    // A separator's empty word sorts as zsh's nulstring, its Nularg byte,
+    // inside the quotes (qq) and up put around it (unless (Q), (%) or (V)
+    // made it a plain empty one first); its flag follows it, and (u)
+    // tells it from a real word.
+    bool nul_sorted = sortable and reorders and v.nul_elems.size() == v.arr.size()
+                  and s::find(v.nul_elems.begin(), v.nul_elems.end(), true) != v.nul_elems.end();
+    bool nul_plain = fl.unquote or fl.prompt or fl.visible;
+    auto sort_key = [&](s::size_t k) -> str {
+      if (not nul_sorted or nul_plain or not v.nul_elems[k]) return v.arr[k];
+      str key = v.arr[k];
+      key.insert(key.empty() ? 0 : key.size() - 1, "\xa1");
+      return key;
+    };
+    auto permute = [&](const vec<s::size_t>& order) {
+      vec<str> arr;
+      vec<bool> nuls;
+      for (s::size_t k : order) {
+        arr.push_back(s::move(v.arr[k]));
+        if (nul_sorted) nuls.push_back(v.nul_elems[k]);
+      }
+      v.arr = s::move(arr);
+      if (nul_sorted) v.nul_elems = s::move(nuls);
+    };
+    // (u) first, then the order (zsh uniques before it sorts).
+    if (sortable and fl.unique) {
+      vec<s::size_t> keep;
+      if (nul_sorted and not nul_plain) {
+        uset<str> seen;
+        for (s::size_t k = 0; k < v.arr.size(); ++k)
+          if (seen.insert((v.nul_elems[k] ? "1" : "0") + v.arr[k]).second) keep.push_back(k);
+      } else {
+        uset<strv> seen;
+        for (s::size_t k = 0; k < v.arr.size(); ++k)
+          if (seen.insert(v.arr[k]).second) keep.push_back(k);
+      }
+      permute(keep);
     }
-
-    // (w) — count words in each element (after `ifs`-style split).  For a
-    // scalar this ends up with a single count; for an array, per-element.
-    if (fl.count_w) {
-      str sep = ifs();
-      each(v, [&](const str& s) {
-        return s::to_string(ifs_split(s, sep).size());
-      });
+    if (sortable and fl.sort_index) {
+      if (fl.sort_desc) {
+        s::reverse(v.arr.begin(), v.arr.end());
+        if (nul_sorted) s::reverse(v.nul_elems.begin(), v.nul_elems.end());
+      }
+    } else if (sortable and (fl.sort_asc or fl.sort_desc or fl.sort_nocase or fl.sort_numeric
+                            or fl.sort_signed)) {
+      int how = (fl.sort_desc ? SORTIT_BACKWARDS : 0) | (fl.sort_nocase ? SORTIT_IGNORING_CASE : 0)
+              | (fl.sort_numeric ? SORTIT_NUMERICALLY : 0)
+              | (fl.sort_signed ? SORTIT_NUMERICALLY_SIGNED : 0);
+      if (nul_sorted) {
+        vec<str> keys;
+        for (s::size_t k = 0; k < v.arr.size(); ++k) keys.push_back(sort_key(k));
+        permute(strmetasort_order(keys, how));
+      } else {
+        strmetasort(v.arr, how);
+      }
     }
-
-    // (%) — prompt escapes, as `print -P` expands them.
-    if (fl.prompt)
-      each(v, [&](const str& s) { return ex.exec().expand_prompt(s); });
-
     // (e) — parameter, command and arithmetic expansion of the value, with
     // quotes left as they are.
-    if (fl.reeval) {
+    // Unquoted, zsh scans the result again in the word (paramsubst's
+    // `*str = getdata(n)`), so a substitution's output splits into words
+    // there while the rest of the text stays as it is.
+    // The words are values then: (~) and (=) still glob and split them.
+    auto substitutes = [](const str& e) {
+      return e.find('$') != str::npos or e.find('`') != str::npos;
+    };
+    // An (e) over split :s pieces with substitutions in them leaves them as
+    // text (zsh's tokens are cut apart there; main leaves them too).
+    // (Where the word stays one word nothing splits at $IFS.)
+    // (`single` there: a nested ${…}'s or an operand's unsplit value in a
+    // word that stays one word.)
+    if (fl.reeval
+        and not reeval_allowed(v, dq or single,
+                               single and not dq and (subject_nested or from_operand)
+                                   and not v.array))
+      fl.reeval = false;
+    // zsh drops empty split words by what they were before (e).
+    if (fl.reeval and v.array)
+      for (const auto& w : v.arr) empty_pre_e.push_back(w.empty());
+    vec<str> reeval_list = fl.reeval and not dq and mode == Mode::Word ? v.list() : vec<str>{};
+    if (s::any_of(reeval_list.begin(), reeval_list.end(), substitutes)) {
+      vec<str> out;
+      // (Out of line: each nested ${…} costs this function's frame.)
+      auto rescan = [&]() __attribute__((noinline)) -> Result<void> {
+        for (const auto& e : reeval_list) {
+          Scan sub{ex, Mode::Word};
+          auto word = reeval_word(e, opts().get(OPT_KSH_ARRAYS), opts().get(OPT_POSIXIDENTIFIERS));
+          if (not word) return s::unexpected(subst_error("bad substitution"));
+          if (auto r = sub.scan(*word); not r) return s::unexpected(r.error());
+          for (auto& f : sub.fields) out.push_back(s::move(f.text));
+        }
+        return {};
+      };
+      if (auto r = rescan(); not r) return s::unexpected(r.error());
+      if (out.size() == 1 and not v.array) v.make_scalar(out[0]);
+      else v.make_array(out);
+      res.keep_separate = true;
+    } else if (fl.reeval) {
       opt<ShellError> err;
       each(v, [&](const str& s) {
         auto r = err ? Result<str>(s) : expand_scalar(s, Mode::Heredoc);
@@ -3605,34 +5807,35 @@ struct Scan {
 
     // In double quotes a split result is joined again unless (@) is given.
     if (dq and v.array and not res.keep_separate) {
-      str sep = ifs_first(), joined;
-      for (s::size_t k = 0; k < v.arr.size(); ++k) {
-        if (k) joined += sep;
-        joined += v.arr[k];
-      }
-      v.make_scalar(joined);
+      mark_cut_join(v);
+      v.make_scalar(join_words(v.arr, ifs_first()));
     }
+    // So is a scalar assignment's array that nojoin or (@) kept apart (zsh
+    // pads the joined value).
+    if (single and v.array and not fl.join) assignment_join(v, res);
 
     // (l:n:) and (r:n:) — padding, after double-quoted joining.  With both
     // the word is split in the middle and each half padded on its side.
     if (fl.pad_l.on or fl.pad_r.on) {
+      // As zsh's get_intarg: a negative width counts as positive, and 0
+      // pads nothing.
       auto width = [&](const ParamFlags::Pad& p) -> Result<s::size_t> {
         auto n = arith(p.width);
         if (not n) return s::unexpected(n.error());
-        return static_cast<s::size_t>(s::max<s::int64_t>(*n, 0));
+        return static_cast<s::size_t>(*n < 0 ? -*n : *n);
       };
       opt<s::size_t> wl, wr;
       if (fl.pad_l.on) {
         auto w = width(fl.pad_l);
         if (not w) return s::unexpected(w.error());
-        wl = *w;
+        if (*w) wl = *w;
       }
       if (fl.pad_r.on) {
         auto w = width(fl.pad_r);
         if (not w) return s::unexpected(w.error());
-        wr = *w;
+        if (*w) wr = *w;
       }
-      each(v, [&](const str& s) {
+      auto pad = [&](const str& s) {
         if (wl and wr) {
           Chars cs{s, mb};
           s::size_t half = cs.size() / 2;
@@ -3640,14 +5843,106 @@ struct Scan {
                + pad_word(cs.sub(half, cs.size()), *wr, fl.pad_r, false, mb);
         }
         return wl ? pad_word(s, *wl, fl.pad_l, true, mb) : pad_word(s, *wr, fl.pad_r, false, mb);
-      });
+      };
+      if (wl or wr) {
+        if (not v.array or v.nul_elems.size() != v.arr.size()) {
+          each(v, pad);
+        } else {
+          // A separator's empty word counts as one character, zsh's Nularg,
+          // which goes again after (a stand-in byte here).
+          for (s::size_t k = 0; k < v.arr.size(); ++k) {
+            if (not v.nul_at(k)) {
+              v.arr[k] = pad(v.arr[k]);
+              continue;
+            }
+            str padded = pad("\x01");
+            auto at = wl ? padded.rfind('\x01') : padded.find('\x01');
+            if (at != str::npos) padded.erase(at, 1);
+            v.arr[k] = s::move(padded);
+          }
+        }
+      }
     }
 
+    // (e), (V), (Q) and (%) rewrite an empty element's word: zsh then
+    // drops it as any other.
+    if (fl.reeval or fl.visible or fl.unquote or fl.prompt) {
+      kept_empties.clear();
+      // In double quotes, without (@), a separator's empty words in the
+      // middle go then too.
+      if (dq and not fl.at and v.array and v.arr.size() > 2) {
+        vec<str> kept;
+        for (s::size_t k = 0; k < v.arr.size(); ++k)
+          if (k == 0 or k + 1 == v.arr.size() or not v.nul_at(k)) kept.push_back(s::move(v.arr[k]));
+        v.arr = s::move(kept);
+      }
+      v.nul_elems.clear();
+    }
+    // (This level's flags only: an outer ${=…} makes its own.)
+    v.nul_gone = fl.reeval or fl.visible or fl.unquote or fl.prompt;
+    // Reordered, as many empty words stay as empty elements made.
+    auto quota = static_cast<s::size_t>(s::count(kept_empties.begin(), kept_empties.end(), true));
+    // A word empty now and before (e), and not one an empty element made.
+    auto droppable = [&](s::size_t k) {
+      if (not v.arr[k].empty()) return false;
+      if (empty_pre_e.size() == v.arr.size() and not empty_pre_e[k]) return false;
+      if (reorders) {
+        if (quota == 0) return true;
+        --quota;
+        return false;
+      }
+      return k >= kept_empties.size() or not kept_empties[k];
+    };
+    auto drop_words = [&](bool middle_only) {
+      vec<str> kept;
+      for (s::size_t k = 0; k < v.arr.size(); ++k) {
+        bool edge = k == 0 or k + 1 == v.arr.size();
+        if ((middle_only and edge) or not droppable(k)) kept.push_back(s::move(v.arr[k]));
+      }
+      v.arr = s::move(kept);
+    };
+    // The nested drop takes in the middle one (one pass: the per-word
+    // marks follow the words).
+    // (Under ${^…} and RC_EXPAND_PARAM too.)
+    bool nested_drop = nested_split and split_made == 's' and not fl.at
+                   and v.array and v.arr.size() > 1;
+    if (nested_drop)
+      drop_words(false);
+    else if (middle_empties and v.array and v.arr.size() > 2)
+      drop_words(true);
+    // Nested in another ${…} in double quotes, without (@), a split's
+    // empty words go once the words are final, as unquoted (zsh's
+    // multsub): any (s) or (f) left, and those IFS whitespace left for
+    // ${=x} (not with $IFS unset; a separator's stay).  A single word stays.
+    if (nested_split and split_made and not fl.at and v.array
+        and s::max(v.arr.size(), split_count) > 1) {
+      if (split_made == 's') {
+        // (above)
+      } else if (ctx().params.lookup("IFS").has_value()) {
+        vec<str> kept;
+        if (not reorders and null_pieces.size() == v.arr.size()) {
+          for (s::size_t k = 0; k < v.arr.size(); ++k)
+            if (not null_pieces[k] or not v.arr[k].empty()) kept.push_back(s::move(v.arr[k]));
+        } else {
+          // Reordered: as many empty words go as whitespace left.
+          auto n = static_cast<s::size_t>(s::count(null_pieces.begin(), null_pieces.end(), true));
+          for (auto& w : v.arr) {
+            if (w.empty() and n > 0) { --n; continue; }
+            kept.push_back(s::move(w));
+          }
+        }
+        v.arr = s::move(kept);
+      }
+    }
     // (e), (V), (Q) and (%) rebuild it too.
     if (fl.reeval or fl.visible or fl.unquote or fl.prompt) v.drop_tokens();
+    // With $IFS set and empty, (@) still joins an array that is to be
+    // split (it is only nojoin's ${=x} that keeps the elements apart).
+    if (eq_split and fl.at and not dq and not rc_expand and v.array and ifs().empty())
+      v.make_scalar(join_words(v.arr, {}));
     res.v     = s::move(v);
     res.split = eq_split;
-    res.glob  = glob or fl.glob_pat;
+    res.glob  = glob;
     res.rc_expand = rc_expand;
     return res;
   }
@@ -3721,13 +6016,114 @@ struct Scan {
 
   static void shell_words(strv s, vec<str>& out) {
     StringInputSource in{str(s)};
-    Lexer lex{in};
     bool command = true;   // the next word starts a simple command
+    strv last;             // the text the last word was lexed from
+    bool paren_command = false;   // the last `(` started a command
+    for (s::size_t from = 0; from < s.size();) {
+      auto at = shell_words_at(in, s, from, command, out);
+      if (at.last.data()) {
+        last = at.last;
+        paren_command = at.paren_command;
+      }
+      from = at.next;
+      command = at.command;
+    }
+    // A backslash at the very end stays (zsh's bufferwords): on the last
+    // word, or a word of its own after a blank.
+    s::size_t bs = 0;
+    while (bs < s.size() and s[s.size() - 1 - bs] == '\\') ++bs;
+    if (bs % 2 == 0 or out.empty()) {
+      if (bs % 2 == 1) out.push_back("\\");
+      return;
+    }
+    bool at_end = last.data() + last.size() == s.data() + s.size();
+    if (at_end and last.size() < bs and last.find_first_not_of('\\') == strv::npos) {
+      // The lexer gave the word before the empty one only part of the run
+      // (`\\\`): it gets the rest.
+      out.pop_back();
+      if (not out.empty() and out.back().ends_with('\\')) last = s.substr(s.size() - bs - 1);
+      else { out.push_back(str(bs, '\\')); return; }
+    }
+    if (at_end and (last.size() > bs or (not out.back().empty() and out.back().back() == '\\'))) {
+      // The last word was lexed from them: give it back the ones the
+      // lexer dropped (`a\\\`, `"a \`), none when it kept them all
+      // (`$(a \`, `x=(1 \`).
+      s::size_t kept = 0;
+      strv w = out.back();
+      while (kept < w.size() and w[w.size() - 1 - kept] == '\\') ++kept;
+      if (kept < bs) out.back().append(bs - kept, '\\');
+      return;
+    }
+    char prev = s.size() == bs ? ' ' : s[s.size() - 1 - bs];
+    bool alone = strv(" \t\n)").find(prev) != strv::npos;
+    if (strv(";|&<>(").find(prev) != strv::npos
+        or s.substr(0, s.size() - bs).ends_with("&!")) {
+      // After an operator the lexer's empty word goes and the backslash
+      // is a word (`echo a;\`); after a `(` that starts no command it
+      // joins it (`echo (\`).
+      if (out.back().empty() or out.back() == "''") out.pop_back();
+      if (prev == '(' and not paren_command and not out.empty() and out.back() == "(")
+        out.back() += '\\';
+      else out.push_back("\\");
+      return;
+    }
+    // (The lexer gives a lone trailing backslash as an empty word.)
+    strv before = s.substr(0, s.size() - bs);
+    while (not before.empty() and strv(" \t\n").find(before.back()) != strv::npos)
+      before.remove_suffix(1);
+    // (A `''` that is a whole word, not the end of one: `a'' \`.)
+    bool written = before.ends_with("''")
+               and (before.size() == 2
+                    or strv(" \t\n;|&(").find(before[before.size() - 3]) != strv::npos);
+    bool extra = alone and out.back() == "''"
+             and (not written or (out.size() >= 2 and out[out.size() - 2] == "''"));
+    if (out.back().empty() or extra) out.pop_back();
+    if (alone or out.empty() or out.back() == ";") out.push_back("\\");
+    else if (out.back().back() != '\\') out.back() += '\\';
+  }
+
+  // Where shell_words_at() stopped: the text the last word was lexed from
+  // (none when there was no word), where to go on, whether that is in
+  // command position, and whether the last `(` was.
+  struct ZWordsAt {
+    strv      last;
+    s::size_t next = 0;
+    bool      command = false;
+    bool      paren_command = false;
+  };
+
+  // shell_words() of s (which `in` holds) from `from`, up to the end of the
+  // first `name=(…)` in command position, whose `name=(`, elements and `)`
+  // come apart as zsh's lexer gives them, or up to the `(( … ))` that starts
+  // there (arith_words()).
+  static ZWordsAt shell_words_at(StringInputSource& in, strv s, s::size_t from, bool command,
+                                 vec<str>& out) {
+    in.seek(from);
+    Lexer lex{in};
+    strv last;
+    bool paren_command = false;
+    ForAt for_at = FOR_NONE;
     for (;;) {
+      s::size_t p0 = lex.pos();
       auto tok = lex.next_token();
-      if (tok.is_eof()) break;
+      if (tok.is_eof()) return {last, s.size(), command, paren_command};
+      strv raw = s.substr(p0, lex.pos() - p0);
+      for (;;) {
+        if (raw.starts_with(' ') or raw.starts_with('\t')) raw.remove_prefix(1);
+        else if (raw.starts_with("\\\n")) raw.remove_prefix(2);
+        else break;
+      }
+      strv prev = s::exchange(last, raw);
       if (tok.is_newline()) { out.push_back(";"); command = true; continue; }
+      if (tok.type == TokType::TK_DLPAREN) return arith_words(lex, s, raw, for_at, out);
       const str& w = tok.text;
+      // `(` and `)` with only blanks between are one word (`f() {`).
+      if (w == ")" and not out.empty() and out.back() == "(" and prev == "(") {
+        auto at = static_cast<s::size_t>(prev.data() - s.data());
+        out.back() = s.substr(at, static_cast<s::size_t>(raw.data() - s.data()) + 1 - at);
+        last = s.substr(at, out.back().size());
+        continue;
+      }
       s::size_t k = 0;
       while (k < w.size() and is_name_char(w[k])) ++k;
       if (k > 0 and k < w.size() and w[k] == '[') {
@@ -3736,46 +6132,202 @@ struct Scan {
       }
       if (k < w.size() and w[k] == '+') ++k;
       bool assign = k > 0 and is_name_start(w[0]) and k < w.size() and w[k] == '=';
-      bool array = command and assign and w.compare(k, 2, "=(") == 0 and w.back() == ')';
+      bool array = command and assign and w.compare(k, 2, "=(") == 0
+               and raw.substr(0, k + 2) == strv(w).substr(0, k + 2);
       bool sep = w == ";" or w == "|" or w == "||" or w == "&&" or w == "&" or w == "|&"
-              or w == ";;" or w == "(" or w == "{";
-      command = sep or (command and assign);
-      if (not array) { out.push_back(w); continue; }
+              or w == ";;" or w == ";&" or w == ";|" or w == "&|" or w == "&!" or w == "("
+              or w == "{";
+      // A reserved word or precommand that a command follows keeps
+      // command position.
+      bool starts = w == "if" or w == "then" or w == "else" or w == "elif" or w == "do"
+                 or w == "while" or w == "until" or w == "!" or w == "time" or w == "fi"
+                 or w == "done" or w == "esac" or w == "}" or w == "coproc"
+                 or w == "nocorrect";
+      if (w == "(") paren_command = command;
+      for_at = w != "for" ? FOR_NONE : command ? FOR_COMMAND : FOR_WORD;
+      command = sep or (command and (assign or starts));
+      // (z) has no comments: one the lexer dropped from a word (`$(a # b)`,
+      // `local a=(1 # x)`) stays.
+      if (not array) {
+        if (w == "&!") out.emplace_back("&|");   // as zsh writes it
+        else out.emplace_back(raw.find('#') != strv::npos and raw != w ? str(raw) : w);
+        continue;
+      }
       out.push_back(w.substr(0, k + 2));
-      array_words(strv(w).substr(k + 2, w.size() - k - 3), out);
-      out.push_back(")");
+      auto at = static_cast<s::size_t>(raw.data() - s.data());
+      s::size_t end = array_words(s, at + k + 2, out);
+      return {s.substr(at, end - at), end, command};
     }
   }
 
-  // The elements of `name=(…)` for (z): words split on blanks outside
-  // quotes, substitutions and parentheses.
-  static void array_words(strv s, vec<str>& out) {
+  // What the word before a `((` was: `for` starting a command, `for` as
+  // an argument, or neither.
+  enum ForAt : s::uint8_t { FOR_NONE, FOR_COMMAND, FOR_WORD };
+
+  // After a `((` token whose text is `raw`: `(( … ))` as one word, as zsh
+  // has it; after a `for` that starts a command, `((`, each part with its
+  // `;`, and `))`; after `for` as an argument, `((` and the words after it.
+  // An unclosed one is the rest of the text, or `(` `(` when a `)` that is
+  // not `))` ends it (`(( a ) b`).
+  static ZWordsAt arith_words(Lexer& lex, strv s, strv raw, ForAt for_at, vec<str>& out) {
+    auto at = static_cast<s::size_t>(raw.data() - s.data());
+    s::size_t inner = lex.pos();
+    if (for_at == FOR_WORD) {
+      out.emplace_back("((");
+      return {raw, inner, false};
+    }
+    auto parts = [&](strv text) {
+      out.emplace_back("((");
+      while (not text.empty()) {
+        while (not text.empty() and strv(" \t\n").find(text[0]) != strv::npos)
+          text.remove_prefix(1);
+        if (text.empty()) break;
+        auto semi = text.find(';');
+        s::size_t n = semi == strv::npos ? text.size() : semi + 1;
+        out.emplace_back(text.substr(0, n));
+        text.remove_prefix(n);
+      }
+    };
+    if (not lex.read_arith()) {
+      int depth = 0;
+      for (s::size_t i = inner; i < s.size(); ++i) {
+        if (s[i] == '(') {
+          ++depth;
+        } else if (s[i] == ')' and depth > 0) {
+          --depth;
+        } else if (s[i] == ')' and (i + 1 == s.size() or s[i + 1] != ')')) {
+          out.insert(out.end(), {"(", "("});
+          return {s.substr(at, 2), inner, false};
+        }
+      }
+      if (for_at == FOR_COMMAND) parts(s.substr(inner));
+      else out.emplace_back(s.substr(at));
+      return {s.substr(at), s.size(), false};
+    }
+    s::size_t end = lex.pos();
+    strv word = s.substr(at, end - at);
+    if (for_at == FOR_NONE) {
+      out.emplace_back(word);
+      return {word, end, false};
+    }
+    parts(s.substr(inner, end - 2 - inner));
+    out.emplace_back("))");
+    return {word, end, true};
+  }
+
+  // The elements of the `name=(…)` whose text starts at s[i], and its `)`,
+  // for (z), as zsh's lexer gives them: words split at blanks, at newlines
+  // (`;`) and at the `;` `|` `&` `<` `>` operators, outside quotes,
+  // substitutions and parentheses.  A `#` is a plain character, a
+  // backslash-newline is dropped, and an unclosed quote or substitution
+  // runs to the end.  Returns where the `)` ends (the end of s if none).
+  static s::size_t array_words(strv s, s::size_t i, vec<str>& out) {
     str cur;
     int depth = 0;
-    auto flush = [&] { if (not cur.empty()) out.push_back(s::move(cur)); cur.clear(); };
-    for (s::size_t i = 0; i < s.size(); ++i) {
+    bool command = false;   // after a newline or an operator
+    auto flush = [&] {
+      if (not cur.empty()) {
+        // An assignment keeps command position, any other word ends it.
+        auto eq = cur.find('=');
+        command = command and eq != str::npos and assign_open(strv(cur).substr(0, eq + 1));
+        out.push_back(s::move(cur));
+      }
+      cur.clear();
+    };
+    for (; i < s.size(); ++i) {
       char c = s[i];
+      char n = i + 1 < s.size() ? s[i + 1] : '\0';
+      if (c == '\\' and n == '\n') { ++i; continue; }
       s::size_t e = strv::npos;
+      bool quoted = true;
       if (c == '\\' and i + 1 < s.size()) e = i + 1;
       else if (c == '\'') e = s.find('\'', i + 1);
       else if (c == '"') e = dquote_end(s, i);
-      else if (c == '$' and i + 1 < s.size() and strv("({[").find(s[i + 1]) != strv::npos)
+      else if (c == '`' or (c == '$' and n == '\'')) {
+        for (e = i + 1 + (c == '$'); e < s.size() and s[e] != (c == '$' ? '\'' : '`'); ++e)
+          if (s[e] == '\\') ++e;
+        if (e >= s.size()) e = strv::npos;
+      } else if (c == '$' and strv("({[").find(n) != strv::npos and n != '\0') {
         e = find_close(s, i + 1);
-      if (e != strv::npos) {
+      } else {
+        quoted = false;
+      }
+      if (quoted) {
+        if (e == strv::npos) e = s.size() - 1;
         cur += s.substr(i, e - i + 1);
         i = e;
         continue;
       }
-      if (depth == 0 and (c == ' ' or c == '\t' or c == '\n')) {
+      if (depth == 0) {
+        if (c == ')') { flush(); out.push_back(")"); return i + 1; }
+        if (c == ' ' or c == '\t' or c == '\n') {
+          flush();
+          if (c == '\n') { out.push_back(";"); command = true; }
+          continue;
+        }
+        if (c == '<' and numeric_range_end(s, i) != strv::npos) {
+          e = numeric_range_end(s, i);
+          cur += s.substr(i, e - i + 1);
+          i = e;
+          continue;
+        }
+        if (strv(";|&<>").find(c) != strv::npos) {
+          // An operator is a word of its own; a file descriptor's digits
+          // go with a redirection (`1>`).
+          bool fd = (c == '<' or c == '>') and not cur.empty()
+                and cur.find_first_not_of("0123456789") == str::npos;
+          if (not fd) flush();
+          strv two = s.substr(i, 2);
+          bool pair = two == ";;" or two == "||" or two == "&&" or two == "|&" or two == ">>"
+                   or two == "<<" or two == ">&" or two == "<&" or two == "&>" or two == ">|"
+                   or two == ";&" or two == ";|" or two == "&|" or two == "&!";
+          cur += two == "&!" ? "&|" : s.substr(i, pair ? 2 : 1);   // `&!` as zsh writes it
+          i += pair ? 1 : 0;
+          flush();
+          command = not fd;
+          continue;
+        }
+      }
+      if (c == '(' and n == ')' and depth == 0) {
+        // `()` is a word of its own (`f()` is `f` `()`).
         flush();
-        if (c == '\n') out.push_back(";");
+        out.push_back("()");
+        ++i;
+        continue;
+      }
+      if (c == '(' and depth == 0 and command and assign_open(cur)) {
+        // After a newline or an operator a `name=(` starts an array of its
+        // own (`a=(b\nc=(d e) f)`); elsewhere it is a word with parentheses.
+        cur += c;
+        flush();
+        i = array_words(s, i + 1, out) - 1;
         continue;
       }
       if (c == '(') ++depth;
-      else if (c == ')' and depth > 0) --depth;
+      else if (c == ')') --depth;
       cur += c;
     }
     flush();
+    return s.size();
+  }
+
+  // Whether `w` is `name=` or `name+=`, which a `(` makes an array's start.
+  static bool assign_open(strv w) {
+    if (w.ends_with("+=")) w.remove_suffix(2);
+    else if (w.ends_with('=')) w.remove_suffix(1);
+    else return false;
+    if (w.empty() or not is_name_start(w[0])) return false;
+    for (char c : w) if (not is_name_char(c)) return false;
+    return true;
+  }
+
+  // Index of the `>` that ends a numeric glob `<lo-hi>` at s[i], else npos.
+  static s::size_t numeric_range_end(strv s, s::size_t i) {
+    s::size_t k = i + 1;
+    while (k < s.size() and s::isdigit(static_cast<unsigned char>(s[k]))) ++k;
+    if (k >= s.size() or s[k] != '-') return strv::npos;
+    for (++k; k < s.size() and s::isdigit(static_cast<unsigned char>(s[k])); ++k) {}
+    return k < s.size() and s[k] == '>' ? k : strv::npos;
   }
 
   static s::size_t find_top_colon(strv s) {
@@ -4130,13 +6682,36 @@ void brace_expand(Field w, bool ccl, bool mb, vec<Field>& out) {
 }  // namespace
 
 s::int64_t subscript_search(const SubscriptSearch& q, const vec<str>* arr, strv scalar,
-                            strv text, const CompiledPattern& pat, bool ksh, bool multibyte) {
-  return search_in(q, arr, Chars{arr ? strv{} : scalar, multibyte}, text, pat, ksh);
+                            strv text, const CompiledPattern& pat, bool multibyte) {
+  return search_in(q, arr, Chars{arr ? strv{} : scalar, multibyte}, text, pat, false);
 }
 
 // ---------------------------------------------------------------------------
 // Public helpers.
 // ---------------------------------------------------------------------------
+
+// The quote a word leaves open, or 0 (as remove_quotes reads it).
+char unclosed_quote(strv w) {
+  char q = 0;
+  for (s::size_t i = 0; i < w.size(); ++i) {
+    char c = w[i];
+    if (q == '\'') {
+      if (c == '\'') q = 0;
+    } else if (c == '\\' and i + 1 < w.size()) {
+      ++i;
+    } else if (q == '"') {
+      if (c == '"') q = 0;
+    } else if (c == '$' and i + 1 < w.size() and w[i + 1] == '\'') {
+      s::size_t e = i + 2;
+      while (e < w.size() and w[e] != '\'') e += (w[e] == '\\') ? 2u : 1u;
+      if (e >= w.size()) return '\'';
+      i = e;
+    } else if (c == '\'' or c == '"') {
+      q = c;
+    }
+  }
+  return q;
+}
 
 str remove_quotes(strv w) {
   constexpr strv DQUOTE_ESCAPES = "$`\"\\\n";
@@ -4174,9 +6749,9 @@ str remove_quotes(strv w) {
   return out;
 }
 
-vec<str> ifs_split(strv s, strv ifs) {
+vec<str> ifs_split(strv s, strv ifs, bool multibyte) {
   vec<str> out;
-  for (auto& p : ifs_pieces(s, ifs))
+  for (auto& p : ifs_pieces(s, ifs, multibyte))
     if (p.keep) out.push_back(s::move(p.text));
   return out;
 }
@@ -4419,7 +6994,9 @@ Result<void> Expander::words_into(s::span<const str> words, vec<str>& out, bool 
         kept_token = kept_token or f.has_unlit_glob();
       }
       if (opts.get(OPT_GLOB) and f.has_unlit_glob()) {
-        auto matches = glob_expand(GlobPattern::compile(f.as_pattern()), opts, &glob_hooks());
+        auto gp = GlobPattern::compile(f.as_pattern());
+        gp.text = f.text;
+        auto matches = glob_expand(gp, opts, &glob_hooks());
         if (not matches) return s::unexpected(matches.error());
         for (auto& m : *matches) out.push_back(s::move(m));
         continue;
@@ -4580,49 +7157,74 @@ opt<str> Expander::equals_path(const str& name) {
 
 const GlobHooks& Expander::glob_hooks() {
   if (mGlobHooks.eval) return mGlobHooks;
-  // e:code: and +func run with $REPLY set to the file; $reply, or a new
-  // $REPLY, names what to use instead.  $? is left as it was.
-  mGlobHooks.eval = [this](strv code, bool, const str& file) -> opt<vec<str>> {
+  // e:code: and +func run with $REPLY set to the file; $reply, or $REPLY,
+  // names what to use instead (zsh's qualsheval).  $? is left as it was.
+  mGlobHooks.eval = [this](strv code, const str& file, opt<vec<str>>& inserts) -> bool {
     auto& params = mCtx.params;
     (void)params.unset("reply");
     (void)params.set_scalar("REPLY", file);
     int  last     = mCtx.last_exit;
     bool aborting = mCtx.aborting;
     EvalContextScope context{mCtx, "globqual"};
-    int  rc       = mExec.exec_string(str(code));
-    opt<vec<str>> out;
-    if (rc == 0 and not (mCtx.aborting and not aborting)) {
-      out.emplace();
-      auto reply = params.lookup("reply");
-      if (reply and reply->get().is_set() and (reply->get().is_array() or reply->get().is_hash())) {
-        if (reply->get().is_array()) {
-          *out = reply->get().array();
-        } else {
-          for (auto& [k, v] : reply->get().hash()) out->push_back(v);
-        }
-      } else if (auto r = params.lookup("REPLY"); r and r->get().scalar() != file) {
-        out->push_back(r->get().scalar());
-      }
+    // Its line numbers are the glob's (zsh's execstring keeps lineno).
+    int  rc       = mExec.exec_string_same_line(code);
+    bool ok       = rc == 0 and not (mCtx.aborting and not aborting);
+    inserts.reset();
+    auto reply = params.lookup("reply");
+    if (reply and reply->get().is_set() and reply->get().is_array()) {
+      inserts = reply->get().array();
+    } else if (reply and reply->get().is_set() and reply->get().is_hash()) {
+      inserts.emplace();
+      for (auto& [k, v] : reply->get().hash()) inserts->push_back(v);
+    } else if (reply and reply->get().is_set()) {
+      inserts = vec<str>{reply->get().scalar()};
+    } else if (auto r = params.lookup("REPLY"); r and r->get().is_set()) {
+      inserts = vec<str>{r->get().scalar()};
     }
+    // An `exit` there ends the shell: the glob stops (exiting()).
+    if (not (mCtx.exiting or mCtx.exit_now)) mCtx.aborting = aborting;
+    mCtx.last_exit = last;
+    return ok;
+  };
+  mGlobHooks.exiting = [this] { return mCtx.exiting or mCtx.exit_now; };
+  // oe:code: and o+func: $REPLY after running with it set to the name
+  // (zsh's GS_EXEC sorting).
+  mGlobHooks.sort_key = [this](strv code, const str& name) -> opt<str> {
+    auto& params = mCtx.params;
+    (void)params.set_scalar("REPLY", name);
+    int  last     = mCtx.last_exit;
+    bool aborting = mCtx.aborting;
+    EvalContextScope context{mCtx, "globsort"};
+    (void)mExec.exec_string_same_line(code);
+    opt<str> out;
+    if (not (mCtx.aborting and not aborting))
+      if (auto r = params.lookup("REPLY"); r and r->get().is_set()) out = r->get().scalar();
     mCtx.aborting  = aborting;
     mCtx.last_exit = last;
-    (void)params.unset("reply");
     return out;
+  };
+  mGlobHooks.math = [this](strv expr) -> Result<s::int64_t> {
+    Scan scan{*this, Mode::Scalar};
+    return scan.index(expr);
   };
   mGlobHooks.modify = [this](strv mods, const str& file) -> Result<str> {
     Scan scan{*this, Mode::Scalar};
     Value v;
     v.set = true;
     v.make_scalar(file);
-    if (auto r = scan.apply_modifiers(v, mods); not r) return s::unexpected(r.error());
+    if (auto r = scan.apply_modifiers(v, mods, false, false); not r)
+      return s::unexpected(r.error());
     return v.scalar;
   };
   return mGlobHooks;
 }
 
-Result<str> Expander::scalar(strv word, bool assignment) {
+Result<str> Expander::scalar(strv word, bool assignment, bool glob_assign) {
   // Plain text (a number, a name) has nothing to expand.
-  if (word.find_first_of("$`\\'\"~<>(=") == strv::npos) return str(word);
+  mGlobAssign.reset();
+  glob_assign = glob_assign and assignment and mCtx.opts.get(OPT_GLOBASSIGN);
+  if (word.find_first_of(glob_assign ? "$`\\'\"~<>(=*?[^#|" : "$`\\'\"~<>(=") == strv::npos)
+    return str(word);
   // SH_FILE_EXPANSION: `~` and `=cmd` as written, before the parameters
   // (none in what they give, GLOB_SUBST's tokens neither).
   bool sh_file = mCtx.opts.get(OPT_SHFILEEXPANSION);
@@ -4644,6 +7246,14 @@ Result<str> Expander::scalar(strv word, bool assignment) {
   if (sh_file) return s::move(all.text);
   auto done = file_expand(all, assignment, *this, mCtx);
   if (not done) return s::unexpected(done.error());
+  // GLOB_ASSIGN: a value with unquoted wildcards is globbed (zsh's
+  // addvars); glob_assign() then holds the matches.
+  if (glob_assign and mCtx.opts.get(OPT_GLOB) and done->has_unlit_glob()) {
+    auto m = glob_expand(GlobPattern::compile(done->as_pattern()), mCtx.opts, &glob_hooks());
+    if (not m) return s::unexpected(m.error());
+    mGlobAssign = s::move(*m);
+    return mGlobAssign->size() == 1 ? (*mGlobAssign)[0] : str{};
+  }
   return s::move(done->text);
 }
 

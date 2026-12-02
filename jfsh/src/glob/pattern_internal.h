@@ -177,8 +177,9 @@ inline bool class_has(const Node& n, char32_t c, bool mb) {
     if (c >= lo and c <= hi) { in = true; break; }
   if (not in)
     for (auto [fn, wt] : n.classes)
-      if (mb and c >= 0x80 ? ::iswctype(static_cast<wint_t>(c), wt) != 0
-                           : c < 0x100 and fn(static_cast<int>(c)) != 0) {
+      if (wt == wctype_t{} ? fn(static_cast<int>(c)) != 0
+          : mb and c >= 0x80 ? ::iswctype(static_cast<wint_t>(c), wt) != 0
+                             : c < 0x100 and fn(static_cast<int>(c)) != 0) {
         in = true;
         break;
       }
@@ -331,6 +332,11 @@ enum class Verdict : s::uint8_t { No, Yes, GaveUp };
 Verdict backtrack(const CompiledPattern::Impl& impl, strv text, s::size_t b, s::size_t e,
                   PatternMatch* info, bool tails = true, bool notstart = false,
                   bool notend = false, bool* spent = nullptr);
+
+// A file glob's whole match of `text` with (#aN): `errs` the errors made
+// before, `force` >= 0 the most in all; the errors in all, none for no
+// match (or a search given up).
+opt<int> backtrack_errors(const CompiledPattern::Impl& impl, strv text, int errs, int force);
 
 // The backtracking matcher with the end left open, on the text cut at
 // `lim`: the end zsh's search reaches first, npos when there is none, and

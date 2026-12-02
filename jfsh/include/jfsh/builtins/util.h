@@ -12,11 +12,17 @@
 #include <vector>
 
 #include <jfsh/core/aliases.h>
+#include <jfsh/core/options.h>
 #include <jfsh/core/param.h>
 
 namespace jfsh {
 
 struct ExecContext;
+struct OptionState;
+
+// zsh's dosetopt: sets option `idx` to `value` in `new_opts` (the live
+// options or a copy of them); false when it can't be changed (setopt.cpp).
+bool dosetopt(OptIndex idx, bool value, OptionState& new_opts, ExecContext& ctx);
 
 // Prints zsh's `jfsh:cmd:1: msg` (warn.h) on stderr; returns 1 for `return builtin_error(…)`.
 int builtin_error(strv cmd, strv msg);

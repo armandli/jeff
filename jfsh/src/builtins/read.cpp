@@ -48,6 +48,7 @@
 #include <jfsh/core/aliases.h>
 #include <jfsh/core/warn.h>
 #include <jfsh/exec/executor.h>
+#include <jfsh/exec/subst.h>
 
 namespace jfsh {
 
@@ -341,9 +342,12 @@ int builtin_read(vec<str>& args, ExecContext& ctx) {
   str ifs = " \t\n";
   if (auto p = ctx.params.lookup("IFS"); p and p->get().is_set())
     ifs = p->get().scalar();
-  // zsh's isep and iwsep: in $IFS, and IFS whitespace.
-  auto isep  = [&](char c) { return ifs.find(c) != str::npos; };
-  auto iwsep = [&](char c) { return isep(c) and (c == ' ' or c == '\t' or c == '\n'); };
+  // zsh's isep and iwsep: a character (multibyte with MULTIBYTE) in
+  // $IFS, and IFS whitespace.
+  bool mb = ctx.opts.get(OPT_MULTIBYTE);
+  auto len_at = [&](s::size_t k) { return char_len_at(line, k, mb); };
+  auto isep   = [&](s::size_t k) { return ifs_char(line, k, len_at(k), ifs, mb); };
+  IfsWhite iwsep{ifs};
   // The words, as zsh's bin_read takes them from the line.  `first` is
   // set by a separator that isn't whitespace, after which even an empty
   // word counts; `gotnl` once the line is used up.
@@ -356,9 +360,16 @@ int builtin_read(vec<str>& args, ExecContext& ctx) {
         return;
       }
       char c = line[pos];
-      bool sep = not quoted[pos] and isep(c);
-      ++pos;
+      s::size_t at = pos, len = len_at(pos);
+      bool sep = not quoted[pos] and isep(pos);
+      pos += len;
       if (sep) {
+        // zsh's bin_read takes a multibyte separator a byte at a time: one
+        // that starts a word ends it, empty, even after whitespace.
+        if (len > 1 and buf.empty()) {
+          first = true;
+          return;
+        }
         if (not buf.empty() or (not iwsep(c) and first)) {
           first = first or not iwsep(c);
           return;
@@ -367,7 +378,7 @@ int builtin_read(vec<str>& args, ExecContext& ctx) {
         continue;
       }
       first = false;
-      buf += c;
+      buf += line.substr(at, len);
     }
   };
 
@@ -402,16 +413,19 @@ int builtin_read(vec<str>& args, ExecContext& ctx) {
   // (and one other separator, unless one ended the word before) skipped,
   // trailing IFS whitespace dropped, escaped or not.
   str rest;
-  for (; pos < line.size(); ++pos) {
+  for (s::size_t len = 1; pos < line.size(); pos += len) {
     char c = line[pos];
-    if (rest.empty() and not quoted[pos] and isep(c)) {
+    len = len_at(pos);
+    // (A multibyte separator there is no separator to skip: zsh's
+    // bin_read sees its bytes.)
+    if (rest.empty() and len == 1 and not quoted[pos] and isep(pos)) {
       if (iwsep(c)) continue;
       if (not first) {
         first = true;
         continue;
       }
     }
-    rest += c;
+    rest += line.substr(pos, len);
   }
   while (not rest.empty() and iwsep(rest.back())) rest.pop_back();
   echo(rest);

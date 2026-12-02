@@ -106,6 +106,8 @@ Executor::Executor(ExecContext& ctx) : mCtx(ctx) {
   // saves; SH_GLOB how patterns read.
   mCtx.signals.traps().attach_options(&mCtx.opts);
   set_pattern_options(&mCtx.opts);
+  set_pattern_params(&mCtx.params);
+  set_pattern_disables(&mCtx.pattern_disables);
 }
 
 Executor::~Executor() {
@@ -116,6 +118,8 @@ Executor::~Executor() {
   }
   mCtx.signals.traps().attach_options(nullptr);
   set_pattern_options(nullptr);
+  set_pattern_params(nullptr);
+  set_pattern_disables(nullptr);
 }
 
 int Executor::exec(const CompiledProgram& prog) {
@@ -353,7 +357,7 @@ s::size_t note_written_subscript(Assignment& a, strv written) {
 
 // Expands an assignment's value in place: a scalar without splitting, an
 // array like command arguments.
-static Result<void> expand_assignment(Expander& ex, Assignment& a) {
+static Result<void> expand_assignment(Expander& ex, Assignment& a, bool glob_assign = false) {
   if (auto lb = a.name.find('['); lb != str::npos and a.name.back() == ']') {
     strv raw = strv(a.name).substr(lb + 1, a.name.size() - lb - 2);
     // zsh's parse_subscript: unbalanced parentheses (escaped ones don't
@@ -402,9 +406,16 @@ static Result<void> expand_assignment(Expander& ex, Assignment& a) {
     if (not el) return s::unexpected(el.error());
     a.elements = s::move(*el);
   } else {
-    auto v = ex.scalar(a.value, /*assignment=*/true);
+    auto v = ex.scalar(a.value, /*assignment=*/true, glob_assign);
     if (not v) return s::unexpected(v.error());
     a.value = s::move(*v);
+    if (auto& m = ex.glob_assign()) {
+      a.glob_assigned = true;
+      if (m->size() > 1) {
+        a.array    = true;
+        a.elements = *m;
+      }
+    }
   }
   return {};
 }
@@ -1840,7 +1851,9 @@ int Executor::exec_for_cond(ExecState& es, WordCode head) {
 // call.
 const CompiledPattern& Executor::cached_pattern(const str& pat) {
   bool ext = mCtx.opts.extended_glob(), mb = mCtx.opts.multibyte();
-  str  key = str{ext ? 'e' : '-', mb ? 'm' : '-', mCtx.opts.get(OPT_SHGLOB) ? 's' : '-'} + pat;
+  str  key = str{ext ? 'e' : '-', mb ? 'm' : '-', mCtx.opts.get(OPT_SHGLOB) ? 's' : '-',
+                 mCtx.opts.get(OPT_KSH_GLOB) ? 'k' : '-'}
+            + (mCtx.pattern_disables ? s::to_string(mCtx.pattern_disables) : str{}) + ':' + pat;
   auto found = mPatterns.find(key);
   if (found == mPatterns.end()) {
     if (mPatterns.size() >= 4096) mPatterns.clear();
@@ -2320,6 +2333,17 @@ int Executor::exec_cond_leaf(ExecState& es, WordCode head) {
   auto as_written = [&] { return mCtx.aborting and mCtx.trap_failed; };
   auto scalar = [&](strv w) -> Result<str> {
     if (as_written()) return str(w);
+    // A word ending in a (#q…) qualifier list is globbed, its matches
+    // joined (zsh's cond_subst).
+    // The list's `(`, `#` and `)` must be unquoted.
+    if (mCtx.opts.extended_glob() and w.ends_with(')') and w.rfind("(#q") != strv::npos
+        and ends_in_hash_q(pattern_as_written(w))) {
+      auto m = ex.words(vec<str>{str(w)});
+      if (not m) return s::unexpected(m.error());
+      str out;
+      for (s::size_t k = 0; k < m->size(); ++k) out += (k ? " " : "") + (*m)[k];
+      return out;
+    }
     return ex.scalar(w);
   };
   auto pattern = [&](strv w) -> Result<str> {
@@ -3794,6 +3818,12 @@ static Result<void> assign_element(ExecContext& ctx, const Assignment& a) {
     whole.subscript.reset();
     return set_numeric(ctx, p->get(), whole);
   }
+  // An array for a set scalar's element is refused before its subscript
+  // is read (zsh's assignaparam order: `a=''; a[(r)q]=(P Q)`).
+  if (a.array)
+    if (auto p = ctx.params.lookup(a.name); p and p->get().is_set() and not p->get().is_array())
+      return s::unexpected(ShellError{ErrorKind::ExecError,
+          a.name + ": attempt to assign array value to non-array"});
   auto math = [&](strv text) -> Result<s::int64_t> {
     auto n = math_eval(text, ctx.params, math_options(ctx), &ctx.modules.math_funcs());
     if (not n) return s::unexpected(n.error());
@@ -3816,7 +3846,6 @@ static Result<void> assign_element(ExecContext& ctx, const Assignment& a) {
   bool scalar = p and p->get().is_set() and not p->get().is_array();
   // One search: the index it gives, as the user counts (KSH_ARRAYS from
   // 0): the first match, one past the end for r i, none (0) for R I.
-  bool searched_backward = false;   // the last search went from the end
   auto search_index = [&](const WrittenFlags& g, strv pattern) -> Result<s::int64_t> {
     SubscriptSearch q{g.kind, g.exact, 1, s::nullopt};
     if (not g.nth_expr.empty()) {
@@ -3838,11 +3867,7 @@ static Result<void> assign_element(ExecContext& ctx, const Assignment& a) {
     const str* held = scalar ? s::get_if<str>(&p->get().value) : nullptr;
     str made = scalar and not held ? p->get().scalar() : str{};
     strv text = held ? strv(*held) : strv(made);
-    s::int64_t found = subscript_search(q, scalar ? nullptr : &arr, text, pattern, pat, ksh, mb);
-    s::int64_t n = static_cast<s::int64_t>(
-        scalar ? (mb ? code_point_count(text) : text.size()) : arr.size());
-    searched_backward = q.backward();
-    found = found ? found : searched_backward ? 0 : n + 1;
+    s::int64_t found = subscript_search(q, scalar ? nullptr : &arr, text, pattern, pat, mb);
     return ksh and found >= 1 ? found - 1 : found;
   };
   // The first top-level comma of the (expanded) subscript text.
@@ -3883,9 +3908,9 @@ static Result<void> assign_element(ExecContext& ctx, const Assignment& a) {
       auto hi = high_bound(*hi_text);
       if (not hi) return s::unexpected(hi.error());
       last = *hi;
-    } else if (*lo == 0 and searched_backward and (f.kind == 'i' or f.kind == 'I') and not ksh) {
-      first = 1;   // an index search from the end finds nothing: before the
-      last  = 0;   // first (a[1,0])
+    } else if (*lo == 0 and (f.kind == 'i' or f.kind == 'I') and not ksh) {
+      first = 1;   // an index search that gives 0 (nothing found going
+      last  = 0;   // back, or a start before the first): a[1,0]
     }
     // zsh's quirk: a[(i)pat]+=v appends to the index the search gave, not
     // to the element (`x 2Q z`, `0Q x y z`).
@@ -3987,6 +4012,11 @@ static Result<void> assign_one(ExecContext& ctx, const Assignment& a) {
     return {};
   }
   if (a.subscript) return assign_element(ctx, a);
+  // GLOB_ASSIGN makes the parameter anew (zsh's unsetparam), its type
+  // and all.
+  // (zsh's addvars unsets `name` itself, so `x+=q*` is the matches alone;
+  // an element takes them as an array, a[2]=q* splicing them in.)
+  if (a.glob_assigned) (void)ctx.params.unset(a.name);
   // (A special scalar refuses an array: ParamTable::set_array.)
   if (a.array) return ctx.params.set_array(a.name, a.elements, a.append);
   // A module's mark: the module comes in once (zsh's assignsparam).  One
@@ -4085,7 +4115,7 @@ int Executor::apply_assigns(vec<Assignment>& assigns, AssignTo to,
   Expander ex{*this, mCtx};
   int rc = 0;
   for (auto& a : assigns) {
-    auto r = expand_assignment(ex, a);
+    auto r = expand_assignment(ex, a, true);
     // `a[i]=x` in front of a command changes the parameter itself, as in
     // zsh (before an external command that is in the child).
     if (r and to != AssignTo::Shell and not a.subscript)
@@ -4258,6 +4288,7 @@ int Executor::call_function(const ProgRef& body,
   auto saved_optind  = own_optind ? s::exchange(mCtx.optind, 1) : mCtx.optind;
   auto saved_optcind = own_optind ? s::exchange(mCtx.optcind, 0) : mCtx.optcind;
   OptionState saved_opts  = mCtx.opts;
+  s::uint32_t saved_disables = mCtx.pattern_disables;   // zsh's startpatternscope
   // A function defined in another sticky emulation runs in it, and passes
   // it on to those it calls; it gets all the options back after (zsh's
   // doshfunc).
@@ -4322,6 +4353,10 @@ int Executor::call_function(const ProgRef& body,
     mCtx.returning = mCtx.return_line = false;
     rc = mCtx.return_val;
   }
+
+  // `disable -p` goes back under LOCAL_PATTERNS as the function ends it
+  // (zsh's endpatternscope).
+  if (mCtx.opts.get(OPT_LOCALPATTERNS)) mCtx.pattern_disables = saved_disables;
 
   // The options go back (zsh's doshfunc): all of them after a sticky
   // emulation or under LOCAL_OPTIONS (but PRIVILEGED and RESTRICTED),

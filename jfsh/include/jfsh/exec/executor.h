@@ -146,6 +146,12 @@ struct ExecContext {
 
   int  last_exit   = 0;     // $?
   Pid  last_bg_pid = -1;    // $!
+  // The last :s modifier's sides (zsh's hsubl and hsubr), for :& and an
+  // empty left side; the right one with its quoting resolved and `\`
+  // kept before `&` and `\`, each character marked active or not.
+  opt<str>  hsubl{};
+  opt<str>  hsubr{};
+  vec<bool> hsubr_active{};
   int  break_level = 0;     // loops still to leave after `break N`/`continue N`
   bool continuing  = false; // … and the last of them goes on (`continue`)
   int  loop_depth  = 0;     // loops being run, functions included
@@ -259,6 +265,8 @@ struct ExecContext {
   AliasTable         aliases = default_aliases();
   vec<str>           dirstack{};   // pushd/popd, without $PWD ($dirstack)
   int                source_depth = 0;   // `.`/`source` files being read
+  // `disable -p`: the pattern characters turned off (glob.h).
+  s::uint32_t        pattern_disables = 0;
   str                source_name{};      // the file being read, if any
   // What %N names (zsh's scriptname): the function or sourced file being
   // run, `jfsh` for a -c string; empty for $0.
@@ -405,6 +413,8 @@ struct Assignment {
   bool     subscript_hi_flags = false;
   bool     append = false;   // `name+=value`
   bool     array  = false;   // `name=(…)`
+  // GLOB_ASSIGN globbed the value: the parameter is made anew.
+  bool     glob_assigned = false;
 };
 
 // A single redirection decoded from the bytecode.  `fd == -1` means the

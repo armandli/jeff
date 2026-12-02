@@ -34,13 +34,19 @@ void set_warn_state(WarnState (*fn)()) noexcept;
 str warn_prefix(s::int64_t line = -1);
 
 // The whole message on stderr, with a newline: the shell's, or (zsh's
-// zwarnnam) one of a builtin or other named command.
+// zwarnnam) one of a builtin or other named command.  An empty message is
+// an error zsh reports with noerrs set: nothing is printed.
 void zwarn(strv msg);
 // `tail` is printed as it is, after the message (text of zsh's own format
 // string, such as a newline, that nicezputs doesn't touch).
 void zwarnnam(strv cmd, strv msg, strv tail = {});
 [[gnu::format(printf, 1, 2)]] void zwarnf(const char* fmt, ...);
 [[gnu::format(printf, 2, 3)]] void zwarnnamf(strv cmd, const char* fmt, ...);
+
+// `text` as zsh's nicezputs and mb_niceformat show it: control characters
+// as `^X`, `\n`, `\t`, others that don't print as `\uXXXX`, a byte that
+// starts no character as `\M-…`.
+str nice_format(strv text);
 
 }  // namespace jfsh
 
