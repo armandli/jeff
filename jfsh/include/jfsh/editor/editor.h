@@ -78,8 +78,10 @@ struct Editor {
   opt<str> read_line(bool continuation = false);
 
   // vared: edits `initial` after `prompt` (and `rprompt`), both prompt
-  // strings.  nullopt on EOF or Ctrl-C.
-  opt<str> edit(str initial, strv prompt, strv rprompt = {});
+  // strings, running widgets `init` and `finish` as zle-line-init and
+  // zle-line-finish (vared -i, -f).  nullopt on EOF or Ctrl-C.
+  opt<str> edit(str initial, strv prompt, strv rprompt = {}, strv init = "zle-line-init",
+                strv finish = "zle-line-finish");
 
   // An auto-removable suffix stays for good: a widget function set
   // $BUFFER, $CURSOR, $LBUFFER or $RBUFFER (zsh's fixsuffix).
@@ -173,6 +175,26 @@ struct Editor {
   void       set_mark(long m);
   bool       region_active() const noexcept { return mRegionActive; }
   void       set_region_active(bool on) noexcept { mRegionActive = on; }
+  // $PREDISPLAY and $POSTDISPLAY: text drawn before and after the buffer
+  // (not part of it), until the line is done.
+  str&       predisplay()  noexcept { return mPredisplay; }
+  str&       postdisplay() noexcept { return mPostdisplay; }
+  // Where the last yank or paste went (byte offsets, $YANK_START and
+  // $YANK_END), and $YANK_ACTIVE: 1 when the last widget yanked, 2 when it
+  // put after the cursor.
+  s::size_t  yank_start() const noexcept { return mYankB; }
+  s::size_t  yank_end()   const noexcept { return mYankE; }
+  void       set_yank_start(s::size_t at) noexcept { mYankB = s::min(at, mBuf.text.size()); }
+  void       set_yank_end(s::size_t at)   noexcept { mYankE = s::min(at, mBuf.text.size()); }
+  int        yank_active() const noexcept { return mLastWasYank ? 1 + mLastYankAfter : 0; }
+  // $ISEARCHMATCH_ACTIVE: an isearch shows a match.
+  bool       isearch_active() const noexcept { return mIsearchActive; }
+  // The characters of the auto-removable suffix ($SUFFIX_ACTIVE).
+  s::size_t  suffix_chars() const;
+  // $ZLE_STATE: the words for the editor's modes, sorted.
+  str        zle_state() const;
+  // $KEYS_QUEUED_COUNT: bytes pushed back, to read before the terminal.
+  s::size_t  keys_queued() const noexcept { return mPending.size(); }
 
   static vec<str> builtin_widget_names();
 
@@ -211,6 +233,12 @@ protected:
     s::size_t key_len = 0;
   };
 
+  // A line and its cursor, where an undo step starts.
+  struct UndoSpot {
+    str       text;
+    s::size_t cursor = 0;
+  };
+
   void enter_raw_mode();
   void exit_raw_mode();
 
@@ -226,13 +254,17 @@ protected:
   bool run_widget(const str& name);
   bool dispatch(const str& name);
   void beep();
+  // $zle_bracketed_paste's string `which` (0 on, 1 off), when it is an
+  // array of two.
+  str  bracketed_paste(int which) const;
   // zsh's redrawhook: zle-line-pre-redraw, leaving $WIDGET and $LASTWIDGET
   // as they were.
   void redraw_hook();
   // zle-keymap-select after the keymap selected changed from `old`.
   void keymap_changed(const str& old);
-  // Runs the zle -F handlers whose descriptors `ready` marks.
-  void run_fd_handlers(const vec<short>& ready);
+  // Runs the zle -F handlers whose descriptors `ready` marks; false when
+  // one (a function) failed, which ends the others' turn (zsh's errtry).
+  bool run_fd_handlers(const vec<short>& ready);
 
   // ---- Display (refresh.cpp) ---------------------------------------------
   void refresh();
@@ -281,7 +313,9 @@ protected:
   // The buffer yank and put use: the vi register given, else mCutBuf.
   // nullptr when there is none (or it is empty).
   const CutBuffer* put_buffer(int* index = nullptr);
-  void set_history_line(int index);   // shows history entry `index`
+  // Shows history entry `index`; zle-history-line-set runs unless `hook`
+  // is false.
+  void set_history_line(int index, bool hook = true);
   int  up_line(int n);
   int  down_line(int n);
   void to_last_col();
@@ -628,9 +662,15 @@ private:
   str                      mMessage;            // zle -M, isearch, …
   str                      mListing;            // completion lists
   vec<RegionHighlight>     mRegionHighlights;   // $region_highlight
-  // The match an incremental search shows (zsh's isearch_active,
-  // isearch_startpos and isearch_endpos, in bytes).
+  str                      mPredisplay, mPostdisplay;
+  // The match an incremental search shows, in bytes (zsh's
+  // isearch_startpos and isearch_endpos; mIsearchActive below).
   opt<s::pair<s::size_t, s::size_t>> mIsearchMatch;
+  // The widgets run at the start and end of the line (vared -i, -f).
+  str                      mInitHook, mFinishHook;
+  // The line before zle-line-init changed it: the first key's undo step
+  // starts there (zsh's lastline, taken by its handleundo).
+  opt<UndoSpot>            mUndoPending;
 
   // Completion state between Tabs.
   // Menu completion: each candidate's text and auto-removable suffix.
@@ -640,6 +680,9 @@ private:
   str                      mMenuSuffixKind;
   str                      mCompleteLine;           // buffer the last Tab saw
   bool                     mLastCompleting = false; // the last widget completed
+  // An isearch shows a match (zsh's isearch_active: it stays through
+  // zle-isearch-exit).
+  bool                     mIsearchActive  = false;
   int                      mRunDepth       = 0;     // run_widget calls under way
   s::size_t                mNestedCalls    = 0;     // widgets run with `zle name`
   uptr<CompletionResult>   mLastResult;             // the last matches, for old_list

@@ -51,10 +51,15 @@ void register_core_modules(ModuleManager& mm) {
   mm.register_builtin_module("zsh/main", [](ModuleFeatures& out, ExecContext&) {
     out.no_features = true;
   });
-  mm.register_builtin_module("zsh/zle", [](ModuleFeatures& out, ExecContext&) {
+  mm.register_builtin_module("zsh/zle", [](ModuleFeatures& out, ExecContext& ctx) {
     out.builtins = {{"bindkey", builtin_bindkey, BINF_NONE},
                     {"vared",   builtin_vared,   BINF_NONE},
                     {"zle",     builtin_zle,     BINF_NONE}};
+    // zsh/zle's boot: the sequences that turn bracketed paste on and off,
+    // a plain global (not a feature of the module).
+    out.on_boot = [&ctx] {
+      (void)ctx.params.set_array("zle_bracketed_paste", {"\x1b[?2004h", "\x1b[?2004l"});
+    };
   });
   mm.register_builtin_module("zsh/complete", [](ModuleFeatures& out, ExecContext&) {
     out.builtins = {{"compadd", builtin_compadd, BINF_NONE},

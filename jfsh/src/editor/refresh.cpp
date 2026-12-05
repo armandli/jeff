@@ -124,10 +124,13 @@ struct ZleHighlight {
   zattr paste   = TXTSTANDOUT;
 };
 
-ZleHighlight zle_highlight(const ParamTable* params) {
+// (And, as zsh's allocate_colour_buffer, the codes colours are written
+// with.)
+ZleHighlight zle_highlight(const ParamTable* params, ColourCodes& codes) {
   ZleHighlight h;
   auto p = params ? params->lookup("zle_highlight") : s::nullopt;
   if (not p or not p->get().is_set() or not p->get().is_array()) return h;
+  codes.update(p->get().array());
   h.special = h.region = h.isearch = h.suffix = h.paste = 0;
   bool special = false, region = false, isearch = false, suffix = false, paste = false;
   auto value = [](strv entry, s::size_t skip) { return match_highlight(entry.substr(skip)).atr; };
@@ -182,7 +185,7 @@ str Editor::tc(strv cap, int n) {
   } else {
     args = {str(cap)};
   }
-  if (mZle.hooks.call_function(*mZle.tc_function, args) < 0) return {};
+  if (mZle.hooks.call_function(*mZle.tc_function, args).status < 0) return {};
   return mZle.param("REPLY");
 }
 
@@ -199,8 +202,9 @@ void Editor::refresh() {
   lay_out_prompt(lay, mPromptText);
   int prompt_row = lay.row;
 
-  // The buffer; tabs as blanks, other control characters as ^X, each
-  // character with the attributes the highlights covering it give.
+  // The buffer between $PREDISPLAY and $POSTDISPLAY (zsh's tmpline); tabs
+  // as blanks, other control characters as ^X, each character with the
+  // attributes the highlights covering it give.
   int cur_row = -1, cur_col = 0;
   s::size_t region_from = 0, region_to = 0;
   if (mRegionActive and mMark) {
@@ -212,8 +216,14 @@ void Editor::refresh() {
       region_to   = line_end(region_to);
     }
   }
-  const str& t = mBuf.text;
-  ZleHighlight hl = zle_highlight(mZle.params);
+  const s::size_t pre = mPredisplay.size();
+  str joined;
+  const str& t = mPredisplay.empty() and mPostdisplay.empty()
+               ? mBuf.text : (joined = mPredisplay + mBuf.text + mPostdisplay);
+  const s::size_t cursor = pre + mBuf.cursor;
+  region_from += pre;
+  region_to   += pre;
+  ZleHighlight hl = zle_highlight(mZle.params, mZle.colour_codes);
   // zrefresh: the highlights in order, a later one's colours replacing
   // all an earlier one gave, its other attributes adding to them.  Each
   // is painted over the bytes it covers once.
@@ -225,31 +235,40 @@ void Editor::refresh() {
       attrs[i] = colour ? (attrs[i] & ~TXT_ATTR_ON_VALUES_MASK) | atr : attrs[i] | atr;
   };
   if (region_to > region_from) paint(region_from, region_to, hl.region);
-  if (mIsearchMatch) paint(mIsearchMatch->first, mIsearchMatch->second, hl.isearch);
-  if (mAutoSuffix and mAutoSuffix->len > 0 and mAutoSuffix->end <= t.size())
-    paint(mAutoSuffix->end - mAutoSuffix->len, mAutoSuffix->end, hl.suffix);
-  if (mLastWasYank and mYankB < mYankE) paint(mYankB, mYankE, hl.paste);
+  if (mIsearchMatch) paint(pre + mIsearchMatch->first, pre + mIsearchMatch->second, hl.isearch);
+  if (mAutoSuffix and mAutoSuffix->len > 0 and mAutoSuffix->end <= mBuf.text.size())
+    paint(pre + mAutoSuffix->end - mAutoSuffix->len, pre + mAutoSuffix->end, hl.suffix);
+  if (mLastWasYank and mYankB < mYankE) paint(pre + mYankB, pre + mYankE, hl.paste);
   if (not mRegionHighlights.empty()) {
-    // $region_highlight counts characters: where each starts.
+    // $region_highlight counts characters: where each starts.  A `P`
+    // entry counts from the start of $PREDISPLAY, others from the
+    // buffer's.
     vec<s::size_t> at;
-    for (s::size_t i = 0; i < t.size(); i = next_char(t, i)) at.push_back(i);
+    int pre_chars = 0;
+    for (s::size_t i = 0; i < t.size(); i = next_char(t, i)) {
+      if (i < pre) ++pre_chars;
+      at.push_back(i);
+    }
     at.push_back(t.size());
     int last = static_cast<int>(at.size()) - 1;
     auto byte = [&at, last](int n) { return at[static_cast<s::size_t>(s::clamp(n, 0, last))]; };
     // (start <= position < end, as zrefresh tests it: a start before the
-    // buffer counts from its first character.)
-    for (const auto& rh : mRegionHighlights)
-      if (rh.end > s::max(rh.start, 0)) paint(byte(rh.start), byte(rh.end), rh.atr);
+    // line counts from its first character.)
+    for (const auto& rh : mRegionHighlights) {
+      int off = rh.predisplay ? 0 : pre_chars;
+      int from = rh.start + off, to = rh.end + off;
+      if (to > s::max(from, 0)) paint(byte(from), byte(to), rh.atr);
+    }
   }
   zattr shown = 0;
   auto show_attr = [&](zattr atr) {
-    str sgr = attr_sgr(shown, atr);
+    str sgr = attr_sgr(shown, atr, mZle.colour_codes);
     if (not sgr.empty()) lay.zero_width(sgr);
     shown = atr;
   };
   for (s::size_t i = 0; i < t.size();) {
     zattr atr = attrs[i];
-    if (i == mBuf.cursor) {
+    if (i == cursor) {
       if (lay.col >= cols) lay.newline();
       cur_row = lay.row;
       cur_col = lay.col;

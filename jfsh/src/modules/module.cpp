@@ -411,6 +411,7 @@ bool ModuleManager::setup_module(Module& m, bool) {
 int ModuleManager::do_boot_module(Module& m, vec<FeatureEnable>* features, bool silent) {
   int ret = do_module_features(m, features, silent ? FEAT_IGNORE | FEAT_CHECKAUTO : FEAT_CHECKAUTO);
   if (ret == 1) return 1;
+  if (m.features.on_boot) m.features.on_boot();
   if (m.dlhandle) {
     using EntryFn = int (*)(Module*);
     auto boot = reinterpret_cast<EntryFn>(::dlsym(m.dlhandle, "boot_"));

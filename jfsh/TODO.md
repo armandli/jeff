@@ -7022,38 +7022,83 @@ output_highlight); hooks in `src/editor/editor.cpp`, drawing in
   `$region_highlight` entries, colours on the screen, `zle -F` handlers,
   `zle -F`/`-T` builtins, the tc transformation).
 
+**Phase 16b — done** (branch `jfsh-m16b-zle-params-vared`): the rest of
+16a's ZLE parameters and fixes, and `vared -i`/`-f`, checked against zsh
+5.9 driven on a pty (`zsh -f -i`).
+- **Parameters** (zle_params.c), in characters: `$PREDISPLAY` and
+  `$POSTDISPLAY` (drawn around the buffer, highlighted with it, emptied
+  for each line; a `P` entry of `$region_highlight` counts from
+  `$PREDISPLAY`'s start, others from the buffer's), `$YANK_START` and
+  `$YANK_END` (settable, 0 at each line) and `$YANK_ACTIVE` (the last
+  widget's: 1 a yank or paste, 2 a put after, `zle -f yank`),
+  `$ISEARCHMATCH_START`/`_END` (kept after the search, from line to line)
+  and `_ACTIVE` (1 through zle-isearch-exit), `$SUFFIX_START`/`_END`/
+  `_ACTIVE` (the auto-removable suffix before the cursor),
+  `$ZLE_STATE` (`globalhistory insert` or `… overwrite`),
+  `$KEYS_QUEUED_COUNT` (keys pushed back: `zle -U`, an isearch's ending
+  key); all read-only in completion widgets.  `$ZLE_LINE_ABORTED` (vared:
+  `$ZLE_VARED_ABORTED`) keeps a line given up by ^C, send-break or an
+  error.  `$zle_bracketed_paste` is set by zsh/zle's boot (a new
+  `ModuleFeatures::on_boot`): an interactive shell's before the startup
+  files, otherwise when `bindkey`, `zle` or `vared` autoloads the module.
+  Its two strings turn bracketed paste on and off around each read (after
+  zle-line-init; after zle-line-finish's output, as zsh's buffered write
+  comes out; not when a trap's `exit` ends the read), on any terminal, as
+  zsh's; unset or not two, none.
+- `zle -F`: an error in a handler function ends the handlers' turn, and
+  the descriptors aren't polled again until a key is read (zsh's
+  errtry); a widget's error doesn't (zlecallhook keeps it).
+- `$zle_highlight`'s `fg_start_code:`, `fg_default_code:`,
+  `fg_end_code:` and the `bg_` ones (bindkey notation): the display's
+  colours are written with them (start, the number or the default code,
+  end; a 24-bit colour still with the standard sequences), and they stay
+  once given, as zsh's fg_bg_sequences.
+- ^C in an isearch ends only the search (zsh's selectlocalmap clears the
+  interrupt): the line goes back to where the search began, without
+  zle-isearch-exit or zle-history-line-set, and the editing goes on;
+  `$ZLE_LINE_ABORTED` is left alone.  A key that ends a search is pushed
+  back before zle-isearch-exit runs.
+- bracketed-paste puts the text in the cut buffer (CUT_REPLACE, the old
+  one to the kill ring; with a vi register given only there), so yank-pop
+  replaces it as after a yank.
+- Undo: what zle-line-init does to the line is part of the first key's
+  undo step; an undo (redo, vi-undo-change) as the first key, or one that
+  goes to another history line, leaves it as a step of its own (zsh's
+  handleundo), of the line it was made in.
+- `vared -i init-widget -f finish-widget`: run in place of zle-line-init
+  and zle-line-finish (a name that isn't a widget runs nothing).  `vared`
+  inside a widget stays refused (`ZLE cannot be used recursively (yet)`),
+  as zsh 5.9 refuses it: the plan's push/pop of the editor state isn't
+  zsh's.
+- Tests: `EditorM16b.*` in `tests/editor_test.cpp`,
+  `InteractiveM16b.ZleBracketedPasteIsSet`.
+
 **Left after 16a**
 - `zle-finish` (in the plan) and `$OLDKEYMAP` don't exist in zsh 5.9: the
-  old keymap is `$1` of zle-keymap-select.  `vared -i`/`-f` widgets are
-  the vared-extras item below.
-- The hook-related ZLE parameters zsh 5.9 also has: `$PREDISPLAY`,
-  `$POSTDISPLAY` (so `P` entries of `$region_highlight` count from the
-  same place as others), `$ISEARCHMATCH_*`, `$YANK_*`, `$SUFFIX_*`,
-  `$ZLE_STATE`, `$KEYS_QUEUED_COUNT`, `$ZLE_LINE_ABORTED`; and
-  `$zle_bracketed_paste`.
+  old keymap is `$1` of zle-keymap-select.
 - A colour number zsh's terminfo doesn't have (`fg=255` with TERM=xterm,
   8 colours) is refused by zsh (`none`); jfsh takes 0-255 whatever the
   terminal.  zsh/nearcolor maps `#rrggbb` in prompts but not in
   `$region_highlight` yet.
 - `zle -F` handlers: zsh on macOS is built with select(), so it never
   passes `hup`/`err`; jfsh polls and passes `hup` for a closed pipe, as
-  zsh does where it has poll().  A handler's error doesn't stop the other
-  handlers for that wait (zsh's errtry).
+  zsh does where it has poll().
 - `local region_highlight` (or `local BUFFER`) in a widget makes a new
   local in jfsh; in zsh it is the editor's own parameter, so the
   assignment shows (true of every ZLE special in jfsh).
-- `$zle_highlight`'s `fg_start_code`, `fg_default_code`, `fg_end_code`,
-  `bg_start_code`, `bg_default_code`, `bg_end_code` (zshzle CHARACTER
-  HIGHLIGHTING) are not read; colours always use the ANSI sequences.
-- ^C in an isearch: zsh 5.9 ends only the search (no
-  zle-isearch-exit) and the line goes on (`echo ab⏎ ab ^R a ^C cd⏎` runs
-  `abcd`); jfsh drops the whole line.  (Before 16a too.)
-- yank-pop after bracketed-paste: zsh replaces the pasted text with the
-  kill ring's entry; jfsh beeps (its yank-pop only follows a yank).
-  (Before 16a too.)
-- Undo: jfsh records no undo step for what zle-line-init does to the
-  buffer, so undo doesn't take it away; zsh folds it into the first key's
-  step.
+
+**Left after 16b**
+- `$region_highlight` entries aren't moved by text inserted or deleted
+  before them; zsh's spaceinline and shiftchars move them (`0 7` becomes
+  `0 8` after a character is typed in it).  (Seen comparing 16b.)
+- `$zle_highlight`'s `*_code:` entries are used for the line's colours
+  but not for the prompt's `%F`/`%K`, which zsh's set_colour_attribute
+  writes with them too.
+- `$ZLE_STATE` is always `globalhistory`: set-local-history does nothing
+  in jfsh.  A line doesn't start in overwrite mode under OVERSTRIKE
+  (zsh's `insmode = unset(OVERSTRIKE)`).
+- Assigning `$ISEARCHMATCH_START`/`_END` or `$SUFFIX_START`/`_END` does
+  nothing (zsh 5.9 has no setter for them and crashes).
 
 **Widgets and keymaps**
 - `menuselect` keymap (from M15) and `expand-word`, `list-expand`,
@@ -7081,14 +7126,11 @@ output_highlight); hooks in `src/editor/editor.cpp`, drawing in
   the cursor drawn from history or completion; accept with `forward-char`
   / End; configurable through `$ZSH_AUTOSUGGEST_STRATEGY`.
 
-**`vared` extras**
-- `vared -i init-widget -f finish-widget`.
-- `vared` inside a ZLE widget: push/pop the editor state.
-
 **Tests**
 - `tests/editor_test.cpp`: syntax highlight stays correct across edits;
   autosuggest doesn't leak past Enter.  (Hooks and `$region_highlight`:
-  16a's `EditorM16.*`.)
+  16a's `EditorM16.*`; the other ZLE parameters and `vared -i`/`-f`:
+  16b's `EditorM16b.*`.)
 
 ### M17. Remaining builtins, specials, history options, PRIVILEGED
 

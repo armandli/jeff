@@ -53,9 +53,24 @@ struct MatchedHighlight {
 MatchedHighlight match_highlight(strv spec);
 // zsh's output_highlight: `fg=red,bold` and the like, `none` for nothing.
 str   output_highlight(zattr atr);
+
+// What a colour is written with (zsh's fg_bg_sequences): the start, the
+// colour's number or `def` to reset it, the end.  $zle_highlight's
+// fg_start_code: and the like change them, for good.
+struct ColourCodes {
+  // zsh's allocate_colour_buffer: the *_code: entries of $zle_highlight,
+  // each in bindkey's notation.
+  void update(const vec<str>& zle_highlight);
+  bool custom(bool fg) const;
+
+  str fg_start = "\x1b[3", fg_def = "9", fg_end = "m";
+  str bg_start = "\x1b[4", bg_def = "9", bg_end = "m";
+};
+
 // The SGR sequences that change the terminal from attributes `from` to
-// `to` (only the TXT_ATTR_ON_VALUES_MASK part of each counts).
-str   attr_sgr(zattr from, zattr to);
+// `to` (only the TXT_ATTR_ON_VALUES_MASK part of each counts), colours
+// through `codes`.
+str   attr_sgr(zattr from, zattr to, const ColourCodes& codes);
 
 // One entry of $region_highlight: `[P]start end spec [memo=tag]`, in
 // characters of the buffer.
