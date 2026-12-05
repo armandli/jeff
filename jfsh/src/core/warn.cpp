@@ -40,6 +40,8 @@ namespace jfsh {
 namespace {
 
 WarnState (*StateFn)() = nullptr;
+void (*TrashFn)() = nullptr;
+bool Silent = false;
 
 // zsh's nicechar for one byte below 0x80: a newline or tab as `\n`, `\t`,
 // another control character as `^X` (NUL as `^@`), DEL as `^?`.
@@ -106,6 +108,8 @@ str nice(strv text) {
 str PendingTrace;
 
 void put(const str& text) {
+  if (Silent) return;
+  if (TrashFn and ::isatty(STDERR_FILENO)) TrashFn();
   flush_xtrace_pending();
   s::fwrite(text.data(), 1, text.size(), stderr);
 }
@@ -146,6 +150,10 @@ void vwarn(const strv* cmd, const char* fmt, va_list ap) {
 }  // namespace
 
 void set_warn_state(WarnState (*fn)()) noexcept { StateFn = fn; }
+
+void set_warn_trash(void (*fn)()) noexcept { TrashFn = fn; }
+
+bool set_warn_silent(bool on) noexcept { return s::exchange(Silent, on); }
 
 str warn_prefix(s::int64_t line) { return prefix(nullptr, line); }
 

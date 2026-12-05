@@ -9,6 +9,8 @@
 
 #include <sys/stat.h>
 
+#include <clocale>
+
 #include <fstream>
 #include <string>
 #include <string_view>
@@ -24,6 +26,7 @@ namespace {
 
 using test::Rig;
 using test::Shell;
+using test::InDir;
 using test::TempDir;
 namespace sf = s::filesystem;
 
@@ -35,14 +38,6 @@ str out(Shell& sh, strv src) { return sh.run(src).out; }
 str compinit_setup() {
   return "fpath=(" + FUNCTIONS_DIR + "); autoload -Uz compinit; compinit -D -u";
 }
-
-// The process's working directory is `dir` while this lives: the editor
-// completes files relative to it.
-struct InDir {
-  explicit InDir(const sf::path& dir) { sf::current_path(dir); }
-  ~InDir() { sf::current_path(old); }
-  sf::path old = sf::current_path();
-};
 
 // A scratch tree for file completion: rvt/ with Makefile, abc.txt,
 // abd.txt, README, Readme.md and the directories other/ and sub.dir/.
@@ -309,6 +304,119 @@ TEST(Compsys, HiddenSuffixTakesNoSlash) {
   t.finish();
   t.complete("bar r");
   EXPECT_EQ(t.screen.row(0), "> bar rvt/");
+}
+
+
+// ---- M15 review ----------------------------------------------------------------------
+// Expected screens from zsh 5.9 after `compinit -D -u`, on the same pty,
+// with LANG=en_US.UTF-8 (zsh's listings sort by the locale's collation).
+
+// en_US.UTF-8's collation for one test, as zsh's listings were taken in.
+struct CollateUtf8 {
+  CollateUtf8() : saved{s::setlocale(LC_COLLATE, nullptr)} {
+    s::setlocale(LC_COLLATE, "en_US.UTF-8");
+  }
+  ~CollateUtf8() { s::setlocale(LC_COLLATE, saved.c_str()); }
+
+  str saved;
+};
+
+// _pick_variant assigns through ${(P)opts[-r]::=…}; that broke rm, find,
+// env, make and the rest.
+TEST(CompsysM15Review, PickVariantCommands) {
+  CollateUtf8 loc;
+  // $COLUMNS as the editor's terminal gives it (_describe reads it).
+  CRig t{"COLUMNS=80"};
+  t.complete("rm -");
+  EXPECT_EQ(t.screen.row(0), "> rm -");
+  EXPECT_EQ(t.screen.row(1), "-d      -- remove directories as well");
+  EXPECT_EQ(t.screen.row(2), "-f      -- ignore nonexistent files, never prompt");
+  EXPECT_EQ(t.screen.row(5), "-R  -r  -- remove directories and their contents recursively");
+  EXPECT_EQ(t.screen.row(6), "-v      -- explain what is being done");
+}
+
+// _command_names' `local -A +h commands` keeps $commands special.
+TEST(CompsysM15Review, SudoCompletesCommands) {
+  CRig t;
+  t.complete("sudo ech");
+  EXPECT_EQ(t.screen.row(0), "> sudo echo");
+  EXPECT_EQ(t.screen.cursor().second, 12);
+}
+
+TEST(CompsysM15Review, BraceParameterGetsItsBrace) {
+  CRig t;
+  t.complete("echo ${PA");
+  EXPECT_EQ(t.screen.row(0), "> echo ${PATH}");
+  EXPECT_EQ(t.screen.cursor().second, 15);
+}
+
+// The options group's matches (with display strings) come first in the
+// menu, as listed.
+TEST(CompsysM15Review, MenuFollowsTheListing) {
+  CollateUtf8 loc;
+  CRig t;
+  t.complete("kill -");
+  t.send("\t");
+  t.settle();
+  EXPECT_EQ(t.screen.row(0), "> kill -l");
+  EXPECT_EQ(t.screen.row(1), "-l  -- list signal names or numbers of specified signals");
+}
+
+// Matches are listed quoted; a directory with a blank gets its slash.
+TEST(CompsysM15Review, ListingsQuoteMatches) {
+  FileTree tree;
+  sf::create_directory(tree.dir.path / "rvt" / "sp ace");
+  InDir in{tree.dir.path / "rvt"};
+  CollateUtf8 loc;
+  CRig t;
+  t.complete("cd ");
+  EXPECT_EQ(t.screen.row(1), "other/    sp\\ ace/  sub.dir/");
+  t.send("\x03");
+  t.finish();
+  t.complete("chmod ");
+  EXPECT_EQ(t.screen.row(5), "-   +   \\=");
+}
+
+// A ( in a word is the word's: glob qualifiers are completed.
+TEST(CompsysM15Review, GlobQualifiers) {
+  CollateUtf8 loc;
+  CRig t{"LISTMAX=2000"};
+  t.complete("ls *(");
+  // Taller than the screen: printed, the prompt after it.
+  EXPECT_EQ(t.screen.row(22), "Y  -- + at most ARG matches");
+  EXPECT_EQ(t.screen.row(23), "> ls *(");
+}
+
+// An association's keys in its subscript (_subscript's ${(k)${(P)…}}).
+TEST(CompsysM15Review, AssociationKeysInASubscript) {
+  CRig t;
+  t.complete("echo ${options[aut");
+  EXPECT_EQ(t.screen.row(0), "> echo ${options[auto");
+}
+
+// =( … ) at a word's start holds a command line.
+TEST(CompsysM15Review, ProcessSubstitutionCompletesCommands) {
+  CRig t{"zzqfunc() { }"};
+  t.complete("diff =(zzq");
+  EXPECT_EQ(t.screen.row(0), "> diff =(zzqfunc");
+}
+
+// A typeset's argument in open quotes is no value (zsh's context is the
+// command's): the quote goes.
+TEST(CompsysM15Review, TypesetArgumentInQuotes) {
+  CRig t;
+  t.complete("export PATH=\"/us");
+  EXPECT_EQ(t.screen.row(0), "> export PATH=/usr/");
+}
+
+// expand-or-complete expands before it completes.
+TEST(CompsysM15Review, TabExpandsFirst) {
+  FileTree tree;
+  InDir in{tree.dir.path / "rvt"};
+  CRig t;
+  t.complete("ls *.txt");
+  EXPECT_EQ(t.screen.row(0), "> ls abc.txt abd.txt");
+  EXPECT_EQ(t.screen.cursor().second, 21);
 }
 
 }  // namespace

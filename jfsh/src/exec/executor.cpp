@@ -132,19 +132,20 @@ int Executor::exec(const CompiledProgram& prog) {
   return exec_list(es, EF_NONE);
 }
 
-// Comments are always recognized in scripts and -c strings, but
-// interactively only with INTERACTIVE_COMMENTS.  The lexer and parser read
-// the options as they go.
-static void set_comments(Lexer& lex, const OptionState& opts) {
+// Comments are always recognized in scripts, sourced files, eval and -c
+// strings, but in what an interactive shell reads as its commands only
+// with INTERACTIVE_COMMENTS (zsh's lexer: `!interact || unset(SHINSTDIN)
+// || strin`).  The lexer and parser read the options as they go.
+static void set_comments(Lexer& lex, const OptionState& opts, bool shell_input) {
   lex.set_options(&opts);
-  if (not opts.interactive() or opts.get(OPT_INTERACTIVECOMMENTS))
+  if (not shell_input or not opts.interactive() or opts.get(OPT_INTERACTIVECOMMENTS))
     lex.push_state(LEX_SKIPCOMMENTS);
 }
 
-Result<ProgRef> Executor::parse_string(strv src, int first_line) {
+Result<ProgRef> Executor::parse_string(strv src, int first_line, bool shell_input) {
   StringInputSource in{str(src), first_line};
   Lexer lex{in};
-  set_comments(lex, mCtx.opts);
+  set_comments(lex, mCtx.opts, shell_input);
   Parser parser{lex};
   if (mCtx.opts.get(OPT_ALIASES)) parser.set_aliases(&mCtx.aliases);
   return parser.parse();
@@ -163,7 +164,7 @@ void Executor::report_parse_error(const ShellError& e) {
   s::fputs(text.c_str(), stderr);
 }
 
-int Executor::exec_string(strv src, bool by_line, int first_line) {
+int Executor::exec_string(strv src, bool by_line, int first_line, bool shell_input) {
   auto parse_failed = [&](const ShellError& e) {
     report_parse_error(e);
     mParseFailed = true;
@@ -172,7 +173,7 @@ int Executor::exec_string(strv src, bool by_line, int first_line) {
     return 1;
   };
   if (not by_line) {
-    auto prog = parse_string(src, first_line);
+    auto prog = parse_string(src, first_line, shell_input);
     if (not prog) return parse_failed(prog.error());
     return exec_parsed(**prog);
   }
@@ -185,7 +186,7 @@ int Executor::exec_string(strv src, bool by_line, int first_line) {
     s::fflush(stderr);
   });
   Lexer lex{in};
-  set_comments(lex, mCtx.opts);
+  set_comments(lex, mCtx.opts, shell_input);
   Parser parser{lex};
   int rc = 0;
   for (;;) {
@@ -5268,7 +5269,19 @@ str Executor::expand_prompt(strv prompt) {
 void Executor::update_window_size() {
   struct winsize ws{};
   int fd = mCtx.signals.tty_fd() >= 0 ? mCtx.signals.tty_fd() : STDOUT_FILENO;
-  if (::ioctl(fd, TIOCGWINSZ, &ws) != 0 or ws.ws_col == 0) return;
+  if (::ioctl(fd, TIOCGWINSZ, &ws) != 0 or ws.ws_col == 0) {
+    // A terminal that gives no size: 80 columns and 24 lines unless set
+    // (zsh's adjustcolumns and adjustlines), which listings lay out for.
+    // Without a terminal (SHTTY) nothing.
+    if (mCtx.signals.tty_fd() < 0) return;
+    auto unset = [&](strv name) {
+      auto p = mCtx.params.lookup(name);
+      return not p or not p->get().is_set();
+    };
+    if (unset("COLUMNS")) (void)mCtx.params.set_scalar("COLUMNS", "80");
+    if (unset("LINES")) (void)mCtx.params.set_scalar("LINES", "24");
+    return;
+  }
   (void)mCtx.params.set_scalar("COLUMNS", s::to_string(ws.ws_col));
   (void)mCtx.params.set_scalar("LINES", s::to_string(ws.ws_row));
 }

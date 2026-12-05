@@ -470,7 +470,11 @@ struct Executor {
   // for `-c` and `eval`; `by_line` parses and runs one line at a time, as
   // for scripts and sourced files, so an alias defined on one line is
   // used on the next; `first_line` numbers its first line ($LINENO).
-  int exec_string(strv src, bool by_line = false, int first_line = 1);
+  // `shell_input`: the lines an interactive shell reads as its commands
+  // (zsh's SHIN_STDIN), where a `#` starts a comment only with
+  // INTERACTIVE_COMMENTS; in all other text (scripts, sourced files,
+  // eval, -c) it always does.
+  int exec_string(strv src, bool by_line = false, int first_line = 1, bool shell_input = false);
   // The same, its commands leaving $LINENO as it is (zsh's ineval: an
   // eval without EVAL_LINENO), unless a function they call sets it.
   int exec_string_same_line(strv src);
@@ -482,7 +486,7 @@ struct Executor {
   // stop there.
   bool take_top_return() noexcept { return s::exchange(mTopReturn, false); }
   // Parses `src` as exec_string would, without running it.
-  Result<ProgRef> parse_string(strv src, int first_line = 1);
+  Result<ProgRef> parse_string(strv src, int first_line = 1, bool shell_input = false);
   void            report_parse_error(const ShellError& e);
   // Runs a program parsed by parse_string as exec_string runs its text.
   int exec_parsed(const CompiledProgram& prog);

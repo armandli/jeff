@@ -1619,6 +1619,19 @@ struct Scan {
       ++i;
       return {};
     }
+    // A name (or $@, $?, …) right before a `[` never closed: zsh's
+    // getindex finds no subscript's end.
+    if (j < w.size() and w[j] == '[' and not opts().get(OPT_KSH_ARRAYS)) {
+      s::size_t k = n;
+      while (k < j and strchr("=~^#+", w[k])) ++k;
+      if (k < j and is_name_start(w[k])) {
+        while (k < j and is_name_char(w[k])) ++k;
+      } else if (k < j and is_special_param(w[k])) {
+        ++k;
+      }
+      if (k == j and find_close(w, j) == strv::npos)
+        return s::unexpected(subst_error("invalid subscript"));
+    }
     str expr{w.substr(n, j - n)};
     part_of_word = n != 1 or j != w.size();
     i = j;
@@ -2999,6 +3012,11 @@ struct Scan {
     bool ksh = opts().get(OPT_KSH_ARRAYS);
     Chars cs{v.scalar, opts().multibyte()};
     s::int64_t n = static_cast<s::int64_t>(v.array ? v.arr.size() : cs.size());
+    // (k) without (v) on an array: (r) and (R) give the index, as (i)
+    // and (I) do (zsh's getarg with SCANPM_WANTKEYS).
+    if (v.array and not word_search and want_keys and not want_values
+        and (kind == 'r' or kind == 'R'))
+      kind = kind == 'r' ? 'i' : 'I';
     SubscriptSearch q{kind, exact, nth, begin};
     s::int64_t found = search_in(q, v.array ? &v.arr : nullptr, cs, text, pat, word_search);
     bool hit = found >= 1 and found <= n;
@@ -4601,8 +4619,9 @@ struct Scan {
         strv outer = flag_ctx;
         flag_ctx = inner.substr(1);
         // ${${(P)n}[k]}: the inner (P) gives a name, which the subscript
-        // goes with.
-        param_name = e < t.size() and t[e] == '[';
+        // goes with; so does the outer (k) (`${(k)${(P)n}}` gives the
+        // named association's keys, _subscript's).
+        param_name = (e < t.size() and t[e] == '[') or fl.keys;
         split_unquoted = dq;
         auto r = nested_or_empty(param_value(inner.substr(2, inner.size() - 3), dq));
         param_name = split_unquoted = false;
@@ -4800,7 +4819,13 @@ struct Scan {
       return res;
     }
 
-    strv subscript_text = t.substr(subscripts, i - subscripts);
+    // After (P), an assignment goes to the parameter the value names, with
+    // the subscript in that name (`n='h[k]'; ${(P)n::=v}`, the label is the
+    // name), not the one that picked the value out (`${(P)opts[-r]::=v}`).
+    strv subscript_text = fl.indirect and not deref_first and not res.param_name
+                              and not name.empty() and label.starts_with(name)
+                          ? strv(label).substr(name.size())
+                          : t.substr(subscripts, i - subscripts);
     strv op = t.substr(i);
     bool special = not name.empty() and (is_special_param(name[0])
                     or s::isdigit(static_cast<unsigned char>(name[0])));
@@ -4982,7 +5007,9 @@ struct Scan {
             if (nounset_error)
               return s::unexpected(subst_error(label + ": parameter not set"));
             join_dq();
-            strv word = rest.substr(o == '%' and rest.size() > 1 and rest[1] == '%' ? 2 : 1);
+            // A doubled operator (zsh's SUB_LONG) changes nothing here:
+            // ${x:##pat} is ${x:#pat}.
+            strv word = rest.substr(rest.size() > 1 and rest[1] == o ? 2 : 1);
             auto pat = operand_pattern(word, /*dq=*/false);
             if (not pat) return s::unexpected(pat.error());
             bool refs = pat->backrefs() or pat->sets_match();

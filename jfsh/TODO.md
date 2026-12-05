@@ -6215,35 +6215,33 @@ specifications, the completion condition codes and zsh/computil.
   same results as main.
 
 **Left after 15b**
-- `$compstate[insert_positions]` is empty (zsh gives the positions in the
-  line).  Brace expansion in the word (`{a,b}`) isn't handled by matching,
+- Brace expansion in the word (`{a,b}`) isn't handled by matching,
   as in jfsh before.  Matchers compare bytes; zsh's patterns compare
   multibyte characters.  `fignore`-style alternates (`-F`) don't feed the
   unambiguous string when there are no other matches (zsh's fainfo).
 - `[[ -after … ]]` and `[[ -between … ]]` outside a completion function
   report the error; zsh 5.9 crashes there.
 - Already so on main, found probing: `list-choices` (`^D`) followed by a
-  completion widget starts menu completion in jfsh (zsh doesn't); Tab on
-  an empty line inserts a tab in zsh, not in jfsh; `echo a[b*` gives
-  `$PREFIX` `b*` in zsh, `a[b*` in jfsh; an external command run from a
-  completion widget function (`touch x`) kills jfsh.
+  completion widget starts menu completion in jfsh (zsh doesn't); an
+  external command run from a completion widget function (`touch x`) kills
+  jfsh.  (Tab on an empty line and `echo a[b*`'s subscript were fixed in
+  the M15 review.)
 - Also so on main (found reviewing 15b): `[[ -prefix ]]` or `[[ -foo ]]`
   alone (one `-NAME` word longer than two characters) is a non-empty
   string test in zsh (status 0), "unknown condition" with status 2 in
   jfsh.  Under REC_EXACT `$compstate[exact]` starts as `accept` in zsh
   even with no matches; jfsh leaves it empty until an exact match is
-  added.  `compquote` with no arguments says "not enough arguments" with
-  status 1 in zsh, returns 0 in jfsh.  Matches are sorted by byte value,
+  added.  Matches are sorted by byte value,
   zsh sorts by the locale's collation (en_US.UTF-8: zsh lists `fax foo
   Foo`, jfsh `Foo fax foo`; fixed in 15c).  Without a completion function, with
-  COMPLETE_IN_WORD and the cursor inside the word, `ls abfile` gives `ls
-  abfile file` where zsh gives `ls abfile `.
+  COMPLETE_IN_WORD and the cursor inside the word, `ls abfile` gave `ls
+  abfile file` where zsh gives `ls abfile ` (fixed in the M15 review,
+  round 3, for a single match).
 
 **Left after 15a**
 - `-o numeric`/`reverse` are accepted and, as in zsh 5.9 here, change
   nothing.  (The shared column grid for several groups, and pipelines or
   subshells in widget functions, were fixed in 15c.)
-- `expand-or-complete` still completes without expanding first.
 - When an auto-removable suffix becomes permanent (a widget function sets
   `$BUFFER`…, a ZLE_KEEPSUFFIX widget, auto-suffix-retain) jfsh forgets
   its `compadd -R` function; zsh keeps it and calls it once with length 0
@@ -6495,6 +6493,474 @@ superseded: compsys is zsh's shell-function library, run as is.
   group back first (zsh's release_pgrp runs there too); only exiting does.
 - Ctrl-C on a typed line: zsh's screen leaves a bare prompt row where jfsh
   keeps `> echo foo` (seen in the pty probes, with or without completion).
+
+**Review fixes** (branch `jfsh-m15-review`), against zsh 5.9: the review's
+corpora (in the review harness: `c/*.txt`, 369 probes of the 15c shell
+gaps, each run with `zsh -f`, main's jfsh and the branch's, as a -c string
+and as a script file; `pc/*.txt`, 1023 interactive cases typed into `zsh -f`,
+main and the branch on an 80x24 pty, most after `compinit -D -u`, comparing
+the line, the cursor, the screen and what the functions logged) and the
+M13 and M14 review corpora (no regressions).  What M15 claimed is now as zsh
+has it, with these fixes:
+- **The completion word** (`build_context`, zsh's get_comp_string): a `(` in
+  a word is the word's (`ls *(` completes glob qualifiers instead of
+  listing every command; `f() {` ends a function's name); a `[` not closed
+  before the cursor outside quotes is a subscript (`$a[`, `${a[`,
+  `$x[a][`, `[[ $a[`, `(( a[`, with zsh's parameter), `$[` is math, and
+  `$((` starts the word after the `((` (` fo`), all only when the cursor
+  ends the word (zsh's addx; inside a word an assignment's value is a
+  subscript from the start of the line, as zsh's zlemetacs_qsub of 0 makes
+  it); typeset, local, export, readonly, declare, integer and float take
+  `name=value` (value context, the arguments as `$words`) and `name=(…`
+  (array_value, the name a word); after other assignments `$words` are
+  they (`x=1 y=2 z=fo`); `&>`, `&>>` and `>!` are redirections, named as
+  zsh's tokstrings (`>>&`, `>|`); `$( … )` and `` `…` `` in double quotes
+  are command lines of their own.
+- **Parameter names** are found by a port of zsh's check_param: `$=`,
+  `$^`, `$~`, `$#`, `$+`, `${(flags)` go to `$IPREFIX`, the rest of the word
+  to `$ISUFFIX`, `$x:mod` is parameter context, `$$` and `${x[1]` are not,
+  and in double quotes the quote isn't reported.  `compadd -e` matches
+  there get zsh's suffix (do_single, partest): `}` in braces, then a slash
+  for a directory (AUTO_PARAM_SLASH) or a space; AUTO_PARAM_KEYS removes it
+  for `:[` (and `#%?-+=` in braces).  The builtin completer does the same
+  (`echo $HOM` gives `$HOME/`).
+- **expand-or-complete expands first** (zsh's docomplete with
+  COMP_EXPAND_COMPLETE and doexpansion): a word with a wildcard
+  (cmphaswilds, not under GLOB_COMPLETE), a parameter named up to the
+  cursor that is the only one so starting (checkparams), a `${…}` closed
+  at the cursor, `$(…)` or `` `…` `` is replaced by its expansion
+  (NULL_GLOB, no messages), quoted, a space after each when there are
+  several; the word is completed when nothing expands.  So Tab now runs
+  the command of a `$(…)` or `` `…` `` in the word, as zsh's does (main
+  never ran it).
+- **Errors in widget functions**: a message while a line is edited goes
+  below it, the line drawn again after it (zsh's zwarning calling
+  trashzle; `set_warn_trash`); in a completion function only `${x?}`
+  (ERRFLAG_HARD) throws the line away, other errors just drop the matches
+  (a `${x?}` from before doesn't count).  The editor's raw mode keeps
+  OPOST and ONLCR, as zsh's zsetterm, so what widgets print starts at the
+  left edge (comptest's `\r\n`).
+- **compstate and compadd**: `insert_positions` (the unambiguous positions
+  from the word's start); `exact_string` skips a `-P` prefix on the line;
+  matches are sorted by zsh's matchcmp (display strings first, `-l` ones
+  first among them), so menus start where listings do (`kill -` gives
+  `-l`); listings show matches quoted (`\=`, `sp\ ace/`), and compadd -f
+  finds a quoted name's file type (zsh's ztat); `-C` lists its match as a
+  line of the others (bld_all_str) and counts in `list_lines`; `-d '(…)'`
+  is split as zsh's get_user_var (backslashes, commas); menu completion
+  closes an open quote after the match (zsh's autoq); Tab with only blanks
+  before it gives `tab …` in `$compstate[insert]` and inserts a tab when it
+  stays (`insert-tab`); `compquote` needs a name; `[[ -prefix "2-1" x ]]`
+  evaluates its count unquoted; `compvalues -s` with no separator is empty,
+  not a NUL (_tar's `-A` had a NUL after it).
+- **Shell gaps the library reached**: `${(P)opts[-r]::=v}` assigns to the
+  parameter the value names, with the subscript in that name, so
+  `_pick_variant` works (rm, find, env, make, chmod, man… listed nothing
+  and printed an error); `local -A +h commands` keeps a module's special
+  (_command_names, so `sudo ech` completes); `${x:##pat}` is `${x:#pat}`
+  (zsh's SUB_LONG; `zsh -<Tab>`'s "bad pattern"); `functions -M` with no
+  names lists nothing (_user_math_func in `$((`); `${(k)a[(r)pat]}` is
+  the index, and an outer `(k)` reads the association an inner `(P)` names
+  (`${(k)${(P)n}}`, _subscript: `echo ${options[aut<Tab>` completes);
+  `$signals` is a plain array; typeset -T's checks of tied
+  pairs (`typeset -T path PATH`, `PATH x`, an already tied scalar,
+  `typeset +T`); the builtin completer's listing is quoted and sorted as
+  zsh's.
+- **Comments**: a `#` starts a comment in sourced files, eval and -c
+  strings of an interactive shell too (zsh: `!interact || unset(SHINSTDIN)
+  || strin`); only the lines the shell reads as its commands need
+  INTERACTIVE_COMMENTS.  compinit reading an existing dump failed on its
+  `#files:` line in an interactive jfsh.
+- Tests: `CompletionM15Review.*` (16) in `tests/completion_test.cpp`,
+  `CompsysM15Review.*` (10) in `tests/compsys_test.cpp`,
+  `SubstM15Review.*` (6) and `TypesetM15Review.*` (1) in
+  `tests/subst_test.cpp`, `InteractiveM15Review.*` (3) in
+  `tests/interactive_test.cpp`; `CompletionWidget.CompstateContext`'s
+  `"$fo` case now expects zsh's empty quote, and
+  `Exec.InteractiveCommentsNeedTheOption` tells the shell's own input from
+  other text.
+
+Round 2 (after the first review): Tab in a `$( … )`, `` `…` ``,
+`<( … )`, `>( … )` or `=( … )` not closed before the cursor expands only
+the word in there (zsh's get_comp_string), so it runs nothing; a
+backquote ends a word.  `=(` at a word's start opens a command line, as
+`<(` does (`diff =(ec<Tab>`).  The one-character specials `$?`, `$!`,
+`$$`, `$#`, `$*`, `$@` are found for expansion (zsh's checkparams), and
+`$-` is no parameter name (zsh's lexer
+makes that `-` a Dash token).  The shell's own messages are silenced while
+Tab expands (zsh's noerrs, `set_warn_silent`), not fd 2, so a command in
+`$( … )` still writes its errors.  A parameter's suffix is worked out only
+for the match going into the line (do_single), and with a `"` before the
+`$` no slash is added (under compinit; the builtin completer in round 3); a listing quotes a leading `=` after a `-p` prefix
+too (`chmod u<Tab>`); `typeset -T x y; typeset -T y z` says "already tied
+as non-scalar".  An interactive shell on a terminal that gives no size
+sets `$COLUMNS` 80 and `$LINES` 24, as zsh's adjustcolumns (_describe's
+grouping read an empty `$COLUMNS`).  `word_tokens` now serves
+check_param, the subscript test and the expansion test (the expansion's
+word bounds still had scanners of their own until round 3); packing of
+CompCandidate, CompState and CompAddSpec; the enum in try_expand is an enum
+class.  New tests: `CompletionM15Review.ExpansionInsideOpenSubstitutions`,
+`CompsysM15Review.ProcessSubstitutionCompletesCommands`, and
+`CompsysM15Review.PickVariantCommands` checks zsh's rows.
+
+Round 3: the word expand-or-complete expands is the one build_context
+finds (zsh's get_comp_string); its own scanners are gone, so a
+reserved-word `{` (`f() { echo $x<Tab>`, `{ ls *.c<Tab>`) is no longer
+taken into the word and escaped.  In build_context each `$( … )`,
+`<( … )`, `>( … )`, `=( … )` and `` `…` `` keeps the outer command's state
+(words, arguments, command position, quoting, `${` and `(` depth) and puts
+it back at its end, where the word it is in goes on, as zsh's lexer
+reads it: `echo $(echo q) fo<Tab>` and `cat <(ls) a.<Tab>` complete
+arguments (words `echo,$(echo q),fo`, `cat,<(ls),a.`), and a `$(` in a
+`${ … }` (`echo ${(f)"$(ech<Tab>`) completes a command.  `$'…'` takes
+backslash escapes there.  The builtin completer's `"${name`/`"$name`
+gets no directory's slash (`param_text_before`), and with
+COMPLETE_IN_WORD it matches prefix*suffix and a single match replaces the
+whole word (zsh's builtin completion: `ls ab|file` gives `ls abfile `,
+`ec|xx` in a `"$(` leaves the line).  `$COLUMNS`/`$LINES` get their 80/24
+defaults only with a terminal (`env -i jfsh -f -i -c … </dev/null` sets
+none).  New tests: `CompletionM15Review.ClosedSubstitutionsAreWords`,
+`${(f)"$(ech` in `RedirectionsAndSubstitutionsInQuotes`, `f() { echo
+$x`, `{ echo $(…)` and `{ ls *.c` in the expansion tests, the builtin
+`"${D` in `ParameterNameSuffixes`.
+
+Round 4: in arithmetic without a completion function expand-or-complete
+expands nothing (zsh's get_comp_string takes just the name at the cursor
+for IN_MATH, so docomplete finds no `$`): `x=5; echo $((1+$x<Tab>` gives
+`$x `, and `echo $((1+$(cmd)<Tab>` runs no command; the builtin completer
+completes there the parameters that aren't exported (compctl's
+CC_PARAMS: `$((1+LIN` gives `LINE`, `HOM` nothing).  A subscript that
+isn't an association's is the same (`echo $a[zz<Tab>` gives `$a[zzv `,
+`echo $a[<Tab>` lists names), and a `$( … )` opened in arithmetic holds
+commands (`echo $(( $(ech<Tab>`).  Under compinit the expansion stays, as
+in zsh.  COMPLETE_IN_WORD's single match keeps the
+word's closing quote (`ls 'sp a|ce'` gives `'sp ace/'`).  The frames take
+the outer command's state by move; `InDir` moved to `tests/shell_fixture.h`
+and serves the test that `cd`s.  New tests:
+`CompletionM15Review.ArithmeticCompletesNames`,
+`CompletionM15Review.CompleteInWordMatchesTheRest`.
+
+Round 5: an unbraced `$name[` (or `$@[`, `$#name[`) whose `[` is never
+closed is an "invalid subscript" error, as zsh's getindex has it (it
+was `$name` then the text `[…`), and expand-or-complete leaves a word
+with an unclosed `$name[`, `$[` or `$((` alone: `echo "$a[1<Tab>` and
+`echo "$[1+$x<Tab>` no longer put a mangled expansion in.  A `$name`
+at the cursor in a subscript or arithmetic is completed as a parameter
+(zsh tests ispar before IN_MATH): context `parameter`/`brace_parameter`,
+`$IPREFIX` the text before the name, the words the command's (`echo
+$a[$x` gives words `echo,$a[$x`, `(( y = $x` the text in the
+parentheses).  The arithmetic test finds the last unquoted `((` or
+`$((` (a `"$((` too) and follows its parentheses: `echo "((" fil` and
+`((ls) ; ls fil` complete files; a `((` after `;`, `&`, `|`, `(` or a
+newline whose `)` comes back to one level is a subshell's, as zsh's
+lexer falls back (round 6 extends this to every command position).
+Without a function the name in arithmetic is the one around the cursor:
+with COMPLETE_IN_WORD the rest of it ends the match (`$((xy|b))` gives
+`$((xyab ))`), and without it the name's end is where completion runs
+(`$((xyz|+1))` gives `$((xyzzy +1))`).  `names_only` serves the
+builtin completer, try_expand and do_complete.  New tests:
+`CompletionM15Review.QuotedParenthesesAreNoArithmetic`, the `"$a[1`,
+`"$[1+$x`, mid-word and COMPLETE_IN_WORD cases in
+`ArithmeticCompletesNames`, the parameter contexts in
+`RedirectionsAndSubstitutionsInQuotes`.
+
+Round 6: the arithmetic test reads from the left and takes the first
+`((` still open at the cursor (`(((ls) ; ls fil` and `echo $(((ls) ;
+ls fil` stay arithmetic, as in zsh).  The subshell fallback holds for a
+`((` wherever a command starts (zsh's cmd_or_math where incmdpos):
+build_context records each `(` it opens in command position, after a
+keyword, `{`, `!`, `time`, a backquote, `f()` or `repeat N` too (round 7
+narrows which `((` are arithmetic at all), and a `$((` inside arithmetic
+is arithmetic (`echo $(( $(( xyz`).  With a completion function the word
+expand-or-complete expands in arithmetic or a subscript starts after the
+`((` or `[` (zsh's get_comp_string): under compinit `echo $a[$x<Tab>`
+gives `$a[5`.  When the scan back finds no `[` or `((` the word stays
+as it is (it ran to the line's start and dropped a character), except
+for an assignment's value with the cursor inside it, where zsh does run
+to the line's start.  New test `SubstM15Review.UnclosedUnbracedSubscript`
+(round 5's "invalid subscript": `$a[`, `"$a["`, `$@[`, `$#a[`, `$=a[`,
+`"x$?[1"`, a here-document line, and `$a[1]x[`, `$x:h[`, `${x}\[`, and
+KSH_ARRAYS's `"$a["` that stay text); the command positions and the
+nested `(((` in `QuotedParenthesesAreNoArithmetic`.
+
+Round 7: a `((` is arithmetic only where zsh's lexer makes it so: a
+`$((` (or `"$((`), a `((` right after `for`, or one where a command
+starts (cmd_or_math, only where incmdpos holds; the subshell fallback
+stays).  Any other `((` is a word's text: `echo ((ls) ; ls fil`, `ls
+x((ls)`, `[[ ((ls)`, `f () ((ls)`, `function f ((ls)`, `case x in (a)
+((ls)` complete files as in zsh, and a case pattern's `((` is no
+arithmetic (zsh's incasepat).  Arithmetic is looked for only after the
+last command substitution still open (`echo $(( $( ((x + fi` is the
+inner `((`'s).  Blanks in a word's `( … )` or a `${ … }` are the word's,
+as zsh's lexer reads them (`echo ((x + fi`, `case x in ((a) ls fil`
+and `echo ${x:-((ls) ; ls fil` complete nothing, as in zsh), and in a
+`[[ … ]]` a `(` or `)` between words is a token of its own (`[[ ( -n
+fo` is a condition).  The new rows are in
+`QuotedParenthesesAreNoArithmetic`, with `for ((i=0; i<fiz`, and the
+`[[ (` context in `RedirectionsAndSubstitutionsInQuotes`.
+
+Round 8: `()` anywhere is a function's definition (zsh's INOUTPAR): `f
+() ech`, `function f() ech`, `function f () ech` complete commands again
+(round 7 had lost `f ()` with the blank), and `f () ((x + fi` is
+cmd_or_math.  Command position for a `(` is now the lexer's (incmdpos):
+after a separator, a reserved word or `()`, not after a `)` (OUTPAR: a
+case pattern's) nor after a precommand such as `sudo`; a `(` there is
+a word's, so `case x in a) ((x + fi` and `sudo ((x + fi` complete
+nothing, as in zsh; an assignment before the command keeps it (`y=1
+((x + fi` is arithmetic).  An array's element and a redirection's
+target are words with their `( … )` (`y=((x + fi` is array_value, `ls >
+((x + fi` a redirection's word).  The `((` lookups use binary_search.  The rig's
+`type_until` waits for late output (the `$(( $(zzq` row).  New rows in
+`QuotedParenthesesAreNoArithmetic`: the `()` forms, `$(( $( ((ls) ; ls
+fil` and `$(( $( ((x + fiz`, `case x in ((a+fi`, `function f ((x + fi`,
+`case x in ((a) fil` and the case arms.
+
+Round 9: `name+=( … )` (and `name[sub]+=(`) is an array assignment
+again (round 7 had joined its `(` to the word): `path+=( /us<Tab>`
+completes `/usr/`, `$compstate[parameter]` is `a+` as in zsh.  The
+lexer's command position for a `(` follows zsh's incmdpos more closely:
+a redirection's target and a closing `fi`, `done`, `esac` or `}` leave
+it as it was, and an array assignment's `)` sets it (`> out ((x + fi`,
+`y=(a) ((x + fi`, `if …; fi ((x + fi` are arithmetic, as in zsh), a
+`]]` sets it and a reserved word keeps it (`if [[ a ]] then ((x + fi`);
+a `[[`'s `(` tokens end at its `]]`; after
+a typeset's array a command comes (`local a=(x) zzq` completes
+`zzqfunc`).  New rows in `QuotedParenthesesAreNoArithmetic` (those, and
+`sudo`/`noglob ((x + fi`) and the `a=( x (y) fil`, `a+=( x (y) fil`
+contexts.
+
+Round 10: an array assignment's name may be digits or empty, as zsh's
+ENVARRAY takes (`1=(x) zzq`, `+=( fil`, `[1]+=( dd/s`), and a scalar
+append is an assignment (`a+=x zzq` completes a command).  Only an
+unquoted `]]` closing an open `[[` sets the lexer's command position
+(`echo ]] ((x + fi` stays a word's; round 11 tracks the open `[[`
+itself).  New rows in
+`QuotedParenthesesAreNoArithmetic`: `[[ a ]] `, `if [[ a ]] then `,
+`a=(x) > out ` before `((x + fiz`, the two `]]` words, `a+=( fil`,
+`1=(x) zzq`, `+=( fil` and `a+=x zzq`.
+
+Round 11: one recognizer, `assignment_eq`, reads an assignment word as
+zsh's lexer does (ENVSTRING and ENVARRAY: a name that is an identifier,
+digits or none, a subscript, `+`, `=`; a bare `=word` is `=cmd`'s) on
+the text as typed; it serves
+the lexer's command position, the array test and the value context, so
+a quoted `'a'+=x` is no assignment, `a[1]=x zzq`, `1=x zzq` and `+=x
+zzq` complete commands, `12a=(x)` is no array, and `name+=value` and
+`name[sub]+=value` are value contexts (`a+=fil<Tab>` completes the file,
+`PATH+=:/us` gives `[value|:/us|…|PATH]`).  A `[[` being open is a flag
+(`cond_open`) set by the command word `[[`, cleared by its unquoted `]]`
+or a new command and kept by the substitution frames, so a quoted or
+escaped `]]` (`[[ a == ']]' ]] ((x + fi`) no longer closes it, and the
+test is no longer quadratic (an open `[[` of 20000 words: Tab in under
+10 ms).  New rows: `[[ a == ']]' ]] `, `[[ "]]" == a ]] `, the
+assignment forms, `a+=fil`, `x=1 a+=fil`, `'a'+=x zzq`, `12a=(x) zzq`,
+`a-b=( fil`, `++=( fil`, `=x zzq` and the `PATH+=:/us` context.
+
+Round 12: the builtin completer completes a value where build_context
+found it (context `value`, from its `comp_start`) instead of reading
+the unquoted word again: `a[x=1]=Mak<Tab>` keeps the `1]=`, a quoted
+`'a'+=fil` is no assignment, and `export PATH=/us`, `local a=fi`,
+`x="Mak` complete (a value in open quotes is one too).  The value
+context takes any name assignment_eq does (`1=fil`, `+=fil`,
+`[1]=fil`).  After a precommand (`sudo`, `env`, `noglob`, …) a word is
+no assignment, array or typeset (zsh's lexer): `sudo a+=fil`, `sudo
+local a=(x) zzq`, `noglob a+=( fil` complete nothing.  In an open
+`[[ … ]]`, `&&` and `||` are its operators (`[[ a && b ]] ((x + fi` is
+arithmetic), and a `[[` opens a condition only where the lexer is in
+command position (`noglob [[ a ]] ((x + fi`).  New rows in
+`QuotedParenthesesAreNoArithmetic` for these, and the `1=fil` and `sudo
+a+=fo` contexts.
+
+Round 13: a precommand belongs to its command line: the substitution
+frames keep `after_precmd` (`x=$(sudo y) y=1 ech`, `export
+FOO=$(command -v git) BAR=/us` complete again; `sudo x=$(true) a+=fil`
+stays no assignment).  A typeset's argument in open quotes is no value
+(zsh's context is the command's: `export PATH="/us` gives
+`PATH=/usr/` under compinit, `export b="Mak` nothing without it); a
+command-position `x="Mak` still is.  The builtin value is the end of
+the unquoted word as long as the typed value unquotes to, and
+assignment_eq skips quoted and escaped brackets in a subscript
+(`a[x\]=1]=Mak`, `a["]"]=Mak`).  Without a function a condition's word
+completes files and the parameters not exported (compctl's IN_COND:
+`[[ -f fi`, `[[ a && fi` with names `fi…` list, `[[ 1 -eq xyz` gives
+`xyzzy`).  New rows in
+`QuotedParenthesesAreNoArithmetic` and
+`CompsysM15Review.TypesetArgumentInQuotes`.
+
+Round 14: the context is `condition` only while the `[[` is open at the
+cursor (`cond_open`), not whenever the command word is `[[`: after its
+`]]` the names no longer leak into the listing (`if [[ a ]] then ls
+fi<Tab>` lists `file1 fizz.c` as zsh and main do, `[[ a ]] fi` files as
+main), and under compinit `[[ a ]] fo` is `command` as in zsh.  The
+array test at a `(` checks the word ends in `=` first, and the scan of
+its name and subscript (`assignment_name_end`, split out of
+`assignment_eq`) runs once a word, so a word `a[` with 40000 `(` or
+`=(` after it no longer takes seconds a Tab (0.1 s, main's time).  New
+test `CompletionM15Review.ConditionWordsAndTheirEnd` (an exported name
+left out, `[[ 1 -eq xyz` → `xyzzy`, the listing after `]]`, the
+contexts).
+
+Round 15: a `<(` or `>(` in the middle of a word opens a process
+substitution, as zsh's lexer reads it (main completes a command in it
+too, but ends the word at the `<`: `echo x<(ls) fil` completes nothing
+there; the branch had taken it for a redirection since the `<(` test
+went to word starts only):
+`cmd --file=<(zzqf`, `echo x<(zzqf`, `a=x<(zzqf`, `typeset a=<(zzqf`,
+`echo 2>(zzqf` complete commands again, and `a=<(fi` is `command`
+under compinit.  An assignment's value starting `=(` holds a command
+too (`a==(zzqf`, `a[1]==(`, `a+==(`, `typeset a==(`; not `echo a==(`
+or `a=b=(`, as zsh).  The name and subscript scan is resumable
+(`NameScan`): a word's scan goes on where it stopped and reads no
+further than the `(` asking, so an unclosed subscript no longer reads
+the rest of the buffer once a word (`typeset` with 300000 characters of
+`a[=(x) ` words: 0.14 s a Tab, was 32 s).  zsh's completion splits a
+subscript at its blanks too (`a[1 + 1]=fi`: words `a[1,+,1]=fi`, as
+jfsh), so no blank rule was needed.  New test
+`CompletionM15Review.ProcessSubstitutionsInAWord`.
+
+Round 16: `<<(` and `>>(` (an fd before them too) are `<` or `>` then
+a process substitution, as zsh's gettok gives the second character back
+(`cat <<(zzqf`, `cat >>(zzqf`, `cat 2>>(zzqf`, `x<<(zzqf`, `done
+<<(zzqf` complete commands again; `<>(`, `>|(`, `>!(`, `&>(`, `&>>(`,
+`>&(`, `<&(`, `<<<(` still complete nothing, as zsh).  The substitution
+frames keep the name scan of the word they are in, so a `$( … =( … ))`
+inside a word with its own `=(` no longer restarts the outer word's
+scan.  New rows in `ProcessSubstitutionsInAWord`.
+
+Round 17: a redirection's operator is read as zsh's gettok reads it
+(`<`, `<>`, `<&`, `<<`, `<<<`, `<<-`; `>`, `>&`, `>!`, `>|`, `>>`,
+`>>&`, `>>!`, `>>|`, the `&` and `!`/`|` forms; `&>`, `&>>` with
+`!`/`|`), no longer every `<>&|!` after it, so a `<(` or `>(` after any
+full operator is a process substitution (`cat >>>(zzqf`, `cat
+2>>>(zzqf`, `cat <<>(zzqf`, `cat <>>(zzqf`, `cat >|>(zzqf`, `cat
+>&>(zzqf`, `cat <&<(zzqf`, `cat &>>>(zzqf`, `cat <<<<(zzqf` complete
+commands again; `cat <>(zzqf`, `cat <<<(zzqf`, `cat &>>(zzqf` nothing,
+as zsh).  New rows in `ProcessSubstitutionsInAWord`.
+
+**Left after the M15 review**
+- `$'…'` quoting in completion (`compstate[quote]` `$'`, QIPREFIX, the
+  quoting of matches); in double quotes a word with a parameter in it
+  (`"${a[fo`, `"$a[fo`) keeps its quote where zsh drops it.
+- `compadd -s`: with the hidden suffix already typed, a second Tab leaves
+  the cursor before it where zsh puts it after (`compadd -s ss foo food`,
+  `x fo` Tab Tab).  `compadd -o` followed by a word that isn't an order
+  turns matching off in zsh (parse_ordering sets the flags to MATSORT);
+  jfsh keeps it.
+- `fc -`/`history -` list the history events after the options (zsh
+  before).  `limit` isn't a builtin (`_limits` says so).
+- zsh's Y01completion, Y02compmatch and Y03arguments can't run under jfsh:
+  comptest drives the shell through zpty and takes `<PROMPT>` in the
+  output as the end of a command, and jfsh's refresh draws the prompt
+  again for every key typed (zsh writes just the character), so the setup
+  file is removed before it is sourced.  (Their listings would also need
+  zsh/complist's `list-colors`, phase 15d.)  Incremental refresh is M16's.
+- `=cmd` words are not expanded by expand-or-complete (zsh expands one that
+  names the only command so starting), and `echo =ls<Tab>`, `export
+  =fi<Tab>` complete files where zsh lists commands.
+- `echo $(cmd)fo<Tab>`: zsh expands when the command prints something
+  (`echo $(echo q)Mak` → `qMak`, as jfsh) and keeps the line when the
+  output is empty (doexpansion compares pointers, `peekfirst(vl) ==
+  ss`); for `echo $(true)Mak`, `` echo `true`Mak ``, `x=$(echo)Mak` jfsh
+  gives `echo Mak`.  `a[$(echo ])]=Mak<Tab>` completes `Makefile` in zsh,
+  nothing in jfsh (main too); `a[$(echo ])]==(zzqf<Tab>` completes
+  nothing (zsh and main `zzqfunc`): NameScan doesn't skip a `$( … )` or
+  backquotes in a subscript.  ``echo `cat >>(zzqf<Tab>`` gives `zzqfunc `
+  where zsh closes the backquote (main the same as jfsh).  `echo "$HOM<Tab>` without compinit deletes the
+  word in zsh (jfsh completes `"$HOME `).  `vared v` then Tab under
+  compinit differs.
+- Builtin COMPLETE_IN_WORD (main differs too): `ls "ab|file"` gives
+  `"abfile" ` where zsh drops the closing quote (`"abfile `); `ls
+  sp\ a|ce` gives `sp\ ace/ ace` (zsh `sp\ ace/`); `ls rv|/abc.txt`
+  leaves the line (zsh `rvt/abc.txt `); `echo ${HO|E}` beeps (zsh
+  `${HOME}/}`); several matches insert at the cursor, the rest of the word
+  kept after the match.
+- build_context's words (already so on main): `echo $[ 1 + 2 ] fo` splits
+  the `$[ … ]` at its blanks (zsh: one word; counting `[` with the `${`
+  braces breaks `$[1+$x`'s parameter context); `&&` and `||` in a
+  `[[ … ]]` are left out of the words (`[[ a && fi`: zsh's `[[,a,&&,fi`
+  CURRENT 4, jfsh `[[,a,fi` 3); `( echo a ) fo` (zsh's words `echo,a,fo`), `case x in a)
+  ech` and `$(case x in a) ech`, `echo $(ls *(. ech`.  Without compinit
+  an association's subscript completes no keys (`$h[k<Tab>`, zsh
+  `$h[ky]`).  `$((1+ZSH_SUB<Tab>`: jfsh has no `$ZSH_SUBSHELL`.
+  `for x ((a fi` and `foreach x ((a fi` list names in zsh (infor makes
+  the `((` a DINPAR); jfsh nothing.  A word joined across blanks keeps them unquoted in
+  `$PREFIX` (`ls *(. fo`: zsh `*(.\ fo`).  `case x in a) ech`
+  completes commands (zsh's incmdpos is 0 after the `)`).  `[[ () ]]
+  zzq` (zsh: a command), `case x in () zzq` and `for x () zzq` (zsh:
+  nothing), and `ls *(a()b) fil` (zsh's words `b,fil`).  Completion's
+  own command position isn't set after `]]` or a closing `fi`, `done`,
+  `esac`, `}` (main too): `[[ a ]] zzq`, `if [[ a ]] then zzq`, `if x;
+  then y; fi zzq`, `for …; done zzq` complete commands in zsh, nothing
+  in jfsh, and the words after `]]` keep the condition's (`[[ a ]] fo`:
+  zsh's `fo` CURRENT 1, jfsh `[[,a,]],fo` 4).  A `[[ … ]]` over several lines (`[[ a` ^V^J `]] ((x
+  + fi`) isn't followed.  Without compinit `[[ a ]]]] ((x + fi`, `[[
+  $(echo ]]) ((x + fi`, `[[ ${x:-]]} ((x + fi`, `[[ a ]] && [[ b ((x +
+  fi`, `[[ a ]]x ((x + fi` and `[[ -f fi` list files and names in zsh
+  (its condition completion); jfsh completes the file (main too).
+  (Under compinit they match zsh; a condition's names, round 13, made
+  `[[ a ]]x ((x + fi` and `[[ -f fi` match without it too.)  Under compinit `echo a+=( dd/s` and `a-=( dd/s`: zsh
+  quotes the blank (`a+=(\ dd/s`), jfsh completes `dd/sub/`.
+- Arithmetic and subscripts (main differs too): `"$[1+xyz` and,
+  under compinit, `"$a[zz` (zsh drops the quote: `$a[zzv `) don't
+  complete; under compinit a `"$((xyz` match gets a closing `"`, the
+  cursor inside a name in arithmetic (`$((1+$xyz|+1))`, `$a[$xyz|]`)
+  completes nothing, and `echo $a[zz|]` lists nothing (zsh lists
+  names).
+  `for (( …; i<$x`: zsh's words are `for,i<$x`.  zsh 5.9 itself dies on
+  `typeset -A h; echo $h[$x<Tab>` without compinit.  `echo "$[1+$x<Tab>`
+  under compinit: zsh expands to `"$[1+5` (jfsh takes `$[` in double
+  quotes for no arithmetic).  `case x in ((a) $x` and `((x)+$x`: zsh's
+  word runs from the `((` (IPREFIX `((a) $`, words `x,+$x`); jfsh's is
+  the word at the cursor.
+- An unclosed `$name[` (already so on main): `y='$x['; echo ${(e)y}`
+  expands where zsh says "invalid subscript"; `local b=$a[` exits 1
+  (zsh 0 after the message); `echo $x["]"` (zsh: bad math); `setopt
+  noexec; echo $a[` (zsh reports the error).
+- `${(U)HOM<Tab>`: without compinit zsh gives `${(U)HOME}/` and jfsh
+  leaves the word; under compinit `"${(U)HOM` gives `"${(U)HOME} `.
+- Already so on main: `compadd -a arr -` takes the trailing `-` as `$-`;
+  `echo $(true)<Tab>` offers every command where zsh beeps; without
+  compinit `echo $*<Tab>` and `echo $@<Tab>` get no space and `echo
+  $#<Tab>` no listing; `echo $'a\'b'$(true; ech<Tab>` doesn't complete
+  (the PREFIX keeps the `$` of `$'`).
+- Assignment values: `a[1]+=fil<Tab>`, `a[1]+=dd/s`, `export
+  a[1]+=Mak` complete a value in jfsh (round 11) where zsh's
+  get_comp_string skips the `+` and then the subscript, never reaching
+  the `=`, and leaves the line as main does (under compinit context
+  `value` with an empty parameter and words, CURRENT 0).  Under
+  compinit `x="Mak` keeps the quote in `$words` (`"Mak`, zsh `Mak`), and
+  zsh drops a typeset value's quote (`export b="Mak<Tab>` → `export
+  b=Makefile `; also `local x="Mak`, `typeset a="fiz`, `export x='Mak`)
+  where jfsh keeps it (`export b=Makefile" `, main too).  Quotes inside
+  a value (main too): `x=a"bf`, `x=Ma"ke`, `x=Ma'ke` lose the quote in
+  zsh, not in jfsh; `x="Ma"ke` gives `x="Makefile" ` in zsh, `x=Makefile
+  ` in jfsh; `x=dd/"su` zsh `x=dd/sub/`, jfsh `x=dd/"sub/`; `x=$'Ma` zsh
+  `x=$'Makefile' `, jfsh nothing.  `(sudo x) a+=fil<Tab>` (invalid
+  syntax) completes `a+=file1 ` (zsh and main nothing).
+- Without compinit after a precommand jfsh completes commands where zsh
+  completes nothing: `sudo ech`, `command ech`, `builtin ech`, `exec
+  ech`, `echo $(sudo ech`, `x="$(sudo ech` (main the same but the last).
+- Code: the builtin completer's value code (completion.cpp, the
+  `value` context's start) is a third unquoting scanner beside
+  build_context's loop and comp_unquote.
+- TrapsM14Review.WaitForAJobForgottenMeanwhile is timing-flaky (rc 127
+  instead of 3, about 1 run in 10 on main, more under load).
+- Redirection operators (main differs too): `$compstate[redirect]` names
+  the noclobber `&` forms `>&|` where zsh's tokstrings give `&>|` (`cat
+  >&!fi`, `cat &>|fi`), and with an fd keeps the `!` (`2>!`, zsh `2>|`;
+  `2>&!`, zsh `2&>|`); zsh takes one digit as the fd (`cat 10>>fi`: zsh
+  `>>` with `10` in `$words`, jfsh `10>>`).  `&!` after a command isn't
+  one token: `echo a &!zzqf<Tab>` (nobanghist) completes nothing (zsh
+  `zzqfunc`).  A numeric glob `<1-3>` is read as redirections (`cat
+  <1-3>fil<Tab>` gives `file1`; zsh's isnumglob makes it a word).  With
+  the cursor inside an operator (`cat >>&! fi`, `cat 2>> fi`, cursor
+  moved back) PREFIX, words and the fd differ from zsh's handling of a
+  cursor in a redirection (zle_tricky.c).
+- A message from a completion function shows the line with the word being
+  completed as zsh has it while it runs (an open quote `x "` shows as `x`
+  in zsh).
+- Output a widget function prints itself (`print -u2`) makes jfsh redraw
+  the line below it; zsh writes what changed where it thinks the cursor is.
 
 ### M16. ZLE polish and highlighting [editor/*]
 

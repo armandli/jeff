@@ -225,11 +225,13 @@ static int typeset_one_param(strv cmd, strv arg, const TypesetAttrs& attrs,
       p = &ctx.params.lookup(name)->get();
     } else {
       // A special parameter stays special in the function, as in zsh
-      // (unless -h, or it is a module's that hides, PM_HIDE): it starts
-      // empty and has its value back at the end.
-      // A view with no setter ($commands) just stays a view.
+      // (unless -h, or it is a module's that hides, PM_HIDE, and +h
+      // doesn't say otherwise): it starts empty and has its value back at
+      // the end.  A view with no setter ($commands) just stays a view
+      // (_command_names' `local -A +h commands`).
       Param* special = outer and (outer->get().flags & PM_SPECIAL) and outer->get().handlers
-                           and not (attrs.on & PM_HIDE) and not (outer->get().flags & PM_HIDE)
+                           and not (attrs.on & PM_HIDE)
+                           and (not (outer->get().flags & PM_HIDE) or (attrs.off & PM_HIDE))
                        ? &outer->get() : nullptr;
       // A value for a local of one of zsh's read-only specials
       // (PM_READONLY_SPECIAL) is refused: the line ends, and the function
@@ -542,7 +544,46 @@ int typeset_tie(strv cmd, const vec<str>& names, const TypesetAttrs& attrs, Exec
   str scalar = names[0].substr(0, eq);
   str array  = names[1].substr(0, names[1].find('='));
   if (scalar == array) return fail("can't tie a variable to itself: " + scalar);
-  char sep = names.size() == 3 and not names[2].empty() ? names[2][0] : ':';
+  // zsh's zerrnam: the command line ends too.
+  if (scalar.find('[') != str::npos or array.find('[') != str::npos) {
+    ctx.aborting = true;
+    return fail("can't tie array elements: " + scalar);
+  }
+  // An empty third argument joins with NUL, as in zsh.
+  char sep = names.size() == 3 ? (names[2].empty() ? '\0' : names[2][0]) : ':';
+  // zsh's checks of a pair already tied: a special one only with its own
+  // partner and `:`; another scalar only with the array it has.
+  auto sp = ctx.params.lookup_raw(scalar);
+  auto ap = ctx.params.lookup_raw(array);
+  auto special_tied = [](const Param& p) {
+    return (p.flags & (PM_SPECIAL | PM_TIED)) == (PM_SPECIAL | PM_TIED);
+  };
+  if (sp and special_tied(sp->get())) {
+    str partner = ctx.params.tied_partner(scalar).value_or(str{});
+    if (partner != array or not ap or not (ap->get().flags & PM_SPECIAL))
+      return fail(scalar + " special parameter can only be tied to special parameter " + partner);
+    if (sep != ':') return fail("cannot change the join character of special tied parameters");
+    // Already tied: each side is declared again as it is (zsh's
+    // typeset_single on the scalar, then the array).
+    TypesetAttrs side = attrs;
+    side.tie = false;
+    side.type = 0;
+    if (sp->get().is_array()) {   // `typeset -T path PATH`: path is the array
+      ctx.aborting = true;
+      return fail(scalar + ": can't change type of a special parameter");
+    }
+    if (int rc = typeset_one(cmd, scalar, side, ctx); rc != 0) return rc;
+    side.type = 'a';
+    return typeset_one(cmd, array, side, ctx);
+  }
+  if (ap and special_tied(ap->get()))
+    return fail(array + " special parameter can only be tied to special parameter "
+                + ctx.params.tied_partner(array).value_or(str{}));
+  if (sp and (sp->get().flags & PM_TIED) and sp->get().scope == ctx.params.current_scope()) {
+    if (not sp->get().is_scalar()) return fail("already tied as non-scalar: " + scalar);
+    if (ctx.params.tied_partner(scalar) != array)
+      return fail("can't tie already tied scalar: " + scalar);
+  }
   TypesetAttrs plain = attrs;
   plain.tie = false;
   plain.type = 'a';
@@ -584,7 +625,7 @@ int typeset_common(vec<str>& args, ExecContext& ctx, strv implied) {
       // ±m and ±f both mean it; +f lists the names only.
       case 'm': attrs.pattern = true; return true;
       case 'f': attrs.functions = true; attrs.names_only |= not on; return true;
-      case 'T': attrs.tie = on; return true;
+      case 'T': attrs.tie = on; if (not on) attrs.off |= PM_TIED; return true;
       case 'x': (on ? attrs.on : attrs.off) |= PM_EXPORTED; return true;
       case 'r': (on ? attrs.on : attrs.off) |= PM_READONLY; return true;
       case 'u': (on ? attrs.on : attrs.off) |= PM_UPPER;    return true;
@@ -702,6 +743,10 @@ int typeset_common(vec<str>& args, ExecContext& ctx, strv implied) {
     return typeset_list(attrs, names, ctx);
   }
   if (attrs.tie) return typeset_tie(cmd, names, attrs, ctx);
+  if (attrs.off & PM_TIED) {
+    ctx.aborting = true;
+    return builtin_error(cmd, "use unset to remove tied variables");
+  }
   int rc = 0;
   if (attrs.print) {
     for (const auto& name : names) {

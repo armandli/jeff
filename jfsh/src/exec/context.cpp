@@ -226,7 +226,8 @@ void install_special_params(ExecContext& ctx) {
     for (int sig = 1; sig < NSIG; ++sig) names.emplace_back(SignalTable::sig_to_name(sig));
     names.emplace_back("ZERR");
     names.emplace_back("DEBUG");
-    params.assign("signals", s::move(names), PM_ARRAY | PM_READONLY | PM_SPECIAL);
+    // A plain array in zsh (`signals=(…)` and `unset signals` work).
+    params.assign("signals", s::move(names), PM_ARRAY);
   }
 
   // $_: the last word of the command before (not taken from the

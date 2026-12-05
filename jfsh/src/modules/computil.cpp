@@ -987,7 +987,8 @@ int builtin_compvalues(vec<str>& args, ExecContext& ctx) {
 
   break; case 's':
     if (not cs.d->hassep) return 1;
-    set(args[2], str(1, cs.d->sep));
+    // zsh's one-character C string: an empty separator is "".
+    set(args[2], cs.d->sep ? str(1, cs.d->sep) : str{});
     return 0;
 
   break; case 'S':

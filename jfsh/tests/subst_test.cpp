@@ -2061,5 +2061,114 @@ TEST(Pattern13c4, Benchmarks) {
             10.0);
 }
 
+
+// ---- M15 review ----------------------------------------------------------------------
+// Expected values from zsh 5.9 (`zsh -f -c`).
+
+// (P) with a subscript assigns to the parameter the value names
+// (_pick_variant's ${(P)opts[-r]::=…}), with the subscript in that name.
+TEST(SubstM15Review, IndirectAssignment) {
+  Shell sh;
+  EXPECT_EQ(out(sh, "typeset -A opts; opts=(-r variant); local variant; "
+                    ": ${(P)opts[-r]::=gnu}; echo \"[$variant]\""),
+            "[gnu]\n");
+  EXPECT_EQ(out(sh, "typeset -A h; n='h[k]'; : ${(P)n::=w}; echo ${(kv)h}"), "k w\n");
+  EXPECT_EQ(out(sh, "a=(1 2 3); m='a[2]'; : ${(P)m::=Z}; echo $a; : ${(P)m:=Y}; echo $a"),
+            "1 Z 3\n1 Z 3\n");
+  EXPECT_EQ(out(sh, "b=(q r); x=b; : ${(P)x::=s}; echo $b"), "s\n");
+}
+
+// A doubled # after the colon is the same operator (zsh's SUB_LONG).
+TEST(SubstM15Review, ColonHashDoubled) {
+  Shell sh;
+  EXPECT_EQ(out(sh, "x=abc; a=(ab cd); echo \"[${x:##a*}] [${x:##b*}] [${a:##c*}] "
+                    "[${x:###*}]\""),
+            "[] [abc] [ab cd] [abc]\n");
+}
+
+// An unbraced `$name[` whose `[` is never closed: zsh's getindex says
+// "invalid subscript" and the command line stops.
+TEST(SubstM15Review, UnclosedUnbracedSubscript) {
+  Shell sh;
+  sh.run("a=(x y z)");
+  auto r = sh.run("echo $a[; echo rc $?");
+  EXPECT_EQ(r.rc, 1);
+  EXPECT_EQ(r.out, "");
+  EXPECT_EQ(r.err, "jfsh:1: invalid subscript\n");
+  for (strv src : {"echo \"$a[\"", "echo $@[", "echo $#a[", "echo $=a[", "echo \"x$?[1\""})
+    EXPECT_EQ(sh.run(str(src)).err, "jfsh:1: invalid subscript\n") << src;
+  r = sh.run("cat <<E\n$a[\nE\necho after");
+  EXPECT_EQ(r.err, "jfsh:1: invalid subscript\n");   // the line of the `<<`
+  EXPECT_EQ(r.out, "after\n");
+  // After a closed subscript, a name's modifier or braces the `[` is text.
+  EXPECT_EQ(sh.run("echo $a[1]x[").err, "jfsh:1: bad pattern: xx[\n");
+  EXPECT_EQ(sh.run("x=v; echo $x:h[").err, "jfsh:1: bad pattern: .[\n");
+  EXPECT_EQ(out(sh, "x=v; echo ${x}\\[ $x\\["), "v[ v[\n");
+  // Under KSH_ARRAYS a subscript needs braces.
+  EXPECT_EQ(out(sh, "setopt kshArrays; a=(x y); echo \"$a[\""), "x[\n");
+}
+
+// `local +h` of a module's special that hides keeps it special.
+TEST(SubstM15Review, LocalPlusHKeepsModuleSpecials) {
+  Shell sh;
+  sh.run("zmodload zsh/parameter");
+  EXPECT_EQ(out(sh, "f() { local -A commands; echo ${(t)commands} ${#commands} }; f"),
+            "association-local 0\n");
+  EXPECT_EQ(out(sh, "g() { local -A +h commands; echo ${(t)commands} }; g"),
+            "association-local-special\n");
+  EXPECT_EQ(out(sh, "h() { local -h commands; echo ${(t)commands} }; h"), "scalar-local-hide\n");
+  EXPECT_EQ(out(sh, "j() { local +h options; echo ${(t)options} }; j"),
+            "association-local-special\n");
+  // functions -M with no names lists the math functions: none.
+  auto r = sh.run("functions -M; echo $?");
+  EXPECT_EQ(r.out, "0\n");
+  EXPECT_EQ(r.err, "");
+}
+
+// typeset -T's checks of pairs already tied (zsh 5.9's bin_typeset), in a
+// jfsh of its own: there PATH and path are the tied specials.
+str run_jfsh(strv src) {
+  str quoted;
+  for (char c : src) quoted += c == '\'' ? str("'\\''") : str(1, c);
+  str cmd = JFSH_BINARY " --norouter -f -c '" + quoted + "' 2>&1 </dev/null";
+  s::FILE* p = ::popen(cmd.c_str(), "r");
+  str o;
+  char buf[256];
+  while (p and s::fgets(buf, sizeof buf, p)) o += buf;
+  if (p) ::pclose(p);
+  return o;
+}
+
+TEST(TypesetM15Review, TieChecks) {
+  EXPECT_EQ(run_jfsh("typeset -T path PATH; echo rc=$?"),
+            "jfsh:typeset:1: path: can't change type of a special parameter\n");
+  EXPECT_EQ(run_jfsh("typeset -T PATH x; echo $?"),
+            "jfsh:typeset:1: PATH special parameter can only be tied to special parameter path\n"
+            "1\n");
+  EXPECT_EQ(run_jfsh("typeset -T PATH path; echo $?"), "0\n");
+  EXPECT_EQ(run_jfsh("typeset -T FOO bar; typeset -T FOO baz; echo $?"),
+            "jfsh:typeset:1: can't tie already tied scalar: FOO\n1\n");
+  EXPECT_EQ(run_jfsh("typeset -T A a; typeset +T A; echo $?"),
+            "jfsh:typeset:1: use unset to remove tied variables\n");
+}
+
+// An outer (k) reads the parameter an inner (P) names (_subscript's
+// association keys); a plain nested association gives its values.
+TEST(SubstM15Review, KeysThroughANestedIndirection) {
+  Shell sh;
+  sh.run("typeset -A h=(a 1 b 2); n=h");
+  EXPECT_EQ(out(sh, "print -l \"${(@)${(@k)${(P)n}}}\""), "a\nb\n");
+  EXPECT_EQ(out(sh, "print -l \"${(@kv)${(P)n}}\""), "a\n1\nb\n2\n");
+  EXPECT_EQ(out(sh, "print -l ${(k)${h}}"), "1\n2\n");
+}
+
+TEST(SubstM15Review, KeysOfAnArraySearch) {
+  Shell sh;
+  EXPECT_EQ(out(sh, "a=(a b c b); echo ${(k)a[(r)b]} ${(k)a[(R)b]} ${(kv)a[(r)b]} "
+                    "\"[${(k)a[(r)zz]}] [${(k)a[(R)zz]}]\""),
+            "2 4 b [5] [0]\n");
+  EXPECT_EQ(out(sh, "echo ${(t)signals}; signals=(x y); echo $signals"), "array\nx y\n");
+}
+
 }  // namespace
 }  // namespace jfsh

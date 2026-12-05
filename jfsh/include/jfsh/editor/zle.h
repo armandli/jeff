@@ -87,6 +87,10 @@ struct ZleHooks {
   // Around a trap run while `ed` reads (zsh's zlebeforetrap and
   // zleaftertrap): a parameter scope with $BUFFER and the others read-only.
   func<void(Editor& ed, bool begin)>                      trap_scope;
+  // Expands a word as the shell would, its messages left out and with
+  // NULL_GLOB (zsh's doexpansion: prefork, then globlist); null on an
+  // error.
+  func<opt<vec<str>>(const str& word)>                    expand_word;
 };
 
 struct Zle {

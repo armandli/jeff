@@ -175,6 +175,15 @@ struct TempDir {
   }
 };
 
+// The process's working directory is `dir` while this lives (a test's
+// `cd` changes the process's): the editor completes files relative to it.
+struct InDir {
+  explicit InDir(const sf::path& dir) { sf::current_path(dir); }
+  InDir() = default;
+  ~InDir() { sf::current_path(old); }
+  sf::path old = sf::current_path();
+};
+
 }  // namespace jfsh::test
 
 #endif  // JFSH_TESTS_SHELL_FIXTURE_H

@@ -44,6 +44,14 @@ struct CompCandidate {
   str  description;
   str  suffix = " ";    // added after a unique match: " ", "/", "}" or nothing
   char type   = 0;      // LIST_TYPES marker: / * @ | = or 0
+  // A parameter's name added with compadd -e and no -S suffix in a
+  // parameter's name (zsh's partest), or by the builtin completer: 1
+  // after `$`, 2 after `${` (CMF_PARBR, a `}` goes after it).  The editor
+  // then works the suffix out: `}`, `/` for a directory, or a space.
+  char param  = 0;
+  // A parameter's name with a quote before its `$` in the word: no
+  // directory's slash goes after it.
+  bool param_text_before = false;
 
   // What compadd adds around the word, as it goes into the line (zsh's
   // <ipre><apre><hpre>word<hsuf><asuf><isuf>): ipre is $IPREFIX and -i,
@@ -106,10 +114,11 @@ struct CompAddSpec {
   bool     hidden   = false;     // -n
   bool     lines    = false;     // -l
   bool     all      = false;     // -C
+  bool     param    = false;     // -e: parameter names (`}`, a directory's slash)
   int      empties  = 0;         // -E
   str      remove_chars;         // -q / -r
   str      remove_func;          // -R
-  str      dir_suffix;           // -e / -f: what a directory gets instead of " "
+  str      dir_suffix;           // -f: what a directory gets instead of " "
   sptr<MatcherSpec> matcher;     // -M
 };
 
@@ -117,6 +126,9 @@ struct CompAddSpec {
 // changes ($words, $CURRENT, $PREFIX, $SUFFIX, $IPREFIX, $ISUFFIX,
 // $QIPREFIX, $QISUFFIX, $compstate) and the matches compadd adds.
 struct CompState {
+  // Where the word starts in the line (zsh's wb): compstate's
+  // insert_positions are the unambiguous_positions from there.
+  s::size_t  wb = 0;
   vec<str>   words;
   s::int64_t current = 0;
   str        prefix, suffix, iprefix, isuffix, qiprefix, qisuffix;
@@ -124,6 +136,9 @@ struct CompState {
   // unambiguous, …).
   s::map<str, str> keys;
   char       quote = 0;   // the innermost quoting: 0, ', " or `
+  // The cursor is in a parameter's name (zsh's parpre): 1 for $name, 2 for
+  // ${name.  Matches added with -e and without -S get it as their `param`.
+  char       param_name = 0;
 
   vec<CompGroup>     groups{CompGroup{}};   // [0]: the default group
   vec<CompCandidate> matches;
@@ -246,6 +261,10 @@ struct CompletionEngine {
   explicit CompletionEngine(const ParamTable& params) : mParams(params) {}
 
   CompletionResult complete(strv line, s::size_t cursor, const CompRequest& req = {});
+  // Whether the context completes just the name at the cursor without a
+  // completion function: arithmetic, or a subscript not an association's
+  // (zsh's IN_MATH with insubscr not 2).
+  bool names_only(const CompContext& ctx) const;
   // A completion widget (zle -C): runs shell function `fn` for the word
   // at the cursor.
   CompletionResult complete_with(strv line, s::size_t cursor, const str& fn,
