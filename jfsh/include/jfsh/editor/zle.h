@@ -22,6 +22,7 @@
 #include <jfsh/core/aliases.h>
 #include <jfsh/core/param.h>
 #include <jfsh/core/types.h>
+#include <jfsh/editor/highlight.h>
 
 namespace jfsh {
 
@@ -78,6 +79,13 @@ struct CutBuffer {
 
 // What the editor needs the rest of the shell for.
 struct ZleHooks {
+  // What call_function did: the status, -1 when there is no such
+  // function; `error` when it ended in an error (cleared again).
+  struct HookCall {
+    int  status = 0;
+    bool error  = false;
+  };
+
   // Runs the shell function `fn` for a user widget (zle -N), with $BUFFER,
   // $CURSOR, … set from `ed` and read back afterwards, and `args` as its
   // arguments.  Returns its status.
@@ -93,8 +101,9 @@ struct ZleHooks {
   func<opt<vec<str>>(const str& word)>                    expand_word;
   // Calls shell function `fn` with `args` as a hook (zsh's callhookfunc;
   // no editor parameters): a `zle -F` handler, the `zle -T tc` function.
-  // -1 when there is no such function.
-  func<int(const str& fn, const vec<str>& args)>          call_function;
+  func<HookCall(const str& fn, const vec<str>& args)>     call_function;
+  // Assigns scalar parameter `name` (zsh's setsparam): $ZLE_LINE_ABORTED.
+  func<void(const str& name, const str& value)>           set_param;
 };
 
 // zle -F: a descriptor watched while a line is read, and its handler.
@@ -149,6 +158,13 @@ struct Zle {
   // zle -T tc: the function terminal capabilities go through, if any
   // (zsh's tcout_func_name).
   opt<str>                tc_function;
+  // How colours are written: $zle_highlight's *_code: entries, which stay
+  // once given (zsh's fg_bg_sequences).
+  ColourCodes             colour_codes;
+  // The last isearch match, in characters ($ISEARCHMATCH_START and _END,
+  // zsh's isearch_startpos and isearch_endpos): kept from line to line.
+  long                    isearch_start = 0;
+  long                    isearch_end   = 0;
 
   ZleHooks                hooks;
   const ParamTable*       params     = nullptr;

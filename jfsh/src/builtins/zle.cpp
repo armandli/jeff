@@ -205,12 +205,49 @@ void bind_editor_params(ExecContext& ctx, Editor& ed, bool readonly = false) {
     };
   }
   bound(p, "WIDGETSTYLE", PM_SCALAR, [&ed] { return ed.widget_style(); });
+  // Text drawn before and after the buffer, for this line.
+  bound(p, "PREDISPLAY", PM_SCALAR, [&ed] { return ed.predisplay(); },
+        [&ed](str v) { ed.predisplay() = s::move(v); });
+  bound(p, "POSTDISPLAY", PM_SCALAR, [&ed] { return ed.postdisplay(); },
+        [&ed](str v) { ed.postdisplay() = s::move(v); });
+  // The last yank or paste, in characters; $YANK_ACTIVE 1 when the last
+  // widget yanked, 2 when it put after the cursor (zsh's ZLE_YANKAFTER).
+  bound(p, "YANK_START", PM_INTEGER,
+        [&b, &ed] { return s::to_string(byte_to_char(b.text, ed.yank_start())); },
+        [&b, &ed](str v) {
+          ed.set_yank_start(char_to_byte(b.text, s::max(0L, s::strtol(v.c_str(), nullptr, 10))));
+        });
+  bound(p, "YANK_END", PM_INTEGER,
+        [&b, &ed] { return s::to_string(byte_to_char(b.text, ed.yank_end())); },
+        [&b, &ed](str v) {
+          ed.set_yank_end(char_to_byte(b.text, s::max(0L, s::strtol(v.c_str(), nullptr, 10))));
+        });
+  bound(p, "YANK_ACTIVE", PM_INTEGER, [&ed] { return s::to_string(ed.yank_active()); });
+  // The isearch match (kept after the search) and the auto-removable
+  // suffix before the cursor.  zsh gives these four no setter (assigning
+  // one crashes it): an assignment does nothing.
+  Zle& zle = *ctx.zle;
+  auto ignore = [](str) {};
+  bound(p, "ISEARCHMATCH_START", PM_INTEGER, [&zle] { return s::to_string(zle.isearch_start); },
+        ignore);
+  bound(p, "ISEARCHMATCH_END", PM_INTEGER, [&zle] { return s::to_string(zle.isearch_end); },
+        ignore);
+  bound(p, "ISEARCHMATCH_ACTIVE", PM_INTEGER,
+        [&ed] { return str(ed.isearch_active() ? "1" : "0"); });
+  bound(p, "SUFFIX_START", PM_INTEGER, [&b, &ed] {
+    return s::to_string(byte_to_char(b.text, b.cursor) - static_cast<long>(ed.suffix_chars()));
+  }, ignore);
+  bound(p, "SUFFIX_END", PM_INTEGER,
+        [&b] { return s::to_string(byte_to_char(b.text, b.cursor)); }, ignore);
+  bound(p, "SUFFIX_ACTIVE", PM_INTEGER, [&ed] { return s::to_string(ed.suffix_chars()); });
+  bound(p, "ZLE_STATE", PM_SCALAR, [&ed] { return ed.zle_state(); });
+  bound(p, "KEYS_QUEUED_COUNT", PM_INTEGER, [&ed] { return s::to_string(ed.keys_queued()); });
   if (auto n = ed.numeric())
     bound(p, "NUMERIC", PM_INTEGER, [&ed] { return s::to_string(ed.numeric().value_or(1)); },
           [&ed](str v) { ed.set_numeric(static_cast<int>(s::strtol(v.c_str(), nullptr, 10))); });
   if (not readonly) return;
   for (strv name : {"BUFFER", "CURSOR", "LBUFFER", "RBUFFER", "MARK", "CUTBUFFER", "NUMERIC",
-                    "region_highlight"}) {
+                    "region_highlight", "PREDISPLAY", "POSTDISPLAY", "YANK_START", "YANK_END"}) {
     if (auto q = p.lookup_local(name)) {
       q->get().handlers->set_scalar = nullptr;
       q->get().handlers->set_array  = nullptr;
@@ -292,12 +329,16 @@ void install_zle_hooks(Executor& ex) {
   // raw_getbyte: "no sensible way of handling errors here").
   zle.hooks.call_function = [&ctx](const str& fn, const vec<str>& args) {
     bool aborting = ctx.aborting, abort_line = ctx.abort_line;
-    int rc = call_shell_function(ctx, fn, args);
+    ZleHooks::HookCall r{call_shell_function(ctx, fn, args)};
     if (Editor* ed = ctx.zle->active) ed->resume_raw_mode();
-    if (ctx.aborting and not aborting) ctx.end_trap_abort();
+    r.error = ctx.aborting and not aborting;
+    if (r.error) ctx.end_trap_abort();
     ctx.aborting   = aborting;
     ctx.abort_line = abort_line;
-    return rc;
+    return r;
+  };
+  zle.hooks.set_param = [&ctx](const str& name, const str& value) {
+    (void)ctx.params.set_scalar(name, value);
   };
   zle.hooks.expand_word = [&ctx, &ex](const str& word) -> opt<vec<str>> {
     // zsh's noerrs: no messages of the shell's own (a command run in a
@@ -1049,7 +1090,8 @@ int builtin_vared(vec<str>& args, ExecContext& ctx) {
   save_keymap(vicmd_save, o.arg('m'));
   str ps  = o.arg('p') ? *o.arg('p') : str{};
   str rps = o.arg('r') ? *o.arg('r') : str{};
-  auto result = ed.edit(initial, ps, rps);
+  auto result = ed.edit(initial, ps, rps, o.arg('i') ? strv(*o.arg('i')) : strv("zle-line-init"),
+                        o.arg('f') ? strv(*o.arg('f')) : strv("zle-line-finish"));
   // Ctrl-C ends the command line as an interrupt would (zsh's zleread
   // under its SIGINT handler): with $? 130, or the status of the INT trap
   // that broke the read.  send-break ends it leaving $? alone.

@@ -34,6 +34,7 @@
 #include <cstdlib>
 
 #include <jfsh/core/aliases.h>
+#include <jfsh/editor/zle.h>
 
 namespace jfsh {
 
@@ -136,9 +137,10 @@ str output_colour(zattr colour, bool fg, bool truecol) {
 zattr fg_colour(zattr atr) { return (atr & TXT_ATTR_FG_COL_MASK) >> TXT_ATTR_FG_COL_SHIFT; }
 zattr bg_colour(zattr atr) { return (atr & TXT_ATTR_BG_COL_MASK) >> TXT_ATTR_BG_COL_SHIFT; }
 
-// The SGR sequence that sets a colour (zsh's set_colour_attribute with
-// its default escape sequences).
-str colour_sgr(zattr atr, bool fg) {
+// The sequence that sets a colour (zsh's set_colour_attribute): a 24-bit
+// one always with the standard sequences; others with the ANSI ones, or
+// with the codes $zle_highlight gave: start, the number, end.
+str colour_sgr(zattr atr, bool fg, const ColourCodes& codes) {
   zattr colour = fg ? fg_colour(atr) : bg_colour(atr);
   int   base   = fg ? 30 : 40;
   if (atr & (fg ? TXT_ATTR_FG_24BIT : TXT_ATTR_BG_24BIT)) {
@@ -148,8 +150,17 @@ str colour_sgr(zattr atr, bool fg) {
                 static_cast<unsigned>(colour >> 8 & 0xff), static_cast<unsigned>(colour & 0xff));
     return buf;
   }
+  if (codes.custom(fg))
+    return (fg ? codes.fg_start : codes.bg_start) + s::to_string(colour)
+         + (fg ? codes.fg_end : codes.bg_end);
   if (colour > 7) return "\x1b[" + s::to_string(base + 8) + ";5;" + s::to_string(colour) + "m";
   return "\x1b[" + s::to_string(base + static_cast<int>(colour)) + "m";
+}
+
+// The sequence that puts the default colour back.
+str colour_reset(bool fg, const ColourCodes& codes) {
+  if (fg) return codes.fg_start + codes.fg_def + codes.fg_end;
+  return codes.bg_start + codes.bg_def + codes.bg_end;
 }
 
 }  // namespace
@@ -199,7 +210,7 @@ str output_highlight(zattr atr) {
 
 // Bold has no sequence of its own to end it: all attributes go (zsh's
 // TCALLATTRSOFF) and the ones still wanted come back.
-str attr_sgr(zattr from, zattr to) {
+str attr_sgr(zattr from, zattr to, const ColourCodes& codes) {
   constexpr zattr fg_bits = TXTFGCOLOUR | TXT_ATTR_FG_COL_MASK | TXT_ATTR_FG_24BIT;
   constexpr zattr bg_bits = TXTBGCOLOUR | TXT_ATTR_BG_COL_MASK | TXT_ATTR_BG_24BIT;
   from &= TXT_ATTR_ON_VALUES_MASK;
@@ -212,14 +223,37 @@ str attr_sgr(zattr from, zattr to) {
   }
   if ((from & TXTSTANDOUT) and not (to & TXTSTANDOUT))   out += "\x1b[27m";
   if ((from & TXTUNDERLINE) and not (to & TXTUNDERLINE)) out += "\x1b[24m";
-  if ((from & TXTFGCOLOUR) and not (to & TXTFGCOLOUR))   out += "\x1b[39m";
-  if ((from & TXTBGCOLOUR) and not (to & TXTBGCOLOUR))   out += "\x1b[49m";
+  if ((from & TXTFGCOLOUR) and not (to & TXTFGCOLOUR))   out += colour_reset(true, codes);
+  if ((from & TXTBGCOLOUR) and not (to & TXTBGCOLOUR))   out += colour_reset(false, codes);
   if ((to & TXTBOLDFACE) and not (from & TXTBOLDFACE))   out += "\x1b[1m";
   if ((to & TXTSTANDOUT) and not (from & TXTSTANDOUT))   out += "\x1b[7m";
   if ((to & TXTUNDERLINE) and not (from & TXTUNDERLINE)) out += "\x1b[4m";
-  if ((to & TXTFGCOLOUR) and (from & fg_bits) != (to & fg_bits)) out += colour_sgr(to, true);
-  if ((to & TXTBGCOLOUR) and (from & bg_bits) != (to & bg_bits)) out += colour_sgr(to, false);
+  if ((to & TXTFGCOLOUR) and (from & fg_bits) != (to & fg_bits))
+    out += colour_sgr(to, true, codes);
+  if ((to & TXTBGCOLOUR) and (from & bg_bits) != (to & bg_bits))
+    out += colour_sgr(to, false, codes);
   return out;
+}
+
+void ColourCodes::update(const vec<str>& zle_highlight) {
+  struct Code {
+    strv prefix;
+    str ColourCodes::* field;
+  };
+  static constexpr Code CODES[] = {
+    {"fg_start_code:", &ColourCodes::fg_start}, {"fg_default_code:", &ColourCodes::fg_def},
+    {"fg_end_code:", &ColourCodes::fg_end},     {"bg_start_code:", &ColourCodes::bg_start},
+    {"bg_default_code:", &ColourCodes::bg_def}, {"bg_end_code:", &ColourCodes::bg_end}};
+  for (strv e : zle_highlight)
+    for (const auto& c : CODES)
+      if (e.starts_with(c.prefix)) this->*c.field = parse_key_notation(e.substr(c.prefix.size()));
+}
+
+// zsh compares with its standard sequences: the default code is the same
+// `9` for both.
+bool ColourCodes::custom(bool fg) const {
+  return fg ? fg_start != "\x1b[3" or fg_def != "9" or fg_end != "m"
+            : bg_start != "\x1b[4" or bg_def != "9" or bg_end != "m";
 }
 
 // zsh's set_region_highlight for one element.

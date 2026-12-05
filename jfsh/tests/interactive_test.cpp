@@ -1221,6 +1221,21 @@ TEST(InteractiveM15Review, TabOnAnEmptyLine) {
   EXPECT_TRUE(sh.expect("[tab automenu-unambiguous]")) << sh.out;
 }
 
+// zsh/zle's boot sets $zle_bracketed_paste (before the startup files, on
+// any terminal); each line turns bracketed paste on with it and off.
+TEST(InteractiveM16b, ZleBracketedPasteIsSet) {
+  Pty sh;
+  ASSERT_TRUE(sh.expect("\x1b[?2004h")) << sh.out;
+  sh.line("print -r -- ${(t)zle_bracketed_paste} ${(V)zle_bracketed_paste}");
+  EXPECT_TRUE(sh.expect("\x1b[?2004l")) << sh.out;
+  EXPECT_TRUE(sh.expect("array ^[[?2004h ^[[?2004l")) << sh.out;
+  sh.line("unset zle_bracketed_paste");
+  ASSERT_TRUE(sh.expect("% ")) << sh.out;
+  sh.line("echo done");
+  ASSERT_TRUE(sh.expect("done\r\n")) << sh.out;
+  EXPECT_EQ(sh.out.find("\x1b[?2004h", sh.out.find("echo done")), std::string::npos) << sh.out;
+}
+
 }  // namespace
 
 // ---- M9 review --------------------------------------------------------------

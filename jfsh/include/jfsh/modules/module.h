@@ -104,6 +104,9 @@ struct ModuleFeatures {
   vec<MathFuncDef>  mathfuncs;
   // The parameters the register callback installed, by name.
   vec<str>          params;
+  // Runs when the module is booted, after its features (zsh's boot_):
+  // what it sets up besides them, such as plain parameters.
+  func<void()>      on_boot;
   // Runs when the module is unloaded (`zmodload -u`): drops the hooks and
   // widgets the register callback installed.  The parameters in `params`
   // are removed by the manager.
