@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verification pass for the /implement skill.
+"""Verification pass for the /implement-cpp skill.
 
 Lists what the branch changed against a base ref, runs the mechanical
 format-cpp checks on the C++ lines the change added, and runs the test

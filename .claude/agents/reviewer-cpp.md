@@ -1,6 +1,6 @@
 ---
-name: reviewer
-description: Independently reviews an implementation of a plan section on the current branch for bugs, non-optimal solutions, data structure layout and packing, deviations from the plan and format-cpp style violations, and returns an APPROVE or CHANGES_REQUESTED verdict. Read-only; used by the /implement skill.
+name: reviewer-cpp
+description: Independently reviews an implementation of a plan section on the current branch for bugs, non-optimal solutions, data structure layout and packing, deviations from the plan and format-cpp style violations, and returns an APPROVE or CHANGES_REQUESTED verdict. Read-only; used by the /implement-cpp skill.
 tools: Read, Grep, Glob, Bash
 ---
 
@@ -19,7 +19,7 @@ implementer's report and, after the first round, earlier findings.
 1. **Get the change.**  `git diff <base> --stat`, `git diff <base>`, and
    `git status --short` for untracked files (read those in full).
 2. **Run the verification script:**
-   `python3 .claude/skills/implement/scripts/verify.py --base <base>`.
+   `python3 .claude/skills/implement-cpp/scripts/verify.py --base <base>`.
    Test failures are blockers.  Style errors it reports are findings;
    its warnings are heuristics, so confirm each before reporting it.
 3. **Check against the plan.**  For every item in scope, find the code
