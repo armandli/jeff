@@ -28,6 +28,16 @@ struct WarnState {
 // the messages then just say `jfsh: `.
 void set_warn_state(WarnState (*fn)()) noexcept;
 
+// Called before each message is printed while the line editor is active,
+// when stderr is a terminal (zsh's zwarning: zleentry(ZLE_CMD_TRASH)), so
+// the message goes below the line being edited; null when no editor is
+// reading a line.
+void set_warn_trash(void (*fn)()) noexcept;
+
+// zsh's noerrs: while set the shell's messages aren't printed (what the
+// commands it runs write still is).  Returns the old setting.
+bool set_warn_silent(bool on) noexcept;
+
 // The prefix of a message of the shell (zsh's zwarn and zerr).  `line`,
 // when not negative, is the line to name instead of $LINENO (a parse
 // error's; 0 names none).

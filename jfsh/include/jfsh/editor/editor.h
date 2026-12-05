@@ -196,6 +196,11 @@ protected:
     s::size_t len = 0;
     str       chars;        // compadd -r's characters
     str       func;         // compadd -R's function
+    // AUTO_PARAM_KEYS after a parameter's name: these characters remove
+    // key_len characters (the `}`, the slash or the space; zsh's
+    // makeparamsuffix).
+    str       key_chars;
+    s::size_t key_len = 0;
   };
 
   void enter_raw_mode();
@@ -287,6 +292,14 @@ protected:
   void remove_suffix(strv widget);
   // The auto-removable suffix `m` leaves in the line, if any.
   opt<AutoSuffix> auto_suffix(const CompCandidate& m, bool final) const;
+  // Works out the suffix of a parameter's name that goes into the line.
+  void param_suffix(CompCandidate& m) const;
+  // expand-or-complete's expansion (zsh's docomplete with
+  // COMP_EXPAND_COMPLETE and doexpansion): when the word has a wildcard, a
+  // parameter or command substitution to expand, it is replaced by its
+  // expansion.  False when the line wasn't changed, so completion goes on.
+  // `fn` is the widget's completion function (empty for none).
+  bool try_expand(const str& fn);
   bool is_completion_widget(strv name) const;
   // A completion widget acting like builtin widget `builtin`.
   bool complete_widget(strv builtin, const str& fn);

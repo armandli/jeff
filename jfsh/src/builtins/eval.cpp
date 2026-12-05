@@ -380,6 +380,10 @@ int builtin_functions(vec<str>& args, ExecContext& ctx) {
     if (a == "+") names_only = true;
     else          a2.push_back(a);
   }
+  // -M / +M with no names lists the math functions defined with -M (zsh's
+  // listusermathfunc): there are none, since jfsh can't define them yet;
+  // _user_math_func asks when completing in $(( )).
+  if (a2.size() == 2 and (a2[1] == "-M" or a2[1] == "+M")) return 0;
   if (not parse_options(a2, "mukzU", "x", o, true)) return 1;
   // -x N: N spaces for each level of indentation (0: none), as zsh's
   // printshfuncexpand.

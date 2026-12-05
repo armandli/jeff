@@ -5,6 +5,31 @@
 // while a completion function runs.  Mirrors Src/Zle/complete.c and the
 // compadd part of compcore.c.
 
+// get_user_var's `(…)` lists are derived from zsh 5.9's Src/Zle/compcore.c.
+// zsh's copyright and licence:
+//
+// Copyright (c) 1992-1997 Paul Falstad
+// All rights reserved.
+//
+// Permission is hereby granted, without written agreement and without
+// license or royalty fees, to use, copy, modify, and distribute this
+// software and to distribute modified versions of this software for any
+// purpose, provided that the above copyright notice and the following two
+// paragraphs appear in all copies of this software.
+//
+// In no event shall Paul Falstad or the Zsh Development Group be liable to
+// any party for direct, indirect, special, incidental, or consequential
+// damages arising out of the use of this software and its documentation,
+// even if Paul Falstad and the Zsh Development Group have been advised of
+// the possibility of such damage.
+//
+// Paul Falstad and the Zsh Development Group specifically disclaim any
+// warranties, including, but not limited to, the implied warranties of
+// merchantability and fitness for a particular purpose.  The software
+// provided hereunder is on an "as is" basis, and Paul Falstad and the Zsh
+// Development Group have no obligation to provide maintenance, support,
+// updates, enhancements, or modifications.
+
 #include <cstdlib>
 #include <cstring>
 #include <sys/stat.h>
@@ -62,16 +87,32 @@ struct Saved {
 // The words named by compadd -d / -F: an array parameter, or a list of
 // words in parentheses (taken as they are, not expanded).
 vec<str> array_arg(ExecContext& ctx, const str& arg) {
-  if (arg.starts_with('(') and arg.ends_with(')')) {
+  if (arg.starts_with('(')) {
+    // zsh's get_user_var: words separated by blanks or commas up to the
+    // first `)`, a backslash quoting the next character; none without
+    // the `)`.
     vec<str> words;
-    strv list = strv(arg).substr(1, arg.size() - 2);
-    for (s::size_t at = 0; at < list.size();) {
-      at = list.find_first_not_of(" \t\n", at);
-      if (at == strv::npos) break;
-      auto end = list.find_first_of(" \t\n", at);
-      words.emplace_back(list.substr(at, end == strv::npos ? strv::npos : end - at));
-      at = end == strv::npos ? list.size() : end;
+    str word;
+    bool notempty = false, closed = false;
+    for (s::size_t at = 1; at < arg.size(); ++at) {
+      char c = arg[at];
+      if (c == '\\' and at + 1 < arg.size()) {
+        word += arg[++at];
+        notempty = true;
+      } else if (c == ',' or c == ' ' or c == '\t' or c == '\n' or c == ')') {
+        if (notempty) words.push_back(s::move(word));
+        word.clear();
+        notempty = false;
+        if (c == ')') {
+          closed = true;
+          break;
+        }
+      } else {
+        word += c;
+        notempty = true;
+      }
     }
+    if (not closed) return {};
     return words;
   }
   auto p = ctx.params.lookup(arg);
@@ -354,28 +395,10 @@ int builtin_compadd(vec<str>& args, ExecContext& ctx) {
   }
 
   s::int64_t before = st->nmatches();
-  int matched = 0;
-  if (has('e') and ctx.opts.get(OPT_AUTOPARAMSLASH)) {
-    // Parameter names: one whose value is a directory gets a slash.
-    for (s::size_t k = 0; k < words.size(); ++k) {
-      CompAddSpec one = spec;
-      one.display = k < spec.display.size() ? vec<str>{spec.display[k]} : vec<str>{};
-      one.empties = 0;
-      one.all     = false;
-      one.explanation.reset();
-      one.message.reset();
-      auto p = ctx.params.lookup(words[k]);
-      struct stat sb{};
-      if (p and p->get().is_set() and not p->get().is_array()
-          and ::stat(p->get().scalar().c_str(), &sb) == 0 and S_ISDIR(sb.st_mode))
-        one.dir_suffix = "/";
-      matched += st->add(one, {words[k]});
-    }
-    spec.display.clear();
-    st->add(spec, {});
-  } else {
-    matched = st->add(spec, words);
-  }
+  // -e: parameter names, which in a parameter's name get `}`, a slash for
+  // a directory (AUTO_PARAM_SLASH) or a space, as the editor decides.
+  spec.param = has('e');
+  int matched = st->add(spec, words);
   // 0 when a word matched, even one the group had already.
   return matched > 0 or st->nmatches() > before ? 0 : 1;
 }
@@ -617,7 +640,13 @@ int cond_completion(strv op, const vec<str>& args, ExecContext& ctx) {
   // The count is arithmetic, as zsh's cond_val evaluates it.
   s::int64_t na = -1;
   if (args.size() > 1) {
-    auto n = Expander(*ctx.executor, ctx).arith(args[0]);
+    // The word comes quoted as a pattern; cond_val takes it as a string.
+    str count;
+    for (s::size_t k = 0; k < args[0].size(); ++k) {
+      if (args[0][k] == '\\' and k + 1 < args[0].size()) ++k;
+      count += args[0][k];
+    }
+    auto n = Expander(*ctx.executor, ctx).arith(count);
     if (not n) {
       zwarn(n.error().message);
       ctx.aborting = true;
@@ -669,10 +698,12 @@ int cond_completion(strv op, const vec<str>& args, ExecContext& ctx) {
 // word being completed is quoted.
 int builtin_compquote(vec<str>& args, ExecContext& ctx) {
   strv cmd = args[0];
-  CompState* st = state_of(ctx);
-  if (not st) return builtin_error(cmd, "can only be called from completion function");
   OptParse o;
   if (not parse_options(args, "p", "", o)) return 1;
+  // At least one name (zsh's BUILTIN minimum, checked before the body).
+  if (o.next >= args.size()) return builtin_error(cmd, "not enough arguments");
+  CompState* st = state_of(ctx);
+  if (not st) return builtin_error(cmd, "can only be called from completion function");
   // -p: as if something came before, so a leading = stays as it is.
   auto quote = [&](const str& w) {
     str q = st->quoted(w);

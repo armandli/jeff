@@ -1,3 +1,33 @@
+// The completion engine and the editor's completion widgets.  Parts are
+// derived from zsh 5.9's Src/Zle: check_param and makecomplist's
+// $IPREFIX/$ISUFFIX (compcore.c), get_comp_string's subscript and addx
+// rules, docomplete's expansion test, cmphaswilds and checkparams
+// (zle_tricky.c), ztat, file_type, matchcmp, bld_all_str and do_single's
+// parameter suffix (compresult.c, compcore.c, utils.c).
+// zsh's copyright and licence:
+//
+// Copyright (c) 1992-1997 Paul Falstad
+// All rights reserved.
+//
+// Permission is hereby granted, without written agreement and without
+// license or royalty fees, to use, copy, modify, and distribute this
+// software and to distribute modified versions of this software for any
+// purpose, provided that the above copyright notice and the following two
+// paragraphs appear in all copies of this software.
+//
+// In no event shall Paul Falstad or the Zsh Development Group be liable to
+// any party for direct, indirect, special, incidental, or consequential
+// damages arising out of the use of this software and its documentation,
+// even if Paul Falstad and the Zsh Development Group have been advised of
+// the possibility of such damage.
+//
+// Paul Falstad and the Zsh Development Group specifically disclaim any
+// warranties, including, but not limited to, the implied warranties of
+// merchantability and fitness for a particular purpose.  The software
+// provided hereunder is on an "as is" basis, and Paul Falstad and the Zsh
+// Development Group have no obligation to provide maintenance, support,
+// updates, enhancements, or modifications.
+
 #include <jfsh/editor/completion.h>
 
 #include <cstring>
@@ -35,6 +65,76 @@ bool starts_command(strv w) {
   return words.contains(str(w));
 }
 
+// Where an assignment word's name (an identifier, digits or none) and
+// its subscript end in the word as typed; npos when the subscript is
+// still open.  (A longer word gives the same end, once it is in both.)
+// The scan resumes from `st` and reads the subscript to `upto` at most,
+// so a word read a character at a time is read once.
+struct NameScan {
+  s::size_t k = 0, end = strv::npos;
+  int depth = 0;
+  char q = 0;
+  bool started = false, in_sub = false;
+};
+
+s::size_t assignment_name_end(strv w, NameScan& st, s::size_t upto) {
+  if (not st.started) {
+    st.started = true;
+    s::size_t k = 0;
+    if (k < w.size() and s::isdigit(static_cast<unsigned char>(w[k]))) {
+      while (k < w.size() and s::isdigit(static_cast<unsigned char>(w[k]))) ++k;
+    } else {
+      while (k < w.size() and (s::isalnum(static_cast<unsigned char>(w[k])) or w[k] == '_')) ++k;
+    }
+    st.k = k;
+    if (k < w.size() and w[k] == '[') st.in_sub = true;
+    else st.end = k;
+  }
+  // (Quoted and escaped brackets in the subscript are text.)
+  for (upto = s::min(upto, w.size()); st.in_sub and st.k < upto; ++st.k) {
+    char c = w[st.k];
+    if (st.q) {
+      if (c == st.q) st.q = 0;
+      else if (c == '\\' and st.q == '"') ++st.k;
+    } else if (c == '\\') {
+      ++st.k;
+    } else if (c == '\'' or c == '"') {
+      st.q = c;
+    } else if (c == '[') {
+      ++st.depth;
+    } else if (c == ']' and --st.depth == 0) {
+      st.in_sub = false;
+      st.end = st.k + 1;
+    }
+  }
+  return st.end;
+}
+
+s::size_t assignment_name_end(strv w) {
+  NameScan st;
+  return assignment_name_end(w, st, w.size());
+}
+
+// Where the `=` of an assignment word is (zsh's lexer: ENVSTRING, or
+// ENVARRAY with a `(` after it): a name, a subscript, a `+`, then `=`;
+// something before the `=`.  npos when it is none.  `k` is where the
+// name and subscript end (assignment_name_end's).
+s::size_t assignment_eq(strv w, s::size_t k) {
+  if (k == strv::npos or k > w.size()) return strv::npos;
+  if (k < w.size() and w[k] == '+') ++k;
+  // (A bare `=word` is `=cmd`'s, no assignment.)
+  return k > 0 and k < w.size() and w[k] == '=' ? k : strv::npos;
+}
+
+s::size_t assignment_eq(strv w) { return assignment_eq(w, assignment_name_end(w)); }
+
+// zsh's TYPESET tokens: their `name=value` arguments are assignments.
+bool is_typeset(strv w) {
+  static const uset<str> words = {
+    "typeset", "local", "export", "readonly", "declare", "integer", "float", "private"};
+  return words.contains(str(w));
+}
+
 // Words after which the next word is a command again.
 bool keeps_command_position(strv w) {
   static const uset<str> words = {
@@ -44,6 +144,187 @@ bool keeps_command_position(strv w) {
   return words.contains(str(w));
 }
 
+// zsh's ztat: stat (or lstat) `path`, and failing that the path with its
+// backslashes taken out (compadd -f's words may be quoted).
+bool ztat(const str& path, struct stat& st, bool link) {
+  auto get = [&](const str& p) {
+    return (link ? ::lstat(p.c_str(), &st) : ::stat(p.c_str(), &st)) == 0;
+  };
+  if (get(path)) return true;
+  str plain;
+  for (s::size_t i = 0; i < path.size(); ++i) {
+    if (path[i] == '\\' and i + 1 < path.size()) ++i;
+    plain += path[i];
+  }
+  return plain != path and get(plain);
+}
+
+// zsh's file_type: the LIST_TYPES mark of a file mode, 0 for none.
+char file_type(mode_t mode) {
+  if (S_ISBLK(mode))  return '#';
+  if (S_ISCHR(mode))  return '%';
+  if (S_ISDIR(mode))  return '/';
+  if (S_ISFIFO(mode)) return '|';
+  if (S_ISLNK(mode))  return '@';
+  if (S_ISREG(mode))  return (mode & (S_IXUSR | S_IXGRP | S_IXOTH)) ? '*' : 0;
+  if (S_ISSOCK(mode)) return '=';
+  return '?';
+}
+
+// What zsh's lexer makes of each byte of a word, as the completion code
+// looks at it: 'p' a plain (unquoted, unescaped) character, '$' and '`' an
+// unquoted `$` or backquote (String, Tick), 'Q' and 'q' those in double
+// quotes (Qstring, Qtick), 0 anything quoted, escaped or quoting.
+vec<char> word_tokens(strv w) {
+  vec<char> t(w.size() + 2, 0);
+  char q = 0;
+  for (s::size_t i = 0; i < w.size(); ++i) {
+    char c = w[i];
+    if (q == '\'') {
+      if (c == '\'') q = 0;
+    } else if (q == '$') {   // $'...'
+      if (c == '\\') ++i;
+      else if (c == '\'') q = 0;
+    } else if (c == '\\') {
+      ++i;
+    } else if (c == '\'' and q != '"') {
+      q = '\'';
+    } else if (c == '"') {
+      q = q == '"' ? 0 : '"';
+    } else if (c == '$' and q != '"' and i + 1 < w.size() and w[i + 1] == '\'') {
+      q = '$';
+      ++i;
+    } else if (c == '$' or c == '`') {
+      t[i] = q == '"' ? (c == '$' ? 'Q' : 'q') : c;
+    } else if (not q) {
+      t[i] = 'p';
+    }
+  }
+  return t;
+}
+
+// zsh's test for a subscript in a word (get_comp_string): a `[` outside
+// quotes that isn't closed before the end of `w`, the text of the word
+// before the cursor; `[`s starting a command don't count.  `name` gets the
+// name before the last such `[`; `math` says it is a `$[` (arithmetic).
+bool open_bracket(strv w, bool cmd_pos, str& name, bool& math) {
+  auto ident = [](char ch) { return s::isalnum(static_cast<unsigned char>(ch)) or ch == '_'; };
+  vec<char> t = word_tokens(w);
+  s::size_t i = 0;
+  if (cmd_pos) while (i < w.size() and w[i] == '[') ++i;
+  int depth = 0;
+  s::size_t nnb = 0, nb = 0, ne = 0;
+  if (not w.empty() and not ident(w[0])) nnb = 1;
+  for (; i < w.size(); ++i) {
+    char c = w[i];
+    if (t[i] != 'p') {   // quoted, escaped or a token: no name goes on over it
+      if (t[i] != 0 or c == '\\') nnb = i + 1;
+      continue;
+    }
+    if (c == '[') {
+      ++depth;
+      nb = nnb;
+      ne = i;
+      math = i > 0 and t[i - 1] == '$';
+    } else if (depth and c == ']') {
+      --depth;
+    } else if (not ident(c)) {
+      nnb = i + 1;
+    }
+  }
+  if (depth == 0) return false;
+  name = nb < ne ? str(w.substr(nb, ne - nb)) : str{};
+  return true;
+}
+
+// The parameter expression around the cursor in a word, as zsh's
+// check_param finds it: `ispar` 1 for $name, 2 for ${name (and for one
+// whose flags or modifiers the cursor is in); `in_name` when the cursor
+// is in the name itself, which is then word[b, e).
+struct ParamWord {
+  s::size_t b = 0, e = 0;
+  int       ispar   = 0;
+  bool      in_name = false;
+};
+
+// zsh's skipparens on `w` from `at`: -1 when w[at] isn't `open`, else the
+// depth left at the end (0: closed, `at` just after the close).
+int skip_parens(strv w, char open, char close, s::size_t& at) {
+  if (at >= w.size() or w[at] != open) return -1;
+  int level = 1;
+  for (++at; at < w.size() and level; ++at) {
+    if (w[at] == open) ++level;
+    else if (w[at] == close) --level;
+  }
+  return level;
+}
+
+ParamWord check_param(strv w, s::size_t offs) {
+  ParamWord out;
+  // Which `$` are expansions (zsh's String and Qstring tokens).
+  vec<char> kind = word_tokens(w);
+  auto dollar = [&](s::size_t i) {
+    return i < w.size() and (kind[i] == '$' or kind[i] == 'Q');
+  };
+  if (w.empty()) return out;
+  s::size_t p = s::min(offs, w.size() - 1);
+  bool found = false;
+  for (;; --p) {
+    if (dollar(p) and p < offs) {
+      found = true;
+      break;
+    }
+    if (p == 0) break;
+  }
+  if (not found) return out;
+  // $$ and runs of them.
+  while (p > 0 and dollar(p - 1)) --p;
+  while (dollar(p + 1) and dollar(p + 2)) p += 2;
+  // $(…), $[…], and a `$'` in double quotes, are no parameters.
+  if (p + 1 < w.size() and (w[p + 1] == '(' or w[p + 1] == '[' or w[p + 1] == '\'')) return out;
+  s::size_t b = p + 1;
+  int br = 1;
+  if (b < w.size() and w[b] == '{') {
+    // The cursor after the closing brace: no parameter.
+    s::size_t tb = b;
+    if (skip_parens(w, '{', '}', tb) == 0 and tb <= offs) return out;
+    ++b;
+    ++br;
+    // In the flags: just say it is a brace parameter.
+    s::size_t fb = b;
+    if (skip_parens(w, '(', ')', fb) > 0 or fb > offs) {
+      out.ispar = 2;
+      return out;
+    }
+    if (fb != b and w[b] == '(') b = fb;
+  }
+  while (b < w.size() and (w[b] == '^' or w[b] == '=' or w[b] == '~')) ++b;
+  if (b < w.size() and (w[b] == '#' or w[b] == '+')) ++b;
+  s::size_t e = b;
+  while (e < w.size() and w[e] == '"') ++e;
+  b = e;
+  auto ident = [](char ch) { return s::isalnum(static_cast<unsigned char>(ch)) or ch == '_'; };
+  // (zsh's list has `-` too, but its lexer makes a word's `-` the Dash
+  // token, which the list doesn't match: `$-` is no name here.)
+  if (e < w.size() and strchr("?*$!@", w[e])) {
+    ++e;
+  } else if (e < w.size() and s::isdigit(static_cast<unsigned char>(w[e]))) {
+    while (e < w.size() and s::isdigit(static_cast<unsigned char>(w[e]))) ++e;
+  } else {
+    while (e < w.size() and ident(w[e])) ++e;
+  }
+  if (offs <= e and offs >= b) {
+    out.ispar   = br >= 2 ? 2 : 1;
+    out.in_name = true;
+    out.b = b;
+    out.e = e;
+  } else if (offs > e and e < w.size() and w[e] == ':') {
+    // In the modifiers, as far as zsh can guess.
+    out.ispar = br >= 2 ? 2 : 1;
+  }
+  return out;
+}
+
 str home_of(const ParamTable& params, strv user) {
   if (user.empty()) {
     auto p = params.lookup("HOME");
@@ -51,6 +332,15 @@ str home_of(const ParamTable& params, strv user) {
   }
   struct passwd* pw = ::getpwnam(str(user).c_str());
   return pw ? str(pw->pw_dir) : str{};
+}
+
+// The name (identifier characters) around the cursor: [b, e).
+s::pair<s::size_t, s::size_t> name_at(strv line, s::size_t cursor) {
+  auto ident = [](char ch) { return s::isalnum(static_cast<unsigned char>(ch)) or ch == '_'; };
+  s::size_t b = s::min(cursor, line.size()), e = b;
+  while (b > 0 and ident(line[b - 1])) --b;
+  while (e < line.size() and ident(line[e])) ++e;
+  return {b, e};
 }
 
 }  // namespace
@@ -65,31 +355,90 @@ CompContext CompletionEngine::build_context(strv line, s::size_t cursor) const {
   // zsh's $words: the words as typed, assignments and redirections left
   // out; and the elements of a `name=(…)` array being assigned.
   vec<str> words, elements;
+  // The assignments in command position before the word (zsh's clwords
+  // keep them until the command word comes).
+  vec<str> assigns;
   str array_param;
-  bool cmd_pos = true, redir = false, in_word = false, backtick = false;
+  // The array is a typeset's argument (`local a=(…`): its name is one of
+  // the words, as zsh's lexer gives it.
+  bool array_typeset = false;
+  bool cmd_pos = true, redir = false, in_word = false;
   int braces = 0;   // ${ … not closed yet in the word
+  int parens = 0;   // ( … of a pattern (`*(.`, `(a|b)`) not closed yet in the word
   char quote = 0;
+  bool dollar_quote = false;   // the ' quote is a $'…': backslashes escape
   str cur, redirect;
   s::size_t word_start = cursor;
 
+  // A $( … ), <( … ), >( … ), =( … ) or `…` holds a command line of its
+  // own; at its end the word it is in goes on, as zsh's lexer reads it.
+  // A subshell's ( … ) ends its command.  Each one open keeps the state
+  // to put back.
+  struct Frame {
+    vec<str>  args, words, elements, assigns;
+    str       array_param, cur, redirect;
+    s::size_t word_start = 0;
+    s::size_t from = 0;   // where the text not in `cur` starts
+    int       braces = 0, parens = 0;
+    char      kind = 0;   // '$' a substitution, '`' a backquoted one, '(' a subshell
+    char      quote = 0;
+    bool      array_typeset = false, cmd_pos = false, redir = false, in_word = false;
+    bool      cond_open = false, after_precmd = false;
+    s::size_t name_scan_from = strv::npos;
+    NameScan  name_scan;
+  };
+  vec<Frame> frames;
+  // Where a `(` opened a subshell in command position: a `((` there is
+  // zsh's cmd_or_math, arithmetic or a subshell in a subshell.  And where
+  // a `(` came right after `for` (its arithmetic form).
+  vec<s::size_t> cmd_parens, for_parens;
+  // Command position as zsh's lexer has it (incmdpos): after a separator,
+  // a reserved word or `()`, not after a `)` (OUTPAR) or a precommand
+  // such as `sudo` (only the completion's command position goes on).
+  bool lex_cmd = true;
+  // A [[ … ]] is open: its `(` and `)` are tokens, and its `]]` ends it.
+  bool cond_open = false;
+  // A precommand (`sudo`, `noglob`, …) came: the words after it are no
+  // assignments or typesets for zsh's lexer, though a command follows.
+  bool after_precmd = false;
+
   auto end_word = [&](s::size_t at) {
     if (not in_word) return;
+    // An assignment before the command keeps it, as zsh's lexer does; so
+    // do a redirection's target and a closing fi, done, esac or `}`.
+    static const uset<str> closers = {"fi", "done", "esac", "}"};
+    strv typed = line.substr(word_start, at - word_start);
+    bool assigning = not after_precmd and assignment_eq(typed) != strv::npos;
+    bool was_lex = lex_cmd;
+    // The unquoted `]]` closing a [[ (DOUTBRACK): a command can follow.
+    if (cond_open and typed == "]]") {
+      cond_open = false;
+      lex_cmd = true;
+    } else if (not redir and not closers.contains(cur)) {
+      lex_cmd = ((cmd_pos or lex_cmd) and starts_command(cur)) or (cmd_pos and assigning);
+    }
+    // (A `[[` only where the lexer is in command position: not after sudo.)
+    if (cmd_pos and was_lex and not redir and typed == "[[") cond_open = true;
+    if (cmd_pos and not redir and keeps_command_position(cur) and not starts_command(cur))
+      after_precmd = true;
     str raw(line.substr(word_start, at - word_start));
     if (not array_param.empty()) {
       elements.push_back(s::move(raw));
     } else if (redir) {
       redir = false;   // a redirection's target isn't an argument
     } else if (cmd_pos) {
-      auto eq = cur.find('=');
-      bool assignment = eq != str::npos and is_ident(strv(cur).substr(0, eq));
       if (keeps_command_position(cur)) {
         args.clear();
+        assigns.clear();
         if (starts_command(cur)) words.clear();
         else                     words.push_back(s::move(raw));
-      } else if (not assignment) {
+      } else if (not assigning) {
         args.push_back(cur);
         words.push_back(s::move(raw));
+        assigns.clear();
         cmd_pos = false;
+      } else {
+        assigns.push_back(s::move(raw));
       }
     } else {
       args.push_back(cur);
@@ -98,9 +447,16 @@ CompContext CompletionEngine::build_context(strv line, s::size_t cursor) const {
     cur.clear();
     in_word = false;
     braces = 0;
+    parens = 0;
   };
   auto new_command = [&] {
+    lex_cmd = true;
+    cond_open = false;
+    after_precmd = false;
     in_word = false;
+    braces = 0;
+    parens = 0;
+    assigns.clear();
     cur.clear();
     args.clear();
     words.clear();
@@ -115,10 +471,74 @@ CompContext CompletionEngine::build_context(strv line, s::size_t cursor) const {
     }
   };
 
+  // The scan of the word name_end_in last asked about.
+  s::size_t name_scan_from = strv::npos;
+  NameScan  name_scan;
+
+  // A substitution (or subshell) starting at `from`: its command line.
+  auto open_sub = [&](char kind, s::size_t from) {
+    frames.push_back(Frame{s::move(args), s::move(words), s::move(elements), s::move(assigns),
+                           s::move(array_param), s::move(cur), s::move(redirect), word_start,
+                           from, braces, parens, kind, quote, array_typeset, cmd_pos, redir,
+                           in_word, cond_open, after_precmd, name_scan_from, name_scan});
+    name_scan_from = strv::npos;
+    quote = 0;
+    array_param.clear();
+    elements.clear();
+    new_command();
+  };
+  // Its end at `to`: a subshell ends its command, a substitution goes on
+  // in the word it is in.
+  auto close_sub = [&](s::size_t to) {
+    Frame f = s::move(frames.back());
+    frames.pop_back();
+    if (f.kind == '(') {
+      new_command();
+      return;
+    }
+    args           = s::move(f.args);
+    words          = s::move(f.words);
+    elements       = s::move(f.elements);
+    assigns        = s::move(f.assigns);
+    array_param    = s::move(f.array_param);
+    array_typeset  = f.array_typeset;
+    redirect       = s::move(f.redirect);
+    cur            = s::move(f.cur) + str(line.substr(f.from, to - f.from));
+    word_start     = f.word_start;
+    braces         = f.braces;
+    parens         = f.parens;
+    quote          = f.quote;
+    cmd_pos        = f.cmd_pos;
+    redir          = f.redir;
+    cond_open      = f.cond_open;
+    after_precmd   = f.after_precmd;
+    name_scan_from = f.name_scan_from;
+    name_scan      = f.name_scan;
+    in_word        = true;
+  };
+
+  // Where the word at `from` has its assignment name and subscript end
+  // (from the word's start), in its first `len` characters: the scan
+  // goes on where the last one for the word stopped, as its `(`s ask.
+  // (A substitution keeps the scan of the word it is in.)
+  auto name_end_in = [&](s::size_t from, s::size_t len) {
+    if (from != name_scan_from) {
+      name_scan_from = from;
+      name_scan      = NameScan{};
+    }
+    s::size_t end = assignment_name_end(strv(line).substr(from, cursor - from), name_scan, len);
+    return end <= len ? end : strv::npos;
+  };
+
   s::size_t i = 0;
   while (i < cursor) {
     char c = line[i];
     if (quote == '\'') {
+      if (dollar_quote and c == '\\' and i + 1 < cursor) {
+        cur += line[i + 1];
+        i += 2;
+        continue;
+      }
       if (c == '\'') quote = 0;
       else cur += c;
       ++i;
@@ -127,6 +547,17 @@ CompContext CompletionEngine::build_context(strv line, s::size_t cursor) const {
     if (quote == '"') {
       if (c == '"') quote = 0;
       else if (c == '\\' and i + 1 < cursor and strchr("\"\\$`", line[i + 1])) { cur += line[i + 1]; ++i; }
+      else if (c == '$' and i + 1 < cursor and line[i + 1] == '('
+               and (i + 2 >= cursor or line[i + 2] != '(')) {
+        // $( … ) in double quotes: unquoted until its `)`.
+        open_sub('$', i);
+        i += 2;
+        continue;
+      } else if (c == '`') {
+        open_sub('`', i);
+        ++i;
+        continue;
+      }
       else cur += c;
       ++i;
       continue;
@@ -138,13 +569,38 @@ CompContext CompletionEngine::build_context(strv line, s::size_t cursor) const {
       continue;
     }
     if (c == '\'' or c == '"') {
+      dollar_quote = c == '\'' and in_word and cur.ends_with('$');
       start_word(i);
       quote = c;
       ++i;
       continue;
     }
-    if (c == ' ' or c == '\t') {
+    // Blanks in a ${ … } or a word's ( … ) are the word's, as zsh's lexer
+    // reads them.
+    if ((c == ' ' or c == '\t') and braces == 0 and parens == 0) {
       end_word(i);
+      ++i;
+      continue;
+    }
+    // $( … ), and =( … ) at a word's start (in a ${ … } too).
+    if (c == '(' and in_word and not cur.empty() and (cur.back() == '$' or cur == "=")) {
+      open_sub('$', i);
+      ++i;
+      continue;
+    }
+    if (c == ')' and parens == 0 and braces == 0 and array_param.empty() and not frames.empty()
+        and frames.back().kind == '$') {
+      close_sub(i + 1);
+      ++i;
+      continue;
+    }
+    if (c == '`') {
+      if (not frames.empty() and frames.back().kind == '`') {
+        close_sub(i + 1);
+      } else {
+        start_word(i);
+        open_sub('`', i);
+      }
       ++i;
       continue;
     }
@@ -155,35 +611,109 @@ CompContext CompletionEngine::build_context(strv line, s::size_t cursor) const {
       ++i;
       continue;
     }
-    if (c == '(' and in_word and not cur.empty() and cur.back() == '$') {   // $( … )
-      new_command();
+    bool typeset_arg = not cmd_pos and not args.empty() and is_typeset(args[0])
+                   and not after_precmd;
+    // name=( … ), name+=( … ), name[sub]=( … ) (zsh's ENVARRAY).
+    strv typed = in_word ? strv(line).substr(word_start, i - word_start) : strv{};
+    // An assignment's value starting `=( … )` (`a==(…`, `a[1]+==(…`).
+    if (c == '(' and in_word and ((cmd_pos and not after_precmd) or typeset_arg)
+        and array_param.empty() and typed.ends_with("==")
+        and assignment_eq(typed.substr(0, typed.size() - 1),
+                          name_end_in(word_start, typed.size() - 1))
+              == typed.size() - 2) {
+      open_sub('$', i);
       ++i;
       continue;
     }
-    if (c == '(' and in_word and cmd_pos and array_param.empty() and cur.ends_with('=')
-        and is_ident(strv(cur).substr(0, cur.size() - 1))) {   // name=( … )
+    if (c == '(' and in_word and ((cmd_pos and not after_precmd) or typeset_arg)
+        and array_param.empty() and typed.ends_with('=')
+        and assignment_eq(typed, name_end_in(word_start, typed.size())) == typed.size() - 1) {
       array_param = cur.substr(0, cur.size() - 1);
+      array_typeset = typeset_arg;
       elements.clear();
+      if (typeset_arg) elements.push_back(array_param);
       cur.clear();
       in_word = false;
       ++i;
       continue;
     }
+    // A `(` in a word, or starting one that isn't a command, is the
+    // word's (a glob qualifier or a group, as zsh's lexer has it), and so
+    // are the `|` and `)` in it.
+    if (c == '(' and i + 1 < cursor and line[i + 1] == ')') {
+      // `()` (zsh's INOUTPAR, wherever it is: `f ()`, `function f ()`):
+      // a function's definition, its body a command.
+      end_word(i);
+      new_command();
+      i += 2;
+      continue;
+    }
+    // In a [[ … ]] a `(` or `)` between words is a token of its own.
+    if ((c == '(' or (c == ')' and parens == 0)) and not in_word and cond_open) {
+      ++i;
+      continue;
+    }
+    if (c == ')' and parens == 0 and cond_open) {
+      end_word(i);
+      ++i;
+      continue;
+    }
+    // Where zsh's lexer is in command position (or after `repeat N`) a `(`
+    // opens a subshell (or cmd_or_math).
+    bool cmd_next = lex_cmd or (args.size() == 2 and args[0] == "repeat" and not in_word);
+    if (c == '(' and not in_word and args.size() == 1 and args[0] == "for") for_parens.push_back(i);
+    // (An array's element and a redirection's target are words too.)
+    if (c == '(' and (in_word or not cmd_next or not array_param.empty() or redir)) {
+      start_word(i);
+      cur += c;
+      ++parens;
+      ++i;
+      continue;
+    }
+    if ((c == ')' or c == '|') and parens > 0) {
+      if (c == ')') --parens;
+      cur += c;
+      ++i;
+      continue;
+    }
     if (c == ')' and not array_param.empty()) {
+      // After it a command can come (zsh's par_simple sets incmdpos); a
+      // typeset's array ends its arguments' command position too.
       end_word(i);
       array_param.clear();
+      if (array_typeset) new_command();
+      lex_cmd = cmd_pos;
       ++i;
       continue;
     }
-    if (c == '\n' or c == ';' or c == '&' or c == '|' or c == '(' or c == ')' or c == '`') {
-      if (c == '`') backtick = not backtick;
+    // In an open [[ … ]] `&&` and `||` are its operators, no command's end.
+    if (cond_open and (c == '&' or c == '|') and i + 1 < cursor and line[i + 1] == c) {
+      end_word(i);
+      i += 2;
+      continue;
+    }
+    // &> and &>> redirect; &| and &! end a command as & does.
+    bool amp_redir = c == '&' and i + 1 < cursor and line[i + 1] == '>';
+    if (not amp_redir and (c == '\n' or c == ';' or c == '&' or c == '|' or c == '(' or c == ')')) {
       array_param.clear();
-      new_command();
+      if (c == '(' and cmd_next) cmd_parens.push_back(i);
+      if (c == '(') open_sub('(', i);
+      else if (c == ')' and not frames.empty()) close_sub(i + 1);
+      else new_command();
+      if (c == ')') lex_cmd = false;   // OUTPAR: zsh's incmdpos is 0 after it
       ++i;
       continue;
     }
-    if (c == '<' or c == '>') {
+    // <( … ) and >( … ): a word, or in one (`--file=<(…`, `2>(…`).
+    if ((c == '<' or c == '>') and i + 1 < cursor and line[i + 1] == '(') {
+      start_word(i);
+      open_sub('$', i);
+      i += 2;
+      continue;
+    }
+    if (c == '<' or c == '>' or amp_redir) {
       s::size_t op = i;
+      if (amp_redir) ++i;
       if (in_word and not cur.empty() and cur.find_first_not_of("0123456789") == str::npos) {
         op = word_start;
         cur.clear();
@@ -191,14 +721,38 @@ CompContext CompletionEngine::build_context(strv line, s::size_t cursor) const {
       } else {
         end_word(i);
       }
-      while (i < cursor and strchr("<>&|!", line[i])) ++i;
-      if (i < cursor and line[i] == '(') {   // <( … )
-        new_command();
+      // The operator as zsh's gettok reads it: what follows it (a `<(` or
+      // `>(` too, as in `<<(` and `>>(`) is the next token.
+      auto at = [&](s::size_t k) { return k < cursor ? line[k] : '\0'; };
+      auto bang = [&](s::size_t k) { return at(k) == '!' or at(k) == '|'; };
+      ++i;
+      if (amp_redir) {   // &>, &>>, each with an optional ! or |
+        if (at(i) == '>') ++i;
+        if (bang(i)) ++i;
+      } else if (c == '<') {   // <, <>, <&, <<, <<<, <<-
+        if (at(i) == '>' or at(i) == '&') ++i;
+        else if (at(i) == '<' and (at(i + 1) == '<' or at(i + 1) == '-')) i += 2;
+        else if (at(i) == '<' and at(i + 1) != '(') ++i;
+      } else if (at(i) == '&') {   // >&, >&! and >&|
         ++i;
-        continue;
+        if (bang(i)) ++i;
+      } else if (bang(i)) {   // >! and >|
+        ++i;
+      } else if (at(i) == '>' and at(i + 1) == '&') {   // >>&, >>&! and >>&|
+        i += 2;
+        if (bang(i)) ++i;
+      } else if (at(i) == '>' and bang(i + 1)) {   // >>! and >>|
+        i += 2;
+      } else if (at(i) == '>' and at(i + 1) != '(') {   // >>
+        ++i;
       }
       redir = true;
       redirect = str(line.substr(op, i - op));
+      // As zsh's tokstrings name the operators.
+      static const umap<str, str> names = {
+        {">!", ">|"}, {">>!", ">>|"}, {"&>>", ">>&"}, {"&>!", ">&|"}, {"&>|", ">&|"},
+        {"&>>!", ">>&|"}, {"&>>|", ">>&|"}, {">&!", ">&|"}, {">>&!", ">>&|"}};
+      if (auto it = names.find(redirect); it != names.end()) redirect = it->second;
       continue;
     }
     start_word(i);
@@ -210,6 +764,7 @@ CompContext CompletionEngine::build_context(strv line, s::size_t cursor) const {
   // The rest of the word, after the cursor.
   s::size_t end = cursor;
   char q = quote;
+  int depth = parens;
   while (end < line.size()) {
     char c = line[end];
     if (q) {
@@ -217,7 +772,15 @@ CompContext CompletionEngine::build_context(strv line, s::size_t cursor) const {
       ++end;
       continue;
     }
-    if (c == ' ' or c == '\t' or c == '\n' or strchr(";&|<>()", c)) break;
+    if (c == '(' and (in_word or depth > 0)) ++depth;
+    else if (depth > 0 and (c == ')' or c == '|')) {
+      if (c == ')') --depth;
+      ++end;
+      continue;
+    }
+    else if (((c == ' ' or c == '\t') and depth == 0) or c == '\n' or strchr(";&|<>()`", c)) break;
+    // The `"` closing the quotes a "$( … ) is in.
+    if (c == '"' and not frames.empty() and frames.back().quote == '"') break;
     if (c == '\'' or c == '"') q = c;
     if (c == '\\') ++end;
     ++end;
@@ -234,20 +797,28 @@ CompContext CompletionEngine::build_context(strv line, s::size_t cursor) const {
   ctx.current_arg = static_cast<int>(ctx.args.size());
   ctx.args.push_back(cur);
   ctx.command     = ctx.args.size() > 1 ? ctx.args[0] : str{};
-  ctx.backtick    = backtick;
+  ctx.backtick    = s::any_of(frames.begin(), frames.end(),
+                              [](const Frame& f) { return f.kind == '`'; });
   ctx.comp_start  = word_start;
 
   // zsh's context for $compstate, and the words a function sees.
   str whole(line.substr(word_start, ctx.word_end - word_start));
   if (not array_param.empty()) {
-    // zsh leaves the first element out.
-    words.assign(elements.begin() + (elements.empty() ? 0 : 1), elements.end());
+    // zsh leaves the first element out; after a typeset the words are
+    // its arguments, the array's name and elements among them.
+    if (array_typeset) {
+      vec<str> all(words.begin() + (words.empty() ? 0 : 1), words.end());
+      all.insert(all.end(), elements.begin(), elements.end());
+      words = s::move(all);
+    } else {
+      words.assign(elements.begin() + (elements.empty() ? 0 : 1), elements.end());
+    }
     ctx.context   = "array_value";
     ctx.parameter = array_param;
   } else if (redir) {
     ctx.context  = "redirect";
     ctx.redirect = redirect;
-  } else if (not words.empty() and words[0] == "[[") {
+  } else if (cond_open) {
     ctx.context = "condition";
   }
   words.push_back(whole);
@@ -291,23 +862,50 @@ CompContext CompletionEngine::build_context(strv line, s::size_t cursor) const {
   }
   ctx.words = s::move(words);
 
-  if (ctx.command_position and quote == 0) {
-    // name=value, name[sub]=value and name[sub: the value or the subscript.
+  // Whether zsh's addx put an `x` at the cursor: it ends the word.
+  char next = cursor < line.size() ? line[cursor] : '\0';
+  bool addedx = next == '\0' or next == '\n'
+            or ((next == ' ' or next == '\t') and (cursor == 0 or line[cursor - 1] != '\\'))
+            or strchr(")`};|&><", next) or (quote and (next == '"' or next == '\''));
+
+  // A typeset's `name=value` argument is an assignment too (zsh's lexer
+  // gives ENVSTRING after TYPESET): the words are its arguments.
+  // (Not in open quotes: zsh's context is the command's then.)
+  bool typeset_value = not ctx.command_position and not redir and array_param.empty()
+                   and ctx.args.size() > 1 and is_typeset(ctx.args[0]) and not after_precmd
+                   and quote == 0;
+  strv typed = strv(line).substr(word_start, cursor - word_start);
+  // name=, name+=, name[sub]= and name[sub]+= (in the word as typed; a
+  // name of digits or none too), not after a precommand.
+  auto eq = (ctx.command_position and not after_precmd) or typeset_value ? assignment_eq(typed)
+                                                                         : strv::npos;
+  if (eq != strv::npos) {
+    ctx.context    = "value";
+    ctx.parameter  = str(typed.substr(0, typed.find_first_of("[+=")));
+    ctx.comp_start = word_start + eq + 1;
+    if (typeset_value) {
+      // The typeset's arguments, this whole word among them.
+      ctx.words.erase(ctx.words.begin());
+      ctx.current = static_cast<int>(ctx.current) - 1;
+    } else if (not assigns.empty()) {
+      // After other assignments, they are the words, the first left
+      // out (zsh's clwords from 1).
+      vec<str> all(assigns.begin() + 1, assigns.end());
+      all.push_back(whole);
+      ctx.words   = s::move(all);
+      ctx.current = static_cast<int>(assigns.size());
+    } else {
+      ctx.words   = {str(line.substr(ctx.comp_start, ctx.word_end - ctx.comp_start))};
+      ctx.current = 1;
+    }
+  } else if ((ctx.command_position or typeset_value) and quote == 0) {
+    // name[sub: the subscript.
     s::size_t k = 0;
     while (k < cur.size() and (s::isalnum(static_cast<unsigned char>(cur[k])) or cur[k] == '_'))
       ++k;
     if (k > 0 and is_ident(strv(cur).substr(0, k)) and k < cur.size()) {
-      strv raw = strv(line).substr(word_start, cursor - word_start);
-      auto close = raw.find(']', k);
-      if (cur[k] == '=' or (cur[k] == '[' and close != strv::npos and close + 1 < raw.size()
-                            and raw[close + 1] == '=')) {
-        auto eq = cur[k] == '=' ? k : close + 1;
-        ctx.context    = "value";
-        ctx.parameter  = cur.substr(0, k);
-        ctx.comp_start = word_start + eq + 1;
-        ctx.words      = {str(line.substr(ctx.comp_start, ctx.word_end - ctx.comp_start))};
-        ctx.current    = 1;
-      } else if (cur[k] == '[' and close == strv::npos) {
+      auto close = typed.find(']', k);
+      if (cur[k] == '[' and close == strv::npos and not typeset_value and addedx) {
         ctx.context    = "subscript";
         ctx.parameter  = cur.substr(0, k);
         ctx.comp_start = word_start + k + 1;
@@ -317,14 +915,133 @@ CompContext CompletionEngine::build_context(strv line, s::size_t cursor) const {
     }
   }
 
-  // Arithmetic: an (( or $(( not closed yet.
+  // Arithmetic (an (( or $(( not closed yet), or a subscript: a `[` not
+  // closed before the cursor in the word, outside quotes (zsh's
+  // get_comp_string: "we simply assume that we are in a subscript if we
+  // are in brackets").
   strv before = strv(line).substr(0, cursor);
-  auto open = before.rfind("((");
-  if (open != strv::npos and before.find("))", open) == strv::npos) {
-    ctx.context = "math";
-    ctx.words.clear();
-    ctx.current = 0;
-    if (open == 0 or line[open - 1] != '$') ctx.comp_start = open + 2;
+  // The first `((` that is arithmetic and still open at the cursor, read
+  // from the left as zsh's lexer does: a `$((` (a `"$((` too), a `((`
+  // after `for`, or one where a command starts (zsh's cmd_or_math, only
+  // where incmdpos holds).  Any other `((` is a word's text (a case
+  // pattern's too: zsh's incasepat).  Its parentheses are arithmetic's
+  // while the depth stays above 1; where a command starts a `)` back at
+  // depth 1 not followed by another makes it a subshell's (`((ls) ; …`).
+  // Only after the last command substitution still open: what is before
+  // it is the outer command's (a $(( … is arithmetic, no substitution).
+  auto arith = [&](s::size_t at) {
+    return line[at] == '(' and at + 1 < line.size() and line[at + 1] == '(';
+  };
+  s::size_t from = 0;
+  for (const Frame& f : frames)
+    if (f.kind != '(' and not arith(f.from)) from = s::max(from, f.from + 1);
+  vec<char> tok = word_tokens(before);
+  s::size_t open = strv::npos;
+  bool in_dq = false;   // a "$(( … : its parentheses are quoted text then
+  for (s::size_t k = from + 1; k < before.size() and open == strv::npos; ++k) {
+    if (before[k] != '(' or before[k - 1] != '(') continue;
+    in_dq = k >= 2 and tok[k - 2] == 'Q';
+    if (not (tok[k] == 'p' and tok[k - 1] == 'p') and not in_dq) continue;
+    bool command_start = s::binary_search(cmd_parens.begin(), cmd_parens.end(), k - 1);
+    bool dollar = in_dq or (k >= 2 and tok[k - 2] == '$');
+    bool after_for = s::binary_search(for_parens.begin(), for_parens.end(), k - 1);
+    if (not command_start and not dollar and not after_for) continue;
+    bool still = true;
+    s::size_t at = k + 1;
+    for (s::size_t level = 2; still and at < before.size(); ++at) {
+      if (tok[at] != 'p' and not in_dq) continue;
+      if (before[at] == '(') ++level;
+      else if (before[at] == ')' and --level < 2
+               and (level == 0
+                    or (command_start and (at + 1 >= before.size() or before[at + 1] != ')'))))
+        still = false;
+    }
+    if (still) open = k - 1;
+    else k = at - 1;   // on after where it ended
+  }
+  bool math = open != strv::npos;
+  str varname;
+  // zsh looks for the brackets only when it put an `x` at the cursor
+  // (addx: the cursor ends the word); otherwise an assignment's value is
+  // taken as a subscript from the start of the line (its zlemetacs_qsub
+  // is 0 then), with the parameter's name.  (`addedx` is worked out above.)
+  bool dollar_bracket = false;
+  bool sub = false;
+  bool value_sub = false;   // that case: zsh's scan back runs to the line's start
+  if (not math and ctx.context == "value" and not addedx) {
+    sub = value_sub = true;
+    varname = ctx.parameter;
+  } else if (not math and ctx.context != "subscript"
+             and open_bracket(line.substr(ctx.comp_start, cursor - ctx.comp_start),
+                              ctx.command_position and ctx.context != "value", varname,
+                              dollar_bracket)
+             and (addedx or dollar_bracket)) {
+    // ($[ is the lexer's arithmetic, found wherever the cursor is.)
+    sub = not dollar_bracket;
+    math = dollar_bracket;
+  }
+  if (math or sub) {
+    // In a function, the word is from the `[` or the `((` back from the
+    // cursor to what closes it.
+    s::size_t wb = cursor;
+    int lev = 0;
+    bool found = false;
+    for (wb = cursor == 0 ? 0 : cursor - 1; wb > 0 and not found; --wb) {
+      char c = line[wb];
+      if (c == ']' or c == ')') {
+        ++lev;
+      } else if (c == '[') {
+        found = lev-- == 0;
+      } else if (c == '(') {
+        found = lev == 0 and line[wb - 1] == '(';
+        if (lev) --lev;
+      }
+      if (found) break;
+    }
+    s::size_t we = ctx.word_end;
+    if (found) {
+      s::size_t p = wb;
+      if (skip_parens(line, line[wb], line[wb] == '[' ? ']' : ')', p) == 0) we = p - 1;
+      ++wb;
+    } else {
+      // None: the word as it is, but for the assignment's value zsh takes
+      // from the line's start (its scan stops at 0, then steps on one).
+      wb = value_sub ? s::min<s::size_t>(1, cursor) : ctx.comp_start;
+    }
+    if (wb > 2 and line[wb - 1] == '[') {
+      // The name before that `[`.
+      s::size_t n = wb - 1;
+      while (n > 0 and (s::isalnum(static_cast<unsigned char>(line[n - 1])) or line[n - 1] == '_'))
+        --n;
+      if (n < wb - 1) {
+        varname = str(line.substr(n, wb - 1 - n));
+        sub = true;
+      }
+    }
+    ctx.context    = sub ? "subscript" : "math";
+    ctx.parameter  = sub ? varname : str{};
+    ctx.comp_start = s::min(wb, cursor);
+    ctx.word_end   = s::max(we, cursor);
+    // A parameter at the cursor is completed as one (zsh tests for it
+    // first): the words stay the command's.
+    strv region = strv(line).substr(ctx.comp_start, ctx.word_end - ctx.comp_start);
+    if (check_param(region, cursor - ctx.comp_start).ispar == 0) {
+      ctx.words.clear();
+      ctx.current = 0;
+    } else if (math and open != strv::npos) {
+      // The arithmetic is (part of) a word of the command it is in: a
+      // $(( … )) one of its words, a (( … )) the text in it.
+      auto f = s::find_if(frames.begin(), frames.end(),
+                          [&](const Frame& fr) { return fr.kind == '$' and fr.from == open; });
+      if (f != frames.end()) {
+        ctx.words = f->words;
+        ctx.words.emplace_back(line.substr(f->word_start, ctx.word_end - f->word_start));
+      } else if (open == 0 or line[open - 1] != '$') {
+        ctx.words = {str(line.substr(open + 2, ctx.word_end - open - 2))};
+      }
+      // (A "$(( … in double quotes is no command line: its words stand.)
+      ctx.current = static_cast<int>(ctx.words.size());
+    }
   }
   return ctx;
 }
@@ -373,6 +1090,11 @@ void CompletionEngine::tidy(vec<CompCandidate>& v) {
   v.erase(s::unique(v.begin(), v.end(),
                     [](const CompCandidate& a, const CompCandidate& b) { return a.word == b.word; }),
           v.end());
+  // In the order zsh lists them: its matches are quoted, and compared as
+  // its sort compares them (zstrcmp, backslashes ignored).
+  s::stable_sort(v.begin(), v.end(), [](const CompCandidate& a, const CompCandidate& b) {
+    return zstrcmp(comp_quote(a.word, 0), comp_quote(b.word, 0), false, true) < 0;
+  });
 }
 
 vec<CompCandidate> CompletionEngine::complete_files(strv prefix, bool dirs_only, bool exec_only,
@@ -503,12 +1225,60 @@ vec<CompCandidate> CompletionEngine::complete_users(strv prefix) const {
   return out;
 }
 
+bool CompletionEngine::names_only(const CompContext& ctx) const {
+  if (ctx.context == "math") return true;
+  if (ctx.context != "subscript") return false;
+  auto p = mParams.lookup(ctx.parameter);
+  return not p or not p->get().is_hash();
+}
+
 CompletionResult CompletionEngine::complete(strv line, s::size_t cursor, const CompRequest& req) {
   CompContext ctx = build_context(line, cursor);
   CompletionResult r;
   r.end   = ctx.cursor;
   r.quote = ctx.quote;
   strv raw = ctx.word;
+  // With the cursor inside the word (COMPLETE_IN_WORD) the word is
+  // prefix*suffix: the matches end in the rest of the word, and a single
+  // one replaces all of it (zsh's builtin completion).
+  str rest = comp_unquote(ctx.suffix, ctx.quote);
+  if (ctx.quote and rest.ends_with(ctx.quote)) rest.pop_back();
+  auto in_word = [&](CompletionResult& out) -> CompletionResult& {
+    if (rest.empty()) return out;
+    s::erase_if(out.matches, [&](const CompCandidate& m) {
+      return m.word.size() < out.prefix.size() + rest.size() or not strv(m.word).ends_with(rest);
+    });
+    if (out.matches.size() == 1) {
+      // The closing quote stays the line's (a match inserted whole puts
+      // it back itself).
+      out.end = ctx.word_end;
+      if (ctx.quote and out.end > ctx.cursor and line[out.end - 1] == ctx.quote) --out.end;
+    }
+    return out;
+  };
+
+  // In arithmetic, and in a subscript not an association's, the word is
+  // the name at the cursor, a parameter's that isn't exported (zsh's
+  // get_comp_string for IN_MATH without a completion function, then
+  // compctl's CC_PARAMS).
+  // With the cursor inside the name (COMPLETE_IN_WORD) the matches end in
+  // the rest of it, and a single one replaces all of it.
+  if (names_only(ctx)) {
+    auto [nb, ne] = name_at(line, ctx.cursor);
+    strv tail = line.substr(ctx.cursor, ne - ctx.cursor);
+    r.start  = nb;
+    r.prefix = str(line.substr(nb, ctx.cursor - nb));
+    r.quote  = 0;
+    r.matches = complete_parameters(r.prefix);
+    s::erase_if(r.matches, [&](const CompCandidate& m) {
+      auto p = mParams.lookup(m.word);
+      return (p and p->get().is_exported()) or m.word.size() < r.prefix.size() + tail.size()
+          or not strv(m.word).ends_with(tail);
+    });
+    for (auto& m : r.matches) m.suffix = " ";
+    if (r.matches.size() == 1) r.end = ne;
+    return r;
+  }
 
   // $name and ${name
   if (ctx.quote != '\'') {
@@ -521,8 +1291,16 @@ CompletionResult CompletionEngine::complete(strv line, s::size_t cursor, const C
       r.prefix = str(raw.substr(k));
       r.quote  = 0;
       r.matches = complete_parameters(r.prefix);
-      for (auto& m : r.matches) m.suffix = brace ? "}" : "";
-      return r;
+      // The suffix (`}`, a directory's slash, a space) is the editor's to
+      // work out, as for a completion function's parameter names.  zsh's
+      // test for a directory expands the word's text before the `$` too,
+      // which fails with an open quote in it: no slash then.
+      bool quoted = raw.substr(0, dollar - 1).find_first_of("\"'") != strv::npos;
+      for (auto& m : r.matches) {
+        m.param = brace ? 2 : 1;
+        m.param_text_before = quoted;
+      }
+      return in_word(r);
     }
   }
 
@@ -538,6 +1316,40 @@ CompletionResult CompletionEngine::complete(strv line, s::size_t cursor, const C
     return ctx.word_start + at;
   };
   str name = ctx.prefix.substr(ctx.prefix.rfind('/') == str::npos ? 0 : ctx.prefix.rfind('/') + 1);
+
+  // NAME=value (a typeset's too): the value is a file, from where
+  // build_context found it begins in the word as typed.
+  if (ctx.context == "value") {
+    // The value, unquoted: the end of the unquoted word as long as the
+    // typed value unquotes to.
+    strv typed = line.substr(ctx.comp_start, ctx.cursor - ctx.comp_start);
+    s::size_t len = 0;
+    char q = 0;
+    for (s::size_t k = 0; k < typed.size(); ++k) {   // as build_context unquotes
+      char c = typed[k];
+      if (q == '\'') {
+        if (c == '\'') q = 0;
+        else ++len;
+      } else if (c == '\\'
+                 and (q == 0 or (k + 1 < typed.size() and strchr("\"\\$`", typed[k + 1])))) {
+        if (++k < typed.size()) ++len;
+      } else if (c == '"' or (c == '\'' and q == 0)) {
+        q = q == c ? 0 : c;
+      } else {
+        ++len;
+      }
+    }
+    len = s::min(len, ctx.prefix.size());
+    str value = ctx.prefix.substr(ctx.prefix.size() - len);
+    r.start  = component_start();
+    r.prefix = name;
+    if (value.find('/') == str::npos) {
+      r.start  = ctx.comp_start + (ctx.quote and typed.starts_with(ctx.quote) ? 1 : 0);
+      r.prefix = value;
+    }
+    r.matches = complete_files(value);
+    return in_word(r);
+  }
 
   // A compdef'd command's arguments.
   if (not ctx.command_position and not ctx.redirection and not ctx.command.empty()) {
@@ -556,7 +1368,7 @@ CompletionResult CompletionEngine::complete(strv line, s::size_t cursor, const C
       s::erase_if(found, [&](const CompCandidate& m) { return not strv(m.word).starts_with(r.prefix); });
       tidy(found);
       r.matches = s::move(found);
-      return r;
+      return in_word(r);
     }
   }
 
@@ -565,33 +1377,34 @@ CompletionResult CompletionEngine::complete(strv line, s::size_t cursor, const C
     r.start  = ctx.word_start + 1;
     r.prefix = ctx.prefix.substr(1);
     r.matches = complete_users(r.prefix);
-    return r;
+    return in_word(r);
   }
 
   r.start  = component_start();
   r.prefix = name;
   if (ctx.command_position) {
-    auto eq = ctx.prefix.find('=');
-    if (eq != str::npos and is_ident(strv(ctx.prefix).substr(0, eq))) {
-      // NAME=value: the value is a file.
-      str value = ctx.prefix.substr(eq + 1);
-      if (value.find('/') == str::npos) {
-        auto at = raw.find('=');
-        r.start  = ctx.word_start + (at == strv::npos ? 0 : at + 1);
-        r.prefix = value;
-      }
-      r.matches = complete_files(value);
-    } else if (ctx.prefix.find('/') != str::npos) {
+    if (ctx.prefix.find('/') != str::npos) {
       r.matches = complete_files(ctx.prefix, false, true);
     } else {
       r.matches = complete_commands(ctx.prefix);
     }
-    return r;
+    return in_word(r);
   }
   static const uset<str> dir_commands = {"cd", "pushd", "rmdir", "chdir"};
   bool dirs = not ctx.redirection and dir_commands.contains(ctx.command);
   r.matches = complete_files(ctx.prefix, dirs);
-  return r;
+  // In a condition: files and the parameters not exported (compctl's
+  // IN_COND, CC_FILES|CC_PARAMS).
+  if (ctx.context == "condition" and r.prefix == ctx.prefix) {
+    for (auto& m : complete_parameters(ctx.prefix)) {
+      auto p = mParams.lookup(m.word);
+      if (p and p->get().is_exported()) continue;
+      m.suffix = " ";
+      r.matches.push_back(s::move(m));
+    }
+    tidy(r.matches);
+  }
+  return in_word(r);
 }
 
 // ---- Completion functions (zsh/complete) -----------------------------------------
@@ -790,17 +1603,18 @@ int CompState::add(const CompAddSpec& spec, const vec<str>& list, vec<bool>* mat
       // prefix is not part of it (_path_files passes the path as both).
       str path = (spec.file_prefix.empty() ? str("./") : spec.file_prefix) + w;
       struct stat st{}, lst{};
-      bool exists = ::stat(path.c_str(), &st) == 0;
-      bool link   = ::lstat(path.c_str(), &lst) == 0 and S_ISLNK(lst.st_mode);
+      bool exists = ztat(path, st, false);
+      bool listed = ztat(path, lst, true);
       bool dir    = exists and S_ISDIR(st.st_mode);
-      bool exe    = exists and S_ISREG(st.st_mode) and ::access(path.c_str(), X_OK) == 0;
       // A hidden -s suffix follows the word (`mvd` + `/abx`): no slash or
       // space of its own then, as in zsh.
       if (not spec.has_suffix)
         c.suffix = not spec.hsuf.empty() ? str{} : dir ? "/" : exists ? " " : "";
-      c.type = dir ? '/' : link ? '@' : exe ? '*' : (exists and S_ISFIFO(st.st_mode)) ? '|'
-             : (exists and S_ISSOCK(st.st_mode)) ? '=' : 0;
+      // The listing's mark is the link's own type (zsh's modec, lstat).
+      c.type = listed and not w.ends_with('/') ? file_type(lst.st_mode) : 0;
     }
+    // compadd -e in a parameter's name (zsh's CMF_ISPAR with parpre).
+    if (spec.param and param_name and not spec.has_suffix) c.param = param_name;
     c.remove_chars = spec.remove_chars;
     c.remove_func  = spec.remove_func;
     c.exact        = accept_exact and isexact;
@@ -848,9 +1662,12 @@ bool CompState::accepts_exact() const {
 }
 
 opt<str> CompState::exact_string() const {
-  str line = prefix + suffix;
   for (const auto& m : matches) {
     if (m.empty or m.all) continue;
+    // A -P prefix already on the line is not matched (as in add()).
+    str line = prefix + suffix;
+    s::size_t k = common_prefix_len(m.apre, line);
+    if (not m.apre.empty() and (k == m.apre.size() or k == line.size())) line.erase(0, k);
     str w = not m.qword.empty() ? m.qword : m.raw ? m.word : quoted(m.word, m.hpre.empty());
     if (m.hpre + w + m.hsuf == line) return m.word;
   }
@@ -873,11 +1690,12 @@ opt<str> CompState::get(const str& key) const {
     unambiguous(&at);
     return s::to_string(at + 1);
   }
-  if (key == "unambiguous_positions") {
+  if (key == "unambiguous_positions" or key == "insert_positions") {
     vec<s::size_t> at;
     unambiguous(nullptr, &at);
+    s::size_t from = key == "insert_positions" ? wb : 0;
     str out;
-    for (auto p : at) out += (out.empty() ? "" : ":") + s::to_string(p);
+    for (auto p : at) out += (out.empty() ? "" : ":") + s::to_string(p + from);
     return out;
   }
   if (key == "quote") return quote ? opt<str>(str(1, quote)) : s::nullopt;
@@ -885,7 +1703,6 @@ opt<str> CompState::get(const str& key) const {
     if (not quote) return s::nullopt;
     return str(quote == '\'' ? "single" : quote == '"' ? "double" : "backtick");
   }
-  if (key == "insert_positions") return str{};
   if (key == "exact_string") {
     if (auto e = exact_string()) return e;
   }
@@ -898,7 +1715,7 @@ opt<str> CompState::get(const str& key) const {
       int n = 0, width = 0;
       for (const auto& m : matches) {
         if (m.group != g or m.hidden) continue;
-        if (m.line) {
+        if (m.line or m.all) {
           ++lines;
           continue;
         }
@@ -941,24 +1758,30 @@ CompState CompletionEngine::make_state(const CompContext& ctx, const CompRequest
   if (not ctx.parameter.empty()) st.keys["parameter"] = ctx.parameter;
   if (not ctx.redirect.empty())  st.keys["redirect"]  = ctx.redirect;
   st.keys["all_quotes"] = ctx.quote ? str(1, ctx.quote) : str("\\");
+  st.wb = ctx.comp_start;
 
-  // $name, ${name: the name is completed, the rest is an ignored prefix.
-  if (ctx.quote != '\'' and ctx.context != "math") {
-    s::size_t k = before.size();
-    auto ident = [](char ch) { return s::isalnum(static_cast<unsigned char>(ch)) or ch == '_'; };
-    while (k > 0 and ident(before[k - 1])) --k;
-    bool brace = k > 0 and before[k - 1] == '{';
-    s::size_t dollar = brace ? k - 1 : k;
-    if (dollar > 0 and before[dollar - 1] == '$' and (dollar < 2 or before[dollar - 2] != '\\')) {
-      st.keys["context"] = brace ? "brace_parameter" : "parameter";
-      st.iprefix = str(before.substr(0, k));
-      st.prefix  = str(before.substr(k));
-      st.suffix  = strip_quotes(after);
+  // $name, ${name: the name is completed, what is around it goes to
+  // $IPREFIX and $ISUFFIX (zsh's check_param and makecomplist).  In
+  // arithmetic and subscripts too: zsh tests for a parameter first.
+  {
+    ParamWord pw = check_param(str(before) + str(after), before.size());
+    if (pw.ispar) {
+      st.keys["context"] = pw.ispar == 2 ? "brace_parameter" : "parameter";
+      st.keys.erase("parameter");
+    }
+    if (pw.in_name) {
+      str word = str(before) + str(after);
+      // The quote the word started with is the parameter's now: zsh
+      // reports none.
+      st.quote = 0;
+      st.param_name = static_cast<char>(pw.ispar);
+      st.keys["all_quotes"] = "\\";
+      st.iprefix = word.substr(0, pw.b);
+      st.prefix  = word.substr(pw.b, before.size() - pw.b);
+      st.suffix  = word.substr(before.size(), pw.e - before.size());
+      st.isuffix = word.substr(pw.e);
       return st;
     }
-    auto open = before.rfind("${");
-    if (open != strv::npos and before.find('}', open) == strv::npos)
-      st.keys["context"] = "brace_parameter";
   }
   if (ctx.quote and before.starts_with(ctx.quote)) {
     st.qiprefix = str(1, ctx.quote);
@@ -991,7 +1814,7 @@ CompletionResult CompletionEngine::run_function(const CompContext& ctx, const st
   CompletionResult r;
   r.function = true;
   r.haspattern = st.haspattern;
-  r.quote    = ctx.quote;
+  r.quote    = st.param_name ? 0 : ctx.quote;
   r.start    = s::min(ctx.comp_start + st.qiprefix.size(), ctx.word_end);
   r.end      = s::max(r.start, ctx.word_end - s::min(st.qisuffix.size(), ctx.word_end));
   r.prefix   = st.prefix;
@@ -1017,11 +1840,18 @@ CompletionResult CompletionEngine::run_function(const CompContext& ctx, const st
     for (auto& m : st.matches)
       if (m.group == g) in.push_back(m);
     if (grp.sorted) {
+      // zsh's matchcmp: matches with display strings first, those on
+      // lines of their own first among them, then by the display string
+      // (by the match without one, or with -o match).
       s::stable_sort(in.begin(), in.end(), [&](const CompCandidate& a, const CompCandidate& b) {
         if (a.all != b.all) return a.all;
-        const str& x = grp.by_match or a.display.empty() ? a.word : a.display;
-        const str& y = grp.by_match or b.display.empty() ? b.word : b.display;
-        return zstrcmp(x, y, false, true) < 0;
+        int c = int(not b.display.empty()) - int(not a.display.empty());
+        if (grp.by_match or (c == 0 and a.display.empty()))
+          return zstrcmp(a.word, b.word, false, true) < 0;
+        if (c) return c < 0;
+        c = int(b.line) - int(a.line);
+        if (c) return c < 0;
+        return zstrcmp(a.display, b.display, false, true) < 0;
       });
     }
     vec<CompCandidate> kept;
@@ -1056,6 +1886,15 @@ namespace {
 
 // A match as menu completion puts it in the line: the word with what
 // compadd adds around it, and a directory's slash.
+// What of a match's suffix goes in during menu completion: a directory's
+// slash and a parameter's `}`, not the space.
+str shown_suffix(const CompCandidate& m) {
+  if (m.suffix == "/" or m.suffix == "}") return m.suffix;
+  if (m.param and m.suffix.ends_with(' ')) return m.suffix.substr(0, m.suffix.size() - 1);
+  if (m.param) return m.suffix;
+  return {};
+}
+
 str menu_text(const CompletionResult& r, const CompCandidate& m) {
   if (m.all) {
     str out;
@@ -1069,8 +1908,10 @@ str menu_text(const CompletionResult& r, const CompCandidate& m) {
   bool at_start = m.ipre.empty() and m.apre.empty() and m.hpre.empty();
   str w = not m.qword.empty() ? m.qword : m.raw ? m.word : comp_quote(m.word, r.quote, at_start);
   str text = m.ipre + m.apre + m.hpre + w + m.hsuf + m.asuf + m.isuf;
-  if (m.suffix == "/" or m.suffix == "}") text += m.suffix;
-  return text;
+  // The quote the word is in is closed after it, but for a directory
+  // (zsh's autoq).
+  if (r.quote and m.suffix != "/") text += r.quote;
+  return text + shown_suffix(m);
 }
 
 // Whether typing `key` ("" for a widget that inserts nothing) removes an
@@ -1141,8 +1982,7 @@ void Editor::insert_match(const CompletionResult& r, s::size_t index, bool final
   // The rest of the word after the cursor goes when the match replaces it.
   s::size_t end = r.end;
   if (final) {
-    if (m.suffix == "/" or m.suffix == "}") text.resize(text.size() - m.suffix.size());
-    if (r.quote and m.suffix != "/") text += r.quote;
+    text.resize(text.size() - shown_suffix(m).size());
     text += m.suffix;
     if (r.quote and end < mBuf.text.size() and mBuf.text[end] == r.quote and m.suffix != "/") ++end;
   }
@@ -1159,15 +1999,37 @@ opt<Editor::AutoSuffix> Editor::auto_suffix(const CompCandidate& m, bool final) 
     s::size_t len = not m.asuf.empty() ? m.asuf.size()
                   : final or m.suffix == "/" ? m.suffix.size() : 0;
     if (len == 0) return s::nullopt;
-    return AutoSuffix{0, len, m.remove_chars, m.remove_func};
+    return AutoSuffix{0, len, m.remove_chars, m.remove_func, {}, 0};
   }
   if (not m.asuf.empty()) return s::nullopt;
+  if (m.param and (final or m.suffix != " ")) {
+    // After a parameter's name the slash or space goes as for other
+    // matches, and with AUTO_PARAM_KEYS the whole suffix goes when one of
+    // :[ (and in braces #%?-+=) comes next (zsh's makeparamsuffix).
+    str shown = final ? m.suffix : shown_suffix(m);
+    if (shown.empty()) return s::nullopt;
+    AutoSuffix a;
+    a.len = 1;
+    if (shown.ends_with('/'))
+      a.chars = mOpts.get(OPT_AUTOREMOVESLASH) ? " \\t\\n;&|/\\-" : "";
+    else if (shown.ends_with(' '))
+      a.chars = " \\t\\n;&|\\-";
+    else
+      a.len = 0;
+    if (mOpts.get(OPT_AUTOPARAMKEYS)) {
+      a.key_chars = m.param == 2 ? ":[#%?-+=" : ":[";
+      a.key_len   = shown.size();
+    }
+    if (a.len == 0 and a.key_len == 0) return s::nullopt;
+    if (a.len == 0) a.len = a.key_len;
+    return a;
+  }
   // The space after a match, and (AUTO_REMOVE_SLASH) a directory's slash,
   // go when a blank, ; & | (a slash after a slash) or a widget that
   // inserts nothing comes next.
   if (m.suffix == "/" and mOpts.get(OPT_AUTOREMOVESLASH))
-    return AutoSuffix{0, 1, " \\t\\n;&|/\\-", {}};
-  if (m.suffix == " " and final) return AutoSuffix{0, 1, " \\t\\n;&|\\-", {}};
+    return AutoSuffix{0, 1, " \\t\\n;&|/\\-", {}, {}, 0};
+  if (m.suffix == " " and final) return AutoSuffix{0, 1, " \\t\\n;&|\\-", {}, {}, 0};
   return s::nullopt;
 }
 
@@ -1199,9 +2061,14 @@ void Editor::remove_suffix(strv widget) {
   bool inserts = widget == "self-insert" or widget == ".self-insert";
   str key = inserts ? mKeys : str{};
   if (key.size() > 1 and key[0] == '\x1b') key.erase(0, 1);
-  if (not removes_suffix(sfx->chars, key)) return;
-  mBuf.erase(sfx->end - sfx->len, sfx->len);
-  mBuf.cursor = sfx->end - sfx->len;
+  s::size_t len = sfx->len;
+  if (not key.empty() and sfx->key_len and sfx->key_chars.find(key[0]) != str::npos)
+    len = sfx->key_len;
+  else if (not removes_suffix(sfx->chars, key))
+    return;
+  if (len > sfx->end) return;
+  mBuf.erase(sfx->end - len, len);
+  mBuf.cursor = sfx->end - len;
 }
 
 void Editor::list_matches(const CompletionResult& r, strv mode) {
@@ -1226,8 +2093,40 @@ void Editor::list_matches(const CompletionResult& r, strv mode) {
   for (s::size_t g = 0; g < ngroups; ++g) {
     Block b;
     for (const auto& m : r.matches) {
-      if (m.group != g or m.hidden or m.all) continue;
-      str shown = m.display.empty() ? m.word : m.display;
+      if (m.group != g or m.hidden) continue;
+      if (m.all) {
+        // compadd -C's match, on a line of its own: the other matches,
+        // as far as they fit (zsh's bld_all_str).
+        int room = cols - 5;
+        str joined;
+        bool add = false;
+        for (const auto& o : r.matches) {
+          if (o.all or o.hidden or o.empty) continue;
+          str t = not o.qword.empty() ? o.qword : o.raw ? o.word : comp_quote(o.word, r.quote);
+          int need = static_cast<int>(t.size()) + (add ? 1 : 0);
+          if (room >= need) {
+            if (add) joined += ' ';
+            joined += t;
+            room -= need;
+            add = true;
+          } else {
+            if (room > (add ? 1 : 0) + 2) {
+              if (add) joined += ' ';
+              joined += t.substr(0, static_cast<s::size_t>(room));
+            }
+            joined += "...";
+            break;
+          }
+        }
+        b.lines.push_back(s::move(joined));
+        continue;
+      }
+      // Matches are listed quoted, as zsh keeps them (its m->str, quoted on
+      // its own: a leading `=` is quoted after a -p prefix too).
+      str shown = not m.display.empty() ? m.display
+                : not m.qword.empty()    ? m.qword
+                : m.raw                  ? m.word
+                                         : comp_quote(m.word, r.quote);
       if (types and m.type) shown += m.type;
       if (not m.description.empty()) shown += "  -- " + m.description;
       if (m.line) {
@@ -1503,8 +2402,11 @@ bool Editor::do_complete(bool list_only, bool menu, bool reverse, const str& fn)
   }
   s::size_t cursor = mBuf.cursor;
   auto ctx = mZle.completion->build_context(mBuf.text, cursor);
-  // Without COMPLETE_IN_WORD the whole word is completed, from its end.
-  if (not mOpts.get(OPT_COMPLETEINWORD)) cursor = ctx.word_end;
+  // Without COMPLETE_IN_WORD the whole word is completed, from its end;
+  // in arithmetic without a function the word is the name at the cursor.
+  if (not mOpts.get(OPT_COMPLETEINWORD))
+    cursor = fn.empty() and mZle.completion->names_only(ctx) ? name_at(mBuf.text, cursor).second
+                                                             : ctx.word_end;
   bool again = completing and mCompleteLine == mBuf.text;
 
   // $compstate as a completion function finds it.
@@ -1522,6 +2424,14 @@ bool Editor::do_complete(bool list_only, bool menu, bool reverse, const str& fn)
   if (not list.empty() and mOpts.get(OPT_LISTPACKED))   list += " packed";
   if (not list.empty() and mOpts.get(OPT_LISTROWSFIRST)) list += " rows";
   k["list"] = list;
+  // Tab with nothing but blanks before it on the line: a completion
+  // function decides whether a tab goes in (zsh's usetab, wouldinstab:
+  // `tab ` before $compstate[insert]).
+  if (not fn.empty() and mKeys == "\t") {
+    s::size_t b = line_start(mBuf.cursor);
+    if (strv(mBuf.text).substr(b, mBuf.cursor - b).find_first_not_of(" \t") == strv::npos)
+      k["insert"] = "tab " + k["insert"];
+  }
   if (again and mLastResult) k["old_list"] = mListed ? "shown" : "yes";
   if (completing and mMenuActive) k["old_insert"] = s::to_string(mMenuIndex + 1);
   if (mOpts.get(OPT_ALWAYSLASTPROMPT)) k["last_prompt"] = "yes";
@@ -1545,6 +2455,25 @@ bool Editor::do_complete(bool list_only, bool menu, bool reverse, const str& fn)
   return apply_completion(r, reverse);
 }
 
+// A parameter's name: `}` after it in braces, then a slash if its value
+// is a directory (AUTO_PARAM_SLASH), else a space (zsh's do_single).  Only
+// for a match that goes into the line, as do_single works it out: the
+// directory test reads the parameter and stats its value.  With text
+// before the `$` (a double quote) zsh's test expands that too and finds no
+// directory.
+void Editor::param_suffix(CompCandidate& m) const {
+  if (not m.param) return;
+  bool dir = false;
+  if (mOpts.get(OPT_AUTOPARAMSLASH) and mZle.params and not m.param_text_before
+      and (m.ipre.empty() or m.ipre[0] == '$')) {
+    auto p = mZle.params->lookup(m.word);
+    struct stat sb{};
+    dir = p and p->get().is_set() and p->get().is_scalar()
+      and ::stat(p->get().scalar().c_str(), &sb) == 0 and S_ISDIR(sb.st_mode);
+  }
+  m.suffix = str(m.param == 2 ? "}" : "") + (dir ? "/" : " ");
+}
+
 bool Editor::apply_completion(CompletionResult& r, bool reverse) {
   vec<s::size_t> real;   // the matches that can go into the line
   for (s::size_t i = 0; i < r.matches.size(); ++i)
@@ -1562,15 +2491,16 @@ bool Editor::apply_completion(CompletionResult& r, bool reverse) {
   str list = r.keys["list"];
   mLastResult = s::make_unique<CompletionResult>(r);
 
-  if (real.empty()) {
-    if (not list.empty()) list_matches(r, list);
-    return false;
-  }
-  if (insert and insert->find("tab") != str::npos) {
-    // Just the key that ran the widget, as self-insert would.
+  if (insert and insert->starts_with("tab")) {
+    // Just the key that ran the widget, as self-insert would, matches or
+    // none.
     str key = mKeys.empty() ? str("\t") : mKeys.substr(mKeys.size() - 1);
     mBuf.insert(key);
     return true;
+  }
+  if (real.empty()) {
+    if (not list.empty()) list_matches(r, list);
+    return false;
   }
   str before = mBuf.text.substr(r.start, r.end - r.start);
   if (not r.function) {
@@ -1592,6 +2522,7 @@ bool Editor::apply_completion(CompletionResult& r, bool reverse) {
   if (ins.empty()) {
     // Leave the line alone.
   } else if (ins == "all") {
+    for (s::size_t i : real) param_suffix(r.matches[i]);
     str text;
     for (s::size_t i : real) {
       if (r.matches[i].all) continue;
@@ -1604,20 +2535,24 @@ bool Editor::apply_completion(CompletionResult& r, bool reverse) {
     if (num >= 0) {
       long n = static_cast<long>(real.size());
       long at = ((num - 1) % n + n) % n;
+      param_suffix(r.matches[real[static_cast<s::size_t>(at)]]);
       insert_match(r, real[static_cast<s::size_t>(at)], *rest == ' ');
       inserted = true;
     }
   } else if (unique) {
+    param_suffix(r.matches[real[0]]);
     insert_match(r, real[0], true);
     inserted = true;
   } else if (auto e = exact_match(r); e) {
     // compstate[exact] (REC_EXACT): the match that is the word on the
     // line is taken, though others start with it.
+    param_suffix(r.matches[*e]);
     insert_match(r, *e, true);
     inserted = unique = true;
   } else if (ins.starts_with("menu")
              or (ins.starts_with("automenu") and ins != "automenu-unambiguous")) {
     mMenu.clear();
+    for (s::size_t i : real) param_suffix(r.matches[i]);
     for (s::size_t i : real) {
       const CompCandidate& m = r.matches[i];
       mMenu.emplace_back(menu_text(r, m), auto_suffix(m, false));
@@ -1665,7 +2600,10 @@ bool Editor::complete_widget(strv builtin, const str& fn) {
   bool list = w == "list-choices" or w == "delete-char-or-list";
   bool menu = w == "menu-complete" or w == "menu-expand-or-complete"
            or w == "reverse-menu-complete";
-  bool ok = do_complete(list, menu, w == "reverse-menu-complete", fn);
+  bool expands = w == "expand-or-complete" or w == "expand-or-complete-prefix"
+              or w == "menu-expand-or-complete";
+  bool ok = (expands and try_expand(fn))
+         or do_complete(list, menu, w == "reverse-menu-complete", fn);
   mWidgetStyle = s::move(saved);
   return ok;
 }
@@ -1679,8 +2617,161 @@ bool Editor::use_tab() const {
   return strv(mBuf.text).substr(b, mBuf.cursor - b).find_first_not_of(" \t") == strv::npos;
 }
 
+bool Editor::try_expand(const str& fn) {
+  if (not mZle.hooks.expand_word or not mZle.completion) return false;
+  // Going round a menu: the next match (zsh's docomplete, menucmp first).
+  if (mMenuActive and mLastCompleting and not mMenu.empty()) return false;
+  // The word as the lexer has it (zsh's get_comp_string): in a $( … ) or
+  // `…` not closed before the cursor, the one in there.
+  auto ctx = mZle.completion->build_context(mBuf.text, mBuf.cursor);
+  // In arithmetic (or a subscript not an association's) without a
+  // completion function the word is just the name at the cursor, no `$`
+  // in it: nothing to expand (zsh's get_comp_string for IN_MATH, then
+  // docomplete finds no String).
+  if (fn.empty() and mZle.completion->names_only(ctx)) return false;
+  s::size_t wb = ctx.word_start, we = ctx.word_end;
+  if (ctx.context == "value" and ctx.comp_start > wb and ctx.comp_start <= mBuf.cursor)
+    wb = ctx.comp_start;
+  // With a function the word in arithmetic or a subscript starts after
+  // the `((` or `[` (zsh's get_comp_string): `$a[$x` expands the `$x`.
+  if (ctx.context == "math" or ctx.context == "subscript") wb = ctx.comp_start;
+  if (wb >= we or mBuf.cursor < wb) return false;
+  strv w = strv(mBuf.text).substr(wb, we - wb);
+  s::size_t offs = s::min(mBuf.cursor - wb, w.size());
+  vec<char> tok = word_tokens(w);
+  auto ident = [](char ch) { return s::isalnum(static_cast<unsigned char>(ch)) or ch == '_'; };
+  // A `$[`, `$((` or `$name[` not closed: zsh's expansion fails on it
+  // ("invalid subscript", a parse error), and the line stays.
+  for (s::size_t i = 0; i + 1 < w.size(); ++i) {
+    if (tok[i] != '$' and tok[i] != 'Q') continue;
+    s::size_t t = i + 1;
+    if (w[t] == '(' and (t + 1 >= w.size() or w[t + 1] != '(')) continue;
+    while (t < w.size() and ident(w[t])) ++t;
+    if (t < w.size() and (w[t] == '[' or (w[t] == '(' and t == i + 1))
+        and skip_parens(w, w[t], w[t] == '[' ? ']' : ')', t) != 0)
+      return false;
+  }
+  // zsh's checkparams: the only parameter whose name starts so, and set;
+  // with others, only an exact one under REC_EXACT.
+  auto checkparams = [&](strv name) {
+    if (not mZle.params) return false;
+    // A special that is one character ($? $! $$ $# $* $@): the only
+    // parameter of its name, and always set.
+    if (name.size() == 1 and not ident(name[0])) return strchr("?!$#*@", name[0]) != nullptr;
+    int n = 0;
+    bool exact = false;
+    mZle.params->for_each([&](const Param& p) {
+      if (strv(p.name).starts_with(name)) {
+        ++n;
+        if (p.name.size() == name.size()) exact = true;
+      }
+    });
+    if (n == 1) {
+      auto p = mZle.params->lookup(str(name));
+      return p.has_value() and p->get().is_set();
+    }
+    return exact and mOpts.get(OPT_RECEXACT);
+  };
+  enum class Lst : int { ExpandComplete, Expand, Complete };
+  Lst lst = Lst::ExpandComplete;
+  s::size_t at = 0;
+  do {
+    while (at < w.size() and tok[at] != '$') ++at;
+    if (at < w.size() and at + 1 <= w.size()
+        and (at + 1 == w.size() or (w[at + 1] != '(' and w[at + 1] != '['))) {
+      ++at;
+      if (at < w.size() and w[at] == '{') {
+        s::size_t t = at;
+        if (skip_parens(w, '{', '}', t) == 0 and t == offs) lst = Lst::Expand;
+        at = t;
+      } else {
+        while (at < w.size() and (w[at] == '^' or w[at] == '=' or w[at] == '~')) ++at;
+        if (at < w.size() and (w[at] == '#' or w[at] == '+')
+            and not (at + 1 < w.size() and w[at + 1] == '$'))
+          ++at;
+        s::size_t t = at;
+        if (at < w.size() and strchr("?*$!@", w[at])) ++at;   // (`-` is Dash)
+        else if (at < w.size() and s::isdigit(static_cast<unsigned char>(w[at])))
+          while (at < w.size() and s::isdigit(static_cast<unsigned char>(w[at]))) ++at;
+        else
+          while (at < w.size() and ident(w[at])) ++at;
+        if (offs == at and t < w.size()
+            and (s::isdigit(static_cast<unsigned char>(w[t])) or checkparams(w.substr(t, at - t))))
+          lst = Lst::Expand;
+      }
+      if (lst != Lst::Expand) lst = Lst::Complete;
+    } else {
+      break;
+    }
+  } while (at < offs);
+  if (lst == Lst::ExpandComplete) {
+    // Command substitution, or a `$` anywhere: expansion.
+    bool any = s::any_of(tok.begin(), tok.end(), [](char c) { return c and c != 'p'; });
+    lst = any ? Lst::Expand : Lst::Complete;
+  }
+  // zsh's cmphaswilds: a wildcard (not GLOB_COMPLETE's to match with).
+  if (not mOpts.get(OPT_GLOBCOMPLETE)) {
+    bool ext = mOpts.get(OPT_EXTENDEDGLOB);
+    s::size_t i = 0;
+    if (w.size() == 1 and (w[0] == '[' or w[0] == ']')) i = w.size();
+    if (w.starts_with("%?")) i = 2;
+    if (w.starts_with("~[")) {
+      auto close = w.find(']', 2);
+      if (close != strv::npos) i = close + 1;
+    }
+    bool wild = false;
+    while (i < w.size() and not wild) {
+      char c = w[i];
+      if (tok[i] == '$' or tok[i] == 'Q') {
+        ++i;
+        if (i < w.size() and w[i] == '{') {
+          s::size_t t = i;
+          skip_parens(w, '{', '}', t);
+          i = t;
+        } else if (i < w.size() and (tok[i] == '$' or tok[i] == 'Q')) {
+          ++i;
+        } else {
+          while (i < w.size() and (w[i] == '^' or w[i] == '=' or w[i] == '~')) ++i;
+          if (i < w.size() and w[i] == '#') ++i;
+          if (i < w.size() and (w[i] == '*' or w[i] == '?')) ++i;
+        }
+        continue;
+      }
+      if (tok[i] == 'p') {
+        s::size_t t = i;
+        if (((c == '#' or c == '^') and ext) or c == '*' or c == '|' or c == '?'
+            or (c == '[' and skip_parens(w, '[', ']', t) == 0)
+            or (c == '<' and (t = i, skip_parens(w, '<', '>', t) == 0))
+            or (c == '{' and not mOpts.get(OPT_IGNOREBRACES)
+                and (t = i, skip_parens(w, '{', '}', t) == 0))
+            or (c == '(' and i + 1 < w.size() and w[i + 1] == ':'
+                and (t = i, skip_parens(w, '(', ')', t) == 0)))
+          wild = true;
+      }
+      ++i;
+    }
+    if (wild) lst = Lst::Expand;
+  }
+  if (lst != Lst::Expand) return false;
+  auto r = mZle.hooks.expand_word(str(w));
+  if (not r or r->empty() or (*r)[0].empty()) return false;
+  // Nothing expanded: the word as it was, unquoted.
+  if (r->size() == 1 and (*r)[0] == comp_unquote(strip_quotes(w), 0)) return false;
+  str text;
+  for (s::size_t i = 0; i < r->size(); ++i) {
+    text += comp_quote((*r)[i], 0);
+    if (r->size() > 1) text += ' ';
+  }
+  mBuf.replace(wb, we - wb, text);
+  mBuf.cursor = wb + text.size();
+  mAutoSuffix.reset();
+  return true;
+}
+
 bool Editor::w_expand_or_complete() {
-  return use_tab() ? w_self_insert() : do_complete(false, false);
+  if (use_tab()) return w_self_insert();
+  if (try_expand({})) return true;
+  return do_complete(false, false);
 }
 
 bool Editor::w_complete_word() { return use_tab() ? w_self_insert() : do_complete(false, false); }

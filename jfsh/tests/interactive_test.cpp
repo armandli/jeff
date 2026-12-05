@@ -1170,6 +1170,56 @@ TEST(InteractiveM8Review, LinenoAtEofAndReducedBlanks) {
   EXPECT_TRUE(sh.exits(st)) << sh.out;
 }
 
+
+// ---- M15 review ----------------------------------------------------------------------
+// Expected output from zsh 5.9 (`zsh -f -i`) on a pty.
+
+// What an interactive shell reads as its commands needs
+// INTERACTIVE_COMMENTS for a `#` to start a comment; a sourced file and
+// an eval'd string don't (compinit reading its dump).
+TEST(InteractiveM15Review, CommentsInSourcedFilesAndEval) {
+  char tmpl[] = "/tmp/jfsh-m15-XXXXXX";
+  ASSERT_NE(::mkdtemp(tmpl), nullptr);
+  std::string f = std::string(tmpl) + "/c.zsh";
+  std::ofstream(f) << "#files: 3 version: 5.9\necho sourced-ok # trailing\n";
+  Pty sh;
+  ASSERT_TRUE(sh.expect("% "));
+  sh.line(". " + f);
+  EXPECT_TRUE(sh.expect("\r\nsourced-ok\r\n")) << sh.out;
+  sh.line("eval '# c'$'\\n''echo ok2'");
+  EXPECT_TRUE(sh.expect("\r\nok2\r\n")) << sh.out;
+  sh.line("echo a # b");
+  EXPECT_TRUE(sh.expect("\r\na # b\r\n")) << sh.out;
+  std::filesystem::remove_all(tmpl);
+}
+
+// A message while the line is being edited goes below it, the line
+// drawn again after it (zsh's zwarning trashes the line).
+TEST(InteractiveM15Review, MessagesGoBelowTheLine) {
+  Pty sh;
+  ASSERT_TRUE(sh.expect("% "));
+  sh.line("f() { : nosuch*; compadd foo }; zle -C cw complete-word f; bindkey '^Xa' cw");
+  ASSERT_TRUE(sh.expect("% "));
+  sh.send("x f\x18" "a");
+  EXPECT_TRUE(sh.expect("f: no matches found: nosuch*\r\n")) << sh.out;
+  // Not on the line's row, after its text.
+  EXPECT_EQ(sh.out.find("x ff: no matches"), std::string::npos) << sh.out;
+}
+
+// Tab with only blanks before it: the completion function says whether a
+// tab goes in (compstate[insert] starts with `tab`).
+TEST(InteractiveM15Review, TabOnAnEmptyLine) {
+  Pty sh;
+  ASSERT_TRUE(sh.expect("% "));
+  sh.line("f() { got=$compstate[insert]; compadd foo }; zle -C cw complete-word f; "
+          "bindkey '^I' cw");
+  ASSERT_TRUE(sh.expect("% "));
+  sh.send("\t\n");
+  ASSERT_TRUE(sh.expect("% "));
+  sh.line("print -r -- \"[$got]\"");
+  EXPECT_TRUE(sh.expect("[tab automenu-unambiguous]")) << sh.out;
+}
+
 }  // namespace
 
 // ---- M9 review --------------------------------------------------------------

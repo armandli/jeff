@@ -237,6 +237,11 @@ struct ParamTable {
   // array with `sep`, assigning it splits the text into the array.  Both
   // get PM_TIED.
   void tie(Param& scalar, str array, char sep);
+  // The other side of `name`'s tie (zsh's ename), if it is tied.
+  opt<str> tied_partner(const str& name) const {
+    auto it = mTies.find(name);
+    return it == mTies.end() ? opt<str>{} : opt<str>{it->second};
+  }
 
   // A `prefix` scope holds the assignments in front of one command:
   // `local`/`typeset` of a new name declare below it.

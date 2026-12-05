@@ -17,8 +17,10 @@ namespace jfsh {
 namespace {
 
 using test::Rig;
+using test::InDir;
 using test::Shell;
 using test::TempDir;
+namespace sf = s::filesystem;
 
 const str CX = "\x18";   // ^X: the widgets below are bound to ^X and a letter
 
@@ -170,7 +172,8 @@ TEST(CompletionWidget, CompstateContext) {
   EXPECT_EQ(ctx("echo $fo"), "parameter|||||\\|echo,$fo|2|fo|$");
   EXPECT_EQ(ctx("echo ${fo"), "brace_parameter|||||\\|echo,${fo|2|fo|${");
   EXPECT_EQ(ctx("echo ${(f"), "brace_parameter|||||\\|echo,${(f|2|${(f|");
-  EXPECT_EQ(ctx("echo \"$fo"), "parameter|||\"|double|\"|echo,\"$fo|2|fo|\"$");
+  // In a parameter's name the double quote isn't reported (zsh 5.9).
+  EXPECT_EQ(ctx("echo \"$fo"), "parameter|||||\\|echo,\"$fo|2|fo|\"$");
   EXPECT_EQ(ctx("echo 'f"), "command|||'|single|'|echo,'f|2|f|");
   EXPECT_EQ(ctx("echo `f"), "command|||`|backtick|\\|f|1|f|");
 }
@@ -765,6 +768,512 @@ TEST(Compadd, AutoSuffixOfAMatch) {
   EXPECT_EQ(t.var("got"), "1");
   t.sh.run("unsetopt autoremoveslash");
   EXPECT_EQ(t.run("echo " + d + "dduni\t "), "echo " + d + "dduniq1/ ");
+}
+
+
+// ---- M15 review ----------------------------------------------------------------------
+// Expected values from zsh 5.9 (`zsh -f`), typed the same way on a pty.
+
+const str CTX_FN =
+    "f() { got=\"$compstate[context]|$compstate[parameter]|$compstate[redirect]|"
+    "$compstate[quote]|$compstate[quoting]|$compstate[all_quotes]|${(j:,:)words}|"
+    "$CURRENT|$PREFIX|$SUFFIX|$IPREFIX|$ISUFFIX|$QIPREFIX\" }";
+
+TEST(CompletionM15Review, ParameterExpressions) {
+  WRig t;
+  t.sh.run(CTX_FN);
+  t.widget("a", "complete-word", "f");
+  auto ctx = [&](const str& line) {
+    t.run(line + CX + "a");
+    return t.var("got");
+  };
+  // zsh's check_param: what comes before the name is $IPREFIX.
+  EXPECT_EQ(ctx("echo $=fo"), "parameter|||||\\|echo,$=fo|2|fo||$=||");
+  EXPECT_EQ(ctx("echo $^=fo"), "parameter|||||\\|echo,$^=fo|2|fo||$^=||");
+  EXPECT_EQ(ctx("echo ${#fo"), "brace_parameter|||||\\|echo,${#fo|2|fo||${#||");
+  EXPECT_EQ(ctx("echo ${~fo"), "brace_parameter|||||\\|echo,${~fo|2|fo||${~||");
+  EXPECT_EQ(ctx("echo $+fo"), "parameter|||||\\|echo,$+fo|2|fo||$+||");
+  EXPECT_EQ(ctx("echo ${(j:,:)fo"), "brace_parameter|||||\\|echo,${(j:,:)fo|2|fo||${(j:,:)||");
+  EXPECT_EQ(ctx("echo $#"), "parameter|||||\\|echo,$#|2|||$#||");
+  EXPECT_EQ(ctx("echo $@"), "parameter|||||\\|echo,$@|2|@||$||");
+  // $$ isn't a name's start; the modifiers after one are the parameter's.
+  EXPECT_EQ(ctx("echo $$fo"), "command|||||\\|echo,$$fo|2|$$fo||||");
+  EXPECT_EQ(ctx("echo $x:fo"), "parameter|||||\\|echo,$x:fo|2|$x:fo||||");
+  EXPECT_EQ(ctx("echo ${x[1]"), "command|||||\\|echo,${x[1]|2|${x[1]||||");
+  // In double quotes the name is the parameter's: no quote is reported.
+  EXPECT_EQ(ctx("echo \"$fo"), "parameter|||||\\|echo,\"$fo|2|fo||\"$||");
+}
+
+TEST(CompletionM15Review, Subscripts) {
+  WRig t;
+  t.sh.run(CTX_FN);
+  t.widget("a", "complete-word", "f");
+  auto ctx = [&](const str& line) {
+    t.run(line + CX + "a");
+    return t.var("got");
+  };
+  EXPECT_EQ(ctx("echo $a[fo"), "subscript|a||||\\||0|fo||||");
+  EXPECT_EQ(ctx("echo ${a[fo"), "subscript|a||||\\||0|fo||||");
+  EXPECT_EQ(ctx("echo $a[1,fo"), "subscript|a||||\\||0|1,fo||||");
+  EXPECT_EQ(ctx("echo $foo[(i)"), "subscript|foo||||\\||0|(i)||||");
+  EXPECT_EQ(ctx("echo $x[a][fo"), "subscript|x[a]||||\\||0|fo||||");
+  EXPECT_EQ(ctx("echo [fo"), "subscript|||||\\||0|fo||||");
+  EXPECT_EQ(ctx("[[ $a[fo"), "subscript|a||||\\||0|fo||||");
+  EXPECT_EQ(ctx("(( a[fo"), "subscript|a||||\\||0|fo||||");
+  EXPECT_EQ(ctx("echo $[fo"), "math|||||\\||0|fo||||");
+  EXPECT_EQ(ctx("echo $(( fo"), "math|||||\\||0| fo||||");
+  // With the cursor inside the word zsh looks for no brackets, and takes
+  // an assignment's value as a subscript from the start of the line.
+  t.sh.run("setopt completeinword");
+  EXPECT_EQ(ctx("echo $a[fo\x02"), "command|||||\\|echo,$a[fo|2|$a[f|o|||");
+  EXPECT_EQ(ctx("x=fo\x02"), "subscript|x||||\\||0|=f|o|||");
+}
+
+TEST(CompletionM15Review, AssignmentsAndTypesets) {
+  WRig t;
+  t.sh.run(CTX_FN);
+  t.widget("a", "complete-word", "f");
+  auto ctx = [&](const str& line) {
+    t.run(line + CX + "a");
+    return t.var("got");
+  };
+  EXPECT_EQ(ctx("x=1 y=2 z=fo"), "value|z||||\\|y=2,z=fo|2|fo||||");
+  EXPECT_EQ(ctx("typeset a b x=fo"), "value|x||||\\|a,b,x=fo|3|fo||||");
+  EXPECT_EQ(ctx("local x=fo"), "value|x||||\\|x=fo|1|fo||||");
+  EXPECT_EQ(ctx("local b a=(x fo"), "array_value|a||||\\|b,a,x,fo|4|fo||||");
+  EXPECT_EQ(ctx("declare -a a=(fo"), "array_value|a||||\\|-a,a,fo|3|fo||||");
+  EXPECT_EQ(ctx("x[1]=(fo"), "array_value|x[1]||||\\|fo|1|fo||||");
+}
+
+TEST(CompletionM15Review, RedirectionsAndSubstitutionsInQuotes) {
+  WRig t;
+  t.sh.run(CTX_FN);
+  t.widget("a", "complete-word", "f");
+  auto ctx = [&](const str& line) {
+    t.run(line + CX + "a");
+    return t.var("got");
+  };
+  EXPECT_EQ(ctx("echo &> fo"), "redirect||&>|||\\|echo,fo|2|fo||||");
+  EXPECT_EQ(ctx("echo &>> fo"), "redirect||>>&|||\\|echo,fo|2|fo||||");
+  EXPECT_EQ(ctx("echo >! fo"), "redirect||>||||\\|echo,fo|2|fo||||");
+  EXPECT_EQ(ctx("echo \"$(ls fo"), "command|||||\\|ls,fo|2|fo||||");
+  EXPECT_EQ(ctx("echo \"$(ls \"fo"), "command|||\"|double|\"|ls,\"fo|2|fo||||\"");
+  EXPECT_EQ(ctx("echo \"`fo"), "command|||`|backtick|\\|fo|1|fo||||");
+  // A ( in a word is the word's: a glob qualifier.
+  EXPECT_EQ(ctx("ls *(."), "command|||||\\|ls,*(.|2|*(.||||");
+  EXPECT_EQ(ctx("f() { fo"), "command|||||\\|fo|1|fo||||");
+  // A $( … ) in a ${ … }, in double quotes or not.
+  EXPECT_EQ(ctx("echo ${(f)\"$(ech"), "command|||||\\|ech|1|ech||||");
+  EXPECT_EQ(ctx("echo ${(f)$(ech"), "command|||||\\|ech|1|ech||||");
+  // A parameter at the cursor in a subscript or arithmetic is completed
+  // as one (zsh tests for it first).
+  EXPECT_EQ(ctx("echo $a[$x"), "parameter|||||\\|echo,$a[$x|2|x||$||");
+  EXPECT_EQ(ctx("echo $((1+$x"), "parameter|||||\\|echo,$((1+$x|2|x||1+$||");
+  EXPECT_EQ(ctx("(( y = $x"), "parameter|||||\\| y = $x|1|x|| y = $||");
+  EXPECT_EQ(ctx("echo $a[${x"), "brace_parameter|||||\\|echo,$a[${x|2|x||${||");
+  // An array's element and a redirection's target are words, blanks in
+  // their ( … ) theirs.
+  EXPECT_EQ(ctx("y=((x + fi"), "array_value|y||||\\|(x + fi|1|(x + fi||||");
+  EXPECT_EQ(ctx("ls > ((x + fi"), "redirect||>|||\\|ls,((x + fi|2|((x + fi||||");
+  EXPECT_EQ(ctx("a=( x (y) fil"), "array_value|a||||\\|(y),fil|2|fil||||");
+  EXPECT_EQ(ctx("PATH+=:/us"), "value|PATH||||\\|:/us|1|:/us||||");
+  EXPECT_EQ(ctx("1=fil").substr(0, 6), "value|");
+  EXPECT_EQ(ctx("sudo a+=fo").substr(0, 8), "command|");
+  EXPECT_EQ(ctx("a+=( x (y) fil"), "array_value|a+||||\\|(y),fil|2|fil||||");
+  // A `(` in a [[ … ]] is a token of its own.
+  EXPECT_EQ(ctx("[[ ( -n fo"), "condition|||||\\|[[,-n,fo|3|fo||||");
+  // A $(( in arithmetic is arithmetic too.
+  EXPECT_EQ(ctx("echo $(( $(( xy").substr(0, 5), "math|");
+}
+
+// After a $( … ), <( … ) or `…` the command goes on: the substitution is
+// (part of) a word (zsh's lexer).
+TEST(CompletionM15Review, ClosedSubstitutionsAreWords) {
+  WRig t;
+  t.sh.run("f() { got=\"$compstate[context]|${(j:,:)words}|$CURRENT|$PREFIX\" }");
+  t.widget("a", "complete-word", "f");
+  auto ctx = [&](const str& line) {
+    t.run(line + CX + "a");
+    return t.var("got");
+  };
+  EXPECT_EQ(ctx("echo $(echo q) fo"), "command|echo,$(echo q),fo|3|fo");
+  EXPECT_EQ(ctx("echo $(echo q)fo"), "command|echo,$(echo q)fo|2|$(echo q)fo");
+  EXPECT_EQ(ctx("cat <(ls) a."), "command|cat,<(ls),a.|3|a.");
+  EXPECT_EQ(ctx("echo `echo q` fo"), "command|echo,`echo q`,fo|3|fo");
+  EXPECT_EQ(ctx("diff <(sort a) =(ls) fi"), "command|diff,<(sort a),=(ls),fi|4|fi");
+}
+
+TEST(CompletionM15Review, InsertPositionsAndExactString) {
+  WRig t;
+  t.widget("a", "complete-word", "f");
+  t.sh.run("f() { compadd foo food; got=\"$compstate[insert_positions]|"
+           "$compstate[unambiguous_positions]\" }");
+  t.run("x=fo" + CX + "a");
+  EXPECT_EQ(t.var("got"), "5|3");
+  t.run("x fo" + CX + "a");
+  EXPECT_EQ(t.var("got"), "5|3");
+  // A -P prefix on the line is skipped for the exact match too.
+  t.sh.run("f() { compadd -P pre foo food; got=\"$compstate[exact_string]\" }");
+  t.run("x prefoo" + CX + "a");
+  EXPECT_EQ(t.var("got"), "foo");
+}
+
+TEST(CompletionM15Review, ErrorsInWidgetFunctions) {
+  WRig t;
+  t.widget("a", "complete-word", "f");
+  // An ordinary error in a completion function drops its matches and
+  // keeps the line; ${x?} throws the line away.
+  t.sh.run("f() { : nosuch*; compadd foo }");
+  EXPECT_FALSE(t.aborts("x f" + CX + "a" + CX + "a\r"));
+  EXPECT_EQ(t.run("x f" + CX + "a"), "x f");
+  t.sh.run("f() { : ~nosuchuserx; compadd foo }");
+  EXPECT_EQ(t.run("x f" + CX + "a"), "x f");
+  // A ${x?} at the prompt before doesn't make the next one fatal.
+  t.sh.run("print ${nosuchx?} 2>/dev/null");
+  EXPECT_EQ(t.run("x f" + CX + "a"), "x f");
+}
+
+TEST(CompletionM15Review, CompquoteAndConditions) {
+  Shell sh;
+  EXPECT_EQ(sh.run("compquote").err, "jfsh:compquote:1: not enough arguments\n");
+  EXPECT_EQ(sh.run("compquote x").err,
+            "jfsh:compquote:1: can only be called from completion function\n");
+  WRig t;
+  t.widget("a", "complete-word", "f");
+  t.sh.run("f() { [[ -prefix \"2-1\" f ]]; got=$?; compadd foo }");
+  EXPECT_EQ(t.run("x fo" + CX + "a"), "x foo");
+  EXPECT_EQ(t.var("got"), "0");
+}
+
+TEST(CompletionM15Review, ListingOrderAndForms) {
+  WRig t;
+  t.widget("a", "complete-word", "f");
+  // Matches with display strings first, those on lines of their own
+  // first among them (zsh's matchcmp); the menu goes in that order.
+  t.sh.run("f() { compadd -d '(-l\\ --\\ list -n\\ --\\ num)' -l -- -l -n; compadd -- -A -B }");
+  t.widget("m", "menu-complete", "f");
+  EXPECT_EQ(t.run("x -" + CX + "m"), "x -l");
+  // compadd -C: a line with the other matches.
+  t.sh.run("f() { compadd -C foo food; got=$compstate[list_lines] }");
+  t.type("x fo" + CX + "a" + CX + "a");
+  EXPECT_EQ(t.screen.row(0), "> x foo");
+  EXPECT_EQ(t.screen.row(1), "foo food");
+  EXPECT_EQ(t.screen.row(2), "foo   food");
+}
+
+TEST(CompletionM15Review, MatchesAreListedQuoted) {
+  WRig t;
+  t.widget("a", "complete-word", "f");
+  t.widget("l", "list-choices", "f");
+  t.sh.run("f() { compadd -- 'a b' b=c 'c$d' }");
+  t.type("x " + CX + "a");
+  EXPECT_EQ(t.screen.row(1), "a\\ b  b=c   c\\$d");
+  t.send("\x03");
+  t.finish();
+  // A leading = is quoted.
+  t.sh.run("f() { compadd -- '=x' }");
+  t.type("x " + CX + "l");
+  EXPECT_EQ(t.screen.row(1), "\\=x");
+}
+
+TEST(CompletionM15Review, ParameterNameSuffixes) {
+  WRig t;
+  t.widget("a", "complete-word", "f");
+  // Only compadd -e's matches get a parameter's suffix: in braces a `}`,
+  // then a slash for a directory's name (AUTO_PARAM_SLASH) or a space.
+  auto line = [&](const str& keys) {
+    t.type(keys);
+    str row = t.screen.row(0) + "|" + s::to_string(t.screen.cursor().second);
+    t.send("\x03");
+    t.finish();
+    return row;
+  };
+  t.sh.run("f() { compadd PATH }; DD=/");
+  EXPECT_EQ(line("echo ${PA" + CX + "a"), "> echo ${PATH|14");
+  t.sh.run("f() { compadd -e PATH }");
+  EXPECT_EQ(line("echo ${PA" + CX + "a"), "> echo ${PATH}|15");
+  EXPECT_EQ(line("echo $PA" + CX + "a"), "> echo $PATH|13");
+  t.sh.run("f() { compadd -e DD }");
+  EXPECT_EQ(line("echo ${D" + CX + "a"), "> echo ${DD}/|13");
+  EXPECT_EQ(line("echo $D" + CX + "a"), "> echo $DD/|11");
+  // Outside a parameter's name -e changes nothing.
+  EXPECT_EQ(line("echo D" + CX + "a"), "> echo DD|10");
+  // The builtin completer: no slash after a name with a quote before it.
+  t.sh.run("bindkey '^Xb' complete-word");
+  EXPECT_EQ(line("echo ${D\x18" "b"), "> echo ${DD}/|13");
+  EXPECT_EQ(line("echo \"${D\x18" "b"), "> echo \"${DD}|14");   // and a space
+  // AUTO_PARAM_KEYS: `[` takes the suffix away.
+  t.sh.run("f() { compadd -e PATH }");
+  EXPECT_EQ(line("echo ${PA" + CX + "a["), "> echo ${PATH[|14");
+}
+
+TEST(CompletionM15Review, ExpandOrCompleteExpandsFirst) {
+  InDir back;   // the test's `cd` changes the process's directory
+  TempDir dir;
+  dir.file("a.c", "", sf::perms::owner_read | sf::perms::owner_write);
+  dir.file("b.c", "", sf::perms::owner_read | sf::perms::owner_write);
+  WRig t;
+  t.sh.run("cd " + dir.path.string() + "; x=val");
+  EXPECT_EQ(t.run("ls *.c\t"), "ls a.c b.c ");
+  EXPECT_EQ(t.run("{ ls *.c\t"), "{ ls a.c b.c ");
+  EXPECT_EQ(t.run("echo $x\t"), "echo val");
+  EXPECT_EQ(t.run("echo $(echo hi)\t"), "echo hi");
+  EXPECT_EQ(t.run("echo $((1+2))\t"), "echo 3");
+  EXPECT_EQ(t.run("ls *.zz\t"), "ls *.zz");
+  // complete-word doesn't.
+  t.sh.run("bindkey '^I' complete-word");
+  EXPECT_EQ(t.run("ls *.c\t"), "ls *.c");
+}
+
+
+// Inside a $( … ) or `…` not closed before the cursor the word is the one
+// in there: Tab completes it and runs nothing (zsh's get_comp_string).
+TEST(CompletionM15Review, ExpansionInsideOpenSubstitutions) {
+  TempDir dir;
+  str log = (dir.path / "log").string();
+  WRig t;
+  EXPECT_EQ(t.run("echo $(print ran >> " + log + "; echo qq)\x02\x02\x02\t"),
+            "echo $(print ran >> " + log + "; echo qq)");
+  EXPECT_EQ(t.run("echo `print ran >> " + log + "; echo qq`\x02\x02\t"),
+            "echo `print ran >> " + log + "; echo qq`");
+  EXPECT_FALSE(sf::exists(dir.path / "log"));
+  // A one-character special is the only parameter of its name: $?
+  // expands; `$-` is no name (zsh's lexer makes the `-` a Dash token).
+  t.sh.run("true");
+  EXPECT_EQ(t.run("echo $?\t"), "echo 0");
+  t.sh.run("f() { compadd -e -- - }");
+  t.widget("a", "complete-word", "f");
+  EXPECT_EQ(t.run("echo $-" + CX + "a"), "echo $-");
+  // A `{` that is a reserved word isn't the word's.
+  t.sh.run("x=val");
+  EXPECT_EQ(t.run("f() { echo $x\t"), "f() { echo val");
+  EXPECT_EQ(t.run("{ echo $(echo q)\t"), "{ echo q");
+  // =( … ) at a word's start is a command line of its own.
+  t.sh.run("f() { got=\"${(j:,:)words}|$CURRENT|$PREFIX\" }");
+  t.run("echo =(fo" + CX + "a");
+  EXPECT_EQ(t.var("got"), "fo|1|fo");
+}
+
+
+// In arithmetic without a completion function the word is the name at the
+// cursor: expand-or-complete completes it and expands nothing (zsh's
+// get_comp_string for IN_MATH).
+TEST(CompletionM15Review, ArithmeticCompletesNames) {
+  TempDir dir;
+  str log = (dir.path / "log").string();
+  WRig t;
+  // The line on the screen and the cursor's column (Enter would take an
+  // auto-removable suffix away).
+  auto line = [&](const str& keys) {
+    t.type(keys);
+    str row = t.screen.row(0) + "|" + s::to_string(t.screen.cursor().second);
+    t.send("\x03");
+    t.finish();
+    return row;
+  };
+  t.sh.run("x=5");
+  EXPECT_EQ(line("echo $((1+$x\t"), "> echo $((1+$x|15");
+  EXPECT_EQ(line("(( y = $x\t"), "> (( y = $x|12");
+  // A subscript that isn't an association's is arithmetic too.
+  t.sh.run("a=(1 2); zzv=1");
+  EXPECT_EQ(line("echo $a[zz\t"), "> echo $a[zzv|14");
+  // A $( … ) in it holds commands.
+  t.sh.run("zzqfunc() { }");
+  t.type_until("echo $(( $(zzq\t", "zzqfunc");
+  EXPECT_EQ(line(""), "> echo $(( $(zzqfunc|21");
+  str cmd = "echo $((1+$(print ran >> " + log + "; echo 2)";
+  EXPECT_EQ(t.run(cmd + "\t").value_or("").substr(0, cmd.size()), cmd);
+  EXPECT_FALSE(sf::exists(dir.path / "log"));
+  // The name at the cursor: in the middle of it, and with
+  // COMPLETE_IN_WORD the rest of it ends the match.
+  t.sh.run("xyzzy=1; xyab=2");
+  // A subscript or $[ not closed: zsh's expansion fails, the line stays
+  // (and `x` is ambiguous now).
+  t.sh.run("a=(p q)");
+  EXPECT_EQ(line("echo \"$a[1\t"), "> echo \"$a[1|12");
+  EXPECT_EQ(line("echo \"$[1+$x\t"), "> echo \"$[1+$x|14");
+  EXPECT_EQ(line("echo $((xyz+1))\x02\x02\x02\x02\t"), "> echo $((xyzzy +1))|16");
+  t.sh.run("setopt completeinword");
+  EXPECT_EQ(line("echo $((xyb))\x02\x02\x02\t"), "> echo $((xyab ))|15");
+}
+
+// A `((` in quotes, or a subshell's, is no arithmetic (Enter takes the
+// space after the file away).
+TEST(CompletionM15Review, QuotedParenthesesAreNoArithmetic) {
+  TempDir dir;
+  dir.file("file", "", sf::perms::owner_read | sf::perms::owner_write);
+  dir.file("Makefile", "", sf::perms::owner_read | sf::perms::owner_write);
+  InDir in{dir.path};
+  WRig t;
+  EXPECT_EQ(t.run("echo \"((\" fil\t"), "echo \"((\" file");
+  EXPECT_EQ(t.run("echo '((' fil\t"), "echo '((' file");
+  EXPECT_EQ(t.run("((ls) ; ls fil\t"), "((ls) ; ls file");
+  // Wherever a command starts (zsh's cmd_or_math).
+  for (str pre : {"if ", "{ ", "! ", "time ", "if true; then ", "for i in 1; do ", "echo `",
+                  "coproc ", "repeat 2 ", "f() "})
+    EXPECT_EQ(t.run(pre + "((ls) ; ls fil\t"), pre + "((ls) ; ls file") << pre;
+  // Read from the left: the outer `((` is still open.
+  EXPECT_EQ(t.run("(((ls) ; ls fil\t"), "(((ls) ; ls fil");
+  EXPECT_EQ(t.run("echo $(((ls) ; ls fil\t"), "echo $(((ls) ; ls fil");
+  // A `((` where no command starts is a word's text, never arithmetic
+  // (zsh's lexer tries cmd_or_math only where incmdpos holds; a case
+  // pattern's is incasepat).
+  for (str pre : {"echo ", "ls x", "[[ ", "echo \"a\" ", "f () ", "function f ",
+                  "function f() ", "case x in (a) "})
+    EXPECT_EQ(t.run(pre + "((ls) ; ls fil\t"), pre + "((ls) ; ls file") << pre;
+  EXPECT_EQ(t.run("print -l ((ls) | wc -l ; cat fil\t"), "print -l ((ls) | wc -l ; cat file");
+  // Blanks in a word's ( … ) or a ${ … } are the word's: no file there.
+  EXPECT_EQ(t.run("echo ((x + fi\t"), "echo ((x + fi");
+  EXPECT_EQ(t.run("echo ${x:-((ls) ; ls fi\t"), "echo ${x:-((ls) ; ls fi");
+  // After `for` it is arithmetic.
+  t.sh.run("fizz=1");
+  EXPECT_EQ(t.run("for ((i=0; i<fiz\t"), "for ((i=0; i<fizz");
+  // In a condition files and names: `fi` is all they have in common.
+  for (str w : {"[[ -f fi", "[[ a && fi", "[[ a || fi"})
+    EXPECT_EQ(t.run(w + "\t"), w) << w;
+  // `()` anywhere defines a function: its body is a command.
+  t.sh.run("zzqfunc() { }");
+  for (str pre : {"f () ", "f () { ", "function f() ", "function f () "})
+    EXPECT_EQ(t.run(pre + "zzq\t"), pre + "zzqfunc") << pre;
+  EXPECT_EQ(t.run("f () (ls fil\t"), "f () (ls file");
+  EXPECT_EQ(t.run("f () ((x + fiz\t"), "f () ((x + fizz");
+  EXPECT_EQ(t.run("f () ((ls) ; ls fil\t"), "f () ((ls) ; ls file");
+  // Arithmetic only after the last command substitution still open.
+  EXPECT_EQ(t.run("echo $(( $( ((ls) ; ls fil\t"), "echo $(( $( ((ls) ; ls file");
+  EXPECT_EQ(t.run("echo $(( $( ((x + fiz\t"), "echo $(( $( ((x + fizz");
+  // No command starts after a case pattern's `)` or `function f`, nor in a
+  // pattern: the `((` is a word's, and nothing matches the whole word.
+  for (str w : {"case x in ((a+fi", "function f ((x + fi", "case x in ((a) fil",
+                "case x in a) ((x + fi", "case x in a) ;; b) ((x + fi", "sudo ((x + fi",
+                "noglob ((x + fi", "echo ]] ((x + fi", "a-b=( fil", "++=( fil",
+                "'a'+=x zzq", "12a=(x) zzq", "=x zzq", "'a'+=fil", "a\\+=fil",
+                "sudo a+=fil", "env a+=fil", "noglob a[1]+=fil", "noglob [[ a ]] ((x + fi",
+                "sudo [[ a == ']]' ]] ((x + fi", "sudo x=$(true) a+=fil",
+                "sudo x=`true` a+=fil", "noglob x=$(true) a[1]=fil", "export b=\"Mak",
+                "local a b='Mak"})
+    EXPECT_EQ(t.run(w + "\t"), w) << w;
+  // An assignment before the command keeps command position, and so do a
+  // redirection's target, an array assignment and a closing reserved
+  // word (zsh's incmdpos): arithmetic.
+  for (str pre : {"y=1 ", "> out ", "2> out ", "y=1 > out ", "y=(a) ", "y=( x ) ", "a+=(x) ",
+                  "if true; then ls; fi ", "while x; do y; done ", "case x in a) ;; esac ",
+                  "{ ls; } ", "[[ a ]] ", "if [[ a ]] then ", "a=(x) > out ",
+                  "[[ a == ']]' ]] ", "[[ \"]]\" == a ]] ", "[[ a && b ]] ", "[[ a || b ]] "})
+    EXPECT_EQ(t.run(pre + "((x + fiz\t"), pre + "((x + fizz") << pre;
+  // An append's array, and after a typeset's array a command.
+  EXPECT_EQ(t.run("a+=(x) zzq\t"), "a+=(x) zzqfunc");
+  EXPECT_EQ(t.run("a+=( fil\t"), "a+=( file");
+  // (zsh's ENVARRAY takes digits or no name; ENVSTRING an append.)
+  EXPECT_EQ(t.run("1=(x) zzq\t"), "1=(x) zzqfunc");
+  EXPECT_EQ(t.run("+=( fil\t"), "+=( file");
+  EXPECT_EQ(t.run("a+=x zzq\t"), "a+=x zzqfunc");
+  for (str w : {"a[1]=x ", "a[1]+=x ", "1=x ", "1+=x ", "+=x "})
+    EXPECT_EQ(t.run(w + "zzq\t"), w + "zzqfunc") << w;
+  // An append's value.
+  EXPECT_EQ(t.run("a+=fil\t"), "a+=file");
+  EXPECT_EQ(t.run("x=1 a+=fil\t"), "x=1 a+=file");
+  // The value starts where the word as typed says (a subscript with `=`
+  // in it), a typeset's too, in quotes too.
+  EXPECT_EQ(t.run("a[x=1]=Mak\t"), "a[x=1]=Makefile");
+  EXPECT_EQ(t.run("a[x\\]=1]=Mak\t"), "a[x\\]=1]=Makefile");
+  EXPECT_EQ(t.run("a[\"]\"]=Mak\t"), "a[\"]\"]=Makefile");
+  EXPECT_EQ(t.run("export PATH=/us\t"), "export PATH=/usr");   // Enter took the `/`
+  EXPECT_EQ(t.run("x=\"Mak\t"), "x=\"Makefile\"");
+  // A precommand in a substitution is that command line's only.
+  for (str pre : {"x=$(sudo y) y=1 ", "x=`sudo y` y=1 ", "x=$(command -v git) y=1 "})
+    EXPECT_EQ(t.run(pre + "zzq\t"), pre + "zzqfunc") << pre;
+  EXPECT_EQ(t.run("x=$(sudo y) a=fil\t"), "x=$(sudo y) a=file");
+  EXPECT_EQ(t.run("export FOO=$(command -v git) BAR=/us\t"),
+            "export FOO=$(command -v git) BAR=/usr");
+  EXPECT_EQ(t.run("local x=$(command -v git) y=fil\t"), "local x=$(command -v git) y=file");
+  EXPECT_EQ(t.run("local a=(x) zzq\t"), "local a=(x) zzqfunc");
+}
+
+// A condition's word without a completion function: files and the
+// parameters not exported; once its `]]` closed, a command's arguments
+// (files).
+TEST(CompletionM15Review, ConditionWordsAndTheirEnd) {
+  TempDir dir;
+  for (strv f : {"file1", "fizz.c"})
+    dir.file(f, "", sf::perms::owner_read | sf::perms::owner_write);
+  InDir in{dir.path};
+  WRig t;
+  t.sh.run("xyzzy=1; fivar=1; export fiexp=1");
+  EXPECT_EQ(t.run("[[ 1 -eq xyz\t"), "[[ 1 -eq xyzzy");
+  EXPECT_EQ(t.run("[[ -z fiv\t"), "[[ -z fivar");
+  EXPECT_EQ(t.run("[[ fie\t"), "[[ fie");
+  t.type("if [[ a ]] then ls fi\t");
+  EXPECT_EQ(t.screen.row(0), "> if [[ a ]] then ls fi");
+  EXPECT_EQ(t.screen.row(1), "file1   fizz.c");
+  EXPECT_EQ(t.screen.row(2), "");
+  t.send("\r");
+  EXPECT_EQ(t.finish(), "if [[ a ]] then ls fi");
+  // zsh's context after the `]]` is a command's.
+  t.sh.run("f() { got=$compstate[context] }");
+  t.widget("a", "complete-word", "f");
+  for (str w : {"[[ a ]] fo", "if [[ a ]] then ls fi", "echo $( [[ a ]] fi"}) {
+    t.run(w + CX + "a");
+    EXPECT_EQ(t.var("got"), "command") << w;
+  }
+  t.run("[[ a && fi" + CX + "a");
+  EXPECT_EQ(t.var("got"), "condition");
+}
+
+// A <( … ) or >( … ) inside a word, and an assignment's `=( … )` value,
+// hold a command (zsh's lexer reads them anywhere in a word).
+TEST(CompletionM15Review, ProcessSubstitutionsInAWord) {
+  TempDir dir;
+  dir.file("file1", "", sf::perms::owner_read | sf::perms::owner_write);
+  InDir in{dir.path};
+  WRig t;
+  t.sh.run("zzqfunc() { }");
+  for (str w : {"cmd --file=<(", "a=<(", "echo x<(", "echo x>(", "echo 2>(", "typeset a=<(",
+                "a==(", "a[1]==(", "a+==(", "typeset a==("})
+    EXPECT_EQ(t.run(w + "zzqf\t"), w + "zzqfunc") << w;
+  // `=( … )` only at the start of a word or an assignment's value.
+  for (str w : {"echo a==(zzqf", "a=b=(zzqf", "echo x\\<(zzqf"})
+    EXPECT_EQ(t.run(w + "\t"), w) << w;
+  // A redirection's operator as zsh's lexer reads it, then a process
+  // substitution: `<<(` and `>>(` are `<` and `>` then one.
+  for (str w : {"cat <<(", "cat >>(", "cat 2>>(", "cat >>>(", "cat 2>>>(", "cat <>>(",
+                "cat >&>("})
+    EXPECT_EQ(t.run(w + "zzqf\t"), w + "zzqfunc") << w;
+  for (str w : {"cat <>(zzqf", "cat <<<(zzqf", "cat &>>(zzqf"})
+    EXPECT_EQ(t.run(w + "\t"), w) << w;
+  EXPECT_EQ(t.run("cat <<(ls) fil\t"), "cat <<(ls) file1");
+  EXPECT_EQ(t.run("cmd --file=<(ls) fil\t"), "cmd --file=<(ls) file1");
+  EXPECT_EQ(t.run("echo 2>(ls) fil\t"), "echo 2>(ls) file1");
+  t.sh.run("f() { got=\"$compstate[context]|$PREFIX|${(j:,:)words}\" }");
+  t.widget("a", "complete-word", "f");
+  for (str w : {"a=<(fi", "a==(fi"}) {
+    t.run(w + CX + "a");
+    EXPECT_EQ(t.var("got"), "command|fi|fi") << w;
+  }
+}
+
+// COMPLETE_IN_WORD without a completion function: the matches end in the
+// rest of the word, and a single one replaces all of it.
+TEST(CompletionM15Review, CompleteInWordMatchesTheRest) {
+  TempDir dir;
+  for (strv f : {"abfile", "abc", "file1", "file10", "file2"})
+    dir.file(f, "", sf::perms::owner_read | sf::perms::owner_write);
+  sf::create_directory(dir.path / "sp ace");
+  InDir in{dir.path};
+  WRig t;
+  auto line = [&](const str& keys) {
+    t.type(keys);
+    str row = t.screen.row(0) + "|" + s::to_string(t.screen.cursor().second);
+    t.send("\x03");
+    t.finish();
+    return row;
+  };
+  t.sh.run("setopt completeinword; zzdir=/");
+  EXPECT_EQ(line("ls abfile\x02\x02\x02\x02\t"), "> ls abfile|12");
+  EXPECT_EQ(line("ls fil1\x02\t"), "> ls file1|11");
+  EXPECT_EQ(line("echo $zzir\x02\x02\t"), "> echo $zzdir/|14");
+  EXPECT_EQ(line("echo \"$(ecxx)\"\x02\x02\x02\x02\t"), "> echo \"$(ecxx)\"|12");
+  // The closing quote stays.
+  EXPECT_EQ(line("ls 'sp ace'\x02\x02\x02\x02\t"), "> ls 'sp ace/'|13");
 }
 
 }  // namespace

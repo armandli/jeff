@@ -623,7 +623,7 @@ int main(int argc, char* argv[]) {
         // 7–8. The line is parsed, preexec sees it, then it runs; $? and
         // ZERR come from the executor.
         ctx.ran_jobs = false;
-        if (auto prog = executor.parse_string(line, first_line); not prog) {
+        if (auto prog = executor.parse_string(line, first_line, true); not prog) {
           executor.report_parse_error(prog.error());
           ctx.last_exit = 1;
         } else {
@@ -704,7 +704,7 @@ int main(int argc, char* argv[]) {
       // one line applies on the next, and a fatal error that leaves
       // status 0 exits with 1.
       (void)executor.take_top_return();   // not one a startup file left
-      if (not blank) ctx.last_exit = executor.exec_string(pending, true, line_no);
+      if (not blank) ctx.last_exit = executor.exec_string(pending, true, line_no, true);
       line_no += static_cast<int>(s::count(pending.begin(), pending.end(), '\n'));
       pending.clear();
       // Between commands $LINENO is where reading has got to, blank lines

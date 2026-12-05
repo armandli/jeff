@@ -70,9 +70,16 @@ TEST(Exec, MultiLineProgramsAndComments) {
 TEST(Exec, InteractiveCommentsNeedTheOption) {
   Shell sh;
   sh.opts.assign(OPT_INTERACTIVE, true);
-  EXPECT_EQ(sh.run("echo a # b").out, "a # b\n");
-  sh.opts.assign(OPT_INTERACTIVECOMMENTS, true);
+  // The lines an interactive shell reads as its commands.
+  auto input = [&](strv src) {
+    return sh.call([&] { return sh.exec.exec_string(src, false, 1, true); }).out;
+  };
+  EXPECT_EQ(input("echo a # b"), "a # b\n");
+  // Other text (eval, a sourced file) has comments all the same, as in
+  // zsh (its lexer's `!interact || unset(SHINSTDIN) || strin`).
   EXPECT_EQ(sh.run("echo a # b").out, "a\n");
+  sh.opts.assign(OPT_INTERACTIVECOMMENTS, true);
+  EXPECT_EQ(input("echo a # b"), "a\n");
 }
 
 // ---- words ----------------------------------------------------------------

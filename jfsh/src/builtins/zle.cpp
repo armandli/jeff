@@ -53,10 +53,12 @@
 #include <jfsh/core/aliases.h>
 #include <jfsh/core/signals.h>
 #include <jfsh/core/utf8.h>
+#include <jfsh/core/warn.h>
 #include <jfsh/editor/completion.h>
 #include <jfsh/editor/editor.h>
 #include <jfsh/editor/zle.h>
 #include <jfsh/exec/executor.h>
+#include <jfsh/exec/subst.h>
 #include <jfsh/history/history.h>
 #include <jfsh/prompt/prompt.h>
 
@@ -260,6 +262,24 @@ void install_zle_hooks(Executor& ex) {
     return rc;
   };
   zle.hooks.run_command = [&ex](const str& cmd) { return ex.exec_string(cmd); };
+  zle.hooks.expand_word = [&ctx, &ex](const str& word) -> opt<vec<str>> {
+    // zsh's noerrs: no messages of the shell's own (a command run in a
+    // $( … ) still writes its errors), and the error is cleared.
+    bool silent = set_warn_silent(true);
+    bool nullglob = ctx.opts.get(OPT_NULLGLOB);
+    ctx.opts.set(OPT_NULLGLOB);
+    bool hard = s::exchange(ctx.hard_error, false);
+    Expander expander{ex, ctx};
+    auto r = expander.words(vec<str>{word});
+    ctx.opts.assign(OPT_NULLGLOB, nullglob);
+    bool failed = not r or ctx.aborting;
+    ctx.aborting = ctx.abort_line = false;
+    ctx.hard_error = hard;
+    set_warn_silent(silent);
+    if (failed) return s::nullopt;
+    return s::move(*r);
+  };
+
   zle.hooks.trap_scope = [&ctx](Editor& ed, bool begin) {
     if (not begin) {
       ctx.params.pop_scope();
@@ -284,21 +304,24 @@ void install_zle_hooks(Executor& ex) {
     bind_completion_params(ctx, st);
     ctx.params.assign("service", st.words.empty() ? str{} : st.words[0], PM_SCALAR | PM_LOCAL);
     ctx.abort_line = false;
+    // A ${x?} from before (at the prompt) isn't this function's.
+    bool hard_before = s::exchange(ctx.hard_error, false);
     ++*depth;
     int rc = call_shell_function(ctx, fn, {});
     if (Editor* ed = ctx.zle->active) ed->resume_raw_mode();
-    // An error throws away what the function found; an expansion error
-    // the line too.
+    // An error throws away what the function found; `${x?}` (zsh's
+    // ERRFLAG_HARD, which the completion code doesn't clear) the line too.
     if (ctx.aborting) {
       st.matches.clear();
-      if (Editor* ed = ctx.zle->active; ed and ctx.abort_line) ed->abort_line();
+      if (Editor* ed = ctx.zle->active; ed and ctx.hard_error) ed->abort_line();
     }
-    // Only an expansion error goes on to unwind the widgets that ran this
-    // one; others end here.
-    if (--*depth == 0 or not ctx.abort_line) {
+    // Only that error goes on to unwind the widgets that ran this one;
+    // others end here.
+    if (--*depth == 0 or not ctx.hard_error) {
       ctx.aborting = ctx.abort_line = false;
       ctx.end_trap_abort();
     }
+    if (not ctx.hard_error) ctx.hard_error = hard_before;
     unbind_completion_params(ctx);
     ctx.params.pop_scope();
     return rc;

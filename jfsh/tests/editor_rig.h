@@ -234,6 +234,19 @@ struct Rig {
     send(keys);
     settle();
   }
+  // Like type, then waits (3 s at most) until a row of the screen shows
+  // `text`: output that comes late (a busy machine) is not taken for none.
+  void type_until(strv keys, strv text) {
+    type(keys);
+    auto start = s::chrono::steady_clock::now();
+    auto shows = [&] {
+      for (int r = 0; r < screen.rows; ++r)
+        if (screen.row(r).find(text) != str::npos) return true;
+      return false;
+    };
+    while (not shows() and s::chrono::steady_clock::now() - start < s::chrono::seconds(3))
+      drain(20);
+  }
 };
 
 }  // namespace jfsh::test

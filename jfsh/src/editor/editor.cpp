@@ -47,6 +47,7 @@
 
 #include <jfsh/core/aliases.h>
 #include <jfsh/core/utf8.h>
+#include <jfsh/core/warn.h>
 #include <jfsh/editor/completion.h>
 
 namespace jfsh {
@@ -54,6 +55,30 @@ namespace jfsh {
 namespace {
 
 struct termios OrigTermios;
+
+// The editor reading a line, which a shell message trashes first.
+Editor* TrashTarget = nullptr;
+
+void trash_for_message() {
+  if (TrashTarget) TrashTarget->trash();
+}
+
+// While it lives, messages go below `ed`'s line (zsh's zwarning calling
+// trashzle while zle is active).
+struct TrashScope {
+  explicit TrashScope(Editor* ed) : outer(TrashTarget) {
+    TrashTarget = ed;
+    set_warn_trash(trash_for_message);
+  }
+  ~TrashScope() {
+    TrashTarget = outer;
+    if (not outer) set_warn_trash(nullptr);
+  }
+  TrashScope(const TrashScope&) = delete;
+  TrashScope& operator=(const TrashScope&) = delete;
+
+  Editor* outer;
+};
 
 char32_t to_upper(char32_t c) { return static_cast<char32_t>(s::towupper(static_cast<wint_t>(c))); }
 char32_t to_lower(char32_t c) { return static_cast<char32_t>(s::towlower(static_cast<wint_t>(c))); }
@@ -98,7 +123,14 @@ struct termios raw_modes(const struct termios& orig, bool flow_control) {
   raw.c_iflag &= static_cast<tcflag_t>(~(ICRNL | BRKINT | INPCK | ISTRIP));
   if (not flow_control) raw.c_iflag &= static_cast<tcflag_t>(~IXON);
   raw.c_cflag |= CS8;
-  raw.c_oflag &= static_cast<tcflag_t>(~OPOST);
+  // Output is post-processed with ONLCR, as zsh's zsetterm leaves it, so
+  // what widget functions print starts its lines at the left edge.
+  raw.c_oflag |= OPOST | ONLCR;
+#ifdef OXTABS
+  raw.c_oflag &= static_cast<tcflag_t>(~OXTABS);
+#elif defined(TAB3)
+  raw.c_oflag &= static_cast<tcflag_t>(~TAB3);
+#endif
   raw.c_cc[VMIN]  = 1;
   raw.c_cc[VTIME] = 0;
   return raw;
@@ -259,6 +291,7 @@ opt<str> Editor::run(str initial) {
   Editor* outer = mZle.active;
   mZle.active = this;
   mReading = true;
+  TrashScope trash_scope{this};
   // $TMOUT: SIGALRM if no line comes in time, for every read the editor
   // does on the terminal (zsh's zleread: alarm(tmout), alarm(0) at the end).
   struct Alarm {
