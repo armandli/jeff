@@ -453,7 +453,8 @@ TEST(Interactive, TabCompletionAndHistoryKeys) {
   sh.line("uniquefn() { echo \"$@\"; }");
   ASSERT_TRUE(sh.expect("% ")) << sh.out;
   sh.send("uniquef\t");
-  ASSERT_TRUE(sh.expect("uniquefn ")) << sh.out;
+  // The auto-removable space in bold (zle_highlight's suffix), as zsh.
+  ASSERT_TRUE(sh.expect("uniquefn\x1b[1m \x1b[0m")) << sh.out;
   sh.line("first-word");
   EXPECT_TRUE(sh.expect("first-word\r\n")) << sh.out;
   // Ctrl-R finds it again; Enter runs it.

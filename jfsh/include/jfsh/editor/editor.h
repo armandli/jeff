@@ -23,6 +23,7 @@
 #include <jfsh/core/aliases.h>
 #include <jfsh/core/options.h>
 #include <jfsh/core/types.h>
+#include <jfsh/editor/highlight.h>
 #include <jfsh/editor/zle.h>
 #include <jfsh/history/history.h>
 #include <jfsh/prompt/prompt.h>
@@ -137,6 +138,13 @@ struct Editor {
   void abort_line() { mInterrupted = mDone = true; }
   // Runs widget `name` (`zle name`); false when it failed or is unknown.
   bool call_widget(strv name, vec<str> args = {}, bool set_bindk = false, bool nolast = false);
+  // zsh's zlecallhook: runs widget `name` (zle-line-init, zle-keymap-select,
+  // a `zle -F -w` handler, …) if there is one, as $WIDGET, with `args`;
+  // it is $LASTWIDGET after.  An error in it doesn't end the line.
+  void call_hook(strv name, vec<str> args = {});
+  // $region_highlight: the entries a widget set, until the line is done.
+  vec<RegionHighlight>&       region_highlights()       noexcept { return mRegionHighlights; }
+  const vec<RegionHighlight>& region_highlights() const noexcept { return mRegionHighlights; }
   void set_widget_flag(strv flag);   // zle -f
   void push_input(strv keys) { mPending.insert(0, keys); }   // zle -U
   void set_message(str msg)  { mMessage = s::move(msg); }    // zle -M
@@ -218,11 +226,23 @@ protected:
   bool run_widget(const str& name);
   bool dispatch(const str& name);
   void beep();
+  // zsh's redrawhook: zle-line-pre-redraw, leaving $WIDGET and $LASTWIDGET
+  // as they were.
+  void redraw_hook();
+  // zle-keymap-select after the keymap selected changed from `old`.
+  void keymap_changed(const str& old);
+  // Runs the zle -F handlers whose descriptors `ready` marks.
+  void run_fd_handlers(const vec<short>& ready);
 
   // ---- Display (refresh.cpp) ---------------------------------------------
   void refresh();
   void finish_display();          // cursor below the line, for accept
   void write_out(strv data);
+  // Terminal capability `cap` by its termcap name: `up` and `nd` move the
+  // cursor `n` rows up or columns right, `cd` clears to the end of the
+  // screen, `cl` clears it.  Through the `zle -T tc` function when there
+  // is one.
+  str  tc(strv cap, int n = -1);
   int  terminal_width() const noexcept;
   int  terminal_height() const noexcept;
   // Shows `rows` below the line until the next listing or accept.
@@ -607,6 +627,10 @@ private:
   str                      mLastIsearch;
   str                      mMessage;            // zle -M, isearch, …
   str                      mListing;            // completion lists
+  vec<RegionHighlight>     mRegionHighlights;   // $region_highlight
+  // The match an incremental search shows (zsh's isearch_active,
+  // isearch_startpos and isearch_endpos, in bytes).
+  opt<s::pair<s::size_t, s::size_t>> mIsearchMatch;
 
   // Completion state between Tabs.
   // Menu completion: each candidate's text and auto-removable suffix.
