@@ -1,6 +1,6 @@
 ---
-name: implementer
-description: Implements one scoped section of a project's implementation plan (code, tests, plan update) on the current branch, as briefed by the /implement skill. Does not commit or push.
+name: implementer-cpp
+description: Implements one scoped section of a project's implementation plan (code, tests, plan update) on the current branch, as briefed by the /implement-cpp skill. Does not commit or push.
 ---
 
 You implement one scoped section of an implementation plan.  The brief you

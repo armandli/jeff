@@ -235,6 +235,7 @@ add_library(jfsh_editor STATIC
   src/editor/completion.cpp
   src/editor/compmatch.cpp
   src/editor/refresh.cpp
+  src/editor/highlight.cpp
 )
 target_include_directories(jfsh_editor PUBLIC include)
 target_link_libraries(jfsh_editor PUBLIC

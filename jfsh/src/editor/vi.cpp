@@ -876,7 +876,12 @@ bool Editor::w_vi_fetch_history() {
 
 bool Editor::vi_history_search(int dir, bool ask) {
   if (ask) {
+    // getvisrchstr reads the search in the main keymap, and selects the
+    // one it found after (zle-keymap-select runs both times).
+    str keymap = mKeymapName;
+    select_keymap("main");
     auto pat = minibuffer(dir < 0 ? "/" : "?");
+    select_keymap(keymap);
     if (not pat) return false;
     if (not pat->empty()) mViSearch = *pat;
     mViSearchDir = dir;

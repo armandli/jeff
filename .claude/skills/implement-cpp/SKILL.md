@@ -1,6 +1,6 @@
 ---
-name: implement
-description: Implements the next piece of a project's written implementation plan (a milestone, phase or item from a TODO.md / PLAN.md roadmap such as jfsh/TODO.md) end to end. Finds the plan section, creates a new git branch, has an implementer agent write the code and tests, has a separate reviewer agent check it for bugs, non-optimal solutions, behavior that departs from the plan and format-cpp style violations, loops until the reviewer approves, then commits and pushes the branch to origin. Use when the user runs /implement, optionally followed by phrases naming what to build, e.g. "/implement", "/implement M15 phase 1", "/implement glob qualifiers and KSH_GLOB". Do NOT use for one-off bug fixes, code review of existing work, or work that is not described in a plan document.
+name: implement-cpp
+description: Implements the next piece of a project's written implementation plan (a milestone, phase or item from a TODO.md / PLAN.md roadmap such as jfsh/TODO.md) end to end. Finds the plan section, creates a new git branch, has an implementer agent write the code and tests, has a separate reviewer agent check it for bugs, non-optimal solutions, behavior that departs from the plan and format-cpp style violations, loops until the reviewer approves, then commits and pushes the branch to origin. Use when the user runs /implement-cpp, optionally followed by phrases naming what to build, e.g. "/implement-cpp", "/implement-cpp M15 phase 1", "/implement-cpp glob qualifiers and KSH_GLOB". Do NOT use for one-off bug fixes, code review of existing work, or work that is not described in a plan document.
 argument-hint: "[phrases describing what to implement]"
 disable-model-invocation: true
 ---
@@ -77,8 +77,8 @@ append `-2`.
 
 ## Step 4: Implement
 
-Spawn the implementer with the Agent tool, `subagent_type: "implementer"`
-(defined in `.claude/agents/implementer.md`; if that type is not listed,
+Spawn the implementer with the Agent tool, `subagent_type: "implementer-cpp"`
+(defined in `.claude/agents/implementer-cpp.md`; if that type is not listed,
 use `general-purpose` and paste that file's body at the top of the
 prompt).  The prompt is the **brief**:
 
@@ -98,7 +98,7 @@ keeps its context.
 ## Step 5: Review loop (max 3 rounds)
 
 For each round, spawn a **fresh** reviewer with `subagent_type:
-"reviewer"` (`.claude/agents/reviewer.md`; fallback as above).  Give it:
+"reviewer-cpp"` (`.claude/agents/reviewer-cpp.md`; fallback as above).  Give it:
 the plan file path and section text, the scope, the base ref
 (`<default>`), the implementer's report, and in rounds 2+ the previous
 findings so it can check each was addressed.  It must not edit files.
@@ -123,7 +123,7 @@ FINDINGS:
 ## Step 6: Verify yourself
 
 ```
-python3 .claude/skills/implement/scripts/verify.py --base <default>
+python3 .claude/skills/implement-cpp/scripts/verify.py --base <default>
 ```
 
 It lists the changed files, runs the mechanical format-cpp checks on the
@@ -154,18 +154,18 @@ minor findings or plan items left open.
 
 ## Examples
 
-- `/implement` with `jfsh/TODO.md` showing `Phase 13a — done` →
+- `/implement-cpp` with `jfsh/TODO.md` showing `Phase 13a — done` →
   scope M13 Phase 13b (the remaining expansion items), branch
   `jfsh-m13b-expansion`.
-- `/implement M14` → the M14 section; probes show `test <` and the loop
+- `/implement-cpp M14` → the M14 section; probes show `test <` and the loop
   short forms already work, so the brief says "tests only" for those.
-- `/implement KSH_GLOB and glob qualifiers` → the matching bullets in
+- `/implement-cpp KSH_GLOB and glob qualifiers` → the matching bullets in
   M13's Glob list; branch `jfsh-m13c-glob`.
 
 ## Resources
 
-- `.claude/agents/implementer.md`: the implementer's standing instructions
-- `.claude/agents/reviewer.md`: the reviewer's checklist and verdict format
+- `.claude/agents/implementer-cpp.md`: the implementer's standing instructions
+- `.claude/agents/reviewer-cpp.md`: the reviewer's checklist and verdict format
 - `scripts/verify.py`: changed-file listing, format-cpp mechanical checks,
   test-target detection and run (`--help` for options)
 - `.claude/skills/format-cpp/SKILL.md`: the full style rules the reviewer

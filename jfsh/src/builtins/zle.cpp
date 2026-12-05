@@ -39,6 +39,7 @@
 // widgets, compdef functions), with $BUFFER, $CURSOR and friends bound to
 // the editor's state while they run.
 
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <fcntl.h>
@@ -180,14 +181,39 @@ void bind_editor_params(ExecContext& ctx, Editor& ed, bool readonly = false) {
       if (auto q = p.lookup("killring")) q->get().flags |= PM_UNSET;
     };
   }
+  // $region_highlight: `[P]start end spec [memo=tag]` for each region the
+  // display highlights, read back as zsh's get_region_highlight writes
+  // them.  It lasts until the line is done; unset empties it.
+  {
+    Param& r = p.assign("region_highlight", ParamValue{vec<str>{}},
+                        PM_ARRAY | PM_SPECIAL | PM_LOCAL);
+    r.handlers = s::make_unique<ParamHandlers>();
+    r.handlers->get_array = [&ed] {
+      vec<str> v;
+      for (const auto& rh : ed.region_highlights()) v.push_back(rh.format());
+      return v;
+    };
+    r.handlers->set_array = [&ed, &p](vec<str> v) {
+      auto& rhs = ed.region_highlights();
+      rhs.clear();
+      for (const auto& x : v) rhs.push_back(RegionHighlight::parse(x));
+      if (auto q = p.lookup("region_highlight")) q->get().flags &= ~PM_UNSET;
+    };
+    r.handlers->unset_fn = [&ed, &p] {
+      ed.region_highlights().clear();
+      if (auto q = p.lookup("region_highlight")) q->get().flags |= PM_UNSET;
+    };
+  }
   bound(p, "WIDGETSTYLE", PM_SCALAR, [&ed] { return ed.widget_style(); });
   if (auto n = ed.numeric())
     bound(p, "NUMERIC", PM_INTEGER, [&ed] { return s::to_string(ed.numeric().value_or(1)); },
           [&ed](str v) { ed.set_numeric(static_cast<int>(s::strtol(v.c_str(), nullptr, 10))); });
   if (not readonly) return;
-  for (strv name : {"BUFFER", "CURSOR", "LBUFFER", "RBUFFER", "MARK", "CUTBUFFER", "NUMERIC"}) {
+  for (strv name : {"BUFFER", "CURSOR", "LBUFFER", "RBUFFER", "MARK", "CUTBUFFER", "NUMERIC",
+                    "region_highlight"}) {
     if (auto q = p.lookup_local(name)) {
       q->get().handlers->set_scalar = nullptr;
+      q->get().handlers->set_array  = nullptr;
       q->get().flags |= PM_READONLY;
     }
   }
@@ -262,6 +288,17 @@ void install_zle_hooks(Executor& ex) {
     return rc;
   };
   zle.hooks.run_command = [&ex](const str& cmd) { return ex.exec_string(cmd); };
+  // callhookfunc: a plain function call; an error ends with it (zsh's
+  // raw_getbyte: "no sensible way of handling errors here").
+  zle.hooks.call_function = [&ctx](const str& fn, const vec<str>& args) {
+    bool aborting = ctx.aborting, abort_line = ctx.abort_line;
+    int rc = call_shell_function(ctx, fn, args);
+    if (Editor* ed = ctx.zle->active) ed->resume_raw_mode();
+    if (ctx.aborting and not aborting) ctx.end_trap_abort();
+    ctx.aborting   = aborting;
+    ctx.abort_line = abort_line;
+    return rc;
+  };
   zle.hooks.expand_word = [&ctx, &ex](const str& word) -> opt<vec<str>> {
     // zsh's noerrs: no messages of the shell's own (a command run in a
     // $( … ) still writes its errors), and the error is cleared.
@@ -733,7 +770,8 @@ int builtin_zle(vec<str>& args, ExecContext& ctx) {
   }
 
   OptParse o;
-  if (not parse_options(args, "aAcCDfFgGIKlLmMNrRTUw", "", o)) return 1;
+  // (A word like -1 ends the options: execbuiltin without BINF_KEEPNUM.)
+  if (not parse_options(args, "aAcCDfFgGIKlLmMNrRTUw", "", o, false, true)) return 1;
   vec<str> argv(args.begin() + static_cast<s::ptrdiff_t>(o.next), args.end());
   struct Op { char o; int min, max; };
   static constexpr Op ops[] = {
@@ -846,8 +884,68 @@ int builtin_zle(vec<str>& args, ExecContext& ctx) {
       }
       return ret;
     }
-    case 'F': case 'T':
-      return builtin_error(name, str("-") + op->o + ": not implemented");
+    case 'F': {
+      // bin_zle_fd: `-F` or `-FL [fd]` lists, `-F [-w] fd handler` adds or
+      // replaces, `-F fd` removes.
+      int fd = 0;
+      if (not argv.empty()) {
+        char* end = nullptr;
+        long n = s::strtol(argv[0].c_str(), &end, 10);
+        if (*end or n < 0 or n > INT_MAX)
+          return builtin_error(name, "Bad file descriptor number for -F: " + argv[0]);
+        fd = static_cast<int>(n);
+      }
+      auto& watches = zle.fd_watches;
+      if (o.has('L') or argv.empty()) {
+        if (argv.size() > 1) return builtin_error(name, "too many arguments for -FL");
+        bool found = false;
+        for (const auto& w : watches) {
+          if (not argv.empty() and w.fd != fd) continue;
+          found = true;
+          s::printf("%.*s -F %s%d %s\n", static_cast<int>(name.size()), name.data(),
+                    w.widget ? "-w " : "", w.fd, w.func.c_str());
+        }
+        return not argv.empty() and not found;
+      }
+      auto it = s::find_if(watches.begin(), watches.end(),
+                           [fd](const FdWatch& w) { return w.fd == fd; });
+      if (argv.size() > 1) {
+        if (it == watches.end()) it = watches.insert(watches.end(), FdWatch{{}, fd, false});
+        it->func   = argv[1];
+        it->widget = o.has('w');
+        return 0;
+      }
+      if (it == watches.end())
+        return builtin_error(name, "No handler installed for fd " + s::to_string(fd));
+      watches.erase(it);
+      return 0;
+    }
+    case 'T': {
+      // bin_zle_transform: the one transformation is `tc`.  -1 too few
+      // arguments, 1 too many, 2 another transformation.
+      int bad = 0;
+      if (o.has('L')) {
+        if (argv.size() > 1)                         bad = 1;
+        else if (not argv.empty() and argv[0] != "tc") bad = 2;
+        if (not bad and zle.tc_function)
+          s::printf("zle -T tc %s\n", shell_quote(*zle.tc_function).c_str());
+      } else if (o.has('r')) {
+        if (argv.empty())          bad = -1;
+        else if (argv.size() > 1)  bad = 1;
+        else                       zle.tc_function.reset();
+      } else if (argv.size() < 2) {
+        bad = -1;
+      } else if (argv[0] == "tc") {
+        zle.tc_function = argv[1];
+      } else {
+        bad = 2;
+      }
+      if (bad == 2) return builtin_error(name, "-T: no such transformation '" + argv[0] + "'");
+      if (bad)
+        return builtin_error(name, str("too ") + (bad > 0 ? "many" : "few")
+                                   + " arguments for option -T");
+      return 0;
+    }
     default:
       // bin_zle_call without a widget: whether a widget could be called.
       return active ? 0 : 1;

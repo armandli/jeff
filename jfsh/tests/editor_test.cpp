@@ -1013,5 +1013,312 @@ TEST(EditorM9Review, ViRepeatStepsNumberedRegisters) {
   EXPECT_EQ(dot.line("abc\x1b" "0x.\x14\r"), "[b|vi-delete-char]");
 }
 
+// ---- M16: hooks, highlighting, zle -F and zle -T ------------------------------------
+// Expected values from zsh 5.9 driven on a pty (`zsh -f -i`).
+
+// The hook widgets, each logging what it sees to $hooklog.
+constexpr strv HOOK_LOGGERS = R"(
+lg() { hooklog+=("$1($argv[2,-1]) W=$WIDGET LW=$LASTWIDGET KM=$KEYMAP B=$BUFFER C=$CURSOR") }
+for h in zle-line-init zle-line-finish zle-keymap-select zle-isearch-exit \
+         zle-isearch-update zle-history-line-set; do
+  eval "$h() { lg $h \"\$@\" }"
+  zle -N $h
+done
+)";
+
+str take_hook_log(Shell& sh) { return sh.run("print -rl -- $hooklog; hooklog=()").out; }
+
+TEST(EditorM16, HooksFireWithTheirParameters) {
+  Rig t;
+  t.hist.add("echo one");
+  t.hist.add("echo two");
+  ASSERT_EQ(t.sh.run_script(HOOK_LOGGERS).rc, 0);
+  t.line("\r");
+  take_hook_log(t.sh);
+  // An isearch: an update before each key is read, the history line set
+  // as it moves, back to the line it began on at ^G, then the exit.
+  EXPECT_EQ(t.line("\x12" "on\x07\r"), "");
+  EXPECT_EQ(take_hook_log(t.sh),
+            "zle-line-init() W=zle-line-init LW=zle-line-finish KM=main B= C=0\n"
+            "zle-isearch-update() W=zle-isearch-update LW=zle-line-init KM=main B= C=0\n"
+            "zle-history-line-set() W=zle-history-line-set LW=zle-isearch-update KM=main B=echo two C=8\n"
+            "zle-isearch-update() W=zle-isearch-update LW=zle-history-line-set KM=main B=echo two C=7\n"
+            "zle-history-line-set() W=zle-history-line-set LW=zle-isearch-update KM=main B=echo one C=8\n"
+            "zle-isearch-update() W=zle-isearch-update LW=zle-history-line-set KM=main B=echo one C=5\n"
+            "zle-history-line-set() W=zle-history-line-set LW=zle-isearch-update KM=main B= C=0\n"
+            "zle-isearch-exit() W=zle-isearch-exit LW=zle-history-line-set KM=main B= C=0\n"
+            "zle-line-finish() W=zle-line-finish LW=accept-line KM=main B= C=0\n");
+  EXPECT_EQ(t.line("\x10\x0e" "ab\r"), "ab");
+  EXPECT_EQ(take_hook_log(t.sh),
+            "zle-line-init() W=zle-line-init LW=zle-line-finish KM=main B= C=0\n"
+            "zle-history-line-set() W=zle-history-line-set LW=zle-line-init KM=main B=echo two C=8\n"
+            "zle-history-line-set() W=zle-history-line-set LW=up-line-or-history KM=main B= C=0\n"
+            "zle-line-finish() W=zle-line-finish LW=accept-line KM=main B=ab C=2\n");
+  // ^C ends the line without zle-line-finish.
+  t.line("x\x03");
+  EXPECT_EQ(take_hook_log(t.sh),
+            "zle-line-init() W=zle-line-init LW=zle-line-finish KM=main B= C=0\n");
+}
+
+// doisearch sets the line with zle_setline on every match, the line it
+// is on too: zle-history-line-set runs each time, the cursor at the end.
+TEST(EditorM16, IsearchSetsTheLineOnEachMatch) {
+  Rig t;
+  t.hist.add(": abc");
+  ASSERT_EQ(t.sh.run_script(HOOK_LOGGERS).rc, 0);
+  t.line("\r");
+  take_hook_log(t.sh);
+  EXPECT_EQ(t.line("\x12" "ab\x07\r"), "");
+  EXPECT_EQ(take_hook_log(t.sh),
+            "zle-line-init() W=zle-line-init LW=zle-line-finish KM=main B= C=0\n"
+            "zle-isearch-update() W=zle-isearch-update LW=zle-line-init KM=main B= C=0\n"
+            "zle-history-line-set() W=zle-history-line-set LW=zle-isearch-update KM=main B=: abc C=5\n"
+            "zle-isearch-update() W=zle-isearch-update LW=zle-history-line-set KM=main B=: abc C=2\n"
+            "zle-history-line-set() W=zle-history-line-set LW=zle-isearch-update KM=main B=: abc C=5\n"
+            "zle-isearch-update() W=zle-isearch-update LW=zle-history-line-set KM=main B=: abc C=2\n"
+            "zle-history-line-set() W=zle-history-line-set LW=zle-isearch-update KM=main B= C=0\n"
+            "zle-isearch-exit() W=zle-isearch-exit LW=zle-history-line-set KM=main B= C=0\n"
+            "zle-line-finish() W=zle-line-finish LW=accept-line KM=main B= C=0\n");
+  EXPECT_EQ(t.line("xyz\x12" "yz\x07\r"), "xyz");
+  EXPECT_EQ(take_hook_log(t.sh),
+            "zle-line-init() W=zle-line-init LW=zle-line-finish KM=main B= C=0\n"
+            "zle-isearch-update() W=zle-isearch-update LW=self-insert KM=main B=xyz C=3\n"
+            "zle-history-line-set() W=zle-history-line-set LW=zle-isearch-update KM=main B=xyz C=3\n"
+            "zle-isearch-update() W=zle-isearch-update LW=zle-history-line-set KM=main B=xyz C=1\n"
+            "zle-history-line-set() W=zle-history-line-set LW=zle-isearch-update KM=main B=xyz C=3\n"
+            "zle-isearch-update() W=zle-isearch-update LW=zle-history-line-set KM=main B=xyz C=1\n"
+            "zle-history-line-set() W=zle-history-line-set LW=zle-isearch-update KM=main B=xyz C=3\n"
+            "zle-isearch-exit() W=zle-isearch-exit LW=zle-history-line-set KM=main B=xyz C=3\n"
+            "zle-line-finish() W=zle-line-finish LW=accept-line KM=main B=xyz C=3\n");
+  t.hist.add("echo ab");
+  EXPECT_EQ(t.line("ab\x12" "a\x07\r"), "ab");
+  EXPECT_EQ(take_hook_log(t.sh),
+            "zle-line-init() W=zle-line-init LW=zle-line-finish KM=main B= C=0\n"
+            "zle-isearch-update() W=zle-isearch-update LW=self-insert KM=main B=ab C=2\n"
+            "zle-history-line-set() W=zle-history-line-set LW=zle-isearch-update KM=main B=ab C=2\n"
+            "zle-isearch-update() W=zle-isearch-update LW=zle-history-line-set KM=main B=ab C=0\n"
+            "zle-history-line-set() W=zle-history-line-set LW=zle-isearch-update KM=main B=ab C=2\n"
+            "zle-isearch-exit() W=zle-isearch-exit LW=zle-history-line-set KM=main B=ab C=2\n"
+            "zle-line-finish() W=zle-line-finish LW=accept-line KM=main B=ab C=2\n");
+}
+
+// `zle -M` in zle-isearch-update shows below the search's status line,
+// and stays when the search ends; zle-isearch-exit can clear it.
+TEST(EditorM16, IsearchHookMessages) {
+  Rig t;
+  t.hist.add("echo ab");
+  t.sh.run("zle-isearch-update() { zle -M \"Line $HISTNO\" }; zle -N zle-isearch-update");
+  t.type_until("\x12" "a", "Line 1");
+  EXPECT_EQ(t.screen.row(0), "> echo ab");
+  EXPECT_EQ(t.screen.row(1), "bck-i-search: a_");
+  EXPECT_EQ(t.screen.row(2), "Line 1");
+  t.type("\x07");
+  EXPECT_EQ(t.screen.row(0), ">");
+  EXPECT_EQ(t.screen.row(1), "Line 1");
+  t.send("\r");
+  t.finish();
+  t.sh.run("zle-isearch-exit() { zle -M \"\" }; zle -N zle-isearch-exit");
+  t.type("\x12" "a\x07");
+  EXPECT_EQ(t.screen.row(0), ">");
+  EXPECT_EQ(t.screen.row(1), "");
+  t.send("\r");
+  t.finish();
+}
+
+// zle-keymap-select: $KEYMAP is the new keymap, the old one is $1; it runs
+// before vi-cmd-mode moves the cursor back, and not for the keymap a read
+// starts with.  A history line set in vicmd puts the cursor on its last
+// character.
+TEST(EditorM16, KeymapSelectHook) {
+  ViRig t;
+  t.hist.add("echo one");
+  ASSERT_EQ(t.sh.run_script(HOOK_LOGGERS).rc, 0);
+  t.line("\r");
+  take_hook_log(t.sh);
+  EXPECT_EQ(t.line("ab\x1b" "ki\r"), "echo one");
+  EXPECT_EQ(take_hook_log(t.sh),
+            "zle-line-init() W=zle-line-init LW=zle-line-finish KM=main B= C=0\n"
+            "zle-keymap-select(main) W=zle-keymap-select LW=self-insert KM=vicmd B=ab C=2\n"
+            "zle-history-line-set() W=zle-history-line-set LW=vi-cmd-mode KM=vicmd B=echo one C=7\n"
+            "zle-keymap-select(vicmd) W=zle-keymap-select LW=up-line-or-history KM=main B=echo one C=7\n"
+            "zle-line-finish() W=zle-line-finish LW=accept-line KM=main B=echo one C=7\n");
+  // zle -K in zle-line-init runs it too; the next read starts in main
+  // again without it.
+  t.sh.run("zle-line-init() { zle -K vicmd }");
+  EXPECT_EQ(t.line("x\r"), "");
+  EXPECT_EQ(take_hook_log(t.sh),
+            "zle-keymap-select(main) W=zle-keymap-select LW=zle-line-finish KM=vicmd B= C=0\n"
+            "zle-line-finish() W=zle-line-finish LW=accept-line KM=vicmd B= C=0\n");
+}
+
+// zle-line-pre-redraw after zle-line-init when the line isn't empty and
+// after each key's widget, $1 its own name and $LASTWIDGET left alone;
+// what zle-line-init and zle-line-finish do to the buffer counts; an
+// error in a hook leaves the line alone, send-break in one ends it.
+TEST(EditorM16, LineHooksChangeTheLine) {
+  Rig t;
+  t.sh.run("zle-line-pre-redraw() { hooklog+=(\"$1:$WIDGET:$LASTWIDGET:$BUFFER\") }; "
+           "zle-line-init() { BUFFER=pre }; zle-line-finish() { BUFFER=\"[$BUFFER]\" }; "
+           "zle -N zle-line-pre-redraw; zle -N zle-line-init; zle -N zle-line-finish");
+  // (Assigning $BUFFER leaves the cursor where it was, at 0.)
+  EXPECT_EQ(t.line("x\r"), "[xpre]");
+  EXPECT_EQ(take_hook_log(t.sh),
+            "zle-line-pre-redraw:zle-line-pre-redraw:zle-line-init:pre\n"
+            "zle-line-pre-redraw:zle-line-pre-redraw:self-insert:xpre\n"
+            "zle-line-pre-redraw:zle-line-pre-redraw:accept-line:xpre\n");
+  t.sh.run("zle -D zle-line-pre-redraw zle-line-finish; "
+           "zle-line-init() { : ${nosuch_param?boom}; BUFFER=notreached }");
+  EXPECT_EQ(t.line("ok\r"), "ok");
+  EXPECT_FALSE(t.ed->interrupted());
+  t.sh.run("zle -D zle-line-init; zle-line-finish() { [[ $BUFFER == brk ]] && zle send-break }; "
+           "zle -N zle-line-finish");
+  EXPECT_EQ(t.line("brk\r"), "");
+  EXPECT_TRUE(t.ed->interrupted());
+  EXPECT_EQ(t.line("ok\r"), "ok");
+}
+
+// $region_highlight as zsh's set_region_highlight reads it and
+// get_region_highlight writes it; it lasts until the line is done and
+// can't be set in a completion widget.
+TEST(EditorM16, RegionHighlightEntries) {
+  Rig t;
+  t.sh.run(R"(set-rh() {
+    region_highlight=("0 3 fg=red,bold" "P1 2 bg=4,underline memo=foo,bar"
+      " 2  5   standout  memo=x y" "1 2 fg=#f00,bg=default" "x y bold"
+      "3 4 bold,none,underline" "3 4 fg=300,bold" "3 4 bold,foo" "3 4 fg=re,bold"
+      "3 4 fg=grn" "3 4 underline,bold,standout" "5 6 boldx" "5 6 fg=red bold"
+      "-1 9 fg=#123")
+  }
+  show-rh() { BUFFER="${(j:|:)region_highlight}" }
+  more-rh() { region_highlight[1]=(); region_highlight+=("7 8 standout") }
+  count-rh() { BUFFER="${#region_highlight}:${(t)region_highlight}" }
+  comp-rh() { hooklog+=(before); region_highlight=("0 1 bold") 2>/dev/null; hooklog+=(after) }
+  zle -N set-rh; zle -N show-rh; zle -N more-rh; zle -N count-rh
+  zle -C comp-rh complete-word comp-rh
+  bindkey '^Xs' set-rh; bindkey '^Xp' show-rh; bindkey '^Xm' more-rh; bindkey '^Xc' count-rh
+  bindkey '^Xx' comp-rh)");
+  EXPECT_EQ(t.line("\x18s\x18p\r"),
+            "0 3 fg=red,bold|P1 2 bg=blue,underline memo=foo|2 5 standout memo=x|"
+            "1 2 fg=#ff0000|-1 -1 none|3 4 underline|3 4 bold|3 4 bold|3 4 fg=red,bold|"
+            "3 4 none|3 4 bold,standout,underline|5 6 none|5 6 fg=red|-1 9 fg=#112233");
+  EXPECT_EQ(t.line("\x18s\x18m\x18m\x18p\r"),
+            "2 5 standout memo=x|1 2 fg=#ff0000|-1 -1 none|3 4 underline|3 4 bold|3 4 bold|"
+            "3 4 fg=red,bold|3 4 none|3 4 bold,standout,underline|5 6 none|5 6 fg=red|"
+            "-1 9 fg=#112233|7 8 standout|7 8 standout");
+  EXPECT_EQ(t.line("\x18" "c\r"), "0:array-local-special");
+  t.sh.run("count-rh() { region_highlight=(\"0 1 bold\"); unset region_highlight; "
+           "BUFFER=\"${#region_highlight}:${(t)region_highlight}\" }");
+  EXPECT_EQ(t.line("\x18" "c\r"), "0:");
+  EXPECT_EQ(t.line("\x18x\r"), "");
+  // (The read-only assignment's error ends the function.)
+  EXPECT_EQ(take_hook_log(t.sh), "before\n");
+}
+
+// The display: $region_highlight's entries in order, a later colour
+// replacing what came before, other attributes adding up; zle_highlight
+// for the buffer, special characters and the region; the defaults for
+// a yank and an isearch match.
+TEST(EditorM16, RegionHighlightColorsTheLine) {
+  Rig t;
+  t.sh.run("hl() { region_highlight=(\"1 3 fg=red,bold\" \"2 4 underline\" \"0 1 bg=blue\" "
+           "\"4 5 fg=green\" \"3 5 standout,fg=1\") }; zle -N hl; bindkey '^T' hl");
+  t.type("abcdef\x14");
+  EXPECT_NE(t.raw.find("> \x1b[44ma\x1b[49m\x1b[1m\x1b[31mb\x1b[4mc\x1b[0m\x1b[7m\x1b[31mde"
+                       "\x1b[27m\x1b[39mf"),
+            str::npos) << t.raw;
+  t.send("\r");
+  EXPECT_EQ(t.finish(), "abcdef");
+  // The next line starts without them.
+  t.type("abc");
+  EXPECT_EQ(t.raw.find("\x1b[44m"), str::npos) << t.raw;
+  t.send("\r");
+  t.finish();
+
+  t.sh.run("zle_highlight=(default:fg=green special:underline region:bg=red,bold)");
+  t.type("a\x16\x01" "bc\x00\x02\x02"s);
+  EXPECT_NE(t.raw.find("> \x1b[32ma\x1b[4m^A\x1b[24m\x1b[39m\x1b[1m\x1b[41mbc\x1b[0m"),
+            str::npos) << t.raw;
+  t.send("\r");
+  t.finish();
+  t.sh.run("zle_highlight=(none)");
+  t.type("a\x16\x01" "bc\x00\x02\x02"s);
+  EXPECT_NE(t.raw.find("> a^Abc\r"), str::npos) << t.raw;
+  t.send("\r");
+  t.finish();
+
+  t.sh.run("unset zle_highlight");
+  t.type("abc\x17\x19");
+  EXPECT_NE(t.raw.find("> \x1b[7mabc\x1b[27m"), str::npos) << t.raw;
+  t.send("\r");
+  t.finish();
+  t.hist.add("echo abc");
+  t.type("\x12" "ab");
+  EXPECT_NE(t.raw.find("> echo \x1b[4mab\x1b[24mc"), str::npos) << t.raw;
+  t.send("\x07\r");
+  t.finish();
+}
+
+// zle -F: a handler is called between keys when its descriptor is
+// readable, a widget (-w) as a hook with the descriptor as $1.
+TEST(EditorM16, FdHandlersRunBetweenKeys) {
+  Rig t;
+  int w[2], f[2];
+  ASSERT_EQ(::pipe(w), 0);
+  ASSERT_EQ(::pipe(f), 0);
+  t.sh.run("wh() { local line; read -r line <&$1; BUFFER+=\"<$WIDGET:$1:$line>\"; zle -F $1; "
+           "zle -R }; zle -N wh; zle -F -w " + s::to_string(w[0]) + " wh");
+  t.sh.run("fh() { local line; read -r line <&$1; hooklog+=(\"$*:$line:${+BUFFER}\"); zle -F $1 }; "
+           "zle -F " + s::to_string(f[0]) + " fh");
+  t.type("x");
+  ASSERT_EQ(::write(w[1], "data\n", 5), 5);
+  t.type_until("", "data");
+  ASSERT_EQ(::write(f[1], "more\n", 5), 5);
+  t.settle();
+  t.send("\r");
+  EXPECT_EQ(t.finish(), "x<wh:" + s::to_string(w[0]) + ":data>");
+  EXPECT_EQ(take_hook_log(t.sh), s::to_string(f[0]) + ":more:0\n");
+  EXPECT_EQ(t.sh.run("zle -F").out, "");
+  for (int fd : {w[0], w[1], f[0], f[1]}) ::close(fd);
+}
+
+TEST(EditorM16, ZleFAndTAsZsh) {
+  Shell sh;
+  auto r = sh.run("h(){}; zle -F 5 h; zle -F -w 7 h2; zle -F; echo --; zle -FL 5; echo $?; "
+                  "zle -FL 9; echo $?; zle -F 5 g; zle -F; zle -F 5; zle -F; zle -F 5; echo $?; "
+                  "zle -F x h; echo $?; zle -F -1 h; echo $?; zle -FL 5 h; echo $?; "
+                  "zle -F 1 2 3; echo $?; zle -F \"\" q; zle -F 0; zle -F 7");
+  EXPECT_EQ(r.out,
+            "zle -F 5 h\nzle -F -w 7 h2\n--\nzle -F 5 h\n0\n1\n"
+            "zle -F 5 g\nzle -F -w 7 h2\nzle -F -w 7 h2\n1\n1\n1\n1\n1\n");
+  EXPECT_NE(r.err.find("No handler installed for fd 5"), str::npos) << r.err;
+  EXPECT_NE(r.err.find("Bad file descriptor number for -F: x"), str::npos) << r.err;
+  EXPECT_NE(r.err.find("Bad file descriptor number for -F: -1"), str::npos) << r.err;
+  EXPECT_NE(r.err.find("too many arguments for -FL"), str::npos) << r.err;
+  EXPECT_NE(r.err.find("too many arguments for -F"), str::npos) << r.err;
+  r = sh.run("zle -T; echo $?; zle -T tc f; zle -TL; zle -T tc 'a b'; zle -TL tc; echo $?; "
+             "zle -TL xx; echo $?; zle -TL tc x; echo $?; zle -T xx f; echo $?; "
+             "zle -Tr xx; echo $?; zle -TL; echo end");
+  EXPECT_EQ(r.out, "1\nzle -T tc f\nzle -T tc 'a b'\n0\n1\n1\n1\n0\nend\n");
+  EXPECT_NE(r.err.find("too few arguments for option -T"), str::npos) << r.err;
+  EXPECT_NE(r.err.find("-T: no such transformation 'xx'"), str::npos) << r.err;
+  EXPECT_NE(r.err.find("too many arguments for option -T"), str::npos) << r.err;
+}
+
+// zle -T tc: the cursor moves and clears go through the function, its
+// $REPLY written instead.
+TEST(EditorM16, TcTransformation) {
+  Rig t;
+  t.sh.run("tcf() { REPLY=\"<$1${2:+:$2}>\" }; zle -T tc tcf");
+  t.type("ab");
+  EXPECT_NE(t.raw.find("\r<cd>> ab\r<RI:4>"), str::npos) << t.raw;
+  t.send("\r");
+  t.finish();
+  t.sh.run("zle -Tr tc");
+  t.type("ab");
+  EXPECT_EQ(t.raw.find("<cd>"), str::npos) << t.raw;
+  t.send("\r");
+  t.finish();
+}
+
 }  // namespace
 }  // namespace jfsh

@@ -91,6 +91,17 @@ struct ZleHooks {
   // NULL_GLOB (zsh's doexpansion: prefork, then globlist); null on an
   // error.
   func<opt<vec<str>>(const str& word)>                    expand_word;
+  // Calls shell function `fn` with `args` as a hook (zsh's callhookfunc;
+  // no editor parameters): a `zle -F` handler, the `zle -T tc` function.
+  // -1 when there is no such function.
+  func<int(const str& fn, const vec<str>& args)>          call_function;
+};
+
+// zle -F: a descriptor watched while a line is read, and its handler.
+struct FdWatch {
+  str  func;
+  int  fd     = -1;
+  bool widget = false;   // -w: the handler is a widget
 };
 
 struct Zle {
@@ -129,6 +140,15 @@ struct Zle {
   // The terminal editors draw on (zsh's SHTTY/shout), opened by the shell
   // at startup; -1 for standard output.
   int                     tty_out         = -1;
+  // $LASTWIDGET and $KEYS when the last read ended, for the next
+  // editor's.
+  str                     last_widget;
+  str                     last_keys;
+  // zle -F handlers, in the order added (zsh's watch_fds).
+  vec<FdWatch>            fd_watches;
+  // zle -T tc: the function terminal capabilities go through, if any
+  // (zsh's tcout_func_name).
+  opt<str>                tc_function;
 
   ZleHooks                hooks;
   const ParamTable*       params     = nullptr;

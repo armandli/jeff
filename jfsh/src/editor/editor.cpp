@@ -229,6 +229,8 @@ opt<str> Editor::run(str initial) {
   mRegionActive = false;
   mMessage.clear();
   mListing.clear();
+  mRegionHighlights.clear();
+  mIsearchMatch.reset();
   mMenuActive   = false;
   mListed       = false;
   mLastResult.reset();
@@ -242,7 +244,10 @@ opt<str> Editor::run(str initial) {
   mDone         = false;
   mDrawn        = false;
   mCursorRow    = 0;
-  // ($LASTWIDGET goes on from the last read: zsh's lbindk.)
+  // $LASTWIDGET goes on from the last read, the prompt's or vared's
+  // (zsh's lbindk is global).
+  mLastWidget = mZle.last_widget;
+  mKeys       = mZle.last_keys;   // $KEYS likewise (zsh's keybuf)
   mLastCompleting = false;
   mLocalKeymap.reset();
   mViRegister   = 0;
@@ -321,6 +326,13 @@ opt<str> Editor::run(str initial) {
     }
   }
   refresh();
+  // zleread: zle-line-init once the line is drawn (with $KEYMAP as the
+  // read starts), then zle-line-pre-redraw when the line isn't empty.
+  bool init_hook = mZle.is_widget("zle-line-init");
+  call_hook("zle-line-init");
+  bool pre_hook = not mBuf.text.empty() and mZle.is_widget("zle-line-pre-redraw");
+  if (pre_hook) redraw_hook();
+  if (init_hook or pre_hook) refresh();
 
   bool eof_key = false;
   while (not mDone) {
@@ -337,6 +349,8 @@ opt<str> Editor::run(str initial) {
     if (mEof) break;
     if (seq.empty()) continue;
     if (seq == "\x03") {                // Ctrl-C (VINTR): drop the line
+      // (zsh gets a signal, not a key: $KEYS is left empty.)
+      mKeys.clear();
       if (mZle.on_interrupt and not mZle.on_interrupt(*this)) continue;
       mInterrupted = true;
       mDone = true;
@@ -344,9 +358,12 @@ opt<str> Editor::run(str initial) {
     }
     // Ctrl-D (VEOF) on an empty line is EOF, whatever it is bound to.
     if (seq == "\x04" and mBuf.text.empty() and not mVared) {
+      mKeys = seq;
       // IGNORE_EOF: the read ends all the same, with a message; the shell
       // counts the ignored EOFs (zsh's zleread and use_exit_printed).
       mEofIgnored = mOpts.get(OPT_IGNOREEOF);
+      // (There zsh runs the key's widget, which says so: it is the last.)
+      if (mEofIgnored) mLastWidget = b ? b->widget : str("undefined-key");
       eof_key = true;
       mDone = true;
       break;
@@ -383,11 +400,18 @@ opt<str> Editor::run(str initial) {
     } else if (mViRecord and not in_vicmd() and mKeymap != mZle.keymap("viins")) {
       mViRecord = false;
     }
-    // zsh's zlecore: the line is drawn unless keys pushed back (a macro's,
-    // kungetct) are still to be read.  (Waiting for typed-ahead keys is
-    // only with $BAUD set: not done.)
+    // zsh's zlecore: zle-line-pre-redraw after each key's widget, then the
+    // line is drawn unless keys pushed back (a macro's, kungetct) are
+    // still to be read.  (Waiting for typed-ahead keys is only with $BAUD
+    // set: not done.)
+    redraw_hook();
     if (not mDone and mPending.empty()) refresh();
   }
+  // zle-line-finish when the line was accepted (not at EOF, ^C, send-break
+  // or an error); what it does to the line is what the read returns.
+  if (mDone and not mInterrupted and not eof_key and not mEof and not mQuit)
+    call_hook("zle-line-finish");
+  mIsearchMatch.reset();
 
   if (paste) write_out("\x1b[?2004l");
   if (mQuit) {
@@ -401,6 +425,9 @@ opt<str> Editor::run(str initial) {
     mListing.clear();
     exit_raw_mode();
     mReading = false;
+    mZle.last_widget = mLastWidget;
+    mZle.last_keys   = mKeys;
+    mRegionHighlights.clear();
     mZle.active = outer;
     return mDone ? opt<str>(str{}) : s::nullopt;
   }
@@ -408,12 +435,19 @@ opt<str> Editor::run(str initial) {
     finish_display();
     exit_raw_mode();
     mReading = false;
+    mZle.last_widget = mLastWidget;
+    mZle.last_keys   = mKeys;
+    mRegionHighlights.clear();
     mZle.active = outer;
     return s::nullopt;
   }
   finish_display();
   exit_raw_mode();
   mReading = false;
+  mZle.last_widget = mLastWidget;
+  mZle.last_keys   = mKeys;
+  // (zleread: the highlighting is no longer valid.)
+  mRegionHighlights.clear();
   mZle.active = outer;
   if (mEofIgnored) {
     s::fprintf(stderr, "\a%s\n", mOpts.login() ? "jfsh: use 'logout' to logout."
@@ -432,17 +466,35 @@ int Editor::read_byte(int timeout_ms) {
     if (mViRecord) mViRecording += static_cast<char>(c);
     return c;
   }
+  // zsh's raw_getbyte: after a poll that failed for some other reason
+  // than a signal, the `zle -F` descriptors aren't trusted any more.
+  bool errtry = false;
   for (;;) {
-    struct pollfd fds[2] = {{mIn, POLLIN, 0}, {mWakeFd, POLLIN, 0}};
-    nfds_t nfds = (mWakeFd >= 0 and mWake) ? 2 : 1;
-    int r = ::poll(fds, nfds, timeout_ms);
+    // The terminal, the wake descriptor (when there is none, -1, which
+    // poll leaves alone) and the zle -F ones, if any (only then on the
+    // heap).
+    struct pollfd base[2] = {{mIn, POLLIN, 0}, {mWake ? mWakeFd : -1, POLLIN, 0}};
+    vec<struct pollfd> with_watches;
+    struct pollfd* fds = base;
+    s::size_t nfds = 2;
+    if (not errtry and not mZle.fd_watches.empty()) {
+      with_watches.assign(base, base + 2);
+      for (const auto& w : mZle.fd_watches) with_watches.push_back({w.fd, POLLIN, 0});
+      fds  = with_watches.data();
+      nfds = with_watches.size();
+    }
+    int r = ::poll(fds, static_cast<nfds_t>(nfds), timeout_ms);
     if (r == 0) return -1;
     if (r < 0) {
       if (errno == EINTR) continue;
+      if (not errtry and nfds > 2) {
+        errtry = true;
+        continue;
+      }
       mEof = true;
       return -1;
     }
-    if (nfds == 2 and (fds[1].revents & POLLIN)) {
+    if (fds[1].revents & POLLIN) {
       // A signal arrived: let the shell act on it with the terminal in
       // its normal mode, then put the prompt and line back.
       exit_raw_mode();
@@ -468,7 +520,35 @@ int Editor::read_byte(int timeout_ms) {
       if (mViRecord) mViRecording += static_cast<char>(c);
       return c;
     }
+    // (A copy: a handler may read keys, and so poll again.)
+    vec<short> ready;
+    for (s::size_t i = 2; i < nfds; ++i) ready.push_back(fds[i].revents);
+    run_fd_handlers(ready);
   }
+}
+
+// zsh's raw_getbyte: each handler whose descriptor is ready (or has an
+// error, hung up, or isn't open) is called with the descriptor; a widget
+// (-w) as a hook, a function with `err`, `hup` or `nval` after it as the
+// case is.  The list is copied first: a handler may take itself off.
+void Editor::run_fd_handlers(const vec<short>& ready) {
+  vec<FdWatch> watches = mZle.fd_watches;
+  for (s::size_t i = 0; i < watches.size() and i < ready.size(); ++i) {
+    short ev = ready[i];
+    if (not (ev & (POLLIN | POLLERR | POLLHUP | POLLNVAL))) continue;
+    str fd = s::to_string(watches[i].fd);
+    if (watches[i].widget) {
+      call_hook(watches[i].func, {fd});
+      continue;
+    }
+    vec<str> args{fd};
+    if (ev & POLLERR)  args.emplace_back("err");
+    if (ev & POLLHUP)  args.emplace_back("hup");
+    if (ev & POLLNVAL) args.emplace_back("nval");
+    if (mZle.hooks.call_function) mZle.hooks.call_function(watches[i].func, args);
+  }
+  // A handler may have invalidated the display (zle -I).
+  if (not mDrawn) refresh();
 }
 
 int Editor::keytimeout() const {
@@ -683,6 +763,42 @@ bool Editor::call_widget(strv name, vec<str> args, bool set_bindk, bool nolast) 
   return ok;
 }
 
+void Editor::call_hook(strv name, vec<str> args) {
+  if (not mReading) return;
+  str w = mZle.resolve_widget(name);
+  if (w.empty()) return;
+  bool was_done = mDone, was_interrupted = mInterrupted;
+  str saved = s::exchange(mWidget, str(name));   // execzlefunc's set_bindk
+  mWidgetArgs = s::move(args);
+  // (A failure doesn't ring the bell: handlefeep is zlecore's.)
+  ++mRunDepth;
+  dispatch(w);
+  --mRunDepth;
+  mWidget     = s::move(saved);
+  mLastWidget = str(name);
+  // zlecallhook puts errflag back but for an interrupt: an error in the
+  // hook leaves the line alone; send-break in it ends the line.
+  if (mInterrupted and not was_interrupted and not mSentBreak) {
+    mInterrupted = was_interrupted;
+    mDone        = was_done;
+  }
+}
+
+void Editor::redraw_hook() {
+  if (not mZle.is_widget("zle-line-pre-redraw")) return;
+  str widget = mWidget, last = mLastWidget;
+  call_hook("zle-line-pre-redraw", {"zle-line-pre-redraw"});
+  mWidget     = s::move(widget);
+  mLastWidget = s::move(last);
+}
+
+// zsh's selectkeymap: a change of name while the line is read (not the
+// selection a read starts with) runs zle-keymap-select, the old name its
+// argument.
+void Editor::keymap_changed(const str& old) {
+  if (mReading and old != mKeymapName) call_hook("zle-keymap-select", {old});
+}
+
 void Editor::set_widget_flag(strv flag) {
   if (flag == "kill")            mWidgetFlags |= 1;
   else if (flag == "yank")       mWidgetFlags |= 2;
@@ -707,8 +823,9 @@ bool Editor::select_keymap(strv name) {
   auto km = mZle.keymap(name);
   if (not km) return false;
   mKeymap = km;
-  mKeymapName = str(name);
+  str old = s::exchange(mKeymapName, str(name));
   mLocalKeymap.reset();
+  keymap_changed(old);
   return true;
 }
 
@@ -965,7 +1082,11 @@ bool Editor::w_quoted_insert() {
 }
 
 bool Editor::w_bracketed_paste() {
-  mBuf.insert(read_paste());
+  str text = read_paste();
+  // (Where it went, as for a yank: zle_highlight's paste shows it.)
+  mYankB = mYankCs = mBuf.cursor;
+  mBuf.insert(text);
+  mYankE = mBuf.cursor;
   return true;
 }
 
@@ -1559,7 +1680,7 @@ bool Editor::is_yank_widget(strv name) {
 }
 
 bool Editor::w_clear_screen() {
-  write_out("\x1b[H\x1b[2J");
+  write_out(tc("cl"));
   mDrawn = false;
   mCursorRow = 0;
   return true;
@@ -1644,7 +1765,10 @@ void Editor::set_history_line(int index) {
   mHistIndex = index;
   if (auto it = mHistEdits.find(index); it != mHistEdits.end()) mBuf.text = it->second;
   else mBuf.text = index < size ? e[static_cast<s::size_t>(index)].text : str{};
+  // setline's ZSL_TOEND: at the end, on the last character in vicmd.
   mBuf.cursor = mBuf.text.size();
+  if (mBuf.cursor > 0 and in_vicmd()) mBuf.cursor = prev_char(mBuf.text, mBuf.cursor);
+  call_hook("zle-history-line-set");   // zle_setline
 }
 
 bool Editor::history_matches(int index, strv prefix) const {
@@ -1921,8 +2045,16 @@ bool Editor::incremental_search(bool backward) {
       }
     }
   };
+  // zsh's doisearch puts each match's line in with zle_setline, the same
+  // line too: zle-history-line-set runs with the cursor at its end, then
+  // the cursor goes to the match.
   auto show = [&](const State& s) {
-    if (s.index != mHistIndex) set_history_line(s.index);
+    if (s.index != mHistIndex) {
+      set_history_line(s.index);
+    } else {
+      mBuf.cursor = mBuf.text.size();
+      call_hook("zle-history-line-set");
+    }
     mBuf.cursor = s::min(s.pos + (s.fwd ? s.pattern.size() : 0), mBuf.text.size());
   };
 
@@ -1940,15 +2072,39 @@ bool Editor::incremental_search(bool backward) {
   select_keymap("main");
   mLocalKeymap = mZle.keymap("isearch");
 
+  // What `zle -M` in the hooks showed: below the search's status line,
+  // and left there when the search ends.
+  str hook_message;
+  // The end of the search (zsh's doisearch after its loop): no status
+  // line, zle-isearch-exit, zle-line-pre-redraw.
+  auto end_search = [&] {
+    mIsearchMatch.reset();
+    mMessage = hook_message;
+    call_hook("zle-isearch-exit");
+    redraw_hook();
+  };
   for (;;) {
-    mMessage = str(st.failed ? "failing " : "") + (backward ? "bck-i-search: " : "fwd-i-search: ")
-             + status_text(st.pattern) + "_";
+    str status = str(st.failed ? "failing " : "") + (backward ? "bck-i-search: " : "fwd-i-search: ")
+               + status_text(st.pattern) + "_";
+    // The match is highlighted (zle_highlight's isearch).
+    mIsearchMatch.reset();
+    if (not st.failed and not st.pattern.empty() and st.pos < mBuf.text.size())
+      mIsearchMatch = s::pair{st.pos, s::min(st.pos + st.pattern.size(), mBuf.text.size())};
+    mMessage = status;
+    call_hook("zle-isearch-update");
+    if (mMessage != status) hook_message = mMessage;
+    redraw_hook();
+    mMessage = hook_message.empty() ? status : status + "\n" + hook_message;
     refresh();
     const KeyBinding* b = nullptr;
     str seq = read_binding(b);
-    if (mEof) return false;
+    if (mEof) {
+      mIsearchMatch.reset();
+      return false;
+    }
     if (seq == "\x03") {
       if (mZle.on_interrupt and not mZle.on_interrupt(*this)) continue;
+      mIsearchMatch.reset();
       mMessage.clear();
       mInterrupted = true;
       mDone = true;
@@ -2057,10 +2213,11 @@ bool Editor::incremental_search(bool backward) {
       set_history_line(orig_index);
       mBuf.text   = orig_text;
       mBuf.cursor = orig_cursor;
+      end_search();
       return true;
     } else {
       if (not st.pattern.empty()) mLastIsearch = st.pattern;
-      mMessage.clear();
+      end_search();
       // The accepting widgets end the search and run in it (exitfn);
       // accept-search only ends it.
       static const uset<str> accepts = {
@@ -2338,10 +2495,11 @@ opt<str> Editor::read_command_name(strv prompt) {
   auto saved_local = mLocalKeymap;
   auto restore = [&] {
     mKeymap = saved_keymap;
-    mKeymapName = saved_name;
+    str old = s::exchange(mKeymapName, saved_name);
     mLocalKeymap = saved_local;
     mMessage.clear();
     if (listed) mListing.clear();
+    keymap_changed(old);
   };
   if (not select_keymap("main")) select_keymap(".safe");
   mLocalKeymap = mZle.keymap("command");
@@ -2478,10 +2636,11 @@ bool Editor::w_execute_last_named_cmd() {
 }
 
 bool Editor::w_vi_cmd_mode() {
-  if (in_vicmd()) return false;
+  // The keymap first, so zle-keymap-select sees the cursor where insert
+  // mode left it (zsh's vicmdmode).
+  if (in_vicmd() or not select_keymap("vicmd")) return false;
   // Leaving insert mode: the cursor steps back onto the last character.
   if (mBuf.cursor > line_start(mBuf.cursor)) mBuf.cursor = prev_char(mBuf.text, mBuf.cursor);
-  select_keymap("vicmd");
   mUndoGroup = 0;
   mBuf.overwrite = false;
   if (mViRecord and not mViReplaying) {
