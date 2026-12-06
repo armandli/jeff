@@ -130,12 +130,12 @@ Executor::~Executor() {
   set_pattern_disables(nullptr);
 }
 
-int Executor::exec(const CompiledProgram& prog) {
+int Executor::exec(const CompiledProgram& prog, bool exiting) {
   if (prog.empty()) return 0;
   ExecState es;
   es.prog = &prog;
   es.pc   = 0;
-  return exec_list(es, EF_NONE);
+  return exec_list(es, exiting ? EF_EXITING : EF_NONE);
 }
 
 // Comments are always recognized in scripts, sourced files, eval and -c
@@ -170,7 +170,8 @@ void Executor::report_parse_error(const ShellError& e) {
   s::fputs(text.c_str(), stderr);
 }
 
-int Executor::exec_string(strv src, bool by_line, int first_line, bool shell_input) {
+int Executor::exec_string(strv src, bool by_line, int first_line, bool shell_input,
+                          bool exiting) {
   auto parse_failed = [&](const ShellError& e) {
     report_parse_error(e);
     mParseFailed = true;
@@ -181,7 +182,7 @@ int Executor::exec_string(strv src, bool by_line, int first_line, bool shell_inp
   if (not by_line) {
     auto prog = parse_string(src, first_line, shell_input);
     if (not prog) return parse_failed(prog.error());
-    return exec_parsed(**prog);
+    return exec_parsed(**prog, exiting);
   }
   StringDepth depth{*this};
   StringInputSource in{str(src), first_line};
@@ -227,9 +228,9 @@ int Executor::exec_string(strv src, bool by_line, int first_line, bool shell_inp
   return end_string(rc);
 }
 
-int Executor::exec_parsed(const CompiledProgram& prog) {
+int Executor::exec_parsed(const CompiledProgram& prog, bool exiting) {
   StringDepth depth{*this};
-  int rc = exec(prog);
+  int rc = exec(prog, exiting);
   // A -c string that an error or an interrupt ended (not `${x?}`) leaves
   // zsh's errflag set, and dotrapargs then runs no EXIT trap.  (A script's
   // loop clears it first.)
@@ -652,6 +653,7 @@ int Executor::exec_simple_command(vec<str>&         args,
   // redirections are applied and the assignments in front of it are made
   // (`x=1 typeset y=$x`): see finish_typeset below.
   vec<Assignment> typeset_arrays;
+  vec<s::size_t>  typeset_array_tail;   // their words, counted from the end
   str typeset_traced;   // xtrace shows them as assignments
   int typeset_failed = 1;   // the status when they fail
   auto expand_typeset_args = [&] {
@@ -688,7 +690,8 @@ int Executor::exec_simple_command(vec<str>&         args,
           return false;
         }
         // `typeset a+=(…)` is refused by typeset (`a+` is no name), as in zsh.
-        args.insert(at, a.append ? a.name + "+" : a.name);
+        at = args.insert(at, a.append ? a.name + "+" : a.name);
+        typeset_array_tail.push_back(static_cast<s::size_t>(at - args.begin()));
         typeset_arrays.push_back(s::move(a));
       } else {
         // An element keeps its (expanded) subscript: typeset decides.
@@ -696,6 +699,7 @@ int Executor::exec_simple_command(vec<str>&         args,
         args.insert(at, name + (a.append ? "+=" : "=") + a.value);
       }
     }
+    for (auto& k : typeset_array_tail) k = args.size() - k;
     return true;
   };
 
@@ -970,11 +974,26 @@ int Executor::exec_simple_command(vec<str>&         args,
       if (fake_exec) mFakeExec = true;
       rc = call_function(body, args);
     } else {
-      // `typeset -r a=(…)`: the value goes in although -r was just given.
-      vec<bool> was_readonly;
+      // `typeset -r a=(…)`: the value goes in although -r was just given,
+      // and into a read-only one typeset made anew: of another type (zsh's
+      // typeset_single on a change of type) or a local hiding it.
+      constexpr s::uint32_t ARRAYS = PM_ARRAY | PM_HASH;
+      struct Before {
+        s::uint32_t kind  = 0;
+        int         scope = -1;
+        bool        readonly = false;
+        bool        hash     = false;   // a set association
+      };
+      vec<Before> before;
       for (const auto& a : typeset_arrays) {
-        auto p = mCtx.params.lookup(a.name);
-        was_readonly.push_back(p and p->get().is_readonly());
+        Before b;
+        if (auto p = mCtx.params.lookup(a.name)) {
+          b.kind     = p->get().flags & ARRAYS;
+          b.scope    = p->get().scope;
+          b.readonly = p->get().is_readonly();
+          b.hash     = p->get().is_set() and p->get().is_hash();
+        }
+        before.push_back(b);
       }
       mTrapReturned = false;
       mTrapAbort.reset();
@@ -984,7 +1003,14 @@ int Executor::exec_simple_command(vec<str>&         args,
       // `zstyle -e` value): a copy keeps its state until it returns.
       auto failures = mCtx.params.lookup_failures;
       if (fake_exec) mFakeExec = true;
+      vec<ExecContext::TypesetArray> arrays;
+      for (s::size_t k = 0; k < typeset_arrays.size(); ++k)
+        arrays.push_back({&typeset_arrays[k], typeset_array_tail[k], false});
+      auto outer_arrays = s::exchange(mCtx.typeset_arrays, s::move(arrays));
       rc = mod_def ? BuiltinFn(defp->fn)(args, mCtx) : defp->fn(args, mCtx);
+      vec<bool> done;
+      for (const auto& t : mCtx.typeset_arrays) done.push_back(t.done);
+      mCtx.typeset_arrays = s::move(outer_arrays);
       // A failed autoload of a parameter it set (`read exnosuch`): the
       // assignment failed, so the builtin did (zsh's setsparam returns NULL).
       if (rc == 0 and mCtx.params.lookup_failures != failures and mCtx.lookup_failing()) rc = 1;
@@ -1036,18 +1062,26 @@ int Executor::exec_simple_command(vec<str>&         args,
       mTrapReturned = false;
       mTrapAbort.reset();
       for (s::size_t k = 0; k < typeset_arrays.size() and rc == 0; ++k) {
+        if (done[k]) continue;   // typeset assigned it
         const auto& a = typeset_arrays[k];
         auto p = mCtx.params.lookup(a.name);
-        bool lift = p and p->get().is_readonly() and not was_readonly[k];
+        const Before& b = before[k];
+        bool lift = p and p->get().is_readonly()
+                    and (not b.readonly or (p->get().flags & ARRAYS) != b.kind
+                         or p->get().scope != b.scope);
         if (lift) p->get().flags &= ~PM_READONLY;
         auto r = mCtx.params.set_array(a.name, a.elements, a.append);
         if (lift) {
           if (auto q = mCtx.params.lookup(a.name)) q->get().flags |= PM_READONLY;
         }
         if (not r) {
-          // As zsh's zerr in assignaparam: the command line ends, with
-          // typeset's status (0) left as it was.
+          // As zsh's zerr in assignaparam: the command line ends; typeset
+          // fails when it kept the association (zsh's typeset_single gets
+          // nothing back), not for one it made.
           zwarn(r.error().message);
+          auto q = mCtx.params.lookup(a.name);
+          if (b.hash and q and q->get().scope == b.scope)
+            rc = mCtx.last_exit = 1;
           mCtx.aborting = true;
           break;
         }
@@ -1152,7 +1186,7 @@ int Executor::exec_list(ExecState& es, ExecFlags flags) {
         // zsh (`false &`); what it runs inside still does.
         ExecState se{es.prog, es.pc};
         exit_child(exec_sublist(se, static_cast<ExecFlags>(
-                                      EF_NOERRCHECK | (lone ? +EF_NOFORK : 0))));
+                                      EF_NOERRCHECK | EF_EXITING | (lone ? +EF_NOFORK : 0))));
       } else if (disown) {
         mCtx.last_bg_pid = pid;
         rc = mCtx.last_exit = 0;
@@ -1175,10 +1209,10 @@ int Executor::exec_list(ExecState& es, ExecFlags flags) {
         rc = mCtx.last_exit = 0;
       }
     } else {
-      // The last list of a forked child's own commands: zsh execs its last
-      // command in place of the child (see mExecLastNext).
-      mFinalList = (wc_list_flags(w) & WC_LIST_END) and mPlineDepth + 1 == mChildTopDepth;
-      rc = exec_sublist(es, flags);
+      // Only the last list of an exiting one is (zsh's execlist).
+      bool last = (flags & EF_EXITING) and (wc_list_flags(w) & WC_LIST_END);
+      rc = exec_sublist(es, static_cast<ExecFlags>((flags & ~EF_EXITING)
+                                                   | (last ? +EF_EXITING : 0)));
     }
     es.pc = end;
     if (mCtx.exiting) return mCtx.exit_val;
@@ -1275,7 +1309,6 @@ void Executor::on_command_error(int rc) {
 int Executor::exec_sublist(ExecState& es, ExecFlags flags) {
   int  rc   = 0;
   bool skip = false;
-  bool final_list = s::exchange(mFinalList, false);
   // A failed autoload's mark lasts as long as the error it came with: a
   // command run with no error pending starts without it.
   if (not mCtx.aborting) mCtx.lookup_error = false;
@@ -1295,9 +1328,12 @@ int Executor::exec_sublist(ExecState& es, ExecFlags flags) {
       if (exempt) { ++mCtx.noerrexit; ++mCtx.noerrreturn; }
       mSimpleSublist = f & WC_SUBLIST_SIMPLE;
       mTimeNext = f & WC_SUBLIST_TIMED;
-      mExecLastNext = final_list and type == WC_SUBLIST_END
-                      and not (f & (WC_SUBLIST_NOT | WC_SUBLIST_TIMED));
-      rc = exec_pline(es, static_cast<ExecFlags>(flags & ~EF_NOERRCHECK));
+      // The last pipeline of an exiting list, not negated nor timed, may
+      // run in place of the shell (zsh's execpline with last1).
+      bool exiting = (flags & EF_EXITING) and type == WC_SUBLIST_END
+                     and not (f & (WC_SUBLIST_NOT | WC_SUBLIST_TIMED | WC_SUBLIST_TIMED_NOT));
+      rc = exec_pline(es, static_cast<ExecFlags>((flags & ~(EF_NOERRCHECK | EF_EXITING))
+                                                 | (exiting ? +EF_EXITING : 0)));
       if (exempt) { --mCtx.noerrexit; --mCtx.noerrreturn; }
       // `time ! pipeline`, inside the `time`.
       if ((f & WC_SUBLIST_TIMED_NOT) and not mCtx.lookup_failing()) {
@@ -1349,7 +1385,6 @@ int Executor::exec_sublist(ExecState& es, ExecFlags flags) {
 // last one.
 int Executor::exec_pline(ExecState& es, ExecFlags flags) {
   bool timed = s::exchange(mTimeNext, false);
-  bool exec_last = s::exchange(mExecLastNext, false);
   struct Depth {
     explicit Depth(int& count) : d(count) { ++d; }
     ~Depth() { --d; }
@@ -1363,11 +1398,7 @@ int Executor::exec_pline(ExecState& es, ExecFlags flags) {
     print_shell_times(mCtx.params);
     return 0;
   }
-  // A forked child's last command, which zsh would exec in its place
-  // (no job of its own: what it used is the child's, reported by the
-  // parent), isn't reported.
-  bool exec_in_place = exec_last and wc_pipe_count(es.peek()) == 1;
-  bool watch = timed or (not exec_in_place and reporting());
+  bool watch = timed or reporting();
   if (not watch) return exec_pline_stages(es, flags);
   mJobTimings.push_back(JobTiming{{}, mPlineDepth, timed});
   int rc = exec_pline_stages(es, flags);
@@ -1538,7 +1569,8 @@ int Executor::exec_pline_stages(ExecState& es, ExecFlags flags) {
       return 1;
     }
     if (pid == 0) {
-      auto stage_flags = static_cast<ExecFlags>(flags | EF_NOFORK);
+      // The stage's child is done with its command (zsh's last1 = forked).
+      auto stage_flags = static_cast<ExecFlags>(flags | EF_NOFORK | EF_EXITING);
       if (async and jc and mCtx.opts.get(OPT_BGNICE)) {
         errno = 0;
         [[maybe_unused]] int r = ::nice(5);
@@ -1632,7 +1664,8 @@ int Executor::exec_pline_stages(ExecState& es, ExecFlags flags) {
     // job != thisjob), until the wait for them below.
     if (auto j = mCtx.jobs.get(jid)) j->get().flags |= JOB_CURSH;
     ExecState se{es.prog, stages[n - 1].start};
-    last_rc = exec_cmd(se, static_cast<ExecFlags>((flags & ~EF_NOFORK) | EF_PIPELAST));
+    last_rc = exec_cmd(se, static_cast<ExecFlags>((flags & ~(EF_NOFORK | EF_EXITING))
+                                                  | EF_PIPELAST));
     s::fflush(nullptr);
     mPipeLast          = outer;
     mCtx.pipeline_pgid = outer_pgid;
@@ -1756,12 +1789,15 @@ int Executor::exec_compound(ExecState& es, ExecFlags flags, bool simple) {
   // empties $_ from its start; a simple sublist (WC_SUBLIST_SIMPLE, zsh's
   // execsimple) leaves it.  A function definition sees to its own.
   if (wc_code(head) != WC_FUNCDEF and not simple) mCtx.underscore.clear();
+  // The shell is done after it (EF_EXITING): the list a `{ }`, if, case,
+  // for or `always` runs last is too (zsh's do_exec).
+  bool exiting = flags & EF_EXITING;
   switch (wc_code(head)) {
-    case WC_IF:       return exec_if(es, head);
+    case WC_IF:       return exec_if(es, head, exiting);
     case WC_WHILE:    return exec_while(es, head);
-    case WC_FOR:      return loop_status(exec_for(es, head));
+    case WC_FOR:      return loop_status(exec_for(es, head, exiting));
     case WC_FOR_COND: return loop_status(exec_for_cond(es, head));
-    case WC_CASE:     return exec_case(es, head);
+    case WC_CASE:     return exec_case(es, head, exiting);
     case WC_SELECT:   return exec_select(es, head);
     case WC_REPEAT:   return loop_status(exec_repeat(es, head));
     case WC_SUBSH:    return exec_subsh(es, head, flags);
@@ -1774,10 +1810,18 @@ int Executor::exec_compound(ExecState& es, ExecFlags flags, bool simple) {
       return rc;
     }
     case WC_ARITH:    return exec_arith(es, head);
-    case WC_TRY:      return exec_always(es, head);
+    case WC_TRY:      return exec_always(es, head, exiting);
+    case WC_TIMED: {
+      // `a | time b`: the timed sublist, whose failure is the pipeline's
+      // (zsh's exectime runs execpline, not execlist).
+      s::size_t end = es.pc + wc_cmd_skip(head);
+      int rc = exec_sublist(es, EF_NOERRCHECK);
+      es.pc = end;
+      return rc;
+    }
     case WC_CURSH: {
       s::size_t end = es.pc + wc_cmd_skip(head);
-      int rc = exec_list(es, EF_NONE);
+      int rc = exec_list(es, exiting ? EF_EXITING : EF_NONE);
       es.pc = end;
       return rc;
     }
@@ -1833,14 +1877,17 @@ int Executor::exec_simple_cmd(ExecState& es, ExecFlags flags, bool simple) {
 
 // if := WC_IF(HEAD, skip) branch+; the first branch whose condition
 // succeeds runs.  With none, the status is 0.
-int Executor::exec_if(ExecState& es, WordCode head) {
+int Executor::exec_if(ExecState& es, WordCode head, bool exiting) {
   s::size_t end = es.pc + wc_cmd_skip(head);
   int rc = 0;
   while (es.pc < end) {
     WordCode branch = es.fetch();
     s::size_t next = es.pc + wc_cmd_skip(branch);
+    // (The conditions aren't the last thing the shell does; the
+    // branches can be.)
+    ExecFlags body = exiting ? EF_EXITING : EF_NONE;
     if (wc_cmd_type(branch) == WC_IF_ELSE) {
-      rc = exec_list(es, EF_NONE);
+      rc = exec_list(es, body);
       break;
     }
     ++mCtx.noerrexit;
@@ -1853,7 +1900,7 @@ int Executor::exec_if(ExecState& es, WordCode head) {
       break;
     }
     if (status == 0) {
-      rc = exec_list(es, EF_NONE);
+      rc = exec_list(es, body);
       break;
     }
     es.pc = next;
@@ -1920,7 +1967,7 @@ bool Executor::loop_values(ExecState& es, WordCode head,
 
 // for := WC_FOR(IN|ARGS, skip) words(names) [words(values)] body.  With
 // several names each pass takes that many values; missing ones are empty.
-int Executor::exec_for(ExecState& es, WordCode head) {
+int Executor::exec_for(ExecState& es, WordCode head, bool exiting) {
   s::size_t end = es.pc + wc_cmd_skip(head);
   vec<str> names, values;
   if (not loop_values(es, head, names, values)) {
@@ -1943,7 +1990,9 @@ int Executor::exec_for(ExecState& es, WordCode head) {
       break;
     }
     es.pc = body;
-    rc = exec_list(es, EF_NONE);
+    // The last pass may be the shell's last command (zsh's execfor).
+    bool last = exiting and i + names.size() >= values.size();
+    rc = exec_list(es, last ? EF_EXITING : EF_NONE);
     if (loop_done()) break;
   }
   --mCtx.loop_depth;
@@ -2056,7 +2105,7 @@ const CompiledPattern& Executor::kept_pattern(const CompiledProgram& prog, s::si
 // case := WC_CASE(HEAD, skip) WC_STRING(subject) arm*.  After a matching
 // arm, `;;` ends the case, `;&` runs the next arm's body unconditionally
 // and `;|` goes on testing the arms after it.
-int Executor::exec_case(ExecState& es, WordCode head) {
+int Executor::exec_case(ExecState& es, WordCode head, bool exiting) {
   s::size_t end = es.pc + wc_cmd_skip(head);
   Expander ex{*this, mCtx};
   // An error in the word or a pattern ends the line with status 0, as no
@@ -2122,7 +2171,9 @@ int Executor::exec_case(ExecState& es, WordCode head) {
       es.pc = next;
       continue;
     }
-    rc = exec_list(es, EF_NONE);
+    // Only an arm ended by `;;` can be the shell's last (zsh's execcase).
+    bool last = exiting and wc_case_end(arm) == WC_CASE_BREAK;
+    rc = exec_list(es, last ? EF_EXITING : EF_NONE);
     if (interrupted() or wc_case_end(arm) == WC_CASE_BREAK) break;
     fall  = wc_case_end(arm) == WC_CASE_FALL;
     es.pc = next;
@@ -2301,18 +2352,23 @@ int Executor::exec_repeat(ExecState& es, WordCode head) {
 
 // subsh := WC_SUBSH(0, skip) body, run in a forked copy of the shell.
 // With EF_NOFORK (already in a child of its own: a pipeline stage, a lone
-// background job) the body runs in that child without another fork.
+// background job) the body runs in that child without another fork; as
+// the last thing the shell does (EF_EXITING) with no trap set, in the
+// shell itself, which becomes the subshell (zsh's fake exec).  Either way
+// the body is the last the process runs.
 int Executor::exec_subsh(ExecState& es, WordCode head, ExecFlags flags) {
   s::size_t end = es.pc + wc_cmd_skip(head);
-  pid_t pid = (flags & EF_NOFORK) ? 0 : fork_command(flags, ChildKind::Subshell);
+  bool in_place = (flags & EF_EXITING) and not (flags & EF_NOFORK) and runs_in_place();
+  pid_t pid = (flags & EF_NOFORK) or in_place ? 0 : fork_command(flags, ChildKind::Subshell);
   if (pid < 0) {
     es.pc = end;
     return 1;
   }
+  if (in_place) enter_child(ChildKind::Subshell);
   // A foreground pipeline's stage kept every trap; as the subshell it is,
   // it resets them now.
-  if (pid == 0 and s::exchange(mStageChild, false)) enter_child(ChildKind::Subshell);
-  if (pid == 0) exit_child(exec_list(es, EF_NONE));
+  if (pid == 0 and s::exchange(mStageChild, false)) enter_child(ChildKind::Subshell, true);
+  if (pid == 0) exit_child(exec_list(es, EF_EXITING));
   es.pc = end;
   return wait_command(pid);
 }
@@ -2800,7 +2856,7 @@ int Executor::exec_arith(ExecState& es, WordCode) {
 // first block is held too, as $TRY_BLOCK_ERROR: the always block may clear
 // it to go on.  The status is the first block's, also for a `return` in the
 // always block.  An exit that leaves at once (exit_now) skips the block.
-int Executor::exec_always(ExecState& es, WordCode head) {
+int Executor::exec_always(ExecState& es, WordCode head, bool exiting) {
   s::size_t end    = es.pc + wc_cmd_skip(head);
   s::size_t always = body_end(*es.prog, es.pc);
   mCtx.interrupt = false;
@@ -2821,7 +2877,7 @@ int Executor::exec_always(ExecState& es, WordCode head) {
   mCtx.returning   = false;
   mCtx.exiting     = false;
   es.pc = always;
-  exec_list(es, EF_NONE);
+  exec_list(es, exiting ? EF_EXITING : EF_NONE);
   es.pc = end;
   // As in zsh, an error in the always block itself is dropped unless the
   // first block's still stands; so is an interrupt.
@@ -3017,7 +3073,7 @@ int Executor::procsubst_in(strv src, Pid* child) {
     ::close(pfd[1]);
     if (not jc) stdin_from_null();
     mCtx.eval_context.emplace_back("outsubst");   // $ZSH_EVAL_CONTEXT
-    exit_child(exec_string(src));
+    exit_child(exec_string(src, false, 1, false, true));
   }
   if (child) *child = pid;
   ::close(pfd[1]);
@@ -3045,7 +3101,7 @@ int Executor::procsubst_out(strv src, Pid* child) {
     ::dup2(pfd[0], 0);
     ::close(pfd[0]);
     mCtx.eval_context.emplace_back("insubst");   // $ZSH_EVAL_CONTEXT
-    exit_child(exec_string(src));
+    exit_child(exec_string(src, false, 1, false, true));
   }
   if (child) *child = pid;
   ::close(pfd[0]);
@@ -3068,7 +3124,7 @@ str Executor::procsubst_eq(strv src) {
     ::close(fd);
     if (not jc) stdin_from_null();
     mCtx.eval_context.emplace_back("equalsubst");   // $ZSH_EVAL_CONTEXT
-    exit_child(exec_string(src));
+    exit_child(exec_string(src, false, 1, false, true));
   }
   int status = 0;
   while (::waitpid(pid, &status, 0) < 0 and errno == EINTR) {}
@@ -4945,12 +5001,18 @@ int Executor::run_external(const vec<str>& args,
   // Builtins write through stdio; flush so their output precedes the child's.
   s::fflush(nullptr);
 
-  // EF_NOFORK: last command in `-c` string or last stage in a subshell runs
-  // on this process directly, unless an `=(…)` file has to be removed once
-  // it is done.
+  // EF_NOFORK (a forked pipeline stage or background job): the command
+  // runs in this process, unless an `=(…)` file has to be removed once it
+  // is done.  So does the shell's last command (EF_EXITING) with no trap
+  // set and no process substitution of its own (zsh's havefiles).
   bool tmp_files = mPsubst and not mPsubst->tmp_files.empty();
-  if ((flags & EF_NOFORK) and not tmp_files) {
-    leave_shell(false);
+  bool substs    = tmp_files or (mPsubst and not mPsubst->open_fds.empty());
+  bool in_place  = (flags & EF_NOFORK) ? not tmp_files
+                 : (flags & EF_EXITING) and runs_in_place() and not substs;
+  if (in_place) {
+    // The shell itself becomes the command: its signals as a forked
+    // command's (zsh's entersubsh with ESUB_FAKE).
+    if (not (flags & EF_NOFORK)) enter_child(ChildKind::Other);
     exec_external_child(args, assigns, redirs, s::move(found), traced, flags);
   }
 
@@ -5019,6 +5081,9 @@ void Executor::exec_external_child(const vec<str>&         args,
                                    ExecFlags               flags) {
   SavedFds saved;
   if (not redirs.empty() and not apply_redirects(redirs, saved, flags)) _exit(1);
+  // Run in place of the shell itself: one level fewer (after the
+  // redirections, whose `<(…)` still sees the shell's level).
+  leave_shell(false);
   if (not assigns.empty()) {
     mCtx.params.push_scope(/*prefix=*/true);
     str ps4 = traced ? trace_prompt() : str{};
@@ -5324,12 +5389,12 @@ void Executor::fill_command_hash(bool keep) {
 
 // ---- Job control and signals -----------------------------------------------
 
-void Executor::enter_child(ChildKind kind) {
+void Executor::enter_child(ChildKind kind, bool again) {
   sigset_t keep = mCtx.signals.child_reset(kind, mCtx.opts.get(OPT_POSIXTRAPS));
+  if (not again) ++mCtx.zsh_subshell;
   // The parent's jobs' times aren't the child's; its own commands run at
   // the next pipeline depth.
   mJobTimings.clear();
-  mChildTopDepth = mPlineDepth + 1;
   mCtx.jobs.clear();
   mExitTrapRan = false;
   // A `[[ ]]` the child runs (in a command substitution of the parent's)

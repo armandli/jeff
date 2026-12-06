@@ -2164,5 +2164,504 @@ TEST(BuiltinsM17a, SuspendRefusesALoginShell) {
   EXPECT_EQ(r.err, "jfsh:suspend:1: can't suspend login shell\n");
 }
 
+// ---- M17b: exec in place, specials, output bases, `time` as a command --
+// Expected values are zsh 5.9's for the same -c string.
+
+TEST(BuiltinsM17b, LastCommandRunsInPlaceOfAForkedChild) {
+  // A forked child's last command, with no trap that runs code set, runs
+  // in its place (zsh's execcmd with last1): it isn't a job the child
+  // reports; nor in the last list of a `{ }`, if, case (`;;`), for's last
+  // pass or an `always` block; not after `!`, nor in a function.
+  expect_cases({
+    {"REPORTTIME=0; TIMEFMT=\"[%J]\"; ( /usr/bin/true; /usr/bin/true ); echo e",
+     "e\n",
+     "[]\n[]\n"},
+    {"REPORTTIME=0; TIMEFMT=\"[%J]\"; ( if true; then /usr/bin/true; fi ); ( { /usr/bin/true } ); "
+     "echo e",
+     "e\n",
+     "[]\n[]\n"},
+    {"REPORTTIME=0; TIMEFMT=\"[%J]\"; ( if /usr/bin/true; then /usr/bin/true; else "
+     "/usr/bin/false; fi ); echo e",
+     "e\n",
+     "[]\n[]\n"},
+    {"REPORTTIME=0; TIMEFMT=\"[%J]\"; ( trap 'echo t' EXIT; /usr/bin/true ); echo e",
+     "t\ne\n",
+     "[]\n[]\n"},
+    {"REPORTTIME=0; TIMEFMT=\"[%J]\"; ( trap 'echo z' ZERR; /usr/bin/true ); ( trap 'echo i' INT; "
+     "/usr/bin/true ); echo e",
+     "e\n",
+     "[]\n[]\n[]\n[]\n"},
+    {"REPORTTIME=0; TIMEFMT=\"[%J]\"; ( trap '' INT; /usr/bin/true ); echo e",
+     "e\n",
+     "[]\n"},
+    {"REPORTTIME=0; TIMEFMT=\"[%J]\"; ( for i in 1 2; do /usr/bin/true; done ); echo e",
+     "e\n",
+     "[]\n[]\n"},
+    {"REPORTTIME=0; TIMEFMT=\"[%J]\"; ( case a in a) /usr/bin/true;& b) /usr/bin/true;; esac ); "
+     "echo e",
+     "e\n",
+     "[]\n[]\n"},
+    {"REPORTTIME=0; TIMEFMT=\"[%J]\"; ( { /usr/bin/true } always { /usr/bin/true } ); echo e",
+     "e\n",
+     "[]\n[]\n"},
+    {"REPORTTIME=0; TIMEFMT=\"[%J]\"; ( ! /usr/bin/true; /usr/bin/true && /usr/bin/true ); echo e",
+     "e\n",
+     "[]\n[]\n[]\n"},
+    {"REPORTTIME=0; TIMEFMT=\"[%J]\"; ( f() { /usr/bin/true }; f ); echo e",
+     "e\n",
+     "[]\n[]\n"},
+    {"REPORTTIME=0; TIMEFMT=\"[%J]\"; ( x=1 /usr/bin/true 2>/dev/null ); ( ( /usr/bin/true ) ); "
+     "echo e",
+     "e\n",
+     "[]\n[]\n"},
+    {"REPORTTIME=0; TIMEFMT=\"[%J]\"; ( /usr/bin/true | /usr/bin/true ); echo e",
+     "e\n",
+     "[/usr/bin/true]\n[]\n[]\n"},
+    {"REPORTTIME=0; TIMEFMT=\"[%J]\"; ( cat <(/usr/bin/true) ); echo e",
+     "e\n",
+     "[]\n[]\n"},
+    {"REPORTTIME=0; TIMEFMT=\"[%J]\"; /usr/bin/true && /bin/echo x & wait; echo e",
+     "x\ne\n",
+     "[]\n[/bin/echo x]\n"},
+    {"REPORTTIME=0; TIMEFMT=\"[%J]\"; x=$(/usr/bin/true; /usr/bin/true); echo e",
+     "e\n",
+     "[]\n"},
+    {"export SHLVL=1; ( sh -c 'echo $SHLVL' ); SHLVL=1; cat < <(sh -c 'echo $SHLVL')",
+     "2\n2\n",
+     ""},
+  });
+}
+
+TEST(BuiltinsM17b, LastCommandOfMinusCRunsInPlaceOfTheShell) {
+  // `jfsh -c`: nothing is left to report the last command; one less $SHLVL.
+  EXPECT_EQ(run_binary("REPORTTIME=0; TIMEFMT=\"[%J]\"; /usr/bin/true").first, "");
+  EXPECT_EQ(run_binary("REPORTTIME=0; TIMEFMT=\"[%J]\"; { /usr/bin/true }").first, "");
+  EXPECT_EQ(run_binary("REPORTTIME=0; TIMEFMT=\"[%J]\"; /usr/bin/true; :").first, "[]\n");
+  EXPECT_EQ(run_binary("REPORTTIME=0; TIMEFMT=\"[%J]\"; trap \"echo t\" EXIT; /usr/bin/true").first,
+            "[]\nt\n");
+  EXPECT_EQ(run_binary("SHLVL=1; sh -c \"echo \\$SHLVL\"").first, "1\n");
+  EXPECT_EQ(run_binary("SHLVL=1; ( sh -c \"echo \\$SHLVL\" )").first, "1\n");
+  // The command is the shell's own process.
+  auto [o, rc] = run_binary("echo $$; sh -c \"echo \\$\\$\"");
+  auto nl = o.find('\n');
+  ASSERT_NE(nl, str::npos);
+  EXPECT_EQ(o.substr(0, nl + 1), o.substr(nl + 1));
+  auto [o2, rc2] = run_binary("echo $$; sh -c \"echo \\$\\$\"; :");
+  nl = o2.find('\n');
+  ASSERT_NE(nl, str::npos);
+  EXPECT_NE(o2.substr(0, nl + 1), o2.substr(nl + 1));
+}
+
+TEST(BuiltinsM17b, ZshSubshellAndTtyIdle) {
+  expect_cases({
+    {"echo $ZSH_SUBSHELL $(echo $ZSH_SUBSHELL) $( (echo $ZSH_SUBSHELL) ) $( (echo $ZSH_SUBSHELL); "
+     ": )",
+     "0 1 2 2\n",
+     ""},
+    {"echo $ZSH_SUBSHELL | cat; (echo $ZSH_SUBSHELL) | cat; { echo $ZSH_SUBSHELL } & wait; cat "
+     "<(echo $ZSH_SUBSHELL)",
+     "1\n1\n1\n1\n",
+     ""},
+    {"typeset -p ZSH_SUBSHELL; echo ${(t)ZSH_SUBSHELL}; ZSH_SUBSHELL=3; echo no",
+     "integer-readonly-special\n",
+     "jfsh:1: read-only variable: ZSH_SUBSHELL\n"},
+    {"f() { local ZSH_SUBSHELL; typeset -p ZSH_SUBSHELL }; f",
+     "typeset -i10 -r ZSH_SUBSHELL=0\n",
+     ""},
+    {"echo $TTYIDLE ${(t)TTYIDLE}; typeset -p TTYIDLE; TTYIDLE=3",
+     "-1 integer-readonly-special\n",
+     "jfsh:1: read-only variable: TTYIDLE\n"},
+  });
+}
+
+TEST(BuiltinsM17b, ZshArgzero) {
+  // The -c name or the script as given, else the shell's argv[0] (zsh's
+  // posixzero), as a plain parameter.
+  auto run = [](const str& cmd) {
+    s::FILE* p = ::popen(cmd.c_str(), "r");
+    if (not p) return str{};
+    str o;
+    char buf[256];
+    while (s::fgets(buf, sizeof buf, p)) o += buf;
+    ::pclose(p);
+    return o;
+  };
+  EXPECT_EQ(run(str(JFSH_BINARY) + " --norouter -f -c 'echo $ZSH_ARGZERO $0' name"),
+            "name name\n");
+  EXPECT_EQ(run(str(JFSH_BINARY) + " --norouter -f -c 'echo $ZSH_ARGZERO'"),
+            str(JFSH_BINARY) + "\n");
+  EXPECT_EQ(run(str(JFSH_BINARY) + " --norouter -f -c 'typeset -p ZSH_ARGZERO' x"),
+            "typeset ZSH_ARGZERO=x\n");
+}
+
+TEST(BuiltinsM17b, OutputBasesAndCBases) {
+  // `[#base]` in arithmetic and C_BASES (with OCTAL_ZEROES) as zsh's
+  // convbase.
+  expect_cases({
+    {"setopt cbases; typeset -i16 x=255 n=-255; typeset -i8 y=8; echo $x $n $y; setopt "
+     "octalzeroes; echo $y",
+     "0xFF -0xFF 8#10\n010\n",
+     ""},
+    {"setopt cbases; typeset -i16 x=255; export x; env | grep '^x='; typeset -p x; typeset -i16 "
+     "-Z8 w=255; echo $w ${#x} ${x[1,2]}",
+     "x=0xFF\nexport -i16 x=255\n0x0000FF 4 0x\n",
+     ""},
+    {"setopt cbases; typeset -i16 -R6 r=255; echo \"[$r]\"; [[ $r = '  0xFF' ]] && echo eq",
+     "[  0xFF]\neq\n",
+     ""},
+    {"echo $(( [#16] 255 )) $(( [##16] 255 )) $(( [#16] 255 + [#8] 1 )) $(( [#2] 5 ))",
+     "16#FF FF 8#400 2#101\n",
+     ""},
+    {"echo $(( [#16_2] 255 )) $(( [#_] 1234567 )) $(( [#16] 1.5 )) $(( [#_] 1234567.25 )) $(( "
+     "[#16] ))",
+     "16#FF 1_234_567 16#1 1_234_567.25 16#0\n",
+     ""},
+    {"setopt cbases; echo $(( [#16] 255 )) $(( [#8] 8 )); setopt octalzeroes; echo $(( [#8] 8 )) "
+     "$(( [##8] 8 ))",
+     "0xFF 8#10\n010 10\n",
+     ""},
+    {"(( [#16] y = 255 )); echo $y; typeset -p y; z=3; (( [#16] z = 255 )); echo $z; integer i; "
+     "(( [#16] i = 255 )); echo $i",
+     "16#FF\ntypeset -i16 y=255\n16#FF\n255\n",
+     ""},
+    {"x='[#16] 5'; echo $(( x )); let '[#16] q = 20'; echo $q",
+     "16#5\n16#14\n",
+     ""},
+    {"echo $(( [#1] 3 ))",
+     "",
+     "jfsh:1: invalid base (must be 2 to 36 inclusive): 1\n"},
+    {"echo $(( [#] 3 ))",
+     "",
+     "jfsh:1: bad output format specification\n"},
+    {"echo $(( [#16 ] 3 ))",
+     "",
+     "jfsh:1: bad output format specification\n"},
+    {"echo $(( [#37] 3 ))",
+     "",
+     "jfsh:1: invalid base (must be 2 to 36 inclusive): 37\n"},
+    {"echo $(( [16] 3 ))",
+     "",
+     "jfsh:1: bad base syntax\n"},
+  });
+}
+
+TEST(BuiltinsM17b, TimeIsACommand) {
+  // `time` as zsh's par_cmd has it: a pipeline's stage (timing the rest
+  // of the pipeline), or before a `|` timing nothing.
+  expect_cases({
+    {"TIMEFMT='[%J]'; echo a | time /bin/cat; echo $?",
+     "a\n0\n",
+     "[/bin/cat]\n"},
+    {"TIMEFMT='[%J]'; /bin/echo x | time /bin/cat | /bin/cat; echo $?",
+     "x\n0\n",
+     "[/bin/cat]\n[/bin/cat]\n"},
+    {"TIMEFMT='%J'; time | cat; echo $?",
+     "0\n",
+     "shell\nchildren\n"},
+    {"TIMEFMT='%J'; echo x | time; echo $?",
+     "0\n",
+     "shell\nchildren\n"},
+    {"TIMEFMT='[%J]'; time 2>/dev/null; time >/dev/null; echo $?",
+     "0\n",
+     "[ 2> /dev/null]\n[ > /dev/null]\n"},
+    {"TIMEFMT='[%J]'; echo x | time ! /bin/cat; echo $? $pipestatus",
+     "x\n1 0 1\n",
+     "[/bin/cat]\n"},
+    {"TIMEFMT='[%J]'; echo a | time ( /bin/cat )",
+     "a\n",
+     "[( /bin/cat; )]\n"},
+    {"TIMEFMT='[%J]'; setopt errexit; echo | time /usr/bin/false; echo no",
+     "",
+     "[/usr/bin/false]\n"},
+    {"f() { echo a | time /bin/cat; time | cat; time 2>/dev/null }; functions f",
+     "f () {\n\techo a | time /bin/cat\n\ttime | cat\n\ttime  2> /dev/null\n}\n",
+     ""},
+  });
+}
+
+TEST(BuiltinsM17b, TypesetTypeChangesAndTies) {
+  expect_cases({
+    {"typeset -ru x=abc; typeset -i x; typeset -p x; echo $x",
+     "typeset -ir x=0\n0\n",
+     ""},
+    {"typeset -r x=abc; typeset -i x=3; typeset -p x; typeset -r y=5; typeset -a y=(1 2); typeset "
+     "-p y",
+     "typeset -ir x=3\ntypeset -ar y=( 1 2 )\n",
+     ""},
+    {"typeset -rx x=abc; typeset -F x; typeset -p x; typeset -r z=abc; typeset -A z; typeset -p z",
+     "export -Fr x=0.0000000000\ntypeset -Ar z=( )\n",
+     ""},
+    {"typeset -ri x=5; typeset -i16 x; typeset -p x; typeset -i x=3; echo no",
+     "typeset -i16 -r x=5\n",
+     "jfsh:1: read-only variable: x\n"},
+    {"typeset -ra x=(1); typeset -a x=(2); echo no",
+     "",
+     "jfsh:1: read-only variable: x\n"},
+    {"typeset -T AA aa=(a b); typeset -p AA aa; export AA; typeset -p AA",
+     "typeset -T AA aa=( a b )\ntypeset -aT AA aa=( a b )\nexport -T AA aa=( a b )\n",
+     ""},
+    {"typeset -T AA aa=(a b) '+'; typeset -U aa; typeset -p AA aa",
+     "typeset -T AA aa=( a b ) +\ntypeset -aUT AA aa=( a b ) +\n",
+     ""},
+    {"f() { typeset -T AA aa=(1 2); typeset -p AA aa }; f",
+     "typeset -T AA aa=( 1 2 )\ntypeset -aT AA aa=( 1 2 )\n",
+     ""},
+    {"typeset -L 2147483648 x=a; typeset -p x; typeset -Z 3000000000 y=a; typeset -p y; typeset | "
+     "grep '^zero'",
+     "typeset -L2147483648 x=a\ntypeset -Z3000000000 y=a\nzero filled 3000000000 y=a\n",
+     ""},
+    {"typeset -T AA aa; typeset | grep -i '^[a-z ]*aa'; typeset +T | grep -x -e AA -e aa",
+     "tied aa AA=''\narray tied AA aa=(  )\nAA\naa\n",
+     ""},
+  });
+  // The shell's own ties.
+  EXPECT_EQ(run_binary("typeset -p PATH FPATH path | sed \"s/=.*//\"; "
+                       "typeset +T | grep -x PATH").first,
+            "export -T PATH path\ntypeset -T FPATH fpath\ntypeset -aT PATH path\nPATH\n");
+}
+
+TEST(BuiltinsM17b, OptionsOfTypesetVariantsAndSetopt) {
+  expect_cases({
+    {"export -x Y=1; echo $?",
+     "1\n",
+     "jfsh:export:1: bad option: -x\n"},
+    {"export --x Y=1; echo $?",
+     "1\n",
+     "jfsh:export:1: bad option: -x\n"},
+    {"export -g Y=1; echo $?",
+     "1\n",
+     "jfsh:export:1: bad option: -g\n"},
+    {"export +x Y; echo $?",
+     "1\n",
+     "jfsh:export:1: bad option: +x\n"},
+    {"readonly -r x=1; echo $?",
+     "1\n",
+     "jfsh:readonly:1: bad option: -r\n"},
+    {"local -m x; echo $?",
+     "1\n",
+     "jfsh:local:1: bad option: -m\n"},
+    {"integer -a x; echo $?",
+     "1\n",
+     "jfsh:integer:1: bad option: -a\n"},
+    {"float -i x; echo $?",
+     "1\n",
+     "jfsh:float:1: bad option: -i\n"},
+    {"declare -k x; echo $?",
+     "0\n",
+     ""},
+    {"typeset - x=1; typeset -p x; typeset -L3 - y=abcd; typeset -p y; echo \"[$y]\"; typeset -i "
+     "- z=3; typeset -p z",
+     "typeset x=1\ntypeset -L3 y=abcd\n[abc]\ntypeset -i z=3\n",
+     ""},
+    {"f() { local - x=2; typeset -p x }; f",
+     "typeset x=2\n",
+     ""},
+    {"setopt -; echo $?; setopt +; echo $?; setopt -- extendedglob; [[ -o extendedglob ]] && echo "
+     "y",
+     "0\n0\ny\n",
+     ""},
+    {"[[ \"$(setopt --)\" == \"$(setopt)\" ]] && echo same; [[ \"$(unsetopt --)\" == "
+     "\"$(unsetopt)\" ]] && echo same",
+     "same\nsame\n",
+     ""},
+  });
+}
+
+TEST(BuiltinsM17b, ReviewRound1) {
+  // A read-only array's value alone can't change (status 1); an array
+  // value makes a read-only scalar an array; a `-U` tie shows on both
+  // sides; `unset argv` leaves $argv empty; `local -h RANDOM` reads no
+  // number.
+  expect_cases({
+    {"typeset -ra x=(1); typeset -a x=(2); echo no",
+     "",
+     "jfsh:1: read-only variable: x\n"},
+    {"typeset -ra x=(1); { typeset -a x=(2) } always { echo $? }",
+     "1\n",
+     "jfsh:1: read-only variable: x\n"},
+    {"typeset -ra x=(1); ( typeset -a x=(2) ); echo $?; ( local -a x=(2) ); echo $?",
+     "1\n1\n",
+     "jfsh:1: read-only variable: x\njfsh:1: read-only variable: x\n"},
+    {"typeset -r q=1; typeset q=(2); typeset -p q; f() { local q=(2 3); typeset -p q }; f",
+     "typeset -ar q=( 2 )\ntypeset -a q=( 2 3 )\n",
+     ""},
+    {"typeset -r q=1; local q=(2 3); typeset -p q",
+     "typeset -ar q=( 2 3 )\n",
+     ""},
+    {"x=1; typeset x=(2); typeset -p x",
+     "typeset -a x=( 2 )\n",
+     ""},
+    {"typeset -UT AA aa=(a b a); typeset -p AA aa; AA=x:y:x; echo $AA $aa",
+     "typeset -UT AA aa=( a b )\ntypeset -aUT AA aa=( a b )\nx:y x y\n",
+     ""},
+    {"echo $(( [37]1 ))",
+     "",
+     "jfsh:1: invalid base (must be 2 to 36 inclusive): 37\n"},
+    {"echo $(( [1]0 ))",
+     "",
+     "jfsh:1: invalid base (must be 2 to 36 inclusive): 1\n"},
+    {"set a b; unset argv; set c d; echo \"[$argv]\" ${#argv} ${+argv} \"[${argv[1]}]\" $@ $#; "
+     "argv=(e); echo $argv $1",
+     "[] 0 0 [] c d 2\ne e\n",
+     ""},
+    {"RANDOM=1; f() { local -h RANDOM=5 }; f; a=$RANDOM; RANDOM=1; b=$RANDOM; [[ $a == $b ]] && "
+     "echo kept",
+     "kept\n",
+     ""},
+    {"RANDOM=1; f() { local RANDOM=5 }; f; a=$RANDOM; RANDOM=1; b=$RANDOM; c=$RANDOM; [[ $a == $c "
+     "]] && echo one",
+     "one\n",
+     ""},
+  });
+}
+
+TEST(BuiltinsM17b, ReviewRound2) {
+  // typeset_single's checks on a value against the type given and the
+  // parameter's own (an array value for a number, a scalar for an array),
+  // before anything changes; several type letters as zsh's bin_typeset;
+  // -x global under GLOBAL_EXPORT; an array value assigned as its word is
+  // declared; -U on a tie's scalar; a float $SECONDS.
+  expect_cases({
+    {"typeset -ra x=(1); typeset -i x=(2); echo no",
+     "",
+     "jfsh:typeset:1: x: inconsistent type for assignment\n"},
+    {"typeset -ra x=(1); typeset -F x=(2); echo $?",
+     "",
+     "jfsh:typeset:1: x: inconsistent type for assignment\n"},
+    {"typeset -ra x=(1); integer x=(2)",
+     "",
+     "jfsh:integer:1: x: inconsistent type for assignment\n"},
+    {"typeset -r x=1; typeset -i x=(2); echo no",
+     "",
+     "jfsh:typeset:1: x: can't assign array value to non-array\n"},
+    {"typeset -r x=1; typeset -E x=(2)",
+     "",
+     "jfsh:typeset:1: x: can't assign array value to non-array\n"},
+    {"typeset -i x=(2)",
+     "",
+     "jfsh:typeset:1: x: inconsistent type for assignment\n"},
+    {"x=1; typeset -i x=(2)",
+     "",
+     "jfsh:typeset:1: x: can't assign array value to non-array\n"},
+    {"x=1; f() { typeset -i x=(2) }; f",
+     "",
+     "f:typeset: x: inconsistent type for assignment\n"},
+    {"typeset -a x=2",
+     "",
+     "jfsh:typeset:1: x: inconsistent type for assignment\n"},
+    {"x=(1); typeset x=2",
+     "",
+     "jfsh:typeset:1: x: inconsistent type for assignment\n"},
+    {"typeset -ra x=(1); typeset x=2",
+     "",
+     "jfsh:typeset:1: x: inconsistent type for assignment\n"},
+    {"typeset -A x=(k v); typeset -A x=2",
+     "",
+     "jfsh:typeset:1: x: inconsistent type for assignment\n"},
+    {"typeset -A x=(k v); typeset x=(2); echo no",
+     "",
+     "jfsh:1: bad set of key/value pairs for associative array\n"},
+    {"typeset -A x=(2); echo $?; typeset -p x",
+     "",
+     "jfsh:1: bad set of key/value pairs for associative array\n"},
+    {"typeset -T X x=(1 2); typeset -i x=2; typeset -p x; typeset -p X",
+     "typeset -i x=2\n",
+     "jfsh:typeset:1: no such variable: X\n"},
+    {"typeset -T X x=(1 2); typeset -A x=(k v); typeset -p x",
+     "typeset -A x=( [k]=v )\n",
+     ""},
+    {"typeset -ia x=2; typeset -p x; typeset -iF y=2; typeset -p y; typeset -Ea z=2; typeset -p z",
+     "typeset -i x=2\ntypeset y=2\ntypeset -E z=2.000000000e+00\n",
+     ""},
+    {"typeset -aA x=2",
+     "",
+     "jfsh:typeset:1: x: inconsistent type for assignment\n"},
+    {"f() { typeset -x x=2; typeset -x y=(1) }; f; typeset -p x y; g() { typeset +g -x z=3 }; g; "
+     "echo ${+z}",
+     "export x=2\ntypeset -ax y=( 1 )\n0\n",
+     ""},
+    {"typeset -ra x=(1); f() { readonly x=(2); typeset -p x }; f; typeset -p x",
+     "typeset -ar x=( 2 )\ntypeset -ar x=( 1 )\n",
+     ""},
+    {"typeset -r x=1; f() { typeset -r x=(); typeset -p x }; f",
+     "typeset -ar x=(  )\n",
+     ""},
+    {"typeset -A x=(k v); f() { export x=(2) }; f; echo no",
+     "",
+     "f: bad set of key/value pairs for associative array\n"},
+    {"x=(1); typeset x x=(2); typeset -p x",
+     "x=( 1 )\ntypeset -a x=( 2 )\n",
+     ""},
+    {"x=1; typeset x=(2) x",
+     "x=( 2 )\n",
+     ""},
+    {"x=1; typeset x x=(2) x",
+     "x=1\nx=( 2 )\n",
+     ""},
+    {"typeset -T AA aa=(a b a); typeset -U AA; typeset -p AA aa; AA=x:x; echo $AA",
+     "typeset -UT AA aa=( a b )\ntypeset -aT AA aa=( a b )\nx\n",
+     ""},
+    {"typeset -F SECONDS=2; echo ${(t)SECONDS}; f() { local -F SECONDS; echo ${(t)SECONDS} }; f",
+     "float-special\nfloat-local-special\n",
+     ""},
+  });
+}
+
+TEST(VarsM17b, SpecialsStaySpecial) {
+  // Unset, a special stays special (zsh's aren't PM_REMOVABLE); `local
+  // SECONDS` gives back the clock, not the value.
+  expect_cases({
+    {"unset SECONDS; echo ${+SECONDS} \"[$SECONDS]\"; typeset -p SECONDS; echo $?; SECONDS=5; "
+     "echo $SECONDS; typeset -p SECONDS",
+     "0 []\n0\n5\ntypeset -i10 SECONDS=5\n",
+     ""},
+    {"unset SECONDS; (( SECONDS = 7 )); echo $SECONDS",
+     "7\n",
+     ""},
+    {"RANDOM=5; a=$RANDOM; unset RANDOM; echo ${+RANDOM}; RANDOM=5; [[ $RANDOM == $a ]] && echo "
+     "special",
+     "0\nspecial\n",
+     ""},
+    {"unset HISTSIZE; echo ${+HISTSIZE}; HISTSIZE=0; echo $HISTSIZE",
+     "0\n1\n",
+     ""},
+    {"set a b; unset argv; echo $# ${+argv}; argv=(x y); echo $1 $#",
+     "0 0\nx 2\n",
+     ""},
+    {"unset OPTIND; echo ${+OPTIND}; OPTIND=3; echo $OPTIND",
+     "0\n3\n",
+     ""},
+    {"SECONDS=10; f() { local SECONDS; echo $SECONDS; SECONDS=100 }; f; echo $SECONDS",
+     "0\n10\n",
+     ""},
+    {"typeset -F SECONDS; SECONDS=0; f() { local SECONDS=50; sleep 0.3 }; f; (( SECONDS >= 0.3 && "
+     "SECONDS < 5 )) && echo kept",
+     "kept\n",
+     ""},
+    {"f() { local SECONDS; unset SECONDS; echo ${+SECONDS} }; f; echo ${SECONDS/<->/n}",
+     "0\nn\n",
+     ""},
+    {"f() { local HISTSIZE=5; echo $HISTSIZE }; f; echo $HISTSIZE",
+     "5\n30\n",
+     ""},
+    {"USERNAME=nosuchuserxx; [[ $USERNAME == $(id -un) ]] && echo same",
+     "same\n",
+     ""},
+    {"unset USERNAME; echo ${+USERNAME}; USERNAME=$(id -un); echo ${+USERNAME}",
+     "0\n1\n",
+     ""},
+  });
+}
+
+TEST(VarsM17b, AssigningUsername) {
+  if (::geteuid() == 0) GTEST_SKIP() << "needs a user who can't become root";
+  expect_cases({
+    {"USERNAME=root; echo $?; f() { local USERNAME=root; echo in }; f",
+     "0\nin\n",
+     "jfsh:1: failed to change group ID: operation not permitted\n"
+     "f: failed to change group ID: operation not permitted\n"},
+  });
+}
+
 }  // namespace
 }  // namespace jfsh

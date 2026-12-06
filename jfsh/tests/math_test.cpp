@@ -647,7 +647,7 @@ TEST(MathM5Review6, WholeArraysInArithmetic) {
             "typeset -a a=( 6 )\ntypeset -a a=( 7 )\n");
   // A tied or special array keeps its type even with `=`.
   EXPECT_EQ(out(sh, "typeset -T TT tt; tt=(1 2); (( tt = 5 )); typeset -p tt"),
-            "typeset -a tt=( 5 )\n");
+            "typeset -aT TT tt=( 5 )\n");
   EXPECT_EQ(out(sh, "argv=(1 2); (( argv = 5 )); echo $# $1; (( argv++ )); echo $1"), "1 5\n6\n");
   EXPECT_EQ(sh.run("readonly -a ra=(1 2); (( ra = 5 ))").rc, 2);
 }

@@ -50,6 +50,12 @@ enum ExecFlags : s::uint32_t {
   // The sublist a background job's child runs: its own failure doesn't
   // set off ZERR or ERR_EXIT (only exec_sublist reads it).
   EF_NOERRCHECK = 1 << 9,
+  // The command (or list) is the last thing the shell or subshell running
+  // it does (zsh's last1 == 1 and execlist's `exiting`): an external
+  // command or a subshell then runs in place of the shell when no trap is
+  // set, and a `{ }`, if, case, for or `always` passes it on to the list
+  // that runs last.
+  EF_EXITING  = 1 << 10,
 };
 
 struct Executor;
@@ -116,6 +122,8 @@ struct AutoloadMark {
   // eval_autoload left dummy_eprog as its body), and it stays marked.
   bool failed = false;
 };
+
+struct Assignment;
 
 struct ExecContext {
   // Clears trap_failed and trap_status (below); wherever `aborting` is
@@ -295,6 +303,18 @@ struct ExecContext {
     int       cursor = 0;   // where the cursor is in the line
   };
   opt<CompctlLine> compctl_line{};
+  // While typeset and its variants run: the array values (`name=(…)`) of
+  // their words, each with its word's place counted from the end (1 for
+  // the last).  Typeset assigns one as it declares its word's name (it is
+  // `typeset_array` meanwhile) and marks it done; the rest are assigned
+  // once it returns.
+  struct TypesetArray {
+    const Assignment* value = nullptr;
+    s::size_t         tail  = 0;
+    bool              done  = false;
+  };
+  vec<TypesetArray> typeset_arrays{};
+  TypesetArray*     typeset_array = nullptr;
 
   vec<str> positional{};    // $1 … $N, also $@ $* $argv
   str      underscore{};    // $_: the last word of the command before
@@ -320,6 +340,8 @@ struct ExecContext {
   // A function starts its own count unless POSIX_BUILTINS is set.
   s::int64_t  optind  = 1;
   s::size_t   optcind = 0;
+  // $ZSH_SUBSHELL: how many subshells deep this process is.
+  s::int64_t  zsh_subshell = 0;
   str         optarg{};
   s::uint32_t lineno = 0;      // $LINENO: line of the command being run
   // The number the interactive loop gave the line being run when it put
@@ -473,7 +495,10 @@ struct Executor {
   explicit Executor(ExecContext& ctx);
   ~Executor();
 
-  int exec(const CompiledProgram& prog);
+  // `exiting`: the shell (or a forked child) is done once it has run (a
+  // -c string, `$(…)`, `<(…)`), so its last command may run in its place
+  // (EF_EXITING).
+  int exec(const CompiledProgram& prog, bool exiting = false);
   // Parses and runs `src`.  By default the whole text is parsed first, as
   // for `-c` and `eval`; `by_line` parses and runs one line at a time, as
   // for scripts and sourced files, so an alias defined on one line is
@@ -482,7 +507,8 @@ struct Executor {
   // (zsh's SHIN_STDIN), where a `#` starts a comment only with
   // INTERACTIVE_COMMENTS; in all other text (scripts, sourced files,
   // eval, -c) it always does.
-  int exec_string(strv src, bool by_line = false, int first_line = 1, bool shell_input = false);
+  int exec_string(strv src, bool by_line = false, int first_line = 1, bool shell_input = false,
+                  bool exiting = false);
   // The same, its commands leaving $LINENO as it is (zsh's ineval: an
   // eval without EVAL_LINENO), unless a function they call sets it.
   int exec_string_same_line(strv src);
@@ -497,12 +523,14 @@ struct Executor {
   Result<ProgRef> parse_string(strv src, int first_line = 1, bool shell_input = false);
   void            report_parse_error(const ShellError& e);
   // Runs a program parsed by parse_string as exec_string runs its text.
-  int exec_parsed(const CompiledProgram& prog);
+  int exec_parsed(const CompiledProgram& prog, bool exiting = false);
   // In a freshly forked child that runs shell code: signals and traps
   // reset for `kind` (SignalManager::child_reset), the parent's jobs
-  // forgotten.  exit_child ends such a child with status `rc` (or its
-  // `exit` / `return` status) after running an EXIT trap it set.
-  void enter_child(ChildKind kind);
+  // forgotten, $ZSH_SUBSHELL one more (not `again`: a pipeline stage's
+  // child reset once more as the subshell it runs).  exit_child ends such
+  // a child with status `rc` (or its `exit` / `return` status) after
+  // running an EXIT trap it set.
+  void enter_child(ChildKind kind, bool again = false);
   [[noreturn]] void exit_child(int rc);
   // `.`/`source`: runs the file at `path` in this shell, with `args` (if
   // any) as the positional parameters meanwhile.  `name` is what errors
@@ -638,7 +666,7 @@ protected:
   // Compound commands: es.pc is just past the header `head`, and is left
   // at the end of the construct.
   int exec_compound(ExecState& es, ExecFlags, bool simple);
-  int exec_if      (ExecState& es, WordCode head);
+  int exec_if      (ExecState& es, WordCode head, bool exiting);
   int exec_while   (ExecState& es, WordCode head);
   // A loop that an error ended has status 1, as in zsh; one a TRAPxxx's
   // failure ended has the trap's (zsh's trapreturn breaks out of the
@@ -647,15 +675,18 @@ protected:
     if (mCtx.aborting and mCtx.trap_status >= 0) return mCtx.last_exit;
     return mCtx.aborting and not mCtx.interrupt ? 1 : rc;
   }
-  int exec_for     (ExecState& es, WordCode head);
+  int exec_for     (ExecState& es, WordCode head, bool exiting);
   int exec_for_cond(ExecState& es, WordCode head);
-  int exec_case    (ExecState& es, WordCode head);
+  int exec_case    (ExecState& es, WordCode head, bool exiting);
   const CompiledPattern& cached_pattern(const str& pat);
   const CompiledPattern& kept_pattern(const CompiledProgram& prog, s::size_t at, strv raw,
                                       const str& pat);
   int exec_select  (ExecState& es, WordCode head);
   int exec_repeat  (ExecState& es, WordCode head);
   int exec_subsh   (ExecState& es, WordCode head, ExecFlags);
+  // Whether the shell's last command (EF_EXITING) may run in its place:
+  // no trap is set that would still have to run (zsh's nsigtrapped).
+  bool runs_in_place() const noexcept { return not mCtx.signals.traps().any_trapped(); }
   int exec_funcdef (ExecState& es, WordCode head);
   int exec_cond    (ExecState& es, WordCode head);
   int exec_cond_node(ExecState& es, WordCode head);
@@ -663,7 +694,7 @@ protected:
   // A ProcSubstNoJob error of an operand: told, and the word as written.
   Result<str> no_job_procsubst(Result<str> r, strv word);
   int exec_arith   (ExecState& es, WordCode head);
-  int exec_always  (ExecState& es, WordCode head);
+  int exec_always  (ExecState& es, WordCode head, bool exiting);
 
   // The values a `for`/`select` loops over; false (after printing the
   // error) when their expansion fails.
@@ -925,15 +956,7 @@ private:
   s::uint32_t            mProcSubsts = 0;   // `<( )` and `>( )` made so far
   vec<JobTiming>         mJobTimings;   // see timing_job
   int                    mPlineDepth = 0;   // exec_pline calls running
-  // In a forked child, the depth its own top-level pipelines run at; -1
-  // in the shell itself.
-  int                    mChildTopDepth = -1;
   bool                   mTimeNext   = false;   // the next exec_pline is timed
-  // exec_list's list is a forked child's last (mFinalList); the next
-  // exec_pline runs its last pipeline, which zsh would exec in place of
-  // the child (mExecLastNext).
-  bool                   mFinalList    = false;
-  bool                   mExecLastNext = false;
 
   s::array<bool, TRAP_TABLE_SIZE> mInTrap{};
   // Arrivals of a signal while its own trap ran (mQueued), and those that

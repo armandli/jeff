@@ -94,6 +94,13 @@ struct SignalTable {
     auto a = get(sig).action;
     return a == TrapAction::Command or a == TrapAction::Function;
   }
+  // Whether any signal or pseudo-signal has a trap that runs code (zsh's
+  // nsigtrapped != 0; `trap '' SIG` doesn't count).
+  bool        any_trapped() const noexcept {
+    return s::any_of(mTraps.begin(), mTraps.end(), [](const Trap& t) {
+      return t.action == TrapAction::Command or t.action == TrapAction::Function;
+    });
+  }
 
   // zsh's trap scopes.  set() saves the trap it replaces, to be put back
   // when the function returns, when LOCAL_TRAPS is on as it is set (for

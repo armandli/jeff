@@ -58,6 +58,7 @@ enum WCOpcode : WordCode {
   WC_STRING    = 22,  // string literal reference into strs table
   WC_CURSH     = 23,  // { brace group } run in the current shell
   WC_WORDS     = 24,  // count of the WC_STRING words that follow
+  WC_TIMED     = 25,  // `time` as a pipeline's stage (`a | time b`, `time | b`)
   WC_MAX,
 };
 
@@ -130,6 +131,8 @@ enum WCOpcode : WordCode {
 //                 the arm's terminator: `;;`, `;&` or `;|`
 //   subsh    := WC_SUBSH(0, skip)  body                  `( … )`
 //   cursh    := WC_CURSH(0, skip)  body                  `{ … }`
+//   timed    := WC_TIMED(0, skip)  sublist               `a | time b`: the
+//               sublist is WC_SUBLIST_TIMED (and _TIMED_NOT), END
 //   try      := WC_TRY(0, skip)  body  body(always)      `{ … } always { … }`
 //   funcdef  := WC_FUNCDEF(NAMED, skip)  words(names)  body
 //             | WC_FUNCDEF(ANON, skip)  body  words(args)   `() { … } args`

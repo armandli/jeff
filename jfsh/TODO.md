@@ -7516,48 +7516,153 @@ interactive parts).
 - `typeset -n ref=name`: zsh 5.9 has no `-n` (`bad option: -n`, jfsh the
   same); namerefs come with zsh 5.10's semantics in M19.
 
-**Left after 17a**
-- jfsh never execs the last command of a `-c` string in place of the
-  shell (zsh does, when nothing is timed or trapped): `zsh -c
-  'REPORTTIME=0; sleep 0'` reports nothing, jfsh reports the `sleep`.
-- C_BASES output: `setopt cbases; typeset -i16 x=255; echo $x` is `0xFF`
-  in zsh, `16#FF` in jfsh (Param::scalar() doesn't see options; the
-  TODO(math/output) item).  Padding already keeps a `0x` in front.
-- `time` is a sublist flag in jfsh, a command in zsh: `a | time b` and
-  `time coproc …` are parse errors in jfsh; `time | cat` and `time
-  2>/dev/null` (zsh's %J ` 2> /dev/null`, with a leading blank: an empty
-  command with a redirection) differ.
+**Phase 17b — done** (branch `jfsh-m17b-specials`): 17a's leftovers and
+its approving review's minors, then the Specials list, checked against
+zsh 5.9 (`zsh -f -c`, script files, a pty for `-i -c`).
+- **Exec in place** (zsh's `last1`/`exiting`, EF_EXITING): the last
+  command of a `-c` string, of `$(…)`, `<(…)`, `>(…)`, `=(…)`, of a
+  subshell, a forked pipeline stage or a background `a && b &` runs in
+  place of the shell (an external command execs, a `( … )` runs in the
+  shell, which becomes the subshell, $ZSH_SUBSHELL one more) when no trap
+  that runs code is set (zsh's nsigtrapped: EXIT, ZERR, DEBUG, a signal's
+  or a TRAPxxx; `trap '' SIG` doesn't count) and the command has no
+  process substitution of its own (havefiles).  It is carried into the
+  last list of a `{ }`, the branches of an if (not the conditions), a
+  case arm ended by `;;`, a for's last pass and an `always` block; not
+  after `!` or `time`, nor to a `&&`/`||` element but the last, a
+  function's body, a while, repeat or select, or the last stage of a
+  multi-stage pipeline.  Observable: `REPORTTIME=0; sleep 0` reports
+  nothing, `( if true; then /usr/bin/true; fi )` and `( { … } )` report
+  once, `( trap 'echo t' EXIT; cmd )` reports the command before the
+  trap's output, `$$` is the command's pid, `$SHLVL` one less (after the
+  redirections, so a `<(…)` there sees the shell's level), the shell's
+  signals as a forked command's.  This replaces 17a's "the last pipeline
+  of a forked child isn't timed" workaround (mFinalList, mExecLastNext and
+  mChildTopDepth are gone).
+- C_BASES and OCTAL_ZEROES in output (zsh's convbase, `convbase()` in
+  param.h): `$x` of a `typeset -i16` is `0xFF`, of `-i8` `010`, in
+  substitutions (padding keeps the `0x` first) and the environment, not
+  in `typeset -p`.  Output bases in arithmetic (the TODO(math/output)
+  item): `[#16]`, `[##16]` (no base), `[#16_4]`/`[#_]` (digits grouped by
+  `_`, a float's from the point), skipped as a blank where they stand,
+  kept across nested evaluations (`$(( x ))` of `x='[#16] 5'`); `$(( ))`
+  writes its result so (a float with a radix as an integer), `(( [#16] y
+  = 255 ))` makes a new `y` an `-i16` integer and writes a scalar in that
+  form; `[16]77` input bases; zsh's `bad output format specification`,
+  `invalid base (must be 2 to 36 inclusive)`, `bad base syntax`.
+- `time` is also a command, as zsh's par_cmd `case TIME` (WC_TIMED, a
+  stage holding a WC_SUBLIST_TIMED sublist): `a | time b` (timing the
+  rest of the pipeline), `time | cat` and `echo x | time` (timing
+  nothing: the shell's times), `time ! cmd` as a stage; `functions` shows
+  them.  A command of only redirections shows with zsh's leading blank in
+  job texts (`time 2>/dev/null` is ` 2> /dev/null` in %J).  17a's sublist
+  flag stays for a `time` that starts a sublist.
+- typeset: a read-only parameter can change type, made anew, still
+  read-only, with a value if given (`typeset -ru x=abc; typeset -i x` is
+  `typeset -ir x=0`; `typeset -r x=5; typeset -a x=(1 2)`; an array value
+  makes a scalar an array: `typeset -r q=1; typeset q=(2)` and `local
+  q=(2 3)`), and a read-only integer can change base; its value alone it
+  can't (`typeset -ra x=(1); typeset -a x=(2)` fails with status 1).
+  typeset_single's checks on a value come first, before anything changes:
+  an array value without -a or -A makes an array (but of an array or
+  association), a number type takes none (`x: can't assign array value to
+  non-array` for a set scalar or number, else `x: inconsistent type for
+  assignment`, as is a scalar value for an array or association); a change
+  of type for one side of a user's tie ends the tie, the other side gone.
+  Several type letters as zsh's bin_typeset (`-ia` is -i, `-iF` none,
+  `-Ea` -E, `-aA` -A).  An array value (ExecContext::typeset_arrays, by
+  the word's place) is assigned as its word is declared, so `typeset x=(2)
+  x` lists `x=( 2 )`; an association typeset kept that refuses it fails
+  typeset (1), one it made not (0).  `-x` (or `+x`) outside `local` makes
+  the parameter global under GLOBAL_EXPORT, unless `+g`.  `typeset -UT`
+  puts the U on the scalar too, and `typeset -U` of a tie's scalar
+  (`typeset -U PATH`) makes its words unique, now and when assigned.
+  Checked over every existing parameter (none, scalar, read-only scalar,
+  integer, float, array, read-only array, association, tied, exported,
+  -U) × typeset, -a, -A, -i, -F, -E, integer, float, local, export,
+  readonly, -x, -r, -U, -g, declare, -T, -ia, -aA × scalar, array and
+  empty-array values, at the top and in a function (1422 probes, all as
+  zsh's).  A tie
+  shows as zsh's printparamnode: `typeset -T AA aa=( a b ) +` from either
+  side (`-aT`, `-aUT`, `export -T`, the join character when not `:`, the
+  shell's own `export -T PATH path=( … )`), `tied aa AA=…` and `array
+  tied AA aa=…` in listings; `typeset +T` lists the tied names.  Widths
+  show as zsh's unsigned int (`-L2147483648`).
+- Each typeset variant takes zsh's option letters only (`export -x`,
+  `export --x`, `export -g`, `readonly -r`, `local -m`, `integer -a`,
+  `float -i`: `bad option`); a lone `-` ends typeset's options
+  (`typeset -L3 - x=abcd`).  `setopt --` / `unsetopt --` alone list as
+  bare setopt/unsetopt; a lone `-` or `+` ends setopt's options.
+- Specials: `$ZSH_SUBSHELL` (read-only, one more in each forked child and
+  in a subshell run in place: `0 1 2`); `$TTYIDLE` (read-only, seconds
+  since the shell's terminal was read, -1 without one); `$ZSH_ARGZERO`
+  (the -c name or the script as given, else argv[0]: zsh's posixzero, a
+  plain parameter).  Unset, a special stays special (zsh's aren't
+  PM_REMOVABLE): it reads as unset (`typeset -p` prints nothing) until
+  assigned, through its setter (`unset SECONDS; SECONDS=5` counts on,
+  `unset RANDOM; RANDOM=5` seeds, `unset HISTSIZE; HISTSIZE=0` is 1, `((
+  SECONDS = 7 ))` too); `unset argv` empties the positional parameters,
+  and `$argv` stays unset and empty (`$@` doesn't) until assigned.
+  `local -h` of a special doesn't read it (`$RANDOM` keeps its number).
+  `${(t)SECONDS}` is `float-special` once `typeset -F`/`-E` made it count
+  fractions.
+  `local SECONDS` gives back the clock it hid, not the value (zsh's
+  setrawseconds: the count goes on).  `$RANDOM` is the C library's
+  rand()/srand(), as zsh's (a seed gives zsh's numbers).  `USERNAME=name`
+  becomes that user (zsh's usernamesetfn: initgroups, setgid, setuid;
+  `failed to change group ID: …` is told and the line goes on; not taken
+  from the environment).
+- Found already working (tests where missing): `$IFS` (its value,
+  `typeset -p IFS`), `$HISTCHARS`, `$ZSH_EVAL_CONTEXT`, `$funcfiletrace`
+  and `$funcsourcetrace` (zsh names a -c string by `$0`'s value, as
+  jfsh), the `$UID`/`$EUID`/`$GID`/`$EGID` setters and their errors,
+  `local` of `$RANDOM`, `$HISTSIZE`, `$OPTIND`, `local -h` of specials.
+- Matched zsh, deliberately not copied: `time x=1` (zsh runs nothing: the
+  timed sublist is a simple one, which zsh's execpline skips) and `time !
+  | cat` (zsh times the `cat` stage, and `functions` shows `time ! cat |
+  `) are wordcode bugs of zsh 5.9; jfsh runs the assignment and times
+  nothing.  `typeset - - x=1` (zsh lists `$-`) still says `not valid in
+  this context: -`.  `typeset +T` doesn't list `ZSH_EVAL_CONTEXT` (jfsh's
+  isn't tied to `$zsh_eval_context`).  zsh decides havefiles before it
+  expands the redirections, so `cmd < =(…)` runs in place and leaves the
+  temporary file behind; jfsh forks and removes it (so `sh -c 'echo
+  $SHLVL' < =(echo)` shows one level more than zsh).
+- Tests: `BuiltinsM17b.*` (LastCommandRunsInPlaceOfAForkedChild,
+  LastCommandOfMinusCRunsInPlaceOfTheShell, ZshSubshellAndTtyIdle,
+  ZshArgzero, OutputBasesAndCBases, TimeIsACommand,
+  TypesetTypeChangesAndTies, OptionsOfTypesetVariantsAndSetopt,
+  ReviewRound1) and
+  `VarsM17b.*` (SpecialsStaySpecial, AssigningUsername) in
+  `tests/builtins_test.cpp`;
+  `CompoundM14.SubshellInPipelineRunsInTheStageProcess` (the last command
+  now runs in place of the stage), `MathM5Review6.WholeArraysInArithmetic`
+  (zsh shows the tie) and `Specials.UnsetKeepsTheSpecialMeaning` (was
+  UnsetLosesTheSpecialMeaning) updated to zsh's output.
+
+**Left after 17b**
+- NOTIFY while the shell waits for a foreground job: zsh prints a
+  background job's done line (and its $REPORTTIME line) at once, from its
+  SIGCHLD handler (`/bin/sleep 0.3 & /bin/sleep 1; echo fg` on a pty);
+  jfsh waits for the foreground job's group alone (`wait4(-pgid)`) and
+  reports at the next prompt.  It needs zsh's model, a wait on all
+  children driven by SIGCHLD (sigsuspend) that reaps background jobs and
+  runs their notices and the CHLD trap in the middle of the foreground
+  wait, which changes how traps and SIGHUP are handled while waiting:
+  left for M19 (async traps), with M14's open "Under NOTIFY zsh reports
+  each job as it ends, also during a foreground command".  Also there: after ^Z and `bg` of a timed
+  job zsh's done line says `done time /bin/sleep N` (and it prints the
+  `suspended` line twice); jfsh says `done /bin/sleep N` once.
 - `zsh_directory_name` (dynamic named directories, `~[…]`) and
   CHASE_LINKS for a user's home in `~user` are not done.
-- A background job of a sublist (`a && b &`) runs in a child that
-  reports its own commands under `$REPORTTIME`; zsh's child execs the last.
-- Not 17a's, seen in its review: `typeset -ru x=abc; typeset -i x` is
-  `typeset -ir x=0` in zsh, `read-only variable` in jfsh; `typeset -p`
-  of a `typeset -T` pair doesn't show `-T` (M15c).
 - `$REPORTTIME`/`$REPORTMEMORY` are looked up (two hash lookups) for each
   pipeline to decide whether to watch it; negligible next to a fork, so
   not cached.
 - `autoload -w` (which an M7 note put here) needs `.zwc` files, and
   jfsh has no `zcompile`: `autoload -w x` succeeds silently where zsh
   says `can't open zwc file: x.zwc`.  Belongs with zcompile.
-
-**Specials**
-- `$IFS` as a parameter with zsh's default ` \t\n\0` (`echo "[$IFS]"`); jfsh splits
-  with the default but has no `$IFS` until it is set.
-- `$TTYIDLE` (seconds since last keystroke).
-- `$UID`, `$EUID`, `$GID`, `$EGID`, `$USERNAME`: assignable through
-  setuid/setgid (readable since M15c).
-- `$ZSH_SUBSHELL` auto-incremented on fork.
-- `$funcfiletrace`, `$funcsourcetrace` (`$funcstack`, `$functrace` came in M15c),
-  `$ZSH_EVAL_CONTEXT`, `$ZSH_ARGZERO`, `$HISTCHARS` (already have
-  `$histchars`; `$ZSH_SCRIPT` came in the M8 review).
-- `local SECONDS` makes a local copy of the special and preserves live-
-  update semantics; jfsh's copy shares the clock and puts it back by value on
-  return (zsh 5.9: `f(){ local SECONDS=50; sleep 1.1 }; f; echo $SECONDS` is 1,
-  jfsh 0) (M8 left item).
-- `unset` on a special: zsh 5.9 keeps some special (`unset SECONDS;
-  SECONDS=5; sleep 1.1; echo $SECONDS` is 6); jfsh drops the special meaning
-  for good (M8 left item).
+- `zsystem flock` fds (zsh's fdtable_flocks) don't keep a last command
+  from running in place.
+- `time coproc …` is still a parse error (coproc is M19).
 
 **History options**
 - `HIST_EXPIRE_DUPS_FIRST`: when trimming to `$SAVEHIST`, drop duplicates

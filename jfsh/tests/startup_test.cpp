@@ -214,10 +214,12 @@ TEST(Specials, EpochAndHistcmd) {
   sh.ctx.history = nullptr;
 }
 
-TEST(Specials, UnsetLosesTheSpecialMeaning) {
+// zsh 5.9: a special unset stays special; an assignment goes through
+// it again (M17b).
+TEST(Specials, UnsetKeepsTheSpecialMeaning) {
   Shell sh;
   EXPECT_EQ(out(sh, "unset SECONDS; echo \"[$SECONDS]\"; SECONDS=abc; echo $SECONDS"),
-            "[]\nabc\n");
+            "[]\n0\n");
 }
 
 // ---- startup files --------------------------------------------------------------

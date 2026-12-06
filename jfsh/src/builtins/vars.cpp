@@ -191,10 +191,57 @@ static int typeset_one_param(strv cmd, strv arg, const TypesetAttrs& attrs,
                       and (existing->get().flags & PM_SPECIAL);
   if (ro_special_param and (attrs.off & PM_READONLY))
     return builtin_error(cmd, name + ": can't change type of a special parameter");
-  if (existing and existing->get().is_readonly()
-      and (has_value or (attrs.type and not ro_special_param))) {
+  // A read-only parameter can be given another type, which makes it anew
+  // with a value if one is given, and still read-only (zsh's
+  // typeset_single); its value alone it can't change.
+  // (An array value, `name=(…)`, is assigned once typeset returns.)
+  const Param* ep = existing ? &existing->get() : nullptr;
+  bool array_value = ctx.typeset_array != nullptr;
+  // A value that doesn't fit the type given, or the parameter's own, is
+  // refused before anything changes (zsh's typeset_single): an array value
+  // without -a or -A makes an array (but of an array or association), a
+  // number type takes no array value, and a change of type makes the
+  // parameter anew.  (Specials have their own rules below.)
+  if ((has_value or array_value) and not (ep and (ep->flags & PM_SPECIAL))) {
+    bool use = ep and ep->is_set();
+    bool use_arrayish = use and (ep->is_array() or ep->is_hash());
+    char type = attrs.type;
+    if (array_value and not type and not use_arrayish) type = 'a';
+    if (use and array_value and not use_arrayish) {
+      if (type == 'i' or type == 'F')
+        return builtin_error(cmd, name + ": can't assign array value to non-array");
+      use = false;
+    }
+    if (use and type
+        and ((type == 'a') != ep->is_array() or (type == 'A') != ep->is_hash()
+             or (type == 'i') != ep->is_integer() or (type == 'F') != ep->is_float()))
+      use = false;
+    bool arrayish = use ? use_arrayish : type == 'a' or type == 'A';
+    if (array_value != arrayish)
+      return builtin_error(cmd, name + ": inconsistent type for assignment");
+  }
+  // An array value without -a or -A makes an array (`typeset -r q=1;
+  // typeset q=(2)`, a new local), but of an array or association.
+  if (array_value and not attrs.type
+      and not (ep and ep->is_set() and (ep->is_array() or ep->is_hash()))) {
+    TypesetAttrs as_array = attrs;
+    as_array.type = 'a';
+    return typeset_one_param(cmd, arg, as_array, ctx);
+  }
+  bool type_change = ep and ((attrs.type == 'a' and not ep->is_array())
+                             or (attrs.type == 'A' and not ep->is_hash())
+                             or (attrs.type == 'i' and not ep->is_integer())
+                             or (attrs.type == 'F' and not ep->is_float()));
+  if (ep and ep->is_readonly() and (has_value or array_value)
+      and (ro_special_param or not type_change)) {
     zwarnf("read-only variable: %s", name.c_str());
     return 1;
+  }
+  // Another type for one side of a user's tie (typeset -T) ends the tie,
+  // the other side gone, as an unset does; this side is made anew.
+  if (type_change and (ep->flags & PM_TIED) and not (ep->flags & PM_SPECIAL)
+      and not ep->is_readonly()) {
+    if (auto r = ctx.params.unset(name); r) return typeset_one_param(cmd, arg, attrs, ctx);
   }
   Param* p = existing ? &existing->get() : nullptr;
   bool created = not p;   // made below: a new local (or global)
@@ -218,8 +265,11 @@ static int typeset_one_param(strv cmd, strv arg, const TypesetAttrs& attrs,
   if (not p) {
     // A new local is not exported (unless -x), even when the parameter it
     // hides is, as in zsh: children see the local's absence.
+    // (A special that -h hides isn't read: $RANDOM keeps its number.)
     optref<Param> outer = autoload_mark ? optref<Param>{}
-                          : tried ? ctx.params.lookup_raw(name) : ctx.params.lookup(name);
+                        : tried ? ctx.params.lookup_raw(name)
+                        : (attrs.on & PM_HIDE) ? ctx.params.lookup_noget(name)
+                                               : ctx.params.lookup(name);
     if (attrs.global) {
       // A caller's private parameter can't be made global here: zsh's zerr.
       if (auto r = ctx.params.set_scalar(name, ""); not r) {
@@ -242,8 +292,7 @@ static int typeset_one_param(strv cmd, strv arg, const TypesetAttrs& attrs,
       // (PM_READONLY_SPECIAL) is refused: the line ends, and the function
       // with status 0 (typeset_single's zerr).  Without a value it is
       // made, read-only, with the special's value and type ($PPID's,
-      // $LINENO's; not yet $ZSH_SUBSHELL's or $TTYIDLE's, which aren't
-      // parameters here).
+      // $LINENO's, $ZSH_SUBSHELL's).
       // `+r` can't take the attribute away.  (-h makes a plain one.)
       if (not (attrs.on & PM_HIDE) and readonly_special(name, ctx)) {
         if (attrs.off & PM_READONLY) {
@@ -267,6 +316,7 @@ static int typeset_one_param(strv cmd, strv arg, const TypesetAttrs& attrs,
       ParamValue saved = special ? special->value : ParamValue{};
       if (special and special->is_scalar() and special->handlers->get_scalar)
         saved = special->handlers->get_scalar();
+      if (special and special->handlers->get_raw) saved = special->handlers->get_raw();
       s::uint32_t kind = special ? special->flags & (PM_SCALAR | PM_INTEGER | PM_FLOAT | PM_ARRAY
                                                      | PM_HASH)
                                  : PM_SCALAR;
@@ -416,6 +466,11 @@ static int typeset_one_param(strv cmd, strv arg, const TypesetAttrs& attrs,
   // (`typeset -i x=16#ff` is 16#FF).
   if (has_value and p->is_integer() and p->base == 0 and last_base >= 2) p->base = last_base;
   if ((p->flags & PM_UNIQUE) and p->is_array()) p->set(unique(p->array()));
+  // -U on the scalar of a tie makes its words unique, now and when it is
+  // assigned (zsh's typeset_single through the tie): `typeset -U PATH`.
+  if ((attrs.on & PM_UNIQUE) and (p->flags & PM_TIED) and p->is_scalar()
+      and p->handlers and p->handlers->set_scalar and p->handlers->get_scalar)
+    p->handlers->set_scalar(p->handlers->get_scalar());
   // A named directory follows the value, as an assignment's does.
   if (has_value and p->is_scalar() and not p->handlers and ctx.params.tracks_named_dir(*p))
     if (auto* v = s::get_if<str>(&p->value)) ctx.params.named_dir_hook(*p, v);
@@ -438,15 +493,17 @@ bool ro_by_design(const Param& p) {
 // array or an association (printparamnode).
 template <typename Fn>
 void for_each_attr(const Param& p, Fn&& fn) {
+  // (A width shows as zsh's unsigned int: `-L2147483648`.)
+  auto width = static_cast<s::int64_t>(static_cast<s::uint32_t>(p.width));
   if (p.flags & PM_AUTOLOAD) fn(0, "undefined", 0);
   if (p.is_integer()) fn('i', "integer", p.base);
   if (p.is_float())   fn((p.flags & PM_EFLOAT) ? 'E' : 'F', "float", 0);
   if (p.is_array())   fn('a', "array", 0);
   if (p.is_hash())    fn('A', "association", 0);
   if (p.scope > 0)    fn(0, "local", 0);
-  if (p.flags & PM_LEFT)     fn('L', "left justified", p.width);
-  if (p.flags & PM_RIGHT_B)  fn('R', "right justified", p.width);
-  if (p.flags & PM_RIGHT_Z)  fn('Z', "zero filled", p.width);
+  if (p.flags & PM_LEFT)     fn('L', "left justified", width);
+  if (p.flags & PM_RIGHT_B)  fn('R', "right justified", width);
+  if (p.flags & PM_RIGHT_Z)  fn('Z', "zero filled", width);
   if (p.flags & PM_LOWER)    fn('l', "lowercase", 0);
   if (p.flags & PM_UPPER)    fn('u', "uppercase", 0);
   if (p.is_readonly())       fn('r', "readonly", 0);
@@ -454,19 +511,30 @@ void for_each_attr(const Param& p, Fn&& fn) {
   if (p.is_exported() and (p.scope > 0 or (p.flags & (PM_LOCAL | PM_ARRAY | PM_HASH))))
     fn('x', "exported", 0);
   if (p.flags & PM_UNIQUE)   fn('U', "unique", 0);
+  if (p.flags & PM_TIED)     fn('T', "tied", 0);
+}
+
+// The other side of a tie `p` is one side of, as zsh's printparamnode
+// names it: null when it isn't tied.
+const Param* tie_peer(const Param& p, const ParamTable& params) {
+  if (not (p.flags & PM_TIED)) return nullptr;
+  auto name = params.tied_partner(p.name);
+  if (not name) return nullptr;
+  auto peer = params.lookup(*name);
+  return peer ? &peer->get() : nullptr;
 }
 
 // `typeset -p` form, as zsh's printparamnode with PRINT_TYPESET:
 // `typeset -i n=3`, `export X=1`, `typeset -g` for a global seen from a
 // function (`locallevel` is the current function scope, 0 outside).
 // `lines` (-p1) puts each element of an array on a line of its own.
-str typeset_line(const Param& p, int locallevel, bool lines = false) {
+str typeset_line(const Param& p, const ParamTable& params, int locallevel, bool lines = false) {
   str out = locallevel > 0 and p.scope >= locallevel ? "typeset "
           : p.is_exported() and not (p.flags & (PM_ARRAY | PM_HASH)) ? "export "
           : locallevel > 0 ? "typeset -g "
                            : "typeset ";
   bool minus = false;
-  for_each_attr(p, [&](char letter, const char*, int base) {
+  for_each_attr(p, [&](char letter, const char*, s::int64_t base) {
     if (not letter) return;
     if (not minus) out += '-';
     minus = true;
@@ -477,6 +545,20 @@ str typeset_line(const Param& p, int locallevel, bool lines = false) {
     }
   });
   if (minus) out += ' ';
+  // A tie shows as `typeset -T SCALAR array=(…)` from either side, with
+  // the array's value and its join character when it isn't `:`.
+  const Param* peer = tie_peer(p, params);
+  const Param* scalar = peer and p.is_array() ? peer : &p;
+  if (peer) {
+    out += shell_quote(scalar->name) + ' ';
+    const Param& array = p.is_array() ? p : *peer;
+    str line = out + shell_quote(array.name);
+    if (array.flags & PM_HIDEVAL) return line;
+    line += '=' + param_value_text(array);
+    char sep = scalar->handlers ? scalar->handlers->tie_sep : ':';
+    if (sep != ':' and not (scalar->flags & PM_SPECIAL)) line += ' ' + shell_quote(str(1, sep));
+    return line;
+  }
   out += shell_quote(p.name);
   if (p.flags & PM_HIDEVAL) return out;
   out += '=';
@@ -498,14 +580,16 @@ str typeset_line(const Param& p, int locallevel, bool lines = false) {
   return out + param_value_text(p);
 }
 
-// The type words a bare `typeset` prints in front of a name.
-str type_words(const Param& p) {
+// The type words a bare `typeset` prints in front of a name, then the
+// other side of a tie (`tied path PATH=…`).
+str type_words(const Param& p, const ParamTable& params) {
   str out;
-  for_each_attr(p, [&](char, const char* word, int base) {
+  for_each_attr(p, [&](char, const char* word, s::int64_t base) {
     out += word;
     out += ' ';
     if (base) out += s::to_string(base) + ' ';
   });
+  if (const Param* peer = tie_peer(p, params)) out += shell_quote(peer->name) + ' ';
   return out;
 }
 
@@ -550,16 +634,18 @@ int typeset_list(const TypesetAttrs& attrs, const vec<str>& patterns, ExecContex
       if (p->is_set()) line += "=" + shell_quote(p->scalar());
       s::printf("%s\n", line.c_str());
     } else if (attrs.print)
-      s::printf("%s\n", typeset_line(*p, ctx.params.local_scope(), attrs.lines).c_str());
+      s::printf("%s\n", typeset_line(*p, ctx.params,
+                                     ctx.params.local_scope(), attrs.lines).c_str());
     else if (attrs.names_only or (p->flags & PM_AUTOLOAD)
              or ((p->flags & PM_HIDEVAL) and not attrs.pattern))
       s::printf("%s%s\n",
                 attrs.on or attrs.type
                         or ((p->flags & PM_AUTOLOAD) and attrs.pattern and not attrs.names_only)
-                    ? "" : type_words(*p).c_str(),
+                    ? "" : type_words(*p, ctx.params).c_str(),
                 shell_quote(p->name).c_str());
     else
-      s::printf("%s%s=%s\n", plain ? "" : type_words(*p).c_str(), shell_quote(p->name).c_str(),
+      s::printf("%s%s=%s\n", plain ? "" : type_words(*p, ctx.params).c_str(),
+                shell_quote(p->name).c_str(),
                 param_value_text(*p).c_str());
   }
   return 0;
@@ -624,7 +710,7 @@ int typeset_tie(strv cmd, const vec<str>& names, const TypesetAttrs& attrs, Exec
   plain.on &= PM_UNIQUE;
   if (typeset_one(cmd, array, plain, ctx) != 0) return 1;
   plain.type = 0;
-  plain.on = attrs.on & ~PM_UNIQUE;
+  plain.on = attrs.on;   // -U shows on the scalar too, as zsh's
   if (typeset_one(cmd, scalar, plain, ctx) != 0) return 1;
   auto p = ctx.params.lookup_raw(scalar);
   if (not p) return 1;
@@ -635,6 +721,18 @@ int typeset_tie(strv cmd, const vec<str>& names, const TypesetAttrs& attrs, Exec
 
 }  // namespace
 
+// The option letters each of typeset's variants takes (zsh's optstr in
+// its builtin table): `export -x` and `readonly -r` are bad options.
+static strv typeset_letters(strv cmd) noexcept {
+  if (cmd == "export")   return "EFHLRTUZafhilprtu";
+  if (cmd == "readonly") return "AEFHLRTUZafghilptux";
+  if (cmd == "local")    return "AEFHLRTUZahilprtux";
+  if (cmd == "integer")  return "HLRZghilprtux";
+  if (cmd == "float")    return "EFHLRZghlprtux";
+  if (cmd == "declare")  return "AEFHLRTUZafghiklmprtuxz";
+  return "AEFHLRTUZafghiklmprtuxz";
+}
+
 // typeset [±aAEFfgilmprUuxT] [name[=value] …].  Without -g a name is
 // declared in the innermost scope, which inside a function is local to it.
 // A new parameter is set and empty (0 for -i/-F, () for -a/-A).  `implied`
@@ -643,7 +741,17 @@ int typeset_tie(strv cmd, const vec<str>& names, const TypesetAttrs& attrs, Exec
 int typeset_common(vec<str>& args, ExecContext& ctx, strv implied) {
   strv cmd = args[0];
   TypesetAttrs attrs;
+  // The type letters given (a A i F E), for zsh's rule when there are
+  // several (below).
+  str types;
+  bool x_given = false, plus_g = false;   // ±x, +g: see GLOBAL_EXPORT below
   auto apply = [&](char c, bool on) {
+    if (c == 'x') x_given = true;
+    if (c == 'g' and not on) plus_g = true;
+    if (strv("aAiFE").find(c) != strv::npos) {
+      s::erase(types, c);
+      if (on) types += c;
+    }
     switch (c) {
       case 'a': case 'A':
         attrs.type = on ? c : 0;
@@ -681,7 +789,8 @@ int typeset_common(vec<str>& args, ExecContext& ctx, strv implied) {
   s::size_t i = 1;
   for (; i < args.size(); ++i) {
     const str& a = args[i];
-    if (a == "--") { ++i; break; }
+    // A lone `-` ends the options too (zsh's execbuiltin).
+    if (a == "--" or a == "-") { ++i; break; }
     if (a == "+") { attrs.names_only = true; continue; }
     if (a.size() < 2 or (a[0] != '-' and a[0] != '+')) break;
     auto is_digit = [](char c) { return s::isdigit(static_cast<unsigned char>(c)) != 0; };
@@ -690,7 +799,7 @@ int typeset_common(vec<str>& args, ExecContext& ctx, strv implied) {
     if (is_digit(a[1])) break;
     for (s::size_t k = a[0] == '-' and a[1] == '-' ? 2 : 1; k < a.size(); ++k) {
       if (a[0] == '+') plus += a[k];
-      if (not apply(a[k], a[0] == '-')) {
+      if (typeset_letters(cmd).find(a[k]) == strv::npos or not apply(a[k], a[0] == '-')) {
         zwarnnamf(cmd, "bad option: %c%c", a[0], a[k]);
         return 1;
       }
@@ -732,6 +841,21 @@ int typeset_common(vec<str>& args, ExecContext& ctx, strv implied) {
       break;
     }
   }
+  // Several type letters: as zsh's bin_typeset, -F takes away -E, -i, -a
+  // and -A, -E all but -F, -i all but itself (so -i with -F or -E leaves
+  // none), -A takes away -a.
+  if (types.size() > 1) {
+    auto has = [&](char c) { return types.find(c) != str::npos; };
+    bool f = has('F'), e = has('E'), i = has('i');
+    bool fl = f and not i, el = e and not f and not i, il = i and not f and not e;
+    bool hash = has('A') and not f and not e and not i;
+    bool arr  = has('a') and not has('A') and not f and not e and not i;
+    attrs.type = fl or el ? 'F' : il ? 'i' : hash ? 'A' : arr ? 'a' : 0;
+    attrs.on  &= ~PM_EFLOAT;
+    attrs.off &= ~PM_EFLOAT;
+    if (el) attrs.on |= PM_EFLOAT;
+    if (fl) attrs.off |= PM_EFLOAT;
+  }
   // As zsh's bin_typeset: -u and -l cancel each other.
   if ((attrs.on & PM_UPPER) and (attrs.on & PM_LOWER)) attrs.on &= ~(PM_UPPER | PM_LOWER);
   if (attrs.on & PM_UPPER) attrs.off |= PM_LOWER;
@@ -744,6 +868,10 @@ int typeset_common(vec<str>& args, ExecContext& ctx, strv implied) {
   if (attrs.type == 'i' and attrs.base and (*attrs.base < 2 or *attrs.base > 36))
     return builtin_error(cmd, "invalid base (must be 2 to 36 inclusive): "
                                   + s::to_string(*attrs.base));
+  // ±x outside `local` makes the parameter global under GLOBAL_EXPORT
+  // (zsh's bin_typeset), unless +g.
+  if (x_given and not plus_g and not cmd.starts_with('l') and ctx.opts.get(OPT_GLOBALEXPORT))
+    attrs.global = true;
   if (cmd == "local") attrs.global = false;
   vec<str> names(args.begin() + static_cast<s::ptrdiff_t>(i), args.end());
   // Under POSIX_BUILTINS `export` and `readonly` ignore -p with names, as
@@ -792,6 +920,8 @@ int typeset_common(vec<str>& args, ExecContext& ctx, strv implied) {
       for (char c : plus) apply(c, true);
       attrs.names_only = true;
     }
+    // (-T or +T lists the tied ones.)
+    if (attrs.tie) attrs.on |= PM_TIED;
     // `export -p` lists the exported parameters as `export X=…`; plain
     // `export` lists them as `X=…`.
     return typeset_list(attrs, names, ctx);
@@ -824,7 +954,8 @@ int typeset_common(vec<str>& args, ExecContext& ctx, strv implied) {
       // design, prints nothing.
       if (not p->get().is_set() or ro_by_design(p->get()) or (p->get().flags & PM_PRIVATE))
         continue;
-      s::printf("%s\n", typeset_line(p->get(), ctx.params.local_scope(), attrs.lines).c_str());
+      s::printf("%s\n", typeset_line(p->get(), ctx.params,
+                                     ctx.params.local_scope(), attrs.lines).c_str());
     }
     return rc;
   }
@@ -833,8 +964,14 @@ int typeset_common(vec<str>& args, ExecContext& ctx, strv implied) {
   bool show = implied.empty() and not attrs.on and not attrs.off and not attrs.type
               and not attrs.off_array and not attrs.global and plus.empty()
               and not ctx.opts.get(OPT_TYPESETSILENT);
-  for (const auto& name : names) {
-    if (show and name.find('=') == str::npos) {
+  for (s::size_t k = 0; k < names.size(); ++k) {
+    const str& name = names[k];
+    // A name given an array value, `name=(…)`, isn't shown: the value is
+    // assigned as the name is declared (zsh's typeset_single).
+    ExecContext::TypesetArray* array = nullptr;
+    for (auto& t : ctx.typeset_arrays)
+      if (t.tail == names.size() - k) array = &t;
+    if (show and name.find('=') == str::npos and not array) {
       auto p = ctx.params.lookup_local(name);
       // A module's mark shows as its name, and its module stays out.
       if (p and (p->get().flags & PM_AUTOLOAD) and ctx.params.local_scope() == 0) {
@@ -847,7 +984,37 @@ int typeset_common(vec<str>& args, ExecContext& ctx, strv implied) {
         continue;
       }
     }
-    if (typeset_one(cmd, name, attrs, ctx) != 0) rc = 1;
+    if (not array) {
+      if (typeset_one(cmd, name, attrs, ctx) != 0) rc = 1;
+      continue;
+    }
+    // An association that stays (in the scope it had) and refuses the
+    // value fails typeset; one typeset made, not (zsh's typeset_single).
+    auto before = ctx.params.lookup(array->value->name);
+    int hash_scope = before and before->get().is_set() and before->get().is_hash()
+                   ? before->get().scope : -1;
+    ctx.typeset_array = array;
+    int one = typeset_one(cmd, name, attrs, ctx);
+    ctx.typeset_array = nullptr;
+    array->done = true;
+    if (one != 0) rc = 1;
+    // (Not after an error: the line ends.)
+    if (rc != 0 or ctx.aborting) continue;
+    // Declared, and maybe -r: the value goes in all the same.
+    const Assignment& a = *array->value;
+    auto p = ctx.params.lookup(a.name);
+    bool lift = p and p->get().is_readonly();
+    if (lift) p->get().flags &= ~PM_READONLY;
+    auto r = ctx.params.set_array(a.name, a.elements, a.append);
+    if (lift)
+      if (auto q = ctx.params.lookup(a.name)) q->get().flags |= PM_READONLY;
+    if (not r) {
+      zwarn(r.error().message);
+      ctx.aborting = true;
+      auto q = ctx.params.lookup(a.name);
+      if (hash_scope >= 0 and q and q->get().scope == hash_scope) rc = 1;
+      return rc;
+    }
   }
   // As in zsh, a name that can't be declared or assigned ends the command
   // line once the rest are done.

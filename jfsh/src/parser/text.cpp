@@ -21,7 +21,7 @@ static const char* opcode_name(WordCode op) noexcept {
     "END", "LIST", "SUBLIST", "PIPE", "REDIR", "SIMPLE", "TYPESET", "ASSIGN",
     "IF", "WHILE", "FOR", "CASE", "SELECT", "REPEAT", "SUBSH", "FUNCDEF",
     "FOR_COND", "ALWAYS", "TRY", "COND", "ARITH", "AUTOFN", "STRING",
-    "CURSH", "WORDS",
+    "CURSH", "WORDS", "TIMED",
   };
   static_assert(s::size(kNames) == WC_MAX);
   return op < WC_MAX ? kNames[op] : "?";
@@ -123,7 +123,7 @@ str disassemble(const CompiledProgram& prog) {
         }
       }
       break; case WC_IF: case WC_WHILE: case WC_FOR: case WC_CASE:
-      case WC_SELECT: case WC_REPEAT: case WC_SUBSH: case WC_CURSH:
+      case WC_SELECT: case WC_REPEAT: case WC_SUBSH: case WC_CURSH: case WC_TIMED:
       case WC_FUNCDEF: case WC_FOR_COND: case WC_TRY: case WC_ARITH: case WC_COND:
         if (auto* type = cmd_type_name(op, wc_cmd_type(w))) out += ' ' + str(type);
         out += " skip=" + s::to_string(wc_cmd_skip(w));
@@ -448,10 +448,12 @@ struct Decompiler : Reader {
     } else {
       parts.push_back(compound());
     }
+    // zsh's getredirs starts with a blank, which a command of only
+    // redirections shows (`time 2>/dev/null` is ` 2> /dev/null`).
+    str out = parts.empty() and not redirs.empty() ? " " : "";
     for (auto& r : redirs) parts.push_back(s::move(r));
-    str out;
     for (const auto& s : parts) {
-      if (not out.empty()) out += ' ';
+      if (not out.empty() and out != " ") out += ' ';
       out += s;
     }
     return out;
@@ -516,6 +518,7 @@ struct Decompiler : Reader {
       }
       break; case WC_SUBSH: out = "( " + body() + "; )";
       break; case WC_CURSH: out = "{ " + body() + "; }";
+      break; case WC_TIMED: out = sublist();
       break; case WC_TRY: {
         out = "{; " + body();
         out += "; } always {; " + body() + "; }";
@@ -729,6 +732,8 @@ struct Pretty : Reader {
         nl(ind);
         out += sub ? ")" : "}";
       }
+      break; case WC_TIMED:
+        sublist(ind);
       break; case WC_TRY:
         out += "{";
         nl(ind + 1);

@@ -451,11 +451,13 @@ TEST(CompoundM14, ProcessSubstitutionAsRedirectionTarget) {
 
 TEST(CompoundM14, SubshellInPipelineRunsInTheStageProcess) {
   Shell sh;
-  // The grandparent of a command run inside `( … )` is the shell itself
-  // when the subshell needs no fork of its own.
-  EXPECT_EQ(out(sh, "( : ; sh -c 'ps -o ppid= -p $PPID' ) | tr -d ' ' | "
-                    "{ read p; [[ $p == $$ ]] && echo nofork }"),
+  // The subshell needs no fork of its own, and its last command runs in
+  // place of the stage (zsh's exec of the last command): the shell is
+  // its parent.  One that isn't the last is forked from the stage.
+  EXPECT_EQ(out(sh, "( : ; sh -c 'echo $PPID' ) | { read p; [[ $p == $$ ]] && echo nofork }"),
             "nofork\n");
+  EXPECT_EQ(out(sh, "( : ; sh -c 'echo $PPID'; : ) | { read p; [[ $p == $$ ]] || echo fork }"),
+            "fork\n");
   EXPECT_EQ(out(sh, "( trap 'echo sub' EXIT; echo in ) | cat; echo out"),
             "in\nsub\nout\n");
 }

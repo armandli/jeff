@@ -1674,8 +1674,8 @@ struct Scan {
       // counts on from lineno.
       ctx().eval_context.emplace_back("cmdsubst");   // $ZSH_EVAL_CONTEXT
       int line = static_cast<int>(ctx().lineno);
-      ex.exec().exit_child(prog ? ex.exec().exec_parsed(*prog)
-                                : ex.exec().exec_string(src, false, line));
+      ex.exec().exit_child(prog ? ex.exec().exec_parsed(*prog, true)
+                                : ex.exec().exec_string(src, false, line, false, true));
     }
     ::close(pfd[1]);
     str out;
@@ -1729,7 +1729,8 @@ struct Scan {
 
   // Quotes come off before the arithmetic, as in zsh: (( "5" > x )).
   // Without `expand` the text is already expanded.
-  Result<MathNum> math(strv expr, bool expand = true) {
+  // `out`, when given, gets the format `[#base]` asked for.
+  Result<MathNum> math(strv expr, MathOutput* out = nullptr, bool expand = true) {
     // Text with nothing to expand (`i++`, `i < n`) is evaluated as it is.
     str expanded;
     if (expand and expr.find_first_of("\"\\$`") != strv::npos) {
@@ -1742,6 +1743,7 @@ struct Scan {
       expr = expanded;
     }
     MathOptions mo = math_options(ctx());
+    mo.output = out;
     mo.flagged_element = [this](const str& name, const str& sub) -> Result<str> {
       return expand_scalar("${" + name + "[" + sub + "]}", Mode::Scalar);
     };
@@ -1776,9 +1778,10 @@ struct Scan {
   }
 
   Result<void> arithmetic(strv expr, bool dq) {
-    auto v = math(expr);
+    MathOutput out;
+    auto v = math(expr, &out);
     if (not v) return s::unexpected(v.error());
-    put(format_math(*v), true);
+    put(format_math(*v, out, opts().get(OPT_CBASES), opts().get(OPT_OCTALZEROES)), true);
     (void)dq;
     return {};
   }
@@ -1951,6 +1954,10 @@ struct Scan {
     if (name == "-") { scalar(option_letters()); return v; }
     if (name == "0") { scalar(c.arg0); return v; }
     if (name == "@" or name == "*" or (name == "argv" and zsh_params)) {
+      // (`unset argv` leaves $argv unset, and empty, until it is
+      // assigned; $@ goes on.)
+      auto argv = name == "argv" ? c.params.lookup_raw(name) : s::nullopt;
+      if (argv and not argv->get().is_set()) return v;
       v.set = true;
       v.make_array(c.positional);
       return v;
@@ -1975,8 +1982,9 @@ struct Scan {
       v.make_array(param.array());
     } else {
       // typeset -L/-R/-Z pad the value a substitution gives.
-      v.make_scalar(padded_value(param, param.scalar(), opts().multibyte(),
-                                 opts().get(OPT_CBASES)));
+      bool cbases = opts().get(OPT_CBASES);
+      v.make_scalar(padded_value(param, param.scalar(cbases, opts().get(OPT_OCTALZEROES)),
+                                 opts().multibyte(), cbases));
     }
     return v;
   }
@@ -2002,6 +2010,8 @@ struct Scan {
     if (not sp) return param_type_text(p->get());
     const Param* param = set ? &p->get() : nullptr;
     str t(sp->type);
+    // $SECONDS made `typeset -F` (or -E) counts as a float.
+    if (param and param->is_float() and t == "integer") t = "float";
     if (param and param->flags & PM_LOCAL)                  t += "-local";
     if (sp->readonly or (param and param->is_readonly()))   t += "-readonly";
     if (sp->tied and ctx().zsh_params)                      t += "-tied";   // (sh: untied)
@@ -7383,7 +7393,7 @@ Result<MathNum> Expander::math(strv expr) {
 
 Result<MathNum> Expander::eval_math(strv text) {
   Scan scan{*this, Mode::Heredoc};
-  return scan.math(text, false);
+  return scan.math(text, nullptr, false);
 }
 
 // A case or [[ = ]] pattern: zsh's singsub, whose prefork does `~` and
