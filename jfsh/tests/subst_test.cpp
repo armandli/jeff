@@ -2192,5 +2192,21 @@ TEST(SubstM16d, ZKeepsAGroupAfterTheCommandWord) {
             "(( x ))|a=(|1|2|)|(|b|)\n");
 }
 
+// In a condition a `(` is a group after any word, and a token of its own
+// where an expression starts; after the `]]` a command starts.
+TEST(SubstM16e, ZGroupsInAConditionAsZshsLexer) {
+  Shell sh;
+  auto z = [&](strv text) {
+    return out(sh, "x='" + str(text) + "'; print -r -- ${(j:|:)${(z)x}}");
+  };
+  EXPECT_EQ(z("[[ -n (a) ]]"), "[[|-n|(a)|]]\n");
+  EXPECT_EQ(z("[[ a -eq (b) ]]"), "[[|a|-eq|(b)|]]\n");
+  EXPECT_EQ(z("[[ (a) (b) ]]"), "[[|(|a|)|(b)|]]\n");
+  EXPECT_EQ(z("[[ ! (a) ]]"), "[[|!|(|a|)|]]\n");
+  EXPECT_EQ(z("[[ -f x || (a) ]]"), "[[|-f|x||||(|a|)|]]\n");
+  EXPECT_EQ(z("[[ a == b ]] (c)"), "[[|a|==|b|]]|(|c|)\n");
+  EXPECT_EQ(z("[[ x ]] (c) (d)"), "[[|x|]]|(|c|)|(d)\n");
+}
+
 }  // namespace
 }  // namespace jfsh

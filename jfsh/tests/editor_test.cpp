@@ -12,6 +12,7 @@
 #include <jfsh/core/aliases.h>
 #include <jfsh/editor/completion.h>
 #include <jfsh/editor/editor.h>
+#include <jfsh/editor/syntax.h>
 
 namespace jfsh {
 namespace {
@@ -1243,7 +1244,7 @@ TEST(EditorM16, RegionHighlightColorsTheLine) {
   t.finish();
   t.sh.run("zle_highlight=(none)");
   t.type("a\x16\x01" "bc\x00\x02\x02"s);
-  EXPECT_NE(t.raw.find("a^Abc\r"), str::npos) << t.raw;
+  EXPECT_NE(t.raw.find("a^Abc\b\b"), str::npos) << t.raw;
   t.send("\r");
   t.finish();
 
@@ -1313,7 +1314,7 @@ TEST(EditorM16, TcTransformation) {
   t.sh.run("tcf() { REPLY=\"<$1${2:+:$2}>\" }; zle -T tc tcf");
   t.type("ab\x01\x06");
   EXPECT_NE(t.raw.find("\r<cd>> "), str::npos) << t.raw;
-  EXPECT_NE(t.raw.find("ab\r<RI:2><nd>"), str::npos) << t.raw;
+  EXPECT_NE(t.raw.find("ab<le><le><RI:1>"), str::npos) << t.raw;
   t.send("\r");
   t.finish();
   t.sh.run("zle -Tr tc");
@@ -2022,7 +2023,7 @@ TEST(EditorM16d, WidthChangeRedrawsFromThePromptsFirstRow) {
   ::ioctl(t.slave, TIOCSWINSZ, &ws);
   t.raw.clear();
   t.type("d");
-  EXPECT_EQ(t.raw.find("\x1b[1A\r\x1b[J"), 0u) << t.raw;
+  EXPECT_EQ(t.raw.find("\x1b[A\r\x1b[J"), 0u) << t.raw;
   auto row1 = t.raw.find("a-rather-long-first-line-\r");
   EXPECT_NE(row1, str::npos) << t.raw;
   EXPECT_NE(t.raw.find("\nof-the-prompt\r", row1), str::npos) << t.raw;
@@ -2280,6 +2281,577 @@ TEST(EditorM16d, MarkStartsAtTheLinesStart) {
   EXPECT_EQ(t.line("xyc\x02\x1b\"\r"), "'xy'c");
   EXPECT_EQ(t.line("abc\x02\x18\x18x\r"), "xabc");
   EXPECT_EQ(t.line("abc def\x02\x02\x1bw\x05\x19\r"), "abc defabc d");
+}
+
+// ---- M16e: 16d's leftovers, syntax highlighting, autosuggestions ------------
+
+// The cursor goes left with backspaces while they are shorter than the
+// counted move (zsh's tcmultout: up to 7), to the row's start with a
+// return; right always counted.
+TEST(EditorM16e, CursorMovesLeftAsZshDoes) {
+  Rig t;
+  t.type("aaaaaaa bbbbbbb cccccc dddddddd");
+  t.raw.clear();
+  t.type("\x1b" "b");
+  EXPECT_EQ(t.raw, "\x1b[8D");
+  t.raw.clear();
+  t.type("\x1b" "b");
+  EXPECT_EQ(t.raw, "\b\b\b\b\b\b\b");
+  t.raw.clear();
+  t.type("\x1b" "b");
+  EXPECT_EQ(t.raw, "\x1b[8D");
+  t.raw.clear();
+  t.type("\x1b" "f");
+  EXPECT_EQ(t.raw, "\x1b[8C");
+  t.raw.clear();
+  t.type("\x02");
+  EXPECT_EQ(t.raw, "\b");
+  t.send("\r");
+  EXPECT_EQ(t.finish(), "aaaaaaa bbbbbbb cccccc dddddddd");
+  // Up one row is `\e[A`, as zsh's cuu1.
+  t.type("a\x16\nb\x16\nc");
+  t.raw.clear();
+  t.type("\x10");
+  EXPECT_EQ(t.raw, "\x1b[A");
+  t.send("\r");
+  t.finish();
+}
+
+// list-expand's columns are zsh's listlist's: (width + 2) / (longest + 2),
+// the last needing no blanks after it.
+TEST(EditorM16e, ListExpandFitsZshsColumns) {
+  Rig t(20);
+  t.type("echo {aaaaaaaaa,bbbbbbbbb,ccccccccc}\x18g");
+  EXPECT_EQ(t.screen.row(2), "aaaaaaaaa  ccccccccc");
+  EXPECT_EQ(t.screen.row(3), "bbbbbbbbb");
+  t.send("\r");
+  t.finish();
+}
+
+// zsh's do_ambiguous: under LIST_BEEP, matches left ambiguous fail
+// (status 1, the bell), unless LIST_AMBIGUOUS took the prefix that went
+// in; a menu started fails too.
+TEST(EditorM16e, AmbiguousCompletionFails) {
+  WordRig t;
+  t.sh.run("w() { zle complete-word; hooklog+=($?) }; zle -N w; bindkey '^T' w");
+  EXPECT_EQ(t.line("ls al\x14\x14\r"), "ls alpha");
+  EXPECT_EQ(take_hook_log(t.sh), "0\n1\n");
+  EXPECT_EQ(t.line("ls READ\x14\r"), "ls README.md");
+  EXPECT_EQ(take_hook_log(t.sh), "0\n");
+  t.type("ls al\t\t");
+  EXPECT_NE(t.raw.find('\a'), str::npos) << t.raw;
+  t.send("\r");
+  t.finish();
+  t.sh.run("unsetopt listbeep");
+  EXPECT_EQ(t.line("ls al\x14\x14\r"), "ls alpha");
+  EXPECT_EQ(take_hook_log(t.sh), "0\n0\n");
+  t.sh.run("setopt listbeep menucomplete");
+  EXPECT_EQ(t.line("ls al\x14\r"), "ls alpha.txt");
+  EXPECT_EQ(take_hook_log(t.sh), "1\n");
+}
+
+namespace {
+
+// The shell's answers for the highlighter, without a shell.
+SyntaxEnv test_env(const OptionState* opts) {
+  SyntaxEnv env;
+  env.command_kind = [](const str& w) {
+    return w == "echo" or w == "cd" ? Syn::Builtin
+         : w == "ls" or w == "grep" ? Syn::Command
+         : w == "noglob"            ? Syn::Precommand
+                                    : Syn::UnknownToken;
+  };
+  env.global_alias = [](const str& w) { return w == "G"; };
+  env.path_kind = [](const str& w, bool) { return w == "/tmp" ? Syn::Path : Syn::Default; };
+  env.opts = opts;
+  return env;
+}
+
+str spans_text(strv text, const vec<SynSpan>& spans) {
+  str out;
+  for (const auto& sp : spans)
+    out += str(syn_key(sp.kind)) + ":" + str(text.substr(sp.start, sp.end - sp.start)) + "\n";
+  return out;
+}
+
+}  // namespace
+
+// The highlighter's kinds, zsh-syntax-highlighting's main highlighter's.
+TEST(EditorM16e, SyntaxKinds) {
+  OptionState opts;
+  SyntaxEnv env = test_env(&opts);
+  SyntaxHighlighter h;
+  auto kinds = [&](strv text) {
+    h.reset();
+    return spans_text(text, h.highlight(text, env));
+  };
+  EXPECT_EQ(kinds("echo 'a' \"b $x \\\" `c`\" $'d\\n' | nosuch -v --long /tmp G"),
+            "builtin:echo\n"
+            "single-quoted-argument:'a'\n"
+            "double-quoted-argument:\"b $x \\\" `c`\"\n"
+            "dollar-double-quoted-argument:$x\n"
+            "back-double-quoted-argument:\\\"\n"
+            "back-quoted-argument:`c`\n"
+            "back-quoted-argument-delimiter:`\n"
+            "back-quoted-argument-delimiter:`\n"
+            "dollar-quoted-argument:$'d\\n'\n"
+            "back-dollar-quoted-argument:\\n\n"
+            "commandseparator:|\n"
+            "unknown-token:nosuch\n"
+            "single-hyphen-option:-v\n"
+            "double-hyphen-option:--long\n"
+            "path:/tmp\n"
+            "global-alias:G\n");
+  EXPECT_EQ(kinds("if x=1 ls *.c; then noglob grep a >out; fi"),
+            "reserved-word:if\n"
+            "assign:x=1\n"
+            "command:ls\n"
+            "globbing:*.c\n"
+            "commandseparator:;\n"
+            "reserved-word:then\n"
+            "precommand:noglob\n"
+            "command:grep\n"
+            "redirection:>\n"
+            "commandseparator:;\n"
+            "reserved-word:fi\n");
+  EXPECT_EQ(kinds("echo $(ls 'x') <(grep y) $((1+2)) !!; [[ -n a ]] && f() { ls }"),
+            "builtin:echo\n"
+            "command-substitution-delimiter:$(\n"
+            "command:ls\n"
+            "single-quoted-argument:'x'\n"
+            "command-substitution-delimiter:)\n"
+            "process-substitution-delimiter:<(\n"
+            "command:grep\n"
+            "process-substitution-delimiter:)\n"
+            "arithmetic-expansion:$((1+2))\n"
+            "history-expansion:!!\n"
+            "commandseparator:;\n"
+            "reserved-word:[[\n"
+            "single-hyphen-option:-n\n"
+            "reserved-word:]]\n"
+            "commandseparator:&&\n"
+            "function:f\n"
+            "reserved-word:(\n"
+            "reserved-word:)\n"
+            "reserved-word:{\n"
+            "command:ls\n"
+            "reserved-word:}\n");
+  EXPECT_EQ(kinds("for i in a b; do echo \"x"),
+            "reserved-word:for\n"
+            "reserved-word:in\n"
+            "commandseparator:;\n"
+            "reserved-word:do\n"
+            "builtin:echo\n"
+            "double-quoted-argument-unclosed:\"x\n");
+  EXPECT_EQ(kinds("for ((i=0;i<3;i++)) echo $i"),
+            "reserved-word:for\nreserved-word:((\nreserved-word:))\nbuiltin:echo\n");
+  EXPECT_EQ(kinds("for (( i = 0; i < 3; i++ )) do echo $i; done"),
+            "reserved-word:for\n"
+            "reserved-word:((\n"
+            "reserved-word:))\n"
+            "reserved-word:do\n"
+            "builtin:echo\n"
+            "commandseparator:;\n"
+            "reserved-word:done\n");
+  // `for x (…) cmd`, `foreach`; a case arm's pattern in parentheses and
+  // its `|`.
+  EXPECT_EQ(kinds("for i (a b) echo $i"),
+            "reserved-word:for\nreserved-word:(\nreserved-word:)\nbuiltin:echo\n");
+  EXPECT_EQ(kinds("for i ( a ) echo"),
+            "reserved-word:for\nreserved-word:(\nreserved-word:)\nbuiltin:echo\n");
+  EXPECT_EQ(kinds("foreach x (a) echo; end"),
+            "reserved-word:foreach\nreserved-word:(\nreserved-word:)\nbuiltin:echo\n"
+            "commandseparator:;\nreserved-word:end\n");
+  EXPECT_EQ(kinds("for i (a); do ls; done"),
+            "reserved-word:for\nreserved-word:(\nreserved-word:)\ncommandseparator:;\n"
+            "reserved-word:do\ncommand:ls\ncommandseparator:;\nreserved-word:done\n");
+  EXPECT_EQ(kinds("case $x in (a|b) ls;; esac"),
+            "reserved-word:case\nreserved-word:in\nreserved-word:(\nreserved-word:)\n"
+            "command:ls\ncommandseparator:;;\nreserved-word:esac\n");
+  EXPECT_EQ(kinds("case $x in (a) echo;; (b) ls;; esac"),
+            "reserved-word:case\nreserved-word:in\nreserved-word:(\nreserved-word:)\n"
+            "builtin:echo\ncommandseparator:;;\nreserved-word:(\nreserved-word:)\n"
+            "command:ls\ncommandseparator:;;\nreserved-word:esac\n");
+  EXPECT_EQ(kinds("case $x in a|b) ls;; esac"),
+            "reserved-word:case\nreserved-word:in\nreserved-word:)\ncommand:ls\n"
+            "commandseparator:;;\nreserved-word:esac\n");
+  EXPECT_EQ(kinds("echo a # b"), "builtin:echo\n");
+  opts.set(OPT_INTERACTIVECOMMENTS);
+  EXPECT_EQ(kinds("echo a # b\nls"), "builtin:echo\ncomment:# b\ncommand:ls\n");
+}
+
+// Read again only from the command the change is in, the spans the same as
+// reading the whole line: across inserts and deletes in the middle, and
+// quotes opened and closed.
+TEST(EditorM16e, SyntaxStaysRightAcrossEdits) {
+  OptionState opts;
+  SyntaxEnv env = test_env(&opts);
+  str line;
+  for (int i = 0; i < 40; ++i) line += "echo 'a b' \"$x\" | grep -v c; ls /tmp && nosuch x; ";
+  SyntaxHighlighter inc;
+  inc.highlight(line, env);
+  auto check = [&](const str& text) {
+    SyntaxHighlighter full;
+    EXPECT_EQ(spans_text(text, inc.highlight(text, env)),
+              spans_text(text, full.highlight(text, env)));
+  };
+  str t = line;
+  // A key in the middle: read from the command it is in.
+  s::size_t mid = t.size() / 2;
+  t.insert(mid, "x");
+  check(t);
+  EXPECT_GT(inc.last_scan_from(), mid - 60);
+  EXPECT_LE(inc.last_scan_from(), mid);
+  EXPECT_GT(inc.last_scan_end(), mid);
+  EXPECT_LT(inc.last_scan_end(), mid + 60);
+  // An open quote colours the rest; closing it puts it back.
+  t.insert(mid, "'");
+  check(t);
+  EXPECT_EQ(inc.spans().back().kind, Syn::SingleQuotedArgumentUnclosed);
+  t.insert(mid + 5, "'");
+  check(t);
+  t.erase(mid + 5, 1);
+  check(t);
+  t.erase(mid, 2);
+  check(t);
+  EXPECT_EQ(t, line);
+  // A separator typed or deleted (`;` becoming `;;`), a word changed into
+  // a reserved one, at the start and the end.
+  for (auto [at, text] : {s::pair<s::size_t, strv>{t.find(';'), ";"}, {0, "if "},
+                          {t.size(), "ec"}, {t.size(), "ho \"x"}, {5, "$("}})
+    {
+      t.insert(at, text);
+      check(t);
+    }
+  while (not t.empty()) {
+    t.erase(t.size() / 3, s::min<s::size_t>(7, t.size()));
+    check(t);
+  }
+  // Pieces that change how the rest reads, typed and deleted here and
+  // there (a fixed sequence).
+  t = line.substr(0, 600);
+  inc.highlight(t, env);
+  const strv pieces[] = {"'", "\"", ";", "|", "(", ")", "\n", "<<E\n", "E\n", "$(", "`",
+                         "[[ ", " ]]", "if ", "for i in ", "do ", "#", "\\", "{ ", "} "};
+  unsigned seed = 12345;
+  for (int i = 0; i < 300; ++i) {
+    seed = seed * 1103515245 + 12345;
+    s::size_t at = (seed >> 8) % (t.size() + 1);
+    if (i % 3 == 2 and t.size() > 10) {
+      t.erase(at, s::min<s::size_t>((seed >> 4) % 4 + 1, t.size() - at));
+    } else {
+      t.insert(at, pieces[(seed >> 16) % (sizeof pieces / sizeof pieces[0])]);
+    }
+    check(t);
+  }
+  opts.set(OPT_INTERACTIVECOMMENTS);
+  for (int i = 0; i < 100; ++i) {
+    seed = seed * 1103515245 + 12345;
+    s::size_t at = (seed >> 8) % (t.size() + 1);
+    t.insert(at, pieces[(seed >> 16) % (sizeof pieces / sizeof pieces[0])]);
+    inc.reset();
+    inc.highlight(t, env);
+    t.erase(at, 1);
+    check(t);
+  }
+}
+
+// Off by default: no entries in $region_highlight, nothing suggested.
+TEST(EditorM16e, OffByDefault) {
+  Rig t;
+  t.hist.add("echo hello");
+  t.sh.run("w() { hooklog+=(\"${#region_highlight}:$POSTDISPLAY\") }; zle -N w; "
+           "bindkey '^T' w");
+  EXPECT_EQ(t.line("echo h\x14\r"), "echo h");
+  EXPECT_EQ(take_hook_log(t.sh), "0:\n");
+  EXPECT_EQ(t.screen.row(0), "> echo h");
+  EXPECT_EQ(t.sh.run("zle -la autosuggest-accept").rc, 1);
+}
+
+// jfsh/highlight: $region_highlight entries tagged memo=jfsh-highlight,
+// before the others, kept right as the line changes; the user's entries
+// and hooks are left alone.
+TEST(EditorM16e, HighlightThroughRegionHighlight) {
+  Rig t;
+  ASSERT_EQ(t.sh.run("zmodload jfsh/highlight").rc, 0);
+  t.sh.run("w() { hooklog+=(\"${(j:|:)region_highlight}\") }; zle -N w; bindkey '^T' w");
+  EXPECT_EQ(t.line("echo 'a'\x14\r"),
+            "echo 'a'");
+  EXPECT_EQ(take_hook_log(t.sh),
+            "0 4 fg=green memo=jfsh-highlight|5 8 fg=yellow memo=jfsh-highlight\n");
+  // An edit in the middle: the quote opened takes the rest, then closed.
+  EXPECT_EQ(t.line("echo a -b\x02\x02\x02\x02'\x14\x06'\x14\x01\x04\x14\r"), "cho 'a' -b");
+  EXPECT_EQ(take_hook_log(t.sh),
+            "0 4 fg=green memo=jfsh-highlight|5 10 fg=yellow memo=jfsh-highlight\n"
+            "0 4 fg=green memo=jfsh-highlight|5 8 fg=yellow memo=jfsh-highlight\n"
+            "0 3 fg=red,bold memo=jfsh-highlight|4 7 fg=yellow memo=jfsh-highlight\n");
+  // The user's styles; a hook's entries after ours (moving with the text
+  // typed after them, as zsh's do).
+  t.sh.run("ZSH_HIGHLIGHT_STYLES[builtin]=bold; ZSH_HIGHLIGHT_STYLES[single-quoted-argument]=none; "
+           "zle-line-pre-redraw() { (( added++ )) || region_highlight+=('0 1 underline') }; "
+           "zle -N zle-line-pre-redraw");
+  EXPECT_EQ(t.line("echo 'a'\x14\r"), "echo 'a'");
+  EXPECT_EQ(take_hook_log(t.sh), "0 4 bold memo=jfsh-highlight|0 8 underline\n");
+  t.sh.run("unfunction zle-line-pre-redraw; zle -D zle-line-pre-redraw");
+  // Multibyte: characters, not bytes.
+  EXPECT_EQ(t.line("echo é 'x'\x14\r"), "echo é 'x'");
+  EXPECT_EQ(take_hook_log(t.sh), "0 4 bold memo=jfsh-highlight\n");
+  t.sh.run("ZSH_HIGHLIGHT_STYLES[single-quoted-argument]=fg=yellow");
+  EXPECT_EQ(t.line("echo é 'x'\x14\r"), "echo é 'x'");
+  EXPECT_EQ(take_hook_log(t.sh),
+            "0 4 bold memo=jfsh-highlight|7 10 fg=yellow memo=jfsh-highlight\n");
+  // Unloaded: the entries go.
+  ASSERT_EQ(t.sh.run("zmodload -u jfsh/highlight").rc, 0);
+  EXPECT_EQ(t.line("echo 'a'\x14\r"), "echo 'a'");
+  EXPECT_EQ(take_hook_log(t.sh), "\n");
+}
+
+// A continuation line is read after the lines before it ($PREBUFFER): an
+// open quote goes on.
+TEST(EditorM16e, HighlightContinuationLine) {
+  Rig t;
+  ASSERT_EQ(t.sh.run("zmodload jfsh/highlight").rc, 0);
+  t.sh.run("w() { hooklog+=(\"${(j:|:)region_highlight}\") }; zle -N w; bindkey '^T' w");
+  t.ed->set_prebuffer("echo 'a\n");
+  t.start(true);
+  t.send("b' -c\x14\r");
+  EXPECT_EQ(t.finish(), "b' -c");
+  t.ed->set_prebuffer({});
+  EXPECT_EQ(take_hook_log(t.sh), "0 2 fg=yellow memo=jfsh-highlight\n");
+}
+
+// jfsh/autosuggest: the newest history line starting with the buffer,
+// after it in $POSTDISPLAY (fg=8); forward-char or end-of-line at the end
+// takes it, forward-word part of it; nothing of it is left after Enter.
+TEST(EditorM16e, AutosuggestFromHistory) {
+  Rig t;
+  t.hist.add("git status --short");
+  t.hist.add("git commit -m x");
+  ASSERT_EQ(t.sh.run("zmodload jfsh/autosuggest").rc, 0);
+  t.sh.run("w() { hooklog+=(\"${(j:|:)region_highlight}\") }; zle -N w; "
+           "bindkey '^T' w; bindkey '^X^T' autosuggest-fetch");
+  t.type("git");
+  EXPECT_EQ(t.screen.row(0), "> git commit -m x");
+  EXPECT_EQ(t.ed->suggestion(), " commit -m x");
+  EXPECT_EQ(t.screen.cursor(), (s::pair<int, int>{0, 5}));
+  t.type(" s");
+  EXPECT_EQ(t.screen.row(0), "> git status --short");
+  // Typed as it goes: the rest stays.
+  t.type("t");
+  EXPECT_EQ(t.ed->suggestion(), "atus --short");
+  // Enter: the line as typed, the suggestion gone from the screen.
+  t.send("\r");
+  EXPECT_EQ(t.finish(), "git st");
+  EXPECT_EQ(t.screen.row(0), "> git st");
+  // Accepting it.
+  EXPECT_EQ(t.line("git s\x06\r"), "git status --short");
+  EXPECT_EQ(t.line("git s\x05\r"), "git status --short");
+  // Not in the middle of the line.
+  EXPECT_EQ(t.line("git s\x02\x05\r"), "git s");
+  // forward-word: up to the end of the word moved over.
+  EXPECT_EQ(t.line("git c\x1b" "f\r"), "git commit ");
+  t.type("git c\x1b" "f");
+  EXPECT_EQ(t.ed->suggestion(), "-m x");
+  // The suggestion's entry: after the buffer, fg=8.
+  t.type("\x18\x14\x14");
+  t.send("\r");
+  EXPECT_EQ(t.finish(), "git commit ");
+  EXPECT_EQ(take_hook_log(t.sh), "11 15 fg=8 memo=jfsh-autosuggest\n");
+  // Undo takes back what was accepted.
+  EXPECT_EQ(t.line("git s\x05\x1f\r"), "git s");
+  // up-line-or-history clears it; an empty buffer has none.
+  t.type("git");
+  t.type("\x10");
+  EXPECT_EQ(t.ed->suggestion(), "");
+  t.type("\x15");
+  EXPECT_EQ(t.ed->suggestion(), "");
+  t.send("\r");
+  t.finish();
+  // History unchanged by it.
+  EXPECT_EQ(t.hist.entries().back().text, "git commit -m x");
+}
+
+// $ZSH_AUTOSUGGEST_STRATEGY in order; $ZSH_AUTOSUGGEST_BUFFER_MAX_SIZE;
+// the widget lists; autosuggest-disable and -enable.
+TEST(EditorM16e, AutosuggestStrategiesAndSettings) {
+  WordRig t;
+  t.hist.add("ls Makefile");
+  ASSERT_EQ(t.sh.run("zmodload jfsh/autosuggest").rc, 0);
+  t.type("ls REA");
+  EXPECT_EQ(t.ed->suggestion(), "");
+  t.send("\r");
+  t.finish();
+  t.sh.run("ZSH_AUTOSUGGEST_STRATEGY=(history completion)");
+  t.type("ls REA");
+  EXPECT_EQ(t.ed->suggestion(), "DME.md");
+  t.type("\x15ls M");
+  EXPECT_EQ(t.ed->suggestion(), "akefile");
+  t.send("\r");
+  t.finish();
+  t.sh.run("ZSH_AUTOSUGGEST_STRATEGY=(completion history)");
+  t.type("ls al");
+  EXPECT_EQ(t.ed->suggestion(), "pha.txt");
+  t.send("\r");
+  t.finish();
+  // (Typing along a suggestion keeps it whatever the size, as
+  // zsh-autosuggestions'.)
+  t.sh.run("ZSH_AUTOSUGGEST_STRATEGY=(history); ZSH_AUTOSUGGEST_BUFFER_MAX_SIZE=3");
+  t.type("ls MQ\x7f");
+  EXPECT_EQ(t.ed->suggestion(), "");
+  t.send("\r");
+  t.finish();
+  t.sh.run("unset ZSH_AUTOSUGGEST_BUFFER_MAX_SIZE; ZSH_AUTOSUGGEST_ACCEPT_WIDGETS=(end-of-line)");
+  EXPECT_EQ(t.line("ls M\x06\r"), "ls M");
+  EXPECT_EQ(t.line("ls M\x05\r"), "ls Makefile");
+  t.sh.run("bindkey '^X^D' autosuggest-disable; bindkey '^X^E' autosuggest-enable");
+  t.type("ls M\x18\x04");
+  EXPECT_EQ(t.ed->suggestion(), "");
+  t.type("a");
+  EXPECT_EQ(t.ed->suggestion(), "");
+  t.type("\x18\x05");
+  EXPECT_EQ(t.ed->suggestion(), "kefile");
+  t.send("\r");
+  t.finish();
+  // A $POSTDISPLAY a widget set stays.
+  t.sh.run("w() { POSTDISPLAY=' mine' }; zle -N w; bindkey '^T' w");
+  t.type("ls M\x14");
+  EXPECT_EQ(t.screen.row(0), "> ls M mine");
+  t.type("x");
+  EXPECT_EQ(t.screen.row(0), "> ls Mx mine");
+  t.send("\r");
+  EXPECT_EQ(t.finish(), "ls Mx");
+  EXPECT_EQ(t.sh.run("zle -la autosuggest-accept").rc, 0);
+  ASSERT_EQ(t.sh.run("zmodload -u jfsh/autosuggest").rc, 0);
+  EXPECT_EQ(t.sh.run("zle -la autosuggest-accept").rc, 1);
+  t.type("ls M");
+  EXPECT_EQ(t.ed->suggestion(), "");
+  t.send("\r");
+  t.finish();
+}
+
+// Edits the incremental reading once got wrong (the review's fuzzing):
+// a `((` read as subshells decides on text after a command start in it,
+// and `name ()` names only the word just before it.
+TEST(EditorM16e, SyntaxIncrementalMatchesFullRead) {
+  OptionState opts;
+  SyntaxEnv env = test_env(&opts);
+  for (auto [before, after] : {s::pair<strv, strv>{"((cd /tmp; ls) | wc)", "((cd /tmp; ls | wc)"},
+                               {"((;o) ", "((;o() "},
+                               {"s;}()", ";}()"},
+                               {"a;))", "a;)()"},
+                               {"=(\\\\)((\nh[<) ", "=(\\\\)((\nh[<)  "}}) {
+    SyntaxHighlighter inc, full;
+    inc.highlight(before, env);
+    EXPECT_EQ(spans_text(after, inc.highlight(after, env)),
+              spans_text(after, full.highlight(after, env)))
+        << before << " -> " << after;
+  }
+  SyntaxHighlighter h;
+  str kinds = spans_text("ls; ) f()", h.highlight("ls; ) f()", env));
+  EXPECT_EQ(kinds.find("function:"), str::npos) << kinds;
+  EXPECT_EQ(spans_text("f() { ls }", h.highlight("f() { ls }", env)).substr(0, 11), "function:f\n");
+}
+
+// vicmd: accepting with the cursor on the last character, a partial
+// accept by a vi motion (zsh-autosuggestions counts the character under
+// the cursor in).
+TEST(EditorM16e, AutosuggestInViCmd) {
+  Rig t;
+  t.hist.add("echo hello world");
+  ASSERT_EQ(t.sh.run("zmodload jfsh/autosuggest; bindkey -v").rc, 0);
+  t.type("ec");
+  t.type("\x1b");
+  t.type("e");
+  EXPECT_EQ(t.ed->buffer().text, "echo");
+  EXPECT_EQ(t.ed->buffer().cursor, 3u);
+  EXPECT_EQ(t.ed->suggestion(), " hello world");
+  t.type("l");
+  EXPECT_EQ(t.ed->buffer().text, "echo hello world");
+  EXPECT_EQ(t.ed->buffer().cursor, 15u);
+  EXPECT_EQ(t.ed->suggestion(), "");
+  t.send("\r");
+  EXPECT_EQ(t.finish(), "echo hello world");
+  t.type("ec");
+  t.type("\x1b");
+  t.type("$");
+  EXPECT_EQ(t.ed->buffer().text, "echo hello world");
+  t.send("\r");
+  EXPECT_EQ(t.finish(), "echo hello world");
+  t.sh.run("bindkey -e");
+}
+
+// match_prev_cmd: the line that came after the last command run; the
+// ignore patterns.
+TEST(EditorM16e, AutosuggestMatchPrevCmdAndIgnore) {
+  Rig t;
+  for (strv h : {"cd a", "ls one", "cd b", "ls two", "cd a"}) t.hist.add(str(h));
+  ASSERT_EQ(t.sh.run("zmodload jfsh/autosuggest").rc, 0);
+  t.type("ls");
+  EXPECT_EQ(t.ed->suggestion(), " two");
+  t.send("\x03");
+  t.finish();
+  t.sh.run("ZSH_AUTOSUGGEST_STRATEGY=(match_prev_cmd)");
+  t.type("ls");
+  EXPECT_EQ(t.ed->suggestion(), " one");
+  t.send("\x03");
+  t.finish();
+  t.sh.run("ZSH_AUTOSUGGEST_STRATEGY=(history); ZSH_AUTOSUGGEST_HISTORY_IGNORE='ls t*'");
+  t.type("ls");
+  EXPECT_EQ(t.ed->suggestion(), " one");
+  t.send("\x03");
+  t.finish();
+}
+
+TEST(EditorM16e, AutosuggestCompletionIgnore) {
+  WordRig t;
+  ASSERT_EQ(t.sh.run("zmodload jfsh/autosuggest; ZSH_AUTOSUGGEST_STRATEGY=(completion)").rc, 0);
+  t.type("ls REA");
+  EXPECT_EQ(t.ed->suggestion(), "DME.md");
+  t.send("\x03");
+  t.finish();
+  t.sh.run("ZSH_AUTOSUGGEST_COMPLETION_IGNORE='ls *'");
+  t.type("ls REA");
+  EXPECT_EQ(t.ed->suggestion(), "");
+  t.send("\x03");
+  t.finish();
+}
+
+// The execute and ignore lists; the autosuggest-* widgets.
+TEST(EditorM16e, AutosuggestWidgetLists) {
+  Rig t;
+  t.hist.add("git status --short");
+  t.hist.add("git commit -m x");
+  ASSERT_EQ(t.sh.run("zmodload jfsh/autosuggest").rc, 0);
+  // A widget left alone keeps the suggestion though the line changed.
+  t.type("git s\x7f");
+  EXPECT_EQ(t.ed->suggestion(), "commit -m x");
+  t.send("\x03");
+  t.finish();
+  t.sh.run("ZSH_AUTOSUGGEST_IGNORE_WIDGETS+=(backward-delete-char)");
+  t.type("git s\x7f");
+  EXPECT_EQ(t.ed->suggestion(), "tatus --short");
+  t.send("\x03");
+  t.finish();
+  // An execute widget takes it and runs.
+  t.sh.run("ZSH_AUTOSUGGEST_CLEAR_WIDGETS=(); ZSH_AUTOSUGGEST_EXECUTE_WIDGETS=(accept-line)");
+  EXPECT_EQ(t.line("git c\r"), "git commit -m x");
+  t.sh.run("bindkey '^Xa' autosuggest-accept; bindkey '^Xc' autosuggest-clear; "
+           "bindkey '^Xt' autosuggest-toggle; bindkey '^Xe' autosuggest-execute");
+  EXPECT_EQ(t.line("git s\x18" "a\x01X\r"), "Xgit status --short");
+  EXPECT_EQ(t.line("git s\x18" "e"), "git status --short");
+  t.type("git s\x18" "c");
+  EXPECT_EQ(t.ed->suggestion(), "");
+  t.type("\x7f" "s");
+  EXPECT_EQ(t.ed->suggestion(), "tatus --short");
+  t.type("\x18t");
+  EXPECT_EQ(t.ed->suggestion(), "");
+  t.type("t");
+  EXPECT_EQ(t.ed->suggestion(), "");
+  t.type("\x18t");
+  EXPECT_EQ(t.ed->suggestion(), "atus --short");
+  // (accept-line still executes the suggestion.)
+  t.send("\r");
+  EXPECT_EQ(t.finish(), "git status --short");
 }
 
 }  // namespace
