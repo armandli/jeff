@@ -212,9 +212,18 @@ ZleHighlight zle_highlight(const ParamTable* params, ColourCodes& codes) {
 }  // namespace
 
 str Editor::tc(strv cap, int n) {
+  // zsh's tcmultout: up and left one at a time while that is shorter than
+  // the counted move (xterm's cuu1 `\e[A` and cub1 `^H` against the eight
+  // characters of cuu and cub); right always counted (tc_rightcurs).
+  if ((cap == "up" or cap == "le") and n > 0 and (cap == "up" ? 3 : 1) * n < 8) {
+    str out;
+    for (int i = 0; i < n; ++i) out += tc(cap);
+    return out;
+  }
   if (not mZle.tc_function or not mZle.hooks.call_function) {
-    if (cap == "up") return "\x1b[" + s::to_string(n) + "A";
-    if (cap == "nd") return "\x1b[" + s::to_string(n) + "C";
+    if (cap == "up") return n < 0 ? str("\x1b[A") : "\x1b[" + s::to_string(n) + "A";
+    if (cap == "nd") return "\x1b[" + s::to_string(s::max(n, 1)) + "C";
+    if (cap == "le") return n < 0 ? str("\b") : "\x1b[" + s::to_string(n) + "D";
     if (cap == "cd") return "\x1b[J";
     if (cap == "cl") return "\x1b[H\x1b[2J";
     if (cap == "ce") return "\x1b[K";
@@ -222,12 +231,16 @@ str Editor::tc(strv cap, int n) {
     if (cap == "dc") return "\x1b[" + s::to_string(n) + "P";
     return {};
   }
-  // zsh's tcmultout: a move of several uses the capability with a count
-  // (UP, RI, IC, DC); tcout_via_func passes the name and the count, and
-  // what the function leaves in $REPLY goes out instead.
+  // The capability with a count (UP, RI, LE, IC, DC): tcout_via_func
+  // passes the name and the count, and what the function leaves in $REPLY
+  // goes out instead.
   vec<str> args;
-  if (n > 1) {
-    strv many = cap == "up" ? "UP" : cap == "nd" ? "RI" : cap == "ic" ? "IC" : "DC";
+  if (n > 1 or (cap == "nd" and n > 0)) {
+    strv many = cap == "up"   ? "UP"
+                : cap == "nd" ? "RI"
+                : cap == "le" ? "LE"
+                : cap == "ic" ? "IC"
+                              : "DC";
     args = {str(many), s::to_string(n)};
   } else {
     args = {str(cap)};
@@ -380,7 +393,8 @@ Editor::Display Editor::lay_out(int cols) {
           }
           s::size_t len;
           int cw = char_width(utf8_decode(line, i, len));
-          if (w + cw > (wrap ? cols : cols - 1)) {
+          // (listlist's lines may fill the row.)
+          if (w + cw > (wrap or mListingOnce ? cols : cols - 1)) {
             more = wrap;
             break;
           }
@@ -510,9 +524,13 @@ struct Editor::ScreenWriter {
       from_start = true;
     }
     row = r;
-    if (from_start or c < col) {
+    if (from_start or (c == 0 and col != 0)) {
       out += '\r';
       if (c > 0) out += ed.tc("nd", c);
+    } else if (c < col) {
+      // (zsh's singmoveto: left from where it is, but to the row's start
+      // with a return.)
+      out += ed.tc("le", col - c);
     } else if (c > col) {
       out += ed.tc("nd", c - col);
     }
@@ -676,6 +694,7 @@ struct Editor::ScreenWriter {
 };
 
 void Editor::refresh() {
+  assist_refresh();
   int cols  = s::max(terminal_width(), 2);
   int lines = terminal_height();
   Display d = lay_out(cols);

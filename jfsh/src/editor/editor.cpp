@@ -267,6 +267,8 @@ opt<str> Editor::run(str initial) {
   mRegionHighlights.clear();
   mPredisplay.clear();
   mPostdisplay.clear();
+  mSuggestion.clear();
+  mSyntax.reset();   // (the commands and files it saw may have changed)
   mIsearchMatch.reset();
   mIsearchActive = false;
   mUndoPending.reset();
@@ -438,7 +440,7 @@ opt<str> Editor::run(str initial) {
       // $WIDGET is the widget a key ran (zsh's bindk), until the next key:
       // a trap sees it too.
       mWidget = b->widget;
-      ok = run_widget(b->widget);
+      ok = run_key_widget(b->widget);
     } else {
       // A key bound to nothing runs undefined-key (getkeycmd).
       mWidget = "undefined-key";
@@ -473,6 +475,8 @@ opt<str> Editor::run(str initial) {
     redraw_hook();
     if (not mDone and mPending.empty()) refresh();
   }
+  // jfsh/autosuggest's suggestion doesn't stay on the line left behind.
+  clear_suggestion();
   // A line given up (^C, send-break, an error) is kept in
   // $ZLE_LINE_ABORTED, vared's in $ZLE_VARED_ABORTED.
   if (mInterrupted and mZle.hooks.set_param)
@@ -2861,7 +2865,7 @@ void Editor::list_names(const vec<str>& names) {
     m.word = n;
     r.matches.push_back(s::move(m));
   }
-  list_matches(r);
+  list_matches(r, "listlist");
   mListingOnce = true;
 }
 

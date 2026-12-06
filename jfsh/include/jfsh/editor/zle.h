@@ -24,6 +24,7 @@
 #include <jfsh/core/param.h>
 #include <jfsh/core/types.h>
 #include <jfsh/editor/highlight.h>
+#include <jfsh/editor/syntax.h>
 
 namespace jfsh {
 
@@ -117,6 +118,11 @@ struct ZleHooks {
   // waits for a key: when the next is due, and running those due.
   func<opt<s::time_t>()>                                  next_timed;
   func<Timed(Editor& ed)>                                 run_timed;
+  // jfsh/highlight's questions about words (SyntaxEnv's): a command
+  // word's kind, a global alias, an argument naming a file.
+  func<Syn(const str& word)>                              command_kind;
+  func<bool(const str& word)>                             global_alias;
+  func<Syn(const str& word, bool last)>                   path_kind;
 };
 
 // zle -F: a descriptor watched while a line is read, and its handler.
@@ -165,6 +171,12 @@ struct Zle {
   // set-local-history: the history widgets pass over the lines other
   // shells shared (zsh's hist_skip_flags with HIST_FOREIGN); for good.
   bool                    local_history   = false;
+  // jfsh/highlight and jfsh/autosuggest are loaded (M16e: jfsh's own,
+  // off by default); autosuggest-disable turns suggestions off until
+  // autosuggest-enable.
+  bool                    highlight          = false;
+  bool                    autosuggest        = false;
+  bool                    autosuggest_paused = false;
   // $LASTWIDGET and $KEYS when the last read ended, for the next
   // editor's.
   str                     last_widget;

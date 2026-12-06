@@ -7199,6 +7199,99 @@ pty (`zsh -f -i`, screens compared through a small terminal emulator).
   `SubstM16d.ZKeepsAGroupAfterTheCommandWord`; the rig's terminal
   emulator does `\e[N@` and `\e[NP`.
 
+**Phase 16e — done** (branch `jfsh-m16e-highlight-autosuggest`): 16d's
+review minors and leftovers, then syntax highlighting and suggestions,
+jfsh's own (zsh has neither), checked against zsh 5.9 driven on a pty
+(`zsh -f -i`) where zsh has the behaviour.
+- **Cursor moves** (zsh's singmoveto and tcmultout, xterm's terminfo):
+  left with backspaces while that is shorter than `\e[ND` (up to 7
+  columns), to column 0 with a return, right always `\e[NC`; up one row
+  `\e[A` (two `\e[A\e[A`, then `\e[NA`).  Through `zle -T tc` as `le`/`LE`,
+  `up`/`UP`, and `RI` for any move right, as zsh passes them.  ^B costs a
+  byte, as zsh's.
+- `${(z)…}` in `[[ … ]]`: a `(` is a group after any word (`-n (a)`,
+  `a -eq (b)`, `(a) (b)`) and a token of its own where an expression
+  starts (after `[[`, `!`, `(`, `&&`, `||`); after the `]]` a command
+  starts (`[[ a ]] (c)` splits), as zsh's lexer has it.
+- list-expand's listing (and execute-named-cmd's) is zsh's listlist:
+  (width + 2) / (longest + 2) columns, a line may fill the row.
+- Completion that leaves matches ambiguous fails under LIST_BEEP (zsh's
+  do_ambiguous: the bell, `zle complete-word` returns 1), a menu started
+  too, unless LIST_AMBIGUOUS took the prefix that went in; such a Tab
+  makes the next one start the automenu (zsh's lastambig), also after a
+  prefix went in without LIST_AMBIGUOUS.  (16d's note had the cause
+  wrong: it isn't "after other completions in the same widget".)  The
+  listing now rings the bell with it, as zsh's.
+- **jfsh/highlight** (`zmodload jfsh/highlight`, off by default; a
+  module so no option joins zsh's namespace): the line is read with
+  jfsh's lexer (`src/editor/syntax.cpp`) and coloured as
+  zsh-syntax-highlighting's main highlighter does: reserved words,
+  aliases (suffix, global), functions, builtins, precommands (`builtin`,
+  `command`, `exec`, `noglob`, `nocorrect`, `-`, `sudo`, `env`, …),
+  hashed commands and commands, autodirectory (AUTO_CD), unknown tokens,
+  separators, assignments, redirections (here-documents' text left out),
+  options, paths and the line's last word as a path prefix, globbing,
+  history expansion (BANG_HIST), quoted strings (`'…'`, `"…"` with `$x`
+  and `\"` in them, `$'…'` with its escapes, RC_QUOTES' `''`, unclosed
+  ones), backquotes, `$(…)`, `<(…)` (read as commands inside),
+  `$((…))`, comments (INTERACTIVE_COMMENTS), `for`/`for ((…))`/`for x (…)
+  cmd`/`foreach`/`case` (arms with zsh's optional `(pattern)`, `|`
+  between patterns part of them)/`function`/
+  `repeat` forms, `name ()` definitions, a continuation line after
+  `$PREBUFFER`.  Styles come from `$ZSH_HIGHLIGHT_STYLES` (the module
+  sets it, zsh-syntax-highlighting's defaults filled in for keys the
+  user hasn't set; its fallbacks: `command` → `arg0`, `…-unclosed` →
+  `…`).  The spans go into `$region_highlight` before the other entries
+  (a widget's or hook's show over them) with `memo=jfsh-highlight`,
+  replaced at each refresh; the user's entries are left alone; not in
+  vared.  The shell is asked about each word once a line.
+  Fast path: the highlighter keeps the last line's spans and each
+  command start after a separator with its state; a changed line is read
+  from the last start before the first changed byte up to the first start
+  after the change where the last reading was in the same state, the rest
+  moved.  A start is kept only where the lexer had read no further than
+  the separator's next character (not inside a `((` it read ahead of and
+  took as subshells), and `name ()` marks only the word just before it,
+  so the result is a full read's: checked by a random-edit fuzz (40 seeds
+  × 200 lines × 200 edits, with and without INTERACTIVE_COMMENTS, `((`,
+  `for ((`, `for x (…)`, `(…)` case arms, `()`, here-documents): no
+  differences.  50 000 bytes (1 000 commands): all of it 1.2-1.5 ms, a key in
+  the middle 0.09 ms (0.58 ms before the resync), at the end 0.05 ms,
+  unchanged 1 µs; per key through the pty on a 4 700-character line
+  2.34 ms without the module, 2.52 ms with it (the rig's 2 ms wait
+  included).
+- **jfsh/autosuggest** (`zmodload jfsh/autosuggest`, off by default):
+  zsh-autosuggestions' behaviour.  The suggestion is the rest of a line
+  that starts with the buffer, in `$POSTDISPLAY` with a
+  `$region_highlight` entry (`memo=jfsh-autosuggest`) styled by
+  `$ZSH_AUTOSUGGEST_HIGHLIGHT_STYLE` (`fg=8`); `$ZSH_AUTOSUGGEST_STRATEGY`
+  (default `(history)`) tried in order: `history` (the newest line
+  starting with the buffer, `$ZSH_AUTOSUGGEST_HISTORY_IGNORE` left out),
+  `match_prev_cmd`, `completion` (the first match, as
+  zsh-autosuggestions inserts match 1; `$ZSH_AUTOSUGGEST_COMPLETION_IGNORE`).
+  Widgets by its lists (`$ZSH_AUTOSUGGEST_ACCEPT_WIDGETS`: forward-char,
+  end-of-line, vi-forward-char, vi-end-of-line, vi-add-eol, taking it
+  with the cursor at the end (on the last character in vicmd);
+  `…_PARTIAL_ACCEPT_WIDGETS`: forward-word and the vi word motions, up to
+  where the cursor went; `…_CLEAR_WIDGETS`: accept-line, the history
+  widgets; `…_EXECUTE_WIDGETS`; `…_IGNORE_WIDGETS`; any other widget
+  fetches a new one when it changed the line, keeps the rest when the
+  line was typed as suggested), `$ZSH_AUTOSUGGEST_BUFFER_MAX_SIZE`, and
+  the widgets autosuggest-accept, -execute, -clear, -fetch, -enable,
+  -disable, -toggle.  Accepting is an undo step.  Nothing is suggested
+  for an empty line, while a menu completion goes round or an isearch
+  runs, in vared, or over a `$POSTDISPLAY` a widget set; the suggestion
+  goes before the line is drawn for the last time, so nothing of it is
+  left after Enter (^C, EOF) nor goes into the line or history.
+- Tests: `EditorM16e.*` in `tests/editor_test.cpp` (cursor moves,
+  listlist columns, ambiguous completion's status, the highlighter's
+  kinds and the incremental reading against a full one over a fixed
+  sequence of edits and the fuzz's reduced cases, `$region_highlight` entries across edits with the
+  user's entries and hooks, continuation lines, suggestions: off by
+  default, accept, partial accept, vicmd, Enter, undo, the strategies,
+  the ignore patterns, the widget lists, the autosuggest-* widgets),
+  `SubstM16e.ZGroupsInAConditionAsZshsLexer`.
+
 **Left after 16a**
 - `zle-finish` (in the plan) and `$OLDKEYMAP` don't exist in zsh 5.9: the
   old keymap is `$1` of zle-keymap-select.
@@ -7235,8 +7328,6 @@ pty (`zsh -f -i`, screens compared through a small terminal emulator).
   key; zsh's stay until something clears the listing area (^L, accept, a
   new listing).  The editor's one message line serves the isearch and
   minibuffer status too, so this is a change of its own.
-- list-expand's (listlist) columns: zsh fits two 9-character names in 20
-  columns, jfsh needs 22.
 - With zle-line-init going to vicmd (or after any line), zsh 5.9's
   getvirange puts back its lastline, which can be the line before:
   `d^P` on an empty line gives `q: hist` after `: hist`.  Not copied: the
@@ -7247,9 +7338,6 @@ pty (`zsh -f -i`, screens compared through a small terminal emulator).
   one buffer and laying out from the window's first row would cut it.
 - `${(z)…}` and `aa`: `g ( x ) y` is one word `( x )` for zsh's lexer;
   jfsh's lexer starts no group at a `(` followed by a blank.
-- `zle complete-word` (compctl's, without compinit) after other
-  completions in the same widget returns 1 in zsh 5.9 when it inserted a
-  match; jfsh's returns 0.
 - After a `sched` event without `-o`, zsh and jfsh both write over the
   line where the cursor is, and the display is off until the next full
   redraw (zsh's too).
@@ -7257,19 +7345,36 @@ pty (`zsh -f -i`, screens compared through a small terminal emulator).
   line: its getvirange compares against a stale lastline.  A zsh quirk,
   not copied (jfsh changes the next word).
 
-**Syntax highlighting and autosuggestions**
-- Optional, built-in: tokenize the buffer as the user types, drive colors
-  through `$region_highlight` (so themeable via `.zshrc`). Fast path:
-  incremental re-tokenization on insert/delete around the cursor.
-- Autosuggestions (a la `zsh-autosuggestions`): dim-text suggestion after
-  the cursor drawn from history or completion; accept with `forward-char`
-  / End; configurable through `$ZSH_AUTOSUGGEST_STRATEGY`.
+**Left after 16e**
+- Under BASH_AUTO_LIST, zsh's completeword lists on the Tab after an
+  ambiguous one (lastambig 1 → COMP_LIST_COMPLETE, lastambig 2) and
+  starts the menu one Tab later; jfsh starts it a Tab early, so
+  `zle complete-word` statuses differ there (`ls al` ^T^T^T: zsh 0 1 0,
+  jfsh 0 1 1).  It predates 16e (main inserts on the third Tab too).
+- Still open from 16d's list: CORRECT/CORRECT_ALL, zle -M messages that
+  stay, the reflowing terminal's stale copies, the `ScreenCell` layout
+  cost on very long lines, `g ( x ) y`, the stale-lastline vi quirks.
+- jfsh/highlight is close to zsh-syntax-highlighting's main highlighter,
+  not the same: no `brackets`, `pattern`, `cursor`, `regexp`, `root` or
+  `line` highlighters; an alias's expansion isn't looked into (its first
+  word's kind); a precommand's option arguments (`sudo -u root cmd`) are
+  not known, so `root` reads as the command; `$cmd` in command position
+  is left uncoloured; the `*_pathseparator`, `named-fd`/`numeric-fd`,
+  `command-substitution-quoted` and `arg0_*` keys aren't used; no
+  `$ZSH_HIGHLIGHT_MAXLENGTH`.  A word's kind is asked once a line, so a
+  command or file made while the line is edited shows at the next line.
+- jfsh/autosuggest: no `async` (suggestions are fetched in the editor's
+  thread: the completion strategy runs completion functions each time
+  the line changes), no `$ZSH_AUTOSUGGEST_MANUAL_REBIND` (the lists are
+  read at each key, so changes take effect at once, which the plugin
+  needs a rebind for); widgets bound by other names than the lists'
+  (`zle -A`) are judged by the bound name, as the plugin's wrapping is.
 
 **Tests**
-- `tests/editor_test.cpp`: syntax highlight stays correct across edits;
-  autosuggest doesn't leak past Enter.  (Hooks and `$region_highlight`:
-  16a's `EditorM16.*`; the other ZLE parameters and `vared -i`/`-f`:
-  16b's `EditorM16b.*`; the widgets: 16c's `EditorM16c.*`.)
+- (Hooks and `$region_highlight`: 16a's `EditorM16.*`; the other ZLE
+  parameters and `vared -i`/`-f`: 16b's `EditorM16b.*`; the widgets:
+  16c's `EditorM16c.*`; rendering: 16d's `EditorM16d.*`; highlighting
+  and suggestions: 16e's `EditorM16e.*`.)
 
 ### M17. Remaining builtins, specials, history options, PRIVILEGED
 

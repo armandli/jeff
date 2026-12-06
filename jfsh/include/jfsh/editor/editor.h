@@ -24,6 +24,7 @@
 #include <jfsh/core/options.h>
 #include <jfsh/core/types.h>
 #include <jfsh/editor/highlight.h>
+#include <jfsh/editor/syntax.h>
 #include <jfsh/editor/zle.h>
 #include <jfsh/history/history.h>
 #include <jfsh/prompt/prompt.h>
@@ -224,6 +225,14 @@ struct Editor {
 
   static vec<str> builtin_widget_names();
 
+  // jfsh/autosuggest's widgets (assist.cpp): `which` is accept, execute,
+  // clear, fetch, enable, disable or toggle (autosuggest-accept, …).
+  bool autosuggest_widget(strv which);
+  // The suggestion shown after the line (in $POSTDISPLAY), empty for none.
+  const str& suggestion() const noexcept { return mSuggestion; }
+  // How far the syntax highlighter last read the line again from (bytes).
+  s::size_t highlight_scanned_from() const noexcept { return mSyntax.last_scan_from(); }
+
   // For widgets written by modules (Zle::module_widgets).
   // Reads one character (UTF-8) from the keyboard; empty on ^G/^C/ESC/EOF.
   str  read_char() { return vi_read_char(); }
@@ -301,6 +310,23 @@ protected:
   // Runs the zle -F handlers whose descriptors `ready` marks; false when
   // one (a function) failed, which ends the others' turn (zsh's errtry).
   bool run_fd_handlers(const vec<short>& ready);
+
+  // ---- jfsh/highlight and jfsh/autosuggest (assist.cpp) ------------------
+  // Before each refresh: $region_highlight's entries for the line's syntax
+  // and the suggestion (memo=jfsh-highlight, memo=jfsh-autosuggest), the
+  // other entries left as they are.
+  void assist_refresh();
+  // Runs the widget a key is bound to as zsh-autosuggestions wraps it:
+  // an accept widget takes the suggestion, a partial accept widget part
+  // of it, a clear widget drops it, others fetch a new one when they
+  // changed the line.
+  bool run_key_widget(const str& name);
+  void fetch_suggestion();
+  void set_suggestion(str text);
+  void clear_suggestion();
+  // The completion strategy (completion.cpp): the line with the first
+  // match completion would insert, when the line is its start.
+  opt<str> completion_suggestion();
 
   // ---- Display (refresh.cpp) ---------------------------------------------
   // Draws the prompt, the line and what is below it: only what changed
@@ -787,6 +813,11 @@ private:
   bool                     mViObjectLines = false;
 
   str                      mLastNamedCmd;
+
+  // jfsh/highlight's last line and spans; jfsh/autosuggest's suggestion,
+  // what it put in $POSTDISPLAY (none when $POSTDISPLAY was set since).
+  SyntaxHighlighter        mSyntax;
+  str                      mSuggestion;
 
   bool                     mRawModeActive = false;
   bool                     mContinuation  = false;  // prompting with PS2

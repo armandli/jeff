@@ -125,6 +125,7 @@ add_library(jfsh_builtins STATIC
   src/modules/attr.cpp
   src/modules/cap.cpp
   src/modules/deltochar.cpp
+  src/modules/assist.cpp
   src/modules/compctl.cpp
   src/modules/clone.cpp
   src/modules/watch.cpp
@@ -237,6 +238,8 @@ add_library(jfsh_editor STATIC
   src/editor/compmatch.cpp
   src/editor/refresh.cpp
   src/editor/highlight.cpp
+  src/editor/syntax.cpp
+  src/editor/assist.cpp
 )
 target_include_directories(jfsh_editor PUBLIC include)
 target_link_libraries(jfsh_editor PUBLIC

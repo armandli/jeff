@@ -42,7 +42,9 @@
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
+#include <dirent.h>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -388,6 +390,81 @@ void install_zle_hooks(Executor& ex) {
     });
     r.exiting = ctx.exiting;
     return r;
+  };
+
+  // jfsh/highlight: what a word is, as zsh-syntax-highlighting's main
+  // highlighter tells (aliases, reserved words, functions, builtins, then
+  // commands; nothing is hashed for it).
+  zle.hooks.command_kind = [&ctx](const str& word) {
+    static const uset<str> precommand_builtins = {"-", "builtin", "command", "exec",
+                                                  "noglob", "nocorrect"};
+    static const uset<str> precommand_commands = {"sudo", "doas", "nice", "nohup", "env",
+                                                  "stdbuf", "pkexec"};
+    if (auto a = ctx.aliases.regular.find(word); a != ctx.aliases.regular.end())
+      return a->second.global ? Syn::GlobalAlias : Syn::Alias;
+    if (is_reserved_word(word)) return Syn::ReservedWord;
+    if (not ctx.disabled_functions.contains(word)
+        and (ctx.functions.contains(word) or ctx.autoloads.contains(word)))
+      return Syn::Function;
+    if (not ctx.disabled_builtins.contains(word) and ctx.executor->is_builtin(word))
+      return precommand_builtins.contains(word) ? Syn::Precommand : Syn::Builtin;
+    str path = word;
+    if (word.starts_with('~')) {
+      str home = ctx.params.lookup("HOME") ? ctx.params.lookup("HOME")->get().scalar() : str{};
+      if (word == "~" or word.starts_with("~/")) path = home + word.substr(1);
+    }
+    struct stat sb{};
+    if (word.find('/') != str::npos) {
+      if (::stat(path.c_str(), &sb) == 0 and S_ISDIR(sb.st_mode))
+        return ctx.opts.get(OPT_AUTOCD) ? Syn::Autodirectory : Syn::UnknownToken;
+      return ::access(path.c_str(), X_OK) == 0 ? Syn::Command : Syn::UnknownToken;
+    }
+    auto ext = word.rfind('.');
+    if (ext != str::npos and ext > 0 and ctx.aliases.suffix.contains(word.substr(ext + 1)))
+      return Syn::SuffixAlias;
+    auto& hash = ctx.executor->command_hash();
+    if (hash.contains(word)) return precommand_commands.contains(word) ? Syn::Precommand
+                                                                       : Syn::HashedCommand;
+    for (const auto& dir : path_dirs(ctx.params)) {
+      str file = (dir.empty() ? str(".") : dir) + "/" + word;
+      if (::stat(file.c_str(), &sb) == 0 and S_ISREG(sb.st_mode)
+          and ::access(file.c_str(), X_OK) == 0)
+        return precommand_commands.contains(word) ? Syn::Precommand : Syn::Command;
+    }
+    if (ctx.opts.get(OPT_AUTOCD) and ::stat(path.c_str(), &sb) == 0 and S_ISDIR(sb.st_mode))
+      return Syn::Autodirectory;
+    return Syn::UnknownToken;
+  };
+  zle.hooks.global_alias = [&ctx](const str& word) {
+    auto a = ctx.aliases.regular.find(word);
+    return a != ctx.aliases.regular.end() and a->second.global;
+  };
+  zle.hooks.path_kind = [&ctx](const str& word, bool last) {
+    str path = word;
+    if (word == "~" or word.starts_with("~/")) {
+      auto home = ctx.params.lookup("HOME");
+      path = (home ? home->get().scalar() : str{}) + word.substr(1);
+    }
+    struct stat sb{};
+    if (path.empty()) return Syn::Default;
+    if (::stat(path.c_str(), &sb) == 0) return Syn::Path;
+    if (not last) return Syn::Default;
+    // The start of a name in its directory.
+    auto slash = path.rfind('/');
+    str dir  = slash == str::npos ? str(".") : slash == 0 ? str("/") : path.substr(0, slash);
+    str stem = slash == str::npos ? path : path.substr(slash + 1);
+    if (stem.empty()) return Syn::Default;
+    DIR* d = ::opendir(dir.c_str());
+    if (not d) return Syn::Default;
+    bool found = false;
+    while (auto* e = ::readdir(d)) {
+      if (strv(e->d_name).starts_with(stem)) {
+        found = true;
+        break;
+      }
+    }
+    ::closedir(d);
+    return found ? Syn::PathPrefix : Syn::Default;
   };
 
   zle.hooks.trap_scope = [&ctx](Editor& ed, bool begin) {

@@ -2078,6 +2078,7 @@ void Editor::list_matches(const CompletionResult& r, strv mode) {
   bool messages = mode.find("messages") != strv::npos;
   bool all      = not explains and not messages;
   bool rows_first = mOpts.get(OPT_LISTROWSFIRST) or mode.find("rows") != strv::npos;
+  bool listlist   = mode == "listlist";   // list-expand's
   int  cols = s::max(terminal_width(), 2);
 
   // What is listed, group by group: explanations and messages on lines
@@ -2182,7 +2183,8 @@ void Editor::list_matches(const CompletionResult& r, strv mode) {
     g.totl = totl + g.dcount * CM_SPACE;
     g.width = glong + CM_SPACE;
     g.shortest = gshort + CM_SPACE;
-    g.cols = s::min(cols / g.width, g.dcount);
+    // (listlist's: the last column needs no blanks after it.)
+    g.cols = s::min((listlist ? cols + CM_SPACE : cols) / g.width, g.dcount);
     if (g.cols) max = s::max(max, g.cols * g.width - CM_SPACE);
   }
   for (auto& g : lays) {
@@ -2520,6 +2522,7 @@ bool Editor::apply_completion(CompletionResult& r, bool reverse) {
     r.unambiguous_cursor = r.unambiguous.size();
   }
   bool inserted = false, started_menu = false;
+  bool single = false;   // one match went in (zsh's do_single)
   str ins = insert.value_or("");
   // A number: that match (wrapping round; a negative one inserts nothing,
   // as in zsh 5.9), as menu completion would unless it ends in a space.
@@ -2537,8 +2540,9 @@ bool Editor::apply_completion(CompletionResult& r, bool reverse) {
     }
     mBuf.replace(r.start, r.end - r.start, text);
     mBuf.cursor = r.start + text.size();
-    inserted = true;
+    inserted = single = true;
   } else if (numeric) {
+    single = true;
     if (num >= 0) {
       long n = static_cast<long>(real.size());
       long at = ((num - 1) % n + n) % n;
@@ -2549,13 +2553,13 @@ bool Editor::apply_completion(CompletionResult& r, bool reverse) {
   } else if (unique) {
     param_suffix(r.matches[real[0]]);
     insert_match(r, real[0], true);
-    inserted = true;
+    inserted = single = true;
   } else if (auto e = exact_match(r); e) {
     // compstate[exact] (REC_EXACT): the match that is the word on the
     // line is taken, though others start with it.
     param_suffix(r.matches[*e]);
     insert_match(r, *e, true);
-    inserted = unique = true;
+    inserted = unique = single = true;
   } else if (ins.starts_with("menu")
              or (ins.starts_with("automenu") and ins != "automenu-unambiguous")) {
     mMenu.clear();
@@ -2594,10 +2598,36 @@ bool Editor::apply_completion(CompletionResult& r, bool reverse) {
   else if (list.starts_with("ambiguous")) show = many and not inserted;
   if (unique and inserted and not force) show = false;
   if (show) list_matches(r, list);
-  else if (not inserted and not started_menu) beep();
-  // A Tab that added nothing makes the next one start the menu.
-  mCompleteLine = inserted ? str{} : mBuf.text;
-  return true;
+  // zsh's do_ambiguous: matches still ambiguous fail under LIST_BEEP (the
+  // bell, a status of 1), a menu started too, unless LIST_AMBIGUOUS lets
+  // a prefix that went in stand alone or the old list is kept.
+  bool listamb = list.starts_with("ambiguous")
+              or (list.empty() and mOpts.get(OPT_BASHAUTOLIST) and mOpts.get(OPT_LISTAMBIGUOUS));
+  bool ambiguous = not ins.empty() and not single;
+  bool fail = ambiguous and not (listamb and inserted) and mOpts.get(OPT_LISTBEEP)
+          and r.keys["old_list"] != "keep";
+  if (not show and not inserted and not started_menu and not fail) beep();
+  // A Tab that left matches ambiguous makes the next one start the menu
+  // (zsh's lastambig), unless LIST_AMBIGUOUS took the prefix it added.
+  mCompleteLine = inserted and (single or listamb) ? str{} : mBuf.text;
+  return not fail;
+}
+
+// jfsh/autosuggest's completion strategy: the first match, as menu
+// completion would put it in (zsh-autosuggestions inserts match 1), for
+// the word the line ends in.
+opt<str> Editor::completion_suggestion() {
+  if (not mZle.completion) return s::nullopt;
+  CompRequest req;
+  req.keys["insert"] = "1";
+  req.keys["list"]   = "";
+  CompletionResult r = mZle.completion->complete(mBuf.text, mBuf.text.size(), req);
+  for (const auto& m : r.matches) {
+    if (m.empty or m.all or r.start > mBuf.text.size()) continue;
+    return mBuf.text.substr(0, r.start) + menu_text(r, m)
+         + mBuf.text.substr(s::min(r.end, mBuf.text.size()));
+  }
+  return s::nullopt;
 }
 
 bool Editor::history_before_completion() {

@@ -6147,10 +6147,12 @@ struct Scan {
       // After a command's first word a `(` starts a pattern's group, one
       // word with it (zsh's lexer out of command position): not the `((`
       // after a `for`, not after `repeat` or its count, and in a condition
-      // only after a pattern's operator.
+      // after any word (`-n (a)`, `a == (b)`), not where an expression
+      // starts (after `[[`, `!`, `(`, `&&`, `||`).
       bool argparen = not command and for_at == FOR_NONE and not repeat
-                  and (not cond or cond_prev == "=" or cond_prev == "==" or cond_prev == "!="
-                       or cond_prev == "=~");
+                  and (not cond
+                       or not (cond_prev == "[[" or cond_prev == "!" or cond_prev == "("
+                               or cond_prev == "&&" or cond_prev == "||"));
       if (argparen) lex.push_state(static_cast<LexFlags>(lex.state() | LEX_ARGPAREN));
       auto tok = lex.next_token();
       if (argparen) lex.pop_state();
@@ -6193,12 +6195,14 @@ struct Scan {
                  or w == "nocorrect";
       if (w == "(") paren_command = command;
       for_at = w != "for" ? FOR_NONE : command ? FOR_COMMAND : FOR_WORD;
+      // (A command starts after the `]]` too: `[[ a ]] (c)`.)
+      bool cond_end = cond and w == "]]";
       if (command and w == "[[") cond = true;
-      else if (cond and w == "]]") cond = false;
+      else if (cond_end) cond = false;
       cond_prev = w;
       // (After `repeat N` a command starts.)
       bool count = s::exchange(repeat, command and w == "repeat");
-      command = sep or count or (command and (assign or starts));
+      command = sep or count or cond_end or (command and (assign or starts));
       // (z) has no comments: one the lexer dropped from a word (`$(a # b)`,
       // `local a=(1 # x)`) stays.
       if (not array) {

@@ -6,6 +6,7 @@
 #include <jfsh/core/aliases.h>
 #include <jfsh/core/warn.h>
 #include <jfsh/exec/executor.h>
+#include <jfsh/modules/assist.h>
 #include <jfsh/modules/attr.h>
 #include <jfsh/modules/cap.h>
 #include <jfsh/modules/clone.h>
@@ -144,6 +145,7 @@ void setup_shipped_modules(ExecContext& ctx) {
   register_clone_module       (mm);
   register_watch_module       (mm);
   register_newuser_module     (mm);
+  register_assist_modules     (mm);
 
   // zsh's autoloadable features, for those jfsh's modules have.  The
   // conditions go in the order that gives zsh's `zmodload -ac` listing.
