@@ -83,7 +83,9 @@ str disassemble(const CompiledProgram& prog) {
         WordCode type = f & WC_SUBLIST_TYPE;
         out += ' ' + flag_names({{type == WC_SUBLIST_AND, "and"},
                                  {type == WC_SUBLIST_OR,  "or"},
-                                 {f & WC_SUBLIST_NOT,     "not"}});
+                                 {f & WC_SUBLIST_NOT,     "not"},
+                                 {f & WC_SUBLIST_TIMED,   "timed"},
+                                 {f & WC_SUBLIST_TIMED_NOT, "timed-not"}});
         out += " skip=" + s::to_string(wc_sublist_skip(w));
       }
       break; case WC_ASSIGN:
@@ -141,6 +143,11 @@ str disassemble(const CompiledProgram& prog) {
 // unexpanded), with compound commands on one line, as zsh's getjobtext().
 
 namespace {
+
+// `time ` (`time ! ` for WC_SUBLIST_TIMED_NOT) before a timed pipeline.
+str timed_prefix(WordCode flags) {
+  return (flags & WC_SUBLIST_TIMED_NOT) ? "time ! " : "time ";
+}
 
 // A redirection's fd as zsh prints it: not when it is the operator's
 // default (0 for those that read, 1 for the rest).
@@ -389,7 +396,9 @@ struct Decompiler : Reader {
       WordCode  f   = wc_sublist_flags(w);
       s::size_t end = pc + wc_sublist_skip(w);
       if (f & WC_SUBLIST_NOT) out += "! ";
+      if (f & WC_SUBLIST_TIMED) out += timed_prefix(f);
       out += pipeline();
+      if (out.ends_with("time ")) out.pop_back();
       // `! nocorrect` (an empty command negated) shows as `!`, as in zsh.
       if (out.ends_with("! ")) out.pop_back();
       pc = end;
@@ -576,7 +585,9 @@ struct Pretty : Reader {
       WordCode  f   = wc_sublist_flags(w);
       s::size_t end = pc + wc_sublist_skip(w);
       if (f & WC_SUBLIST_NOT) out += "! ";
+      if (f & WC_SUBLIST_TIMED) out += timed_prefix(f);
       pipeline(ind);
+      if (out.ends_with("time ")) out.pop_back();
       // `! nocorrect` (an empty command negated) shows as `!`, as in zsh.
       if (out.ends_with("! ")) out.pop_back();
       pc = end;
@@ -797,8 +808,14 @@ str sublist_text(const CompiledProgram& prog, s::size_t pc) {
   for (;;) {
     WordCode  w   = d.fetch();  // WC_SUBLIST
     s::size_t end = d.pc + wc_sublist_skip(w);
-    if ((wc_sublist_flags(w) & WC_SUBLIST_TYPE) == WC_SUBLIST_END or end >= prog.prog.size())
-      return d.pipeline();
+    // (A `time` stays in it.)
+    WordCode  f   = wc_sublist_flags(w);
+    if ((f & WC_SUBLIST_TYPE) == WC_SUBLIST_END or end >= prog.prog.size()) {
+      if (not (f & WC_SUBLIST_TIMED)) return d.pipeline();
+      str text = timed_prefix(f) + d.pipeline();
+      if (text.ends_with(' ')) text.pop_back();
+      return text;
+    }
     d.pc = end;
   }
 }
@@ -842,6 +859,8 @@ str function_text(strv names, const CompiledProgram& body) {
   }
   Pretty pr{{body, 0}};
   pr.out = head + " () {\n\t";
+  // functions -t / -T, as zsh's printshfuncnode notes it.
+  if (body.trace) pr.out += "# traced\n\t";
   pr.body(1);
   pr.flush_docs();
   // A ksh-style autoload body ends by calling what it defined, as zsh

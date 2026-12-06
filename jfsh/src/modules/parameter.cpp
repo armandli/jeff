@@ -43,8 +43,8 @@
 // shell's own tables, so it is always the tables' state.  Those zsh lets
 // you assign ($functions, $aliases, $commands, $options, $dirstack …) change
 // the tables.  jfsh has no disabled aliases, reserved words or pattern
-// characters, nor named directories: $dis_aliases, $dis_galiases,
-// $dis_saliases, $dis_reswords, $dis_patchars and $nameddirs are empty.
+// characters: $dis_aliases, $dis_galiases, $dis_saliases, $dis_reswords
+// and $dis_patchars are empty.
 
 namespace jfsh {
 
@@ -272,8 +272,8 @@ HashHandlers alias_handlers(ExecContext& c, bool global) {
   };
 }
 
-// A table jfsh doesn't have ($dis_aliases, $nameddirs): always empty, and
-// what is assigned goes nowhere.
+// A table jfsh doesn't have ($dis_aliases): always empty, and what is
+// assigned goes nowhere.
 HashHandlers empty_handlers() {
   return {[] { return Hash{}; }, [](const str&) -> opt<str> { return s::nullopt; },
           [](const str&, str) {}, [](const str&) {}, [](Hash) {}};
@@ -495,7 +495,25 @@ void register_parameter_module(ModuleManager& mm) {
       },
       {}, {}, {},
     });
-    hash_special(ctx, out, "nameddirs", 0, empty_handlers());
+    // $nameddirs: the named directories (zsh's nameddirtab).  Assigning
+    // the whole table keeps the users' home directories looked up.
+    hash_special(ctx, out, "nameddirs", 0, {
+      [c] {
+        Hash h;
+        for (auto& [name, dir] : c->params.named_dirs().sorted()) h[name] = dir;
+        return h;
+      },
+      [c](const str& k) { return c->params.named_dirs().dir(k); },
+      [c](const str& k, str v) { c->params.named_dirs().set(k, s::move(v)); },
+      [c](const str& k) { c->params.named_dirs().remove(k); },
+      // (`nameddirs=()` changes nothing, as zsh's setpmnameddirs.)
+      [c](Hash h) {
+        if (h.empty()) return;
+        auto& named = c->params.named_dirs();
+        named.remove_explicit();
+        for (auto& [k, v] : h) named.set(k, s::move(v));
+      },
+    });
 
     // $options: each option (and option alias) on or off; assigning sets
     // the option.

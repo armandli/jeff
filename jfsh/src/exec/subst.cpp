@@ -61,9 +61,9 @@
 #include <jfsh/lexer/input.h>
 #include <jfsh/lexer/lexer.h>
 
-// TODO(subst/param): still missing from ${…}: named directories for (D)
-//   (M17), the (g), (S), (B)/(E)/(N) match-position flags, and subscript
-//   flags on the left of an assignment (`a[(i)x]=y`).
+// TODO(subst/param): still missing from ${…}: the (g), (S), (B)/(E)/(N)
+//   match-position flags, and subscript flags on the left of an
+//   assignment (`a[(i)x]=y`).
 
 namespace jfsh {
 
@@ -1974,7 +1974,9 @@ struct Scan {
     } else if (param.is_array()) {
       v.make_array(param.array());
     } else {
-      v.make_scalar(param.scalar());
+      // typeset -L/-R/-Z pad the value a substitution gives.
+      v.make_scalar(padded_value(param, param.scalar(), opts().multibyte(),
+                                 opts().get(OPT_CBASES)));
     }
     return v;
   }
@@ -5661,13 +5663,13 @@ struct Scan {
     else if (fl.quote == 3) each(v, [](const str& s) { return quote_double(s); });
     else if (fl.quote >= 4) each(v, [&](const str& s) { return quote_dollar(s, mb); });
 
-    // (D): $HOME as `~`, and the rest quoted with backslashes (zsh's
-    // substnamedir and quotestring).  Only the shell's own $HOME is
-    // consulted; the named-dir table is M17.
+    // (D): $HOME as `~`, a named directory as `~name`, and the rest quoted
+    // with backslashes (zsh's substnamedir and quotestring).
     if (fl.dirabbr) {
       str home;
       if (auto p = ctx().params.lookup("HOME"); p and p->get().is_set())
         home = p->get().scalar();
+      const NamedDirs& named = ctx().params.named_dirs();
       // A :s replacement's active characters (zsh's tokens) stay as they
       // are; the rest is quoted.
       const vec<Field>* marks = dirabbr_marks(v);
@@ -5703,9 +5705,8 @@ struct Scan {
       };
       each_but_nul([&](str s) -> str {
         str r;
-        if (not home.empty() and s.size() >= home.size() and s.compare(0, home.size(), home) == 0
-            and (s.size() == home.size() or s[home.size()] == '/'))
-          r = "~" + quote(strv(s).substr(home.size()), home.size());
+        if (auto pre = named.find_prefix(s, home))
+          r = pre->tilde + quote(strv(s).substr(pre->len), pre->len);
         else
           r = quote(s, 0);
         ++at;
@@ -6814,6 +6815,27 @@ vec<str> ifs_split(strv s, strv ifs, bool multibyte) {
   return out;
 }
 
+opt<str> named_dir(const str& name, ExecContext& ctx) {
+  auto& named = ctx.params.named_dirs();
+  if (auto dir = named.dir(name)) return dir;
+  // The last two become named directories in an interactive shell.
+  bool keep = ctx.opts.interactive();
+  if (auto var = ctx.params.lookup(name); var and var->get().is_set() and var->get().is_scalar()
+                                          and var->get().scalar().starts_with('/')) {
+    str dir = var->get().scalar();
+    if (keep) {
+      var->get().flags |= PM_NAMEDDIR;
+      named.add_user_dir(name, &dir, false, true);
+    }
+    return dir;
+  }
+  auto* pw = ::getpwnam(name.c_str());
+  if (not pw) return s::nullopt;
+  str dir = pw->pw_dir;
+  if (keep) named.add_user_dir(name, &dir, true, true);
+  return dir;
+}
+
 // ---------------------------------------------------------------------------
 // Expander.
 // ---------------------------------------------------------------------------
@@ -6853,11 +6875,13 @@ Result<void> tilde_at(Field& f, s::size_t p, s::size_t end, ExecContext& ctx) {
   } else {
     for (char c : name)
       if (not is_name_char(c) and c != '-' and c != '.') return {};
-    if (auto* pw = ::getpwnam(name.c_str())) dir = pw->pw_dir;
-    // Without NOMATCH (or under NO_EXEC) the word is left as it is (zsh's
-    // filesubstr).
-    else if (not ctx.opts.nomatch() or not ctx.opts.get(OPT_EXEC)) return {};
-    else return s::unexpected(subst_error("no such user or named directory: " + name));
+    dir = named_dir(name, ctx);
+    if (not dir) {
+      // Without NOMATCH (or under NO_EXEC) the word is left as it is
+      // (zsh's filesubstr).
+      if (not ctx.opts.nomatch() or not ctx.opts.get(OPT_EXEC)) return {};
+      return s::unexpected(subst_error("no such user or named directory: " + name));
+    }
   }
   if (not dir) return {};
   Field out = f.slice(0, p);

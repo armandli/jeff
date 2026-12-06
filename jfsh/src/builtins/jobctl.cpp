@@ -379,6 +379,19 @@ int builtin_wait(vec<str>& args, ExecContext& ctx) {
 
 // disown [job …]: forget the jobs (the current one by default), so they
 // are not listed and get no SIGHUP when the shell exits.
+// suspend [-f]: the shell stops itself (zsh's bin_suspend); a login shell
+// only with -f.
+int builtin_suspend(vec<str>& args, ExecContext& ctx) {
+  OptParse o;
+  if (not parse_options(args, "f", "", o)) return 1;
+  if (o.next < args.size()) return builtin_error(args[0], "too many arguments");
+  if (ctx.opts.login() and not o.has('f'))
+    return builtin_error(args[0], "can't suspend login shell");
+  s::fflush(nullptr);
+  ctx.signals.suspend();
+  return 0;
+}
+
 int builtin_disown(vec<str>& args, ExecContext& ctx) {
   if (ctx.executor) ctx.executor->scan_jobs();
   int rc = 0;

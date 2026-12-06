@@ -181,7 +181,18 @@ TEST(Parser, RejectsLeftoverAndMisplacedTokens) {
 }
 
 TEST(Parser, UnimplementedConstructsFailClearly) {
-  EXPECT_EQ(listing("time a"), "error: parse error near `time'");
+  EXPECT_EQ(listing("coproc a"), "error: parse error near `coproc'");
+}
+
+// `time` (M17a) marks its sublist; with nothing after it the pipeline has
+// no stages.
+TEST(Parser, TimeMarksTheSublist) {
+  EXPECT_EQ(listing("time a"),
+            "LIST end skip=4\nSUBLIST timed skip=3\nPIPE 1\nSIMPLE 1\nSTRING \"a\"\nEND\n");
+  EXPECT_EQ(listing("time ! a"),
+            "LIST end skip=4\nSUBLIST timed|timed-not skip=3\nPIPE 1\nSIMPLE 1\nSTRING \"a\"\n"
+            "END\n");
+  EXPECT_EQ(listing("time"), "LIST end skip=2\nSUBLIST timed skip=1\nPIPE 0\nEND\n");
 }
 
 // ---- compound commands (M4) ------------------------------------------------

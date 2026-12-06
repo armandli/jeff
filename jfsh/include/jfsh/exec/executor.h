@@ -102,7 +102,6 @@ struct ShellHooks {
 // fc -p's saved parameters (zsh's struct histsave).
 struct HistStackParams {
   opt<str> histfile, histsize, savehist;
-  bool     had_file = false;   // a file was given: $HISTFILE goes back too
   // The line running's number in the history below (not in the pushed one).
   s::uint32_t hist_line = 0;
 };
@@ -287,6 +286,15 @@ struct ExecContext {
   // The line editor's keymaps, widgets and completion (bindkey, zle,
   // vared, compdef); the Executor makes one when none is given.
   Zle*            zle      = nullptr;
+  // While a compctl -K or -y function runs (zsh's incompctlfunc): what
+  // `read -c` and `read -l` give, the command's words and the line.
+  struct CompctlLine {
+    vec<str>  words;      // clwords
+    str       line;       // the editor's line
+    int       word   = 0;   // clwpos: the index of the word at the cursor
+    int       cursor = 0;   // where the cursor is in the line
+  };
+  opt<CompctlLine> compctl_line{};
 
   vec<str> positional{};    // $1 … $N, also $@ $* $argv
   str      underscore{};    // $_: the last word of the command before
@@ -570,7 +578,9 @@ struct Executor {
   void scan_jobs();
   // The prompt's report: every job change, on the terminal; done jobs go.
   // `background`: not the foreground job (one being run or waited for).
-  void report_jobs(bool background = false);
+  // `editing`: while the line editor runs, where zsh reports no job over
+  // $REPORTTIME (should_report_time's zleactive).
+  void report_jobs(bool background = false, bool editing = false);
   // Jobs were reaped while the shell waits: their reports, the CHLD trap.
   void children_ended();
   // Runs the trap for `sig` (a real or pseudo-signal), keeping $?.
@@ -620,6 +630,8 @@ protected:
   int exec_list   (ExecState& es, ExecFlags);
   int exec_sublist(ExecState& es, ExecFlags);
   int exec_pline  (ExecState& es, ExecFlags);
+  // exec_pline's work, without `time` and $REPORTTIME.
+  int exec_pline_stages(ExecState& es, ExecFlags);
   int exec_cmd    (ExecState& es, ExecFlags);
   int exec_simple_cmd(ExecState& es, ExecFlags, bool simple);
 
@@ -718,6 +730,32 @@ protected:
   // external command, a subshell).  As the last stage of a pipeline
   // (EF_PIPELAST) it joins the pipeline's process group.
   pid_t fork_command(ExecFlags flags, ChildKind kind);
+  // `time` and $REPORTTIME (zsh's STAT_TIMED job and should_report_time):
+  // a timed pipeline, or any while $REPORTTIME or $REPORTMEMORY is set,
+  // keeps the processes it forks itself, not those of the commands it
+  // runs in the shell, and reports what each used when it is done.
+  struct JobTiming {
+    vec<s::pair<Pid, str>> procs;   // pid, command text
+    int                    depth = 0;   // its exec_pline's mPlineDepth
+    bool                   timed = false;
+  };
+  // Whether the pipeline running now keeps its processes' times.
+  bool timing_job() const noexcept {
+    return not mJobTimings.empty() and mJobTimings.back().depth == mPlineDepth;
+  }
+  // Keeps `pid`, forked by that pipeline: a pipeline stage (`stage`), or
+  // a command forked from the shell, which zsh names only in a timed job
+  // or under job control.
+  void note_job_process(Pid pid, str text, bool stage);
+  // Prints the times of `t`'s processes when the job is timed, or uses
+  // more than $REPORTTIME seconds (its first process) or $REPORTMEMORY
+  // kilobytes.  A job not done goes on to be reported when it is removed
+  // (`removed`: it is being).
+  void report_job_times(JobTiming& t, bool removed = false);
+  // $REPORTTIME or $REPORTMEMORY as a number, -1 when unset.
+  s::int64_t report_threshold(strv name);
+  // Whether either is set: every job is watched.
+  bool reporting() const;
   // Waits for the command fork_command started and returns its status; as
   // the last stage of a pipeline, leaves it to exec_pline (status 0).
   int   wait_command(pid_t pid);
@@ -859,6 +897,7 @@ private:
   struct PipeLast {
     pid_t    pid = -1;
     vec<str> tmp_files{};
+    str      text{};   // the stage's command text
   };
   // Counts an exec_string or exec_parsed while it runs.
   struct StringDepth {
@@ -884,6 +923,17 @@ private:
   // in, for its job.
   Pid                    mChildPgid = 0;
   s::uint32_t            mProcSubsts = 0;   // `<( )` and `>( )` made so far
+  vec<JobTiming>         mJobTimings;   // see timing_job
+  int                    mPlineDepth = 0;   // exec_pline calls running
+  // In a forked child, the depth its own top-level pipelines run at; -1
+  // in the shell itself.
+  int                    mChildTopDepth = -1;
+  bool                   mTimeNext   = false;   // the next exec_pline is timed
+  // exec_list's list is a forked child's last (mFinalList); the next
+  // exec_pline runs its last pipeline, which zsh would exec in place of
+  // the child (mExecLastNext).
+  bool                   mFinalList    = false;
+  bool                   mExecLastNext = false;
 
   s::array<bool, TRAP_TABLE_SIZE> mInTrap{};
   // Arrivals of a signal while its own trap ran (mQueued), and those that
@@ -923,6 +973,8 @@ private:
   // `( … )` there is reset as a subshell (exec_subsh).
   bool           mStageChild = false;
   bool           mHashFull  = false;   // fill_command_hash() since cleared
+  s::uint8_t     mFuncTrace = 0;   // the running function's trace (zsh's oflags)
+  bool           mEditing   = false;   // see report_jobs
   bool           mFakeExec  = false;   // see exec_simple_command
   // The command exec_simple_cmd is about to run was parsed as the reserved
   // word typeset (WC_TYPESET); exec_simple_command takes it.
@@ -981,6 +1033,13 @@ int wait_background_process(ExecContext& ctx, int jid, s::size_t proc_index);
 // behind, unless NO_HUP or disowned; after a SIGHUP of its own, stopped
 // ones too (with SIGCONT).  Returns how many it signalled.
 int hangup_jobs(ExecContext& ctx);
+
+// zsh's printtime: a line of $TIMEFMT (its default when unset) on stderr
+// for what `desc` used: `elapsed` seconds of wall time, and `ru`.
+void print_times(const ParamTable& params, double elapsed, const struct rusage& ru, strv desc);
+// `time` with no pipeline (zsh's shelltime): what the shell used since it
+// started, then what its children did.
+void print_shell_times(const ParamTable& params);
 
 // ---- $PATH (src/exec/executor.cpp) -------------------------------------------
 

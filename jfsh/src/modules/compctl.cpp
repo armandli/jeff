@@ -892,9 +892,11 @@ struct Gen {
   str                word;         // the current word, to the cursor
   vec<CompCandidate> out;
   vec<const Compctl*> stack;       // ccstack
+  str                line{};       // the editor's line, for read -l
   s::uint32_t        ccont = 0;
   int                pos   = 0;    // clwpos: the current word's index
   int                brange = 0, erange = 0;
+  int                cursor = 0;   // where the cursor is in `line`
   char               ins   = 0;    // the word's quote: s, d or b
 
   int num() const noexcept { return static_cast<int>(words.size()); }
@@ -1117,8 +1119,12 @@ void makecomplistflags(Gen& g, const Compctl& cc, int compadd) {
   if (cc.keyvar) for (const auto& k : words_of(ctx, *cc.keyvar)) add(k);
   if (cc.func and ctx.executor) {
     // -K: the function gets the word's prefix and suffix and sets $reply.
+    // `read -c` and `read -l` work in it.
     (void)ctx.params.unset("reply");
+    auto outer = s::exchange(ctx.compctl_line,
+                             ExecContext::CompctlLine{g.words, g.line, g.pos, g.cursor});
     ctx.executor->exec_string(shell_quote(*cc.func) + " " + shell_quote(w) + " ''");
+    ctx.compctl_line = s::move(outer);
     if (auto r = ctx.params.lookup("reply"); r and r->get().is_set())
       for (const auto& m : r->get().is_array() ? r->get().array() : vec<str>{r->get().scalar()})
         add(m);
@@ -1299,6 +1305,8 @@ void makecomplistcmd(Gen& g, int flags) {
 // The completer handed to the engine for a command with a compctl.
 vec<CompCandidate> complete(ExecContext& ctx, CompletionEngine& eng, const CompContext& cc) {
   Gen g{ctx, &eng, {}, cc.command, cc.prefix, {}, {}};
+  g.line   = cc.line;
+  g.cursor = static_cast<int>(cc.cursor);
   for (const auto& w : cc.words) g.words.push_back(comp_unquote(w, 0));
   g.pos = cc.current - 1;
   if (g.pos >= 0 and g.pos < g.num()) g.words[static_cast<s::size_t>(g.pos)] = cc.prefix;

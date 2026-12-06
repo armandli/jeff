@@ -145,6 +145,18 @@ FuncFrame::FuncFrame(ExecContext& c, str name, Frame::Kind kind, str file, s::ui
 void install_special_params(ExecContext& ctx) {
   ParamTable& params = ctx.params;
 
+  // zsh's strsetfn and adduserdir: in an interactive shell a parameter
+  // found as `~name` (or any under AUTO_NAME_DIRS) keeps its named
+  // directory in step; a non-interactive one keeps no such entries.
+  params.named_dir_opts = &ctx.opts;
+  params.named_dir_hook = [&ctx](Param& p, const str* value) {
+    if (p.flags & PM_SPECIAL) return;
+    bool autonamedirs = ctx.opts.get(OPT_AUTONAMEDIRS);
+    if (not ctx.opts.interactive() or not ((p.flags & PM_NAMEDDIR) or autonamedirs)) return;
+    p.flags |= PM_NAMEDDIR;
+    ctx.params.named_dirs().add_user_dir(p.name, value, false, autonamedirs);
+  };
+
   // $SECONDS: seconds since the shell started; assigning sets the count.
   // `typeset -F SECONDS` makes it count fractions of a second.
   auto timer = s::make_shared<SecondsTimer>(SecondsTimer::now());
@@ -477,6 +489,9 @@ void install_special_params(ExecContext& ctx) {
   if (not params.lookup("NULLCMD"))     params.assign("NULLCMD", str("cat"));
   if (not params.lookup("READNULLCMD")) params.assign("READNULLCMD", str("more"));
   if (not params.lookup("TMPPREFIX"))   params.assign("TMPPREFIX", str("/tmp/zsh"));
+  // What `time` prints (zsh's DEFAULT_TIMEFMT).
+  if (not params.lookup("TIMEFMT"))
+    params.assign("TIMEFMT", str("%J  %U user %S system %P cpu %*E total"));
 }
 
 }  // namespace jfsh

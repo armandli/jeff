@@ -188,8 +188,13 @@ bool parse_options(const vec<str>& args, strv letters, strv with_arg,
     if (a.size() < 2 or not (a[0] == '-' or (plus and a[0] == '+'))) break;
     if (numbers and s::isdigit(static_cast<unsigned char>(a[1]))) break;
     bool on = a[0] == '-';
-    for (s::size_t k = 1; k < a.size(); ++k) {
+    bool last = false;
+    for (s::size_t k = a[1] == '-' ? 2 : 1; k < a.size(); ++k) {
       char c = a[k];
+      if (c == '-' and letters.find(c) != strv::npos) {
+        last = true;
+        continue;
+      }
       if (letters.find(c) == strv::npos and with_arg.find(c) == strv::npos) {
         zwarnnamf(cmd, "bad option: %c%c", a[0], c);
         return false;
@@ -208,6 +213,10 @@ bool parse_options(const vec<str>& args, strv letters, strv with_arg,
         break;
       }
       out.flags.push_back(s::move(f));
+    }
+    if (last) {
+      ++i;
+      break;
     }
   }
   out.next = i;
@@ -329,13 +338,7 @@ str home_dir(const ParamTable& params) {
 }
 
 str tilde_abbrev(const ParamTable& params, strv dir) {
-  str home = home_dir(params);
-  while (home.size() > 1 and home.back() == '/') home.pop_back();
-  if (home.empty() or home == "/") return str(dir);
-  if (dir == home) return "~";
-  if (dir.starts_with(home) and dir.size() > home.size() and dir[home.size()] == '/')
-    return "~" + str(dir.substr(home.size()));
-  return str(dir);
+  return params.named_dirs().abbreviate(dir, home_dir(params));
 }
 
 }  // namespace jfsh

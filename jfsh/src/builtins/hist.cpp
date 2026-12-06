@@ -106,7 +106,9 @@ int fc_push(const vec<str>& args, const OptParse& o, ExecContext& ctx) {
     auto p = ctx.params.lookup(name);
     return p and p->get().is_set() ? opt<str>(p->get().scalar()) : s::nullopt;
   };
-  opt<str> hf;
+  // No file is an empty one: $HISTFILE is unset for the new history
+  // (zsh's bin_fc passes "").
+  str hf;
   str hs = "30", shs = "0";
   if (not argv.empty()) {
     hf = argv[0];
@@ -129,23 +131,20 @@ int fc_push(const vec<str>& args, const OptParse& o, ExecContext& ctx) {
     }
   }
   if (not ctx.history) return 1;
-  HistStackParams saved{hf ? value("HISTFILE") : s::nullopt, value("HISTSIZE"),
-                        value("SAVEHIST"), hf.has_value(), ctx.hist_line};
+  HistStackParams saved{value("HISTFILE"), value("HISTSIZE"), value("SAVEHIST"), ctx.hist_line};
   ctx.hist_stack_params.push_back(s::move(saved));
   ctx.history->push_stack(o.has('a') ? ctx.func_depth : -1);
   ctx.hist_line = 0;
-  if (hf) {
-    if (hf->empty()) (void)ctx.params.unset("HISTFILE");
-    else             (void)ctx.params.set_scalar("HISTFILE", *hf);
-  }
+  if (hf.empty()) (void)ctx.params.unset("HISTFILE");
+  else            (void)ctx.params.set_scalar("HISTFILE", hf);
   (void)ctx.params.set_scalar("HISTSIZE", hs);
   (void)ctx.params.set_scalar("SAVEHIST", shs);
   // The new sizes hold for the file read now (zsh's pushhiststack sets
   // histsiz before readhistfile).
   ctx.history->set_options(history_options(ctx));
-  if (hf and not hf->empty()) {
+  if (not hf.empty()) {
     struct stat st;
-    if (::stat(hf->c_str(), &st) == 0 or errno != ENOENT) (void)ctx.history->load(*hf);
+    if (::stat(hf.c_str(), &st) == 0 or errno != ENOENT) (void)ctx.history->load(hf);
   }
   return 0;
 }
@@ -177,7 +176,7 @@ bool fc_pop(ExecContext& ctx) {
     if (v) (void)ctx.params.set_scalar(str(name), *v);
     else   (void)ctx.params.unset(str(name));
   };
-  if (saved.had_file) restore("HISTFILE", saved.histfile);
+  restore("HISTFILE", saved.histfile);
   restore("HISTSIZE", saved.histsize);
   restore("SAVEHIST", saved.savehist);
   return true;

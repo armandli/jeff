@@ -18,9 +18,12 @@
 #include <vector>
 
 #include <jfsh/core/aliases.h>
+#include <jfsh/core/nameddir.h>
 #include <jfsh/core/types.h>
 
 namespace jfsh {
+
+struct OptionState;
 
 enum ParamFlags : s::uint32_t {
   PM_SCALAR    = 0x0000'0001,
@@ -51,6 +54,16 @@ enum ParamFlags : s::uint32_t {
   // A special always read-only (zsh's PM_RO_BY_DESIGN): typeset -p leaves
   // it out.  A module's read-only special without it can be listed.
   PM_RO_BY_DESIGN = 0x0010'0000,
+  // typeset -L / -R / -Z N: a substitution pads or cuts the value to
+  // `width` characters (zsh's PM_LEFT, PM_RIGHT_B, PM_RIGHT_Z).
+  PM_LEFT      = 0x0020'0000,
+  PM_RIGHT_B   = 0x0040'0000,
+  PM_RIGHT_Z   = 0x0080'0000,
+  PM_PADDED    = PM_LEFT | PM_RIGHT_B | PM_RIGHT_Z,
+  PM_TAGGED    = 0x0100'0000,   // typeset -t: a mark with no meaning to the shell
+  // A scalar `~name` found as a named directory (or any one under
+  // AUTO_NAME_DIRS): its assignments keep the named directory in step.
+  PM_NAMEDDIR  = 0x0200'0000,
 };
 
 using ParamValue = s::variant<
@@ -92,6 +105,9 @@ struct Param {
   // typeset -i N: the base the value is shown in; -F/-E N: the digits
   // shown.  0 is the default (10, and 10 digits).
   int         base     = 0;
+  // typeset -L/-R/-Z N: the width padded to; 0 until a value sets it to
+  // that value's length.
+  int         width    = 0;
 
   // nullptr for ordinary parameters
   uptr<ParamHandlers> handlers;
@@ -300,6 +316,19 @@ struct ParamTable {
   // (the hook reports each): arithmetic stops at one, as at zsh's errflag.
   s::uint64_t lookup_failures = 0;
 
+  // The named directories (`hash -d`, `~name`), kept here so that whatever
+  // shows a path (prompts, `dirs`) can abbreviate it.
+  NamedDirs&       named_dirs() noexcept { return mNamedDirs; }
+  const NamedDirs& named_dirs() const noexcept { return mNamedDirs; }
+  // Called when a plain scalar `p` is assigned `value`, or unset (null):
+  // zsh's strsetfn keeps a named directory of that name in step.
+  func<void(Param& p, const str* value)> named_dir_hook;
+  // The options it reads (AUTO_NAME_DIRS, INTERACTIVE); null for none.
+  const OptionState* named_dir_opts = nullptr;
+  // Whether assigning or unsetting `p` concerns a named directory: one it
+  // stands for, or any under AUTO_NAME_DIRS in an interactive shell.
+  bool tracks_named_dir(const Param& p) const noexcept;
+
 private:
   // The array a tie's scalar reads and sets (see tie()).
   Param* tied_array(const str& array, bool special, int scope) noexcept;
@@ -313,11 +342,19 @@ private:
   HashTable<Param>*     mCapture = nullptr;
   s::uint64_t           mPathGen = 0;
   s::uint64_t           mPrivates = 0;   // live PM_PRIVATE parameters
+  NamedDirs             mNamedDirs;
 };
 
 // The type text ${(t)name} and $parameters give: "scalar", "array-local",
 // "scalar-tied-export-special", …
 str param_type_text(const Param& p);
+
+// `value` (the scalar value of `p`) padded or cut to `p`'s width as a
+// substitution shows it under typeset -L, -R or -Z (zsh's getstrvalue
+// with VALFLAG_SUBST); `value` itself when `p` has none of them.
+// `multibyte`: the width counts characters, not bytes.  `cbases`: an
+// integer's `0x` comes before the zeroes (C_BASES).
+str padded_value(const Param& p, str value, bool multibyte, bool cbases);
 
 // An associative array's entries in key order, the order $h, ${(k)h} and
 // ${(kv)h} give them.  The pointers are into `h`.

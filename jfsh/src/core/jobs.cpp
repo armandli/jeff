@@ -3,6 +3,7 @@
 #include <cassert>
 #include <cctype>
 #include <cstdio>
+#include <sys/time.h>
 #include <sys/wait.h>
 
 #include <algorithm>
@@ -11,6 +12,68 @@
 #include <jfsh/core/signals.h>
 
 namespace jfsh {
+
+// ---- Child usage -----------------------------------------------------------
+
+namespace {
+
+// The watched children, few at a time (a timed pipeline's stages).
+vec<s::pair<Pid, ChildUsage>>& watched() {
+  static vec<s::pair<Pid, ChildUsage>> table;
+  return table;
+}
+
+const double SHELL_START = wall_seconds();
+
+}  // namespace
+
+double wall_seconds() noexcept {
+  struct timeval tv{};
+  ::gettimeofday(&tv, nullptr);
+  return static_cast<double>(tv.tv_sec) + static_cast<double>(tv.tv_usec) / 1e6;
+}
+
+double shell_start_seconds() noexcept { return SHELL_START; }
+
+void watch_child(Pid pid) noexcept {
+  auto& t = watched();
+  // A child no one took (its pipeline stopped) doesn't stay for ever.
+  if (t.size() >= 256) t.erase(t.begin());
+  ChildUsage u;
+  u.start = wall_seconds();
+  t.emplace_back(pid, u);
+}
+
+Pid wait_child(Pid pid, int* status, int options) noexcept {
+  struct rusage ru{};
+  Pid got = ::wait4(pid, status, options, &ru);
+  if (got > 0 and (WIFEXITED(*status) or WIFSIGNALED(*status)))
+    for (auto& [p, u] : watched())
+      if (p == got and not u.ended) {
+        u.ru    = ru;
+        u.end   = wall_seconds();
+        u.ended = true;
+        break;
+      }
+  return got;
+}
+
+bool child_ended(Pid pid) noexcept {
+  for (const auto& [p, u] : watched())
+    if (p == pid) return u.ended;
+  return false;
+}
+
+opt<ChildUsage> take_child_usage(Pid pid) noexcept {
+  auto& t = watched();
+  for (auto it = t.begin(); it != t.end(); ++it)
+    if (it->first == pid) {
+      ChildUsage u = it->second;
+      t.erase(it);
+      return u;
+    }
+  return s::nullopt;
+}
 
 // ---- Job -------------------------------------------------------------------
 
@@ -108,6 +171,8 @@ void JobTable::add_process(int job_id, Process proc) {
 
 void JobTable::remove(int job_id) noexcept {
   if (not live(job_id)) return;
+  Job& j = mTable[static_cast<s::size_t>(job_id)];
+  if (on_remove and not j.timing.empty()) on_remove(j);
   mTable[static_cast<s::size_t>(job_id)] = Job{};
   // Trailing free slots go, so the next job id is the lowest free one.
   while (mTable.size() > 1 and mTable.back().job_id == 0) mTable.pop_back();
