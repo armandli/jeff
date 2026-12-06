@@ -1691,7 +1691,8 @@ the `jfsh` binary run with arguments) and the M8 cases in `tests/interactive_tes
   - **Decision on `.zshrc`:** not read by default, since a real `.zshrc` usually needs
     ZLE, `compinit` and modules jfsh doesn't have yet. `--zsh-compat-rc` reads the
     user's `.zshenv`, `.zprofile`, `.zshrc`, `.zlogin` and `.zlogout` right after the
-    matching jfsh file (not `/etc/zsh*`).
+    matching jfsh file (not `/etc/zsh*`).  (M18 turned this round: zsh's files, the
+    system ones too, are read by default, each before jfsh's; see M18.)
 - **Exit**, as zsh's `zexit`: an interactive shell with RCS saves its history (not when
   it exits in a startup file; HISTFILE, SAVEHIST > 0), an interactive login shell with
   RCS reads `.jfsh_logout` then `SYSCONFDIR/jfsh_logout` (`$?` there is still the last
@@ -2933,10 +2934,9 @@ the branch, zsh 2.20 s). Rows in `ModulesM10Review.FailedAutoloads`. Counts: m10
   `-c`/`-m`/`-a` from the loaded functions, `-t` listing; `.zwc` read back by
   `autoload` and `source`.  jfsh's compiled programs would need a stable on-disk
   form first, so this is its own milestone.
-- The other core builtins jfsh lacks: `getln`, `pushln`, `suspend`; zsh/rlimits'
-  `limit` and `unlimit` (jfsh has only `ulimit`) and zsh/compctl's `compcall`, so
-  those modules' feature lists and `$builtins` are short of them (`${#builtins}` is
-  100, zsh's 103).  jfsh's own `_command_names`, `_directories`, `_files` and
+- The other core builtins jfsh lacks: zsh/compctl's `compcall` (`getln`, `pushln`,
+  zsh/rlimits' `limit` and `unlimit` came in M18, `suspend` before), so its feature
+  list and `$builtins` are short of it.  jfsh's own `_command_names`, `_directories`, `_files` and
   `compdef` builtins (compsys helpers zsh has as functions) are in `$builtins` and
   `whence -w`, which `zsh -f` has none of.
 - `functions -M` / `+M` (user math functions calling a shell function, the value of
@@ -7798,9 +7798,8 @@ PRIVILEGED, checked against zsh 5.9 (`zsh -f -c`, script files, `zsh -f
 - `$REPORTTIME`/`$REPORTMEMORY` are looked up (two hash lookups) for each
   pipeline to decide whether to watch it; negligible next to a fork, so
   not cached.
-- Not done, seen on the way: `typeset -T PATH path=(…)` in a function
-  leaves `$PATH` empty after it returns (zsh gives the outer value back);
-  zsh's `zshaddhistory` hook isn't run.
+- (`typeset -T PATH path=(…)` in a function and the `zshaddhistory` hook
+  were done in M18.)
 
 **Tests**
 - `tests/builtins_test.cpp`, `tests/vars_test.cpp`, `tests/history_test.cpp`,
@@ -7835,6 +7834,151 @@ PRIVILEGED, checked against zsh 5.9 (`zsh -f -c`, script files, `zsh -f
 - `tests/prompt_themes_test.cpp`: every bundled theme renders without errors.
 - Manual-run suite: start jfsh under a fresh user with oh-my-zsh's default
   `.zshrc`; the prompt renders, Tab works, `git` completion works.
+
+**M18 — done** (branch `jfsh-m18-compat`): M17's two leftovers, the
+function library checked against zsh's, zsh's startup files read by
+default, zsh-compat-check, and what running real `.zshrc` code turned up,
+checked against zsh 5.9 (`zsh -f -c`, script files, `zsh -f -i` on a pty,
+the same corpus files run by both shells).
+- M17's leftovers.  `typeset -T PATH path=(…)` (any special pair) in a
+  function: both sides are locals, and the outer values come back when it
+  returns; a tied special's value is put back once its scope is gone, so
+  its handler finds the outer array (`pop_scope`).  The `zshaddhistory`
+  hook and `$zshaddhistory_functions` (zsh's hend): each line read, an
+  empty one too, with its newline as `$1`, before it goes into the history;
+  the first status that isn't 0 counts: 1 (or another) keeps the line only
+  until the next one (HIST_TMPSTORE, not merged by HIST_IGNORE_DUPS), 2
+  keeps it in memory but out of what is appended (HIST_NOWRITE, as
+  HIST_OLD; a full rewrite writes it, as zsh's); `$?` kept, an error in it
+  doesn't stop the line, but a hard one (`${x?}`, zsh's ERRFLAG_HARD,
+  which hend doesn't clear) drops it, unrun and unsaved, `$?` as it was;
+  `fc -p` there pushes a history that gets the line
+  (and writes it with INC_APPEND_HISTORY and the like) and is popped unsaved
+  once the line is in (zsh's pophiststack).
+- The function library: it stays flat in `share/jfsh/functions` (1204
+  files since M15, installed under `JFSH_FUNCTIONS_DIR`, the default
+  `$fpath`); nothing looks up the zsh source tree's `Base/`, `Completion/`,
+  … subdirectories (zsh installs them flat too, one directory per `$fpath`
+  entry being only a packaging choice), so the plan's layout isn't needed.
+  `run-help` (alias and function, with `getln`/`pushln` now builtins: zsh's
+  `getln` is `read -zr` with -AclneE, `pushln` is `print -nz`),
+  `run-help-git`/`-sudo`/`-svn`, `$HELPDIR` files and `-l`; `promptinit`,
+  `prompt -l`, every theme `prompt -l` lists with its precmd hooks, `prompt
+  restore`, theme arguments; `vcs_info` in a git repository (formats,
+  `%s %b %r %S %u`, check-for-changes, branches, outside a repository);
+  `add-zsh-hook` (`-d`, `-D`, `-L`, a bad hook) and `add-zle-hook-widget`
+  (`-L`, `-d`, its `azhw:` widgets): all as zsh's, so no function was
+  changed.  `prompt bart` itself works in both; what printed nothing in
+  zsh was rendering its `$PS1` off a terminal (`zsh -f -c 'prompt bart;
+  print -P "$PS1"'` never returns: zsh 5.9 loops, with `$COLUMNS` 0), so
+  there is nothing to match: jfsh renders it.
+- Found running the themes and the corpus: `zstyle -e` code that deletes
+  its own style (promptinit's `prompt restore`) ran from freed code and
+  lost its assignments (it runs from its own reference now);
+  PROMPT_SUBST keeps `$?` across the prompt's substitutions (zsh's
+  promptexpand restores lastval, so `%?` after a `$(…)` is the command's);
+  a prompt that doesn't parse (an unclosed backquote or `$(`, where a
+  backslash quotes neither) is left unsubstituted after `parse error`, as
+  zsh's parsestr fails (adam2 without `8bit`); `${(kv)h[(I)pat]}` and
+  `(i)` on an association give keys and values, `(v)` values (zsh's
+  getarg; prezto's key_info loop); a script's (or standard input's) top
+  level runs `preexec` before each command, `$1` empty, as zsh's loop does
+  (not `-c`, not a sourced file; an `exit` there ends the script).  Its
+  `$2`, the job text, keeps the blank after an assignment that ends a
+  command, as zsh's gettext2 (`x=1 `, `typeset -i n=3 `, `a+=(p2) ; f`;
+  `jobs` shows the same).  `%N(l…)` counts the column with the prompt
+  wrapped at `$COLUMNS` (zsh's countprompt), as bart's time needs.
+- zsh/rlimits' `limit` and `unlimit` (`limit coredumpsize 0` is a common
+  `.zshrc` line), as zsh's bin_limit/bin_unlimit (and `pushln` drops a
+  first `--`, as execbuiltin does for a builtin without options): names by prefix (or
+  number), units (`h`/`m`/`:` for times, `k`/`M`/`G` for sizes,
+  "unlimited"), showlimits' `%-16s` lines in kB/MB, `h:mm:ss`, `us`, the
+  messages; without -s they set the limits of the commands the shell
+  starts (zsh's limits[] against current_limits[]: `ctx.child_limits`,
+  taken by every child in `enter_child` and by an `exec` in place in
+  `leave_shell`), -s the shell's own too, `limit -s` alone all of them;
+  `ulimit` reads and sets through the same table.
+- `.zshrc` compatibility is the default: `--no-zsh-compat-rc` turns it
+  off (`--zsh-compat-rc` is still accepted).  zsh's system files are read
+  from `JFSH_ZSH_SYSCONFDIR` (CMake cache; empty: `/etc/zsh` when it is a
+  directory, as Debian's zsh, else `/etc`, as macOS's and zsh's default
+  build), with zsh's rules: `zshenv` always, even under `-f`/NO_RCS and
+  PRIVILEGED (as zsh reads GLOBAL_ZSHENV); `zprofile`, `zshrc`, `zlogin`,
+  `zlogout` with RCS and GLOBAL_RCS; the user's `.zshenv` … `.zlogout`
+  with RCS and not PRIVILEGED.  At each step zsh's file comes first, then
+  jfsh's, so a `.jfshrc` can change what a `.zshrc` did:
+  `zshenv jfshenv .zshenv .jfshenv | zprofile jfsh_profile .zprofile
+  .jfsh_profile | zshrc jfshrc .zshrc .jfshrc | zlogin jfsh_login .zlogin
+  .jfsh_login`, and on logout `.zlogout .jfsh_logout zlogout jfsh_logout`
+  (an `exit` in a logout file ends that file only).  The options are looked
+  at before each file.  zsh-newuser-install isn't offered when there is a
+  `.zshrc` (or another zsh file).  The tests that run the binary pass
+  `--no-zsh-compat-rc` (macOS's `/etc/zshrc` sets `$PS1` and `$HISTFILE`).
+- `share/jfsh/zsh-compat-check` (installed as `bin/zsh-compat-check`): a
+  jfsh (or zsh) script that scans `.zshrc` and the like (by default the
+  zsh startup files in `${ZDOTDIR:-$HOME}`) and prints `FILE:LINE: KIND:
+  what` and a summary: unsupported (coproc and `print -p`/`read -p`,
+  `typeset -n`, `zcompile` and `.zwc` files, `setopt` of an unknown
+  option, `zmodload` of a module jfsh doesn't have, what `jfsh -n` can't
+  parse) and no effect (CORRECT, CORRECT_ALL, TRAPS_ASYNC, POSIX_TRAPS,
+  POSIX_JOBS, AUTO_CONTINUE, AUTO_RESUME, only when turned on: `unsetopt
+  correct` and `setopt no_auto_resume` are fine); each command of a line
+  (its words as `${(Z+C+)}` reads them, so a `#` in quotes is no
+  comment); `-q` the summary only, `-s shell`; status 0, 1 when it found
+  something, 2 for a usage error or an unreadable file.  Run by jfsh, it
+  asks itself about options and modules (and parses with its own binary,
+  from /proc or ps); run by zsh, it asks the jfsh `-s` names (or the one in
+  `$PATH`) through `-f -c`, and with none says that options, modules and
+  parsing weren't checked.
+- Tests: `tests/compat_rc_test.cpp` (CompatRc: the four corpora, each run
+  by the binary with zsh's output as the expected one, parsed with `-n` and
+  passed by zsh-compat-check; the checker's findings and usage; preexec in
+  scripts; PROMPT_SUBST parse errors and `$?`; hash subscript flags;
+  zstyle -e deleting itself; vcs_info, add-zsh-hook and
+  add-zle-hook-widget; run-help), `tests/prompt_themes_test.cpp`
+  (PromptThemes: every `prompt -l` theme's prompts byte for byte as zsh's,
+  rendered without errors but adam2's, `prompt restore`, arguments),
+  `BuiltinsM18` (typeset -T of a special in a function, limit and unlimit,
+  getln and pushln), `HistoryM18` (zshaddhistory on a pty, with `fc -p`),
+  `Startup` and `Binary` (zsh's files and their order, NO_RCS, GLOBAL_RCS,
+  PRIVILEGED, `exit` in them, the default and `--no-zsh-compat-rc`).  The
+  manual-run suite is `tests/manual/zshrc_session.py`: an oh-my-zsh style
+  `.zshrc` in a scratch `$ZDOTDIR` and a scratch git repository, jfsh on a
+  pty: the prompt renders with the vcs_info branch, Tab completes a
+  command and a file, `git checko<Tab>` and a branch complete, the
+  aliases are there, zsh-compat-check passes (it runs under zsh too).
+
+**Left after M18**
+- Prompt attributes from the terminal's capabilities: zsh's `%B %U %S` and
+  their ends are terminfo's (`md`, `us`/`ue`, `so`/`se`), so `TERM=dumb`
+  (or none) gives nothing and vt100 `\e[m`; jfsh always sends the ANSI
+  ones (colours are ANSI in both).  Seen in run-help's "Press any key"
+  line.
+- A `<` or `>` inside a word's parentheses ends the word in zsh's lexer
+  (`echo a(b>c)` is `parse error near )`, `[[ a == (b>c) ]]` `parse error
+  near >`); jfsh's keeps it in the glob group.  Only wrong input reaches
+  it (adam2's prompt with its backquote closed by PS2's, `print -P
+  "$PS1$PS2"`).
+- After a PROMPT_SUBST parse error zsh prints what its lexer left of the
+  string (adam2's whole `$PS1` comes out empty); jfsh prints the string
+  as it is, its backquotes' backslashes dropped.
+- `(q+)`, `(q)` and friends in the C locale: zsh takes a byte ≥ 0x80 as
+  printable when the C library's isprint says so (macOS), so it is left
+  as it is (or `\M-…` half-way through a UTF-8 sequence); jfsh quotes it
+  as in a UTF-8 locale.
+- `add-zsh-hook -L` (and `typeset` of several names) list in zsh's hash
+  order; jfsh's are sorted (as everywhere, M10).
+- `x=2 &` (assignments alone in the background) is `parse error near &`
+  in zsh 5.9; jfsh runs it.
+- zsh-compat-check reads only the files it is given (oh-my-zsh.sh and
+  plugins it sources aren't followed) and looks at single lines.
+- `limit -h` without -s lowers a hard limit in the table only, as zsh's;
+  `$MACHTYPE`/`$OSTYPE` are jfsh's own build's (clint's prompt shows them).
+- `$COLUMNS` and `$LINES` are zsh's integer specials from the start
+  (`typeset -i10 COLUMNS=0` off a terminal, `export -i10` from the
+  environment); jfsh sets them only on a terminal, as scalars.  Making them
+  always there needs `print -c`, the completion listing and the editor to
+  take 0 as "no width" first (zsh's zterm_columns).
 
 ### M19. Coprocesses, fd allocation, named references, async traps [exec/*]
 

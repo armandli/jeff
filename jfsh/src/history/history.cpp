@@ -465,14 +465,16 @@ str HistoryManager::hend_text(strv line, const opt<vec<s::pair<s::size_t, s::siz
 
 // zsh's hend: a line kept for now replaces the one kept before it; a
 // duplicate of the last line (HIST_IGNORE_DUPS) takes its place.
-s::uint32_t HistoryManager::add(str text, s::uint32_t elapsed) {
+s::uint32_t HistoryManager::add(str text, s::uint32_t elapsed, int hook_status) {
   if (text.find_first_not_of(" \t\n") == str::npos) return 0;
-  bool tmp = should_suppress(text);
+  bool tmp = should_suppress(text) or (hook_status != 0 and hook_status != 2);
+  // (zsh's HIST_NOWRITE: left out of what is appended, as HIST_OLD is.)
+  bool no_write = not tmp and hook_status == 2;
   if (not mEntries.empty() and mEntries.back().transient) {
     mEntries.pop_back();
     --mNextNum;
   }
-  if (not tmp and (mOpts.ignore_dups or mOpts.ignore_all) and not mEntries.empty()
+  if (not tmp and not no_write and (mOpts.ignore_dups or mOpts.ignore_all) and not mEntries.empty()
       and mEntries.back().text == text) {
     mEntries.back().timestamp = s::time(nullptr);
     mEntries.back().elapsed   = elapsed;
@@ -487,6 +489,7 @@ s::uint32_t HistoryManager::add(str text, s::uint32_t elapsed) {
   e.timestamp = s::time(nullptr);
   e.elapsed   = elapsed;
   e.transient = tmp;
+  e.saved     = no_write;
   push_entry(s::move(e));
   return mEntries.back().num;
 }

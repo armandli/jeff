@@ -481,7 +481,8 @@ TEST(Exec, RedirectionsAloneArePermanent) {
 // Runs `jfsh -c src` (fds 3 and up are free there, unlike in this test
 // process) and returns its output and status.
 s::pair<str, int> run_binary(strv src) {
-  str cmd = str(JFSH_BINARY) + " --norouter -c '" + str(src) + "' 2>&1 </dev/null";
+  str cmd = str(JFSH_BINARY) + " --norouter --no-zsh-compat-rc -c '" + str(src)
+          + "' 2>&1 </dev/null";
   s::FILE* p = ::popen(cmd.c_str(), "r");
   if (not p) return {"", -1};
   str o;
@@ -2834,6 +2835,66 @@ TEST(BuiltinsM17c, AutoloadZwcFilesAndFlockFds) {
              "( zsystem flock -f fd /dev/null; exec {fd}>&-; " + test + " )");
   EXPECT_EQ(r.out, "forked\ninplace\ninplace\ninplace\n");
   EXPECT_EQ(r.err, "");
+}
+
+// M17's leftover, done in M18: `typeset -T` of a special pair in a
+// function makes both local, and the outer values come back after it
+// (zsh 5.9).
+TEST(BuiltinsM18, TypesetTieOfASpecialInAFunction) {
+  // (The binary: the in-process shell has no special pairs.)
+  auto [out, rc] = run_binary("PATH=/a:/b; f() { typeset -T PATH path=(/bin); "
+                              "echo in:$PATH $path; }; f; echo $PATH $path; MANPATH=/m; "
+                              "g() { typeset -T MANPATH manpath=(/x /y) }; g; "
+                              "echo $MANPATH $manpath ${(t)manpath}; "
+                              "h() { local path=(/q); echo $PATH }; h; echo $PATH");
+  EXPECT_EQ(out, "in:/bin /bin\n/a:/b /a /b\n/m /m array-tied-special\n/q\n/a:/b\n");
+  EXPECT_EQ(rc, 0);
+}
+
+// zsh/rlimits' limit and unlimit (M18: `limit coredumpsize 0` is a common
+// .zshrc line): without -s they set the limits of the commands the shell
+// starts, not its own; units and messages as zsh 5.9's.
+TEST(BuiltinsM18, LimitAndUnlimit) {
+  Shell sh;
+  auto r = sh.run("limit coredumpsize 0; limit core; limit cputime 1:30; limit cputime; "
+                  "( ulimit -t ); /bin/sh -c 'ulimit -t'; limit cputime 2m; limit cputime; "
+                  "limit cputime 1h; limit cputime; limit stacksize 2M; limit stack; "
+                  "limit filesize 100; limit filesize; limit descriptors 64; limit desc; "
+                  "limit cputime 1:2:3; limit cputime");
+  EXPECT_EQ(r.out, "coredumpsize    0kB\ncputime         0:01:30\n90\n90\n"
+                   "cputime         0:02:00\ncputime         1:00:00\nstacksize       2MB\n"
+                   "filesize        100kB\ndescriptors     64\ncputime         0:01:02\n");
+  EXPECT_EQ(r.err, "");
+  r = sh.run("limit desc x; limit filesize 3x; limit m; limit nosuch; limit -x; unlimit -y; "
+             "unlimit nosuch");
+  EXPECT_EQ(r.err, "jfsh:limit:1: limit must be a number\n"
+                   "jfsh:limit:1: unknown scaling factor: x\n"
+                   "jfsh:limit:1: ambiguous resource specification: m\n"
+                   "jfsh:limit:1: no such resource: nosuch\n"
+                   "jfsh:limit:1: bad option: -x\n"
+                   "jfsh:unlimit:1: bad option: -y\n"
+                   "jfsh:unlimit:1: no such resource: nosuch\n");
+  // unlimit: the soft limit up to the hard one; -s sets the shell's own.
+  r = sh.run("unlimit cputime; [[ $(limit cputime) == $(limit -h cputime) ]] && echo hard; "
+             "( limit -s coredumpsize 1k; ulimit -c; limit -h coredumpsize 1k; "
+             "limit -h coredumpsize; limit coredumpsize 2k; echo $? )");
+  EXPECT_EQ(r.out, "hard\n2\ncoredumpsize    1kB\n1\n");
+  EXPECT_EQ(r.err, "jfsh:limit:1: limit exceeds hard limit\n");
+}
+
+// getln (`read -zr`) and pushln (`print -nz`), zsh's core builtins that
+// run-help uses (M18).
+TEST(BuiltinsM18, GetlnAndPushln) {
+  Shell sh;
+  auto r = sh.run("print -z 'a b'; getln x; echo \"[$x] $?\"; getln y; echo \"[$y] $?\"; "
+                  "pushln a 'b\\tc' -n; read -z y; echo \"[$y]\"; getln -x v; echo $?; "
+                  "print -z one; print -z two; getln -A arr; echo $arr; whence -w getln pushln");
+  EXPECT_EQ(r.out, "[a b] 0\n[] 1\n[a b\tc -n]\n1\ntwo\ngetln: builtin\npushln: builtin\n");
+  EXPECT_EQ(r.err, "jfsh:getln:1: bad option: -x\n");
+  // (A first `--` goes, as for any builtin without options.)
+  r = sh.run("pushln -- -n; getln v; echo \"[$v]\"; pushln --; getln v; echo $? \"[$v]\"; "
+             "pushln -- --; getln v; echo \"[$v]\"");
+  EXPECT_EQ(r.out, "[-n]\n1 []\n[--]\n");
 }
 
 }  // namespace

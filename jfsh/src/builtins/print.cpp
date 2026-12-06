@@ -731,4 +731,13 @@ int builtin_printf(vec<str>& args, ExecContext& ctx) {
   return rc ? rc : wrc;
 }
 
+int builtin_pushln(vec<str>& args, ExecContext& ctx) {
+  vec<str> as_print{args[0], "-nz", "--"};
+  // (A first `--` goes, as execbuiltin drops it for a builtin without
+  // options.)
+  auto from = args.begin() + (args.size() > 1 and args[1] == "--" ? 2 : 1);
+  as_print.insert(as_print.end(), from, args.end());
+  return builtin_print(as_print, ctx);
+}
+
 }  // namespace jfsh

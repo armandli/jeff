@@ -372,6 +372,8 @@ int main(int argc, char* argv[]) {
     // $0 is the script from now on; the startup files saw the shell's.
     // It is also the file being read (zsh's scriptfilename).
     ctx.arg0 = ctx.source_name = script;
+    executor.set_top_command_hook(
+        [&](const jfsh::CompiledProgram& prog) { jfsh::before_exec(executor, {}, prog); });
     return finish(executor.exec_string(*source, /*by_line=*/true));
   }
 
@@ -538,7 +540,26 @@ int main(int argc, char* argv[]) {
       str line = s::move(*line_opt);
       // $LINENO counts the lines read, as zsh's lexer does.
       int first_line = line_no++;
-      if (line.empty()) continue;
+      // zshaddhistory sees each line read (an empty one too) before it
+      // goes into the history; a history it pushes with `fc -p` goes once
+      // the line is in, unsaved (zsh's hend and pophiststack).
+      s::size_t hist_depth = history.stack_depth();
+      auto end_hist_hook = [&] {
+        while (history.stack_depth() > hist_depth and jfsh::hist_stack_pop(ctx, false)) {}
+      };
+      // A hard error in the hook (`${x?}`) drops the line, unrun and
+      // unsaved, $? as it was (zsh's hend clears only ERRFLAG_ERROR).
+      auto hook_dropped = [&] {
+        if (not ctx.hard_error) return false;
+        ctx.hard_error = ctx.aborting = false;
+        end_hist_hook();
+        return true;
+      };
+      if (line.empty()) {
+        (void)jfsh::add_history_hook(executor, "\n");
+        if (not hook_dropped()) end_hist_hook();
+        continue;
+      }
       // An unfinished `if`, loop, quote or here-document goes on over the
       // next lines, read after PS2.  Ctrl-C there drops the whole command.
       bool comments = opts.get(jfsh::OPT_INTERACTIVECOMMENTS);
@@ -613,15 +634,21 @@ int main(int argc, char* argv[]) {
         }
         s::fprintf(stderr, "%s\n", line.c_str());
         if (expanded.print_only) {
-          history.add(history_text(line));
+          int hook = jfsh::add_history_hook(executor, line + "\n");
+          if (hook_dropped()) continue;
+          history.add(history_text(line), 0, hook);
+          end_hist_hook();
           continue;
         }
       }
       // The line is in the history before it runs, as in zsh: `history`
       // and $HISTCMD see it.  Written at once (INC_APPEND_HISTORY,
       // SHARE_HISTORY) only with $SAVEHIST, as zsh's savehistfile.
+      int hook = jfsh::add_history_hook(executor, line + "\n");
+      if (hook_dropped()) continue;
+      hist_opts = jfsh::history_options(ctx);
       str stored = history_text(line);
-      ctx.hist_line = history.add(stored);
+      ctx.hist_line = history.add(stored, 0, hook);
       // Parsed now: zsh's hend sees the program (HIST_NO_FUNCTIONS).
       auto prog = executor.parse_string(line, first_line, true);
       if (prog and hist_opts.no_functions and ctx.hist_line and defines_function(**prog))
@@ -630,6 +657,7 @@ int main(int argc, char* argv[]) {
           and (hist_opts.share or opts.get(jfsh::OPT_INCAPPENDHISTORY));
       if (inc_append and ctx.hist_line)
         (void)history.save(hist_opts.histfile, jfsh::HistSave::Incremental);
+      end_hist_hook();
       s::time_t started = s::time(nullptr);
 
       // System 1 routing
@@ -707,6 +735,8 @@ int main(int argc, char* argv[]) {
     // buffering, so what the script runs (`read`, `cat`, `exec <f`) gets
     // the lines after the current one: a file a block at a time, the rest
     // given back with lseek, a pipe a byte at a time.
+    executor.set_top_command_hook(
+        [&](const jfsh::CompiledProgram& prog) { jfsh::before_exec(executor, {}, prog); });
     str pending;
     int  line_no = 1;   // the first line of `pending`, for $LINENO
     bool seekable = ::lseek(STDIN_FILENO, 0, SEEK_CUR) >= 0;

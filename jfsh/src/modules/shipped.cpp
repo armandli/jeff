@@ -87,7 +87,8 @@ void register_core_modules(ModuleManager& mm) {
   });
   mm.register_builtin_module("zsh/complist", [](ModuleFeatures&, ExecContext&) {});
   mm.register_builtin_module("zsh/rlimits", [](ModuleFeatures& out, ExecContext&) {
-    out.builtins = {{"ulimit", builtin_ulimit, BINF_NONE}};
+    out.builtins = {{"limit", builtin_limit, BINF_NONE}, {"ulimit", builtin_ulimit, BINF_NONE},
+                    {"unlimit", builtin_unlimit, BINF_NONE}};
   });
   mm.register_builtin_module("zsh/sched", [](ModuleFeatures& out, ExecContext& ctx) {
     out.builtins = {{"sched", builtin_sched, BINF_NONE}};
@@ -164,7 +165,7 @@ void setup_shipped_modules(ExecContext& ctx) {
       "p:galiases", "p:history", "p:historywords", "p:jobdirs", "p:jobstates", "p:jobtexts",
       "p:modules", "p:nameddirs", "p:options", "p:parameters", "p:patchars", "p:reswords",
       "p:saliases", "p:userdirs", "p:usergroups"});
-  mm.autoload_features("zsh/rlimits", {"b:ulimit"});
+  mm.autoload_features("zsh/rlimits", {"b:limit", "b:ulimit", "b:unlimit"});
   mm.autoload_features("zsh/sched", {"b:sched", "p:zsh_scheduled_events"});
   mm.autoload_features("zsh/termcap", {"b:echotc", "p:termcap"});
   mm.autoload_features("zsh/terminfo", {"b:echoti", "p:terminfo"});

@@ -177,6 +177,10 @@ add_library(jfsh_exec STATIC
 target_include_directories(jfsh_exec PUBLIC include)
 # Where the system-wide startup files (jfshenv, jfshrc, …) are read from.
 set(JFSH_SYSCONFDIR "/etc" CACHE PATH "Directory of jfsh's system-wide startup files")
+# Where zsh's system-wide startup files (zshenv, zprofile, zshrc, zlogin,
+# zlogout) are read from, unless --no-zsh-compat-rc.  Empty: /etc/zsh when
+# that is a directory, else /etc, looked at when the shell starts.
+set(JFSH_ZSH_SYSCONFDIR "" CACHE PATH "Directory of zsh's system-wide startup files")
 # Where dynamically-loaded `zsh/…` modules are looked up (M10 polish).
 # main.cpp feeds this to `ctx.modules.add_search_path()` as the default
 # `$module_path`.  Empty = no default; only the compiled-in modules are
@@ -196,6 +200,7 @@ else()
 endif()
 target_compile_definitions(jfsh_exec PUBLIC
   JFSH_SYSCONFDIR="${JFSH_SYSCONFDIR}"
+  JFSH_ZSH_SYSCONFDIR="${JFSH_ZSH_SYSCONFDIR}"
   JFSH_MODULE_DIR="${JFSH_MODULE_DIR}"
   JFSH_SITE_FUNCTIONS_DIR="${CMAKE_INSTALL_PREFIX}/share/jfsh/site-functions"
   JFSH_FUNCTIONS_DIR="${JFSH_FUNCTIONS_PATH}"
@@ -308,6 +313,8 @@ install(TARGETS jfsh DESTINATION bin)
 # A relative JFSH_FUNCTIONS_DIR stays relative here, so `cmake --install
 # --prefix X` puts the library under X.
 install(DIRECTORY share/jfsh/functions/ DESTINATION "${JFSH_FUNCTIONS_DIR}")
+# zsh-compat-check: scans a .zshrc for what jfsh doesn't support yet (M18).
+install(PROGRAMS share/jfsh/zsh-compat-check DESTINATION bin)
 
 # ---------------------------------------------------------------------------
 # Tests

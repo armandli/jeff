@@ -63,9 +63,9 @@ struct Invocation {
   bool login         = false;  // -l, --login, or an $0 starting with '-'
   bool shinstdin     = false;  // -s, or no command and no script
   bool single        = false;  // -t: run one command (SINGLE_COMMAND)
-  bool rcs           = true;   // -f / -o norcs: read no startup files but jfshenv
+  bool rcs           = true;   // -f / -o norcs: read no startup files but (z|jf)shenv
   bool global_rcs    = true;   // -d / -o noglobalrcs: skip the /etc files
-  bool zsh_compat_rc = false;  // --zsh-compat-rc: also read ~/.zshenv, ~/.zshrc, …
+  bool zsh_compat_rc = true;   // --no-zsh-compat-rc: don't read zsh's startup files
   bool help          = false;  // --help
   bool version       = false;  // --version
   bool norouter      = false;  // --norouter

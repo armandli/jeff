@@ -726,7 +726,13 @@ struct PromptExpander {
       case 'g': return static_cast<int>(::getegid()) == arg;
       case 'j': return (r.mHooks.job_count ? r.mHooks.job_count() : 0) >= arg;
       case 'l': {
+        // The column on the terminal's line, the prompt wrapping at
+        // $COLUMNS (zsh's countprompt; with no width, as it stands).
         int t0 = current_column(out);
+        if (int cols = columns(); cols > 0) {
+          while (t0 > cols) t0 -= cols;
+          if (t0 == cols) t0 = 0;
+        }
         if (minus) t0 = columns() - t0;
         return t0 >= arg;
       }
