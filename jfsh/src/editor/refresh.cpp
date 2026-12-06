@@ -1,13 +1,15 @@
 #include <jfsh/editor/editor.h>
 
 // The display: the prompt, the buffer and RPROMPT, then any message or
-// completion list below them.  Every refresh draws it all again from the
-// prompt's first row (cursor up, \e[J, the text, cursor back): simple, and
-// right for prompts and buffers over several lines (B26).  Rows are broken
-// by the editor, not left to the terminal's auto-margin, so where the
-// cursor ends up is always known; a row that fills the width exactly is
-// followed by a fresh one.  The width is read again on every refresh, so
-// a SIGWINCH just means drawing again (B27).
+// completion list below them, laid out in rows of cells (zsh's video
+// buffer).  Rows are broken by the editor, not left to the terminal's
+// auto-margin, so where the cursor ends up is always known; a row that
+// fills the width exactly is followed by a fresh one (B26).  A line
+// taller than the terminal shows in a window around the cursor, as zsh's
+// does.  Each refresh writes only the cells that changed since the last
+// (inserting or deleting characters when a row's text just moved), so a
+// key in a long line costs a few bytes; the first draw, and any after the
+// width changed, writes it all from the prompt's first row (B27).
 
 #include <cstdio>
 #include <cwctype>
@@ -15,6 +17,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <iterator>
 
 #include <jfsh/core/aliases.h>
 #include <jfsh/core/utf8.h>
@@ -56,25 +59,52 @@ str nice_byte(unsigned char c) {
   return out;
 }
 
-// Lays text out in rows of `cols` columns.
+// Lays text out in rows of `cols` columns, a cell for each character.
 struct Layout {
-  int cols;
-  int row = 0, col = 0;
-  str out;
+  explicit Layout(int width) : cols(width) {}
 
+  int row() const noexcept { return static_cast<int>(rows.size()) - 1; }
   void newline() {
-    out += "\r\n";
-    ++row;
+    rows.emplace_back();
     col = 0;
   }
-  void put(strv bytes, int width) {
+  // A character `width` wide goes on the next row when it doesn't fit.
+  void make_room(int width) {
     if (col + width > cols and col > 0) newline();
-    out += bytes;
-    col += width;
+  }
+  void put(ScreenCell cell) {
+    make_room(cell.width);
+    col += cell.width;
+    rows.back().push_back(s::move(cell));
     if (col >= cols) newline();
   }
-  void zero_width(strv bytes) { out += bytes; }
+  void put(strv bytes, int width, zattr atr) {
+    put(ScreenCell{str(bytes), atr, static_cast<s::uint16_t>(width), false, false});
+  }
+  void put_opaque(strv bytes, int width) {
+    put(ScreenCell{str(bytes), 0, static_cast<s::uint16_t>(width), true, false});
+  }
+  void zero_width(strv bytes) {
+    if (not bytes.empty()) rows.back().push_back(ScreenCell{str(bytes), 0, 0, true, false});
+  }
+  // %G: columns the terminal moved over for text written as zero width.
+  void glitch(int n) {
+    if (n <= 0) return;
+    col += n;
+    rows.back().push_back(ScreenCell{{}, 0, static_cast<s::uint16_t>(n), true, false});
+    if (col >= cols) newline();
+  }
+
+  vec<ScreenRow> rows = vec<ScreenRow>(1);
+  int cols;
+  int col = 0;
 };
+
+int row_width(const ScreenRow& row) {
+  int w = 0;
+  for (const auto& c : row) w += c.width;
+  return w;
+}
 
 // Appends a prompt (expanded, with zero-width markers) to the layout.
 void lay_out_prompt(Layout& lay, strv p) {
@@ -83,8 +113,19 @@ void lay_out_prompt(Layout& lay, strv p) {
     if (c == PROMPT_ZW_START) {
       auto end = p.find(PROMPT_ZW_END, i);
       if (end == strv::npos) end = p.size();
-      lay.zero_width(p.substr(i + 1, end - i - 1));
+      // (%G inside: the text written, then the columns it takes.)
+      strv zw = p.substr(i + 1, end - i - 1);
+      int glitches = static_cast<int>(s::count(zw.begin(), zw.end(), PROMPT_GLITCH));
+      str text;
+      s::remove_copy(zw.begin(), zw.end(), s::back_inserter(text), PROMPT_GLITCH);
+      lay.zero_width(text);
+      lay.glitch(glitches);
       i = end + 1;
+      continue;
+    }
+    if (c == PROMPT_GLITCH) {
+      lay.glitch(1);
+      ++i;
       continue;
     }
     if (c == '\x1b') {   // a raw escape sequence: no width
@@ -106,7 +147,9 @@ void lay_out_prompt(Layout& lay, strv p) {
     if (c == '\r' or c == '\a') { ++i; continue; }
     s::size_t len;
     char32_t ch = utf8_decode(p, i, len);
-    lay.put(p.substr(i, len), ch < 0x20 ? 0 : char_width(ch));
+    int w = ch < 0x20 ? 0 : char_width(ch);
+    if (w > 0) lay.put_opaque(p.substr(i, len), w);
+    else       lay.zero_width(p.substr(i, len));
     i += len;
   }
 }
@@ -174,14 +217,18 @@ str Editor::tc(strv cap, int n) {
     if (cap == "nd") return "\x1b[" + s::to_string(n) + "C";
     if (cap == "cd") return "\x1b[J";
     if (cap == "cl") return "\x1b[H\x1b[2J";
+    if (cap == "ce") return "\x1b[K";
+    if (cap == "ic") return "\x1b[" + s::to_string(n) + "@";
+    if (cap == "dc") return "\x1b[" + s::to_string(n) + "P";
     return {};
   }
   // zsh's tcmultout: a move of several uses the capability with a count
-  // (UP, RI); tcout_via_func passes the name and the count, and what the
-  // function leaves in $REPLY goes out instead.
+  // (UP, RI, IC, DC); tcout_via_func passes the name and the count, and
+  // what the function leaves in $REPLY goes out instead.
   vec<str> args;
   if (n > 1) {
-    args = {cap == "up" ? str("UP") : str("RI"), s::to_string(n)};
+    strv many = cap == "up" ? "UP" : cap == "nd" ? "RI" : cap == "ic" ? "IC" : "DC";
+    args = {str(many), s::to_string(n)};
   } else {
     args = {str(cap)};
   }
@@ -189,18 +236,19 @@ str Editor::tc(strv cap, int n) {
   return mZle.param("REPLY");
 }
 
-void Editor::refresh() {
-  int cols = s::max(terminal_width(), 2);
-  str seq;
-  if (mDrawn) {
-    if (mCursorRow > 0) seq += tc("up", mCursorRow);
-  }
-  seq += "\r" + tc("cd");
-  mCols = cols;
+// The display laid out: its rows from the prompt's first, where the cursor
+// goes and the line's last row.
+struct Editor::Display {
+  vec<ScreenRow> rows;
+  int cur_row = 0, cur_col = 0;
+  int end_row = 0;
+  int scrolls = 0;   // zsh's numscrolls
+};
 
-  Layout lay{cols, 0, 0, {}};
+Editor::Display Editor::lay_out(int cols) {
+  Layout lay(cols);
   lay_out_prompt(lay, mPromptText);
-  int prompt_row = lay.row;
+  const int prompt_row = lay.row();
 
   // The buffer between $PREDISPLAY and $POSTDISPLAY (zsh's tmpline); tabs
   // as blanks, other control characters as ^X, each character with the
@@ -260,116 +308,449 @@ void Editor::refresh() {
       if (to > s::max(from, 0)) paint(byte(from), byte(to), rh.atr);
     }
   }
-  zattr shown = 0;
-  auto show_attr = [&](zattr atr) {
-    str sgr = attr_sgr(shown, atr, mZle.colour_codes);
-    if (not sgr.empty()) lay.zero_width(sgr);
-    shown = atr;
+  auto mark_cursor = [&](s::size_t i, int width) {
+    if (i != cursor) return;
+    lay.make_room(width);
+    cur_row = lay.row();
+    cur_col = lay.col;
   };
   for (s::size_t i = 0; i < t.size();) {
     zattr atr = attrs[i];
-    if (i == cursor) {
-      if (lay.col >= cols) lay.newline();
-      cur_row = lay.row;
-      cur_col = lay.col;
-    }
     s::size_t len;
     char32_t c = utf8_decode(t, i, len);
     if (c == '\n') {
-      show_attr(0);
+      mark_cursor(i, 0);
       lay.newline();
     } else if (c == '\t') {
-      // A tab: blanks to the next multiple of 8 columns (zsh's zrefresh).
-      show_attr(atr);
-      for (int n = 8 - lay.col % 8; n > 0; --n) lay.put(" ", 1);
+      // A tab: blanks to the next multiple of 8 columns, or the next row
+      // when that is the margin or past it (zsh's zrefresh).
+      mark_cursor(i, 1);
+      if ((lay.col | 7) + 1 >= cols) lay.newline();
+      else for (int n = 8 - lay.col % 8; n > 0; --n) lay.put(" ", 1, atr);
     } else if (c < 0x20 or c == 0x7f) {
       // A special character: zle_highlight's special, whose colours win.
-      show_attr(hl.special & (TXTFGCOLOUR | TXTBGCOLOUR)
-                  ? hl.special | (atr & ~TXT_ATTR_COLOUR_ON_MASK) : hl.special | atr);
-      char caret[3] = {'^', static_cast<char>(c == 0x7f ? '?' : (c | 0x40)), 0};
-      lay.put(caret, 2);
+      zattr sp = hl.special & (TXTFGCOLOUR | TXTBGCOLOUR)
+               ? hl.special | (atr & ~TXT_ATTR_COLOUR_ON_MASK) : hl.special | atr;
+      mark_cursor(i, 2);
+      lay.make_room(2);
+      lay.put("^", 1, sp);
+      lay.put(str(1, static_cast<char>(c == 0x7f ? '?' : (c | 0x40))), 1, sp);
     } else {
-      show_attr(atr);
       int w = char_width(c);
       if (w == 0 and lay.col == 0) w = 1;   // a stray combining mark
-      lay.put(strv(t).substr(i, len), w);
+      mark_cursor(i, w);
+      if (w == 0 and not lay.rows.back().empty()) {
+        // A combining mark: part of the character before it.
+        lay.rows.back().back().text.append(t, i, len);
+      } else {
+        lay.put(strv(t).substr(i, len), w, atr);
+      }
     }
     i += len;
   }
-  show_attr(0);
   if (cur_row < 0) {
-    cur_row = lay.row;
+    cur_row = lay.row();
     cur_col = lay.col;
   }
-  int end_row = lay.row, end_col = lay.col;
-  mEndRow = end_row;
+  int end_row = lay.row(), end_col = lay.col;
 
-  // RPROMPT on the prompt's last row, when the line fits beside it.
-  bool final_draw = mFinalDraw;
-  if (not mRPromptText.empty() and not (final_draw and mOpts.get(OPT_TRANSIENTRPROMPT))) {
+  // Below the line: the message (made printable where it was made),
+  // wrapped as zsh's showmsg does, then the listing, each line cut to the
+  // width.
+  const bool final_draw = mFinalDraw;
+  vec<ScreenRow> below;
+  auto add_lines = [&](strv text, bool wrap) {
+    for (s::size_t at = 0; at <= text.size();) {
+      auto nl = text.find('\n', at);
+      strv line = text.substr(at, nl == strv::npos ? strv::npos : nl - at);
+      at = nl == strv::npos ? text.size() + 1 : nl + 1;
+      for (;;) {
+        int w = 0;
+        s::size_t cut = 0;
+        bool more = false;
+        for (s::size_t i = 0; i < line.size();) {
+          if (line[i] == '\x1b') {   // escape sequences in a listing take no room
+            s::size_t j = i + 1;
+            if (j < line.size() and line[j] == '[') {
+              ++j;
+              while (j < line.size() and not (line[j] >= 0x40 and line[j] <= 0x7e)) ++j;
+            }
+            i = cut = s::min(j + 1, line.size());
+            continue;
+          }
+          s::size_t len;
+          int cw = char_width(utf8_decode(line, i, len));
+          if (w + cw > (wrap ? cols : cols - 1)) {
+            more = wrap;
+            break;
+          }
+          w += cw;
+          i += len;
+          cut = i;
+        }
+        str row_text(line.substr(0, cut));
+        if (not row_text.empty()) row_text += "\x1b[0m";
+        ScreenRow row;
+        if (not row_text.empty() or w > 0)
+          row.push_back(ScreenCell{s::move(row_text), 0, static_cast<s::uint16_t>(w), true, false});
+        below.push_back(s::move(row));
+        if (not more or cut == 0) break;
+        line.remove_prefix(cut);
+      }
+    }
+  };
+  if (not final_draw) {
+    if (not mMessage.empty()) add_lines(mMessage, true);
+    if (not mListing.empty()) add_lines(mListing, false);
+  }
+
+  // zsh's nextline and scrollwindow: the rows from the prompt's last one
+  // to the line's last one show in a window as high as the terminal.  Past
+  // its last row the window scrolls half its height at a time while the
+  // cursor is still to come (or on its last row); once the cursor is
+  // shown, the rest is left out.  The scrolls of the last refresh are
+  // made again, so the window doesn't jump about.
+  Display d;
+  const int winh = s::max(2, terminal_height() - static_cast<int>(below.size()));
+  const int n = end_row - prompt_row + 1;
+  const int cw = cur_row - prompt_row;
+  int top = 0, last = n - 1;
+  bool more_end = false;
+  if (n > winh) {
+    int ln = 0, canscroll = 0;
+    for (int i = 0; i + 1 < n; ++i) {
+      if (ln != winh - 1) {
+        ++ln;
+        continue;
+      }
+      int nvln = cw <= i ? cw - top : -1;
+      if (canscroll == 0) {
+        if (nvln != -1 and nvln != winh - 1
+            and (d.scrolls != mNumScrolls - 1 or nvln <= winh / 2)) {
+          last     = i;
+          more_end = true;
+          break;
+        }
+        ++d.scrolls;
+        canscroll = winh / 2;
+      }
+      --canscroll;
+      ++top;
+    }
+    last = s::min(last, top + winh - 1);
+  }
+  d.rows.assign(s::make_move_iterator(lay.rows.begin()),
+                s::make_move_iterator(lay.rows.begin() + prompt_row));
+  for (int i = top; i <= last; ++i)
+    d.rows.push_back(s::move(lay.rows[static_cast<s::size_t>(prompt_row + i)]));
+  if (top > 0) {
+    // ">...." where the window's first row was, after the prompt (which
+    // stays on the screen).
+    ScreenRow first;
+    for (auto& c : lay.rows[static_cast<s::size_t>(prompt_row)]) {
+      if (not c.opaque) break;
+      first.push_back(s::move(c));
+    }
+    for (char c : strv(">....")) first.push_back(ScreenCell{str(1, c), 0, 1, false, false});
+    d.rows[static_cast<s::size_t>(prompt_row)] = s::move(first);
+  }
+  if (more_end) {
+    // " <.... " at the end of the window's last row: more text past it.
+    ScreenRow& row = d.rows.back();
+    int w = 0;
+    s::size_t keep = 0;
+    while (keep < row.size() and w + row[keep].width <= cols - 7) w += row[keep++].width;
+    row.resize(keep);
+    for (; w < cols - 7; ++w) row.push_back(ScreenCell{" ", 0, 1, false, false});
+    for (char c : strv(" <.... ")) row.push_back(ScreenCell{str(1, c), 0, 1, false, false});
+  }
+  d.cur_row = prompt_row + cw - top;
+  d.cur_col = cur_col;
+  d.end_row = prompt_row + last - top;
+  if (last != n - 1) end_col = row_width(d.rows.back());
+
+  // RPROMPT on the prompt's last row, when what is on that row leaves room
+  // for it (zsh's put_rpmpt: not with the window scrolled, not when it has
+  // a tab or more than one line).
+  if (not mRPromptText.empty() and not (final_draw and mOpts.get(OPT_TRANSIENTRPROMPT))
+      and top == 0 and mRPromptText.find_first_of("\n\t") == str::npos) {
     int rw = PromptRenderer::visual_width(mRPromptText);
     int at = cols - rw - 1;
-    if (end_row == prompt_row and end_col < at and mRPromptText.find('\n') == str::npos) {
-      lay.out += tc("nd", at - end_col);
-      lay.out += PromptRenderer::strip_markers(mRPromptText);
-      end_col = at + rw;
+    ScreenRow& row = d.rows[static_cast<s::size_t>(prompt_row)];
+    int w = row_width(row);
+    if (w < at) {
+      // (Blanks a column each, so a key typed before them changes one.)
+      for (; w < at; ++w) row.push_back(ScreenCell{" ", 0, 1, false, true});
+      row.push_back(ScreenCell{PromptRenderer::strip_markers(mRPromptText), 0,
+                               static_cast<s::uint16_t>(rw), true, false});
+      if (d.end_row == prompt_row) end_col = at + rw;
     }
   }
   if (final_draw) {
-    cur_row = end_row;
-    cur_col = end_col;
+    d.cur_row = d.end_row;
+    d.cur_col = end_col;
+  }
+  for (auto& row : below) d.rows.push_back(s::move(row));
+  return d;
+}
+
+// Writes cells and moves the cursor about the rows drawn, from where it
+// is: zsh's moveto and refreshline, without its costs.
+struct Editor::ScreenWriter {
+  ScreenWriter(Editor& e, int width) : ed(e), cols(width) {}
+
+  void move_to(int r, int c) {
+    bool from_start = wrapped;
+    if (r < row) {
+      out += ed.tc("up", row - r);
+    } else if (r > row) {
+      // (Down a row with a newline, which scrolls when it is the
+      // terminal's last: rows below the old ones are new.)
+      out.append(static_cast<s::size_t>(r - row), '\n');
+      from_start = true;
+    }
+    row = r;
+    if (from_start or c < col) {
+      out += '\r';
+      if (c > 0) out += ed.tc("nd", c);
+    } else if (c > col) {
+      out += ed.tc("nd", c - col);
+    }
+    col     = c;
+    wrapped = false;
+  }
+  void set_attr(zattr a) {
+    out += attr_sgr(atr, a, ed.mZle.colour_codes);
+    atr = a;
+  }
+  // `fresh`: on a cleared row, where blanks needn't be written.
+  void put(const ScreenCell& c, bool fresh) {
+    set_attr(c.opaque ? 0 : c.atr);
+    if (c.gap and fresh) out += ed.tc("nd", c.width);
+    else                 out += c.text;
+    col += c.width;
+    if (col >= cols) {
+      col     = cols;
+      wrapped = true;
+    }
+  }
+  void put(const ScreenRow& cells, s::size_t from, s::size_t to, bool fresh) {
+    to = s::min(to, cells.size());
+    for (s::size_t i = from; i < to; ++i) {
+      if (fresh and cells[i].gap) {
+        // A run of blanks on a cleared row: moved over at once.
+        int n = 0;
+        for (; i < to and cells[i].gap; ++i) n += cells[i].width;
+        --i;
+        set_attr(0);
+        out += ed.tc("nd", n);
+        col += n;
+        continue;
+      }
+      put(cells[i], fresh);
+    }
+    set_attr(0);
+  }
+  void clear_eol() {
+    if (wrapped) return;
+    out += ed.tc("ce");
   }
 
-  // Below the line: the message (made printable where it was made), then
-  // the listing, cut to the width.
-  str below = mMessage;
-  if (not mListing.empty() and not final_draw) {
-    if (not below.empty()) below += '\n';
-    below += mListing;
-  }
-  if (not below.empty() and not final_draw) {
-    s::size_t at = 0;
-    while (at <= below.size()) {
-      auto nl = below.find('\n', at);
-      strv line = strv(below).substr(at, nl == str::npos ? str::npos : nl - at);
-      at = nl == str::npos ? below.size() + 1 : nl + 1;
-      lay.newline();
-      int w = 0;
-      s::size_t cut = 0;
-      for (s::size_t i = 0; i < line.size();) {
-        if (line[i] == '\x1b') {   // escape sequences in a listing take no room
-          s::size_t j = i + 1;
-          if (j < line.size() and line[j] == '[') {
-            ++j;
-            while (j < line.size() and not (line[j] >= 0x40 and line[j] <= 0x7e)) ++j;
-          }
-          i = cut = s::min(j + 1, line.size());
-          continue;
-        }
-        s::size_t len;
-        int cw = char_width(utf8_decode(line, i, len));
-        if (w + cw > cols - 1) break;
-        w += cw;
-        i += len;
-        cut = i;
+  // Row `r` from `old` to `now` (zsh's refreshline): from the first cell
+  // that differs, written over, or with characters inserted or deleted
+  // before what stays when that is cheaper (a key typed in the middle of
+  // a long line).
+  void update(int r, const ScreenRow& old, const ScreenRow& now) {
+    s::size_t f = 0;
+    while (f < old.size() and f < now.size() and old[f] == now[f]) ++f;
+    if (f == old.size() and f == now.size()) return;
+    // The prompt's cells: their attributes come from escapes before them.
+    if (f < now.size() and now[f].opaque) f = 0;
+    int fcol = 0;
+    for (s::size_t i = 0; i < f; ++i) fcol += now[i].width;
+    const int old_w = row_width(old), now_w = row_width(now);
+
+    // Written over: up to the last cell that differs, when the two end in
+    // the same column (else to the end, clearing what is left).
+    s::size_t l = now.size();
+    if (old_w == now_w) {
+      s::size_t a = old.size(), b = now.size();
+      while (a > f and b > f and old[a - 1] == now[b - 1]) {
+        --a;
+        --b;
       }
-      lay.out += line.substr(0, cut);
-      lay.out += "\x1b[0m";
-      lay.col = w;
-      end_row = lay.row;
-      end_col = lay.col;
+      l = b;
+    }
+    auto cost = [](const ScreenRow& row, s::size_t from, s::size_t to) {
+      s::size_t n = 0;
+      for (s::size_t i = from; i < to and i < row.size(); ++i) n += row[i].text.size() + 1;
+      return n;
+    };
+    s::size_t plain = cost(now, f, l);
+
+    // Inserted (k cells at f, what was there moving right) or deleted (k
+    // cells at f, what follows moving left).
+    auto plain_cells = [](const ScreenRow& row, s::size_t from) {
+      for (s::size_t i = from; i < row.size(); ++i)
+        if (row[i].opaque or row[i].gap) return false;
+      return true;
+    };
+    s::size_t best = plain, best_k = 0;
+    bool insert = false;
+    if (f < now.size() and f < old.size() and plain > 16 and plain_cells(now, f)
+        and plain_cells(old, f)) {
+      const s::size_t kmax = s::min<s::size_t>(64, s::max(now.size(), old.size()) - f);
+      for (s::size_t k = 1; k <= kmax; ++k) {
+        // Insert: now[f+k+j] == old[f+j].
+        if (f + k <= now.size()) {
+          s::size_t m = s::min(now.size() - f - k, old.size() - f), j = 0;
+          while (j < m and now[f + k + j] == old[f + j]) ++j;
+          if (j == m and m > 0) {
+            s::size_t c = 8 + cost(now, f, f + k) + cost(now, f + k + m, now.size());
+            if (c < best) { best = c; best_k = k; insert = true; }
+          }
+        }
+        // Delete: now[f+j] == old[f+k+j].
+        if (f + k <= old.size()) {
+          s::size_t m = s::min(now.size() - f, old.size() - f - k), j = 0;
+          while (j < m and now[f + j] == old[f + k + j]) ++j;
+          if (j == m and m > 0) {
+            s::size_t c = 8 + cost(now, f + m, now.size());
+            if (c < best) { best = c; best_k = k; insert = false; }
+          }
+        }
+      }
+    }
+    move_to(r, fcol);
+    if (best_k == 0) {
+      put(now, f, l, false);
+      if (l == now.size() and now_w < old_w) clear_eol();
+      return;
+    }
+    if (insert) {
+      int w = 0;
+      for (s::size_t i = f; i < f + best_k; ++i) w += now[i].width;
+      out += ed.tc("ic", w);
+      put(now, f, f + best_k, false);
+      // What moved right ends where the old row did, w further on: the
+      // rest of the new row after it, or a clear when that is shorter.
+      s::size_t m = s::min(now.size() - f - best_k, old.size() - f);
+      s::size_t rest = f + best_k + m;
+      int rest_col = fcol;
+      for (s::size_t i = f; i < rest; ++i) rest_col += now[i].width;
+      if (rest < now.size()) {
+        move_to(r, rest_col);
+        put(now, rest, now.size(), false);
+      } else if (old_w + w > now_w and now_w < cols) {
+        move_to(r, now_w);
+        clear_eol();
+      }
+      return;
+    }
+    int w = 0;
+    for (s::size_t i = f; i < f + best_k; ++i) w += old[i].width;
+    out += ed.tc("dc", w);
+    // The terminal's blanks after what moved left: the rest of the new row
+    // after it.
+    s::size_t m = s::min(now.size() - f, old.size() - f - best_k);
+    s::size_t rest = f + m;
+    if (rest < now.size()) {
+      int rest_col = fcol;
+      for (s::size_t i = f; i < rest; ++i) rest_col += now[i].width;
+      move_to(r, rest_col);
+      put(now, rest, now.size(), false);
+    } else if (old_w - w > now_w) {
+      move_to(r, now_w);
+      clear_eol();
     }
   }
 
-  seq += lay.out;
-  // From the end of what was written back to the cursor.
-  if (end_row > cur_row) seq += tc("up", end_row - cur_row);
-  seq += "\r";
-  if (cur_col > 0) seq += tc("nd", cur_col);
-  mCursorRow = cur_row;
-  mDrawn     = true;
-  mTrashed   = false;
-  write_out(seq);
+  Editor& ed;
+  str     out;
+  zattr   atr = 0;
+  int     cols;
+  int     row = 0, col = 0;
+  // The last column was written: the cursor waits there to wrap, so a
+  // move goes from the row's start.
+  bool    wrapped = false;
+};
+
+void Editor::refresh() {
+  int cols  = s::max(terminal_width(), 2);
+  int lines = terminal_height();
+  Display d = lay_out(cols);
+  ScreenWriter w(*this, cols);
+  if (not mDrawn or cols != mCols or lines != mLines) {
+    // All of it, from the prompt's first row (zsh's resetneeded after a
+    // SIGWINCH): up the rows drawn, no further than the screen's top.
+    // (A terminal that reflowed the rows at a new width has them
+    // elsewhere; going up further would clear output on one that didn't,
+    // and zsh too counts the rows as drawn.)
+    if (mDrawn) {
+      int up = s::min(mCursorRow, lines - 1);
+      if (up > 0) w.out += tc("up", up);
+    }
+    w.out += "\r" + tc("cd");
+    for (s::size_t r = 0; r < d.rows.size(); ++r) {
+      if (r > 0) {
+        w.out += "\r\n";
+        w.row     = static_cast<int>(r);
+        w.col     = 0;
+        w.wrapped = false;
+      }
+      w.put(d.rows[r], 0, d.rows[r].size(), true);
+    }
+  } else {
+    // Only the cells that changed.
+    w.row = mCursorRow;
+    w.col = mCursorCol;
+    for (s::size_t r = 0; r < d.rows.size(); ++r) {
+      if (r < mScreen.size()) {
+        w.update(static_cast<int>(r), mScreen[r], d.rows[r]);
+        continue;
+      }
+      // A row not drawn before: what is there (a listing left below the
+      // line) is cleared after it.
+      w.move_to(static_cast<int>(r), 0);
+      w.put(d.rows[r], 0, d.rows[r].size(), false);
+      w.clear_eol();
+    }
+    if (mScreen.size() > d.rows.size()) {
+      // Rows no longer used: cleared to the screen's end, or one by one
+      // when a listing was left below them (zsh clears only the rows it
+      // used).
+      if (mListingLeft) {
+        for (s::size_t r = d.rows.size(); r < mScreen.size(); ++r) {
+          w.move_to(static_cast<int>(r), 0);
+          w.clear_eol();
+        }
+      } else {
+        w.move_to(static_cast<int>(d.rows.size()), 0);
+        w.out += tc("cd");
+      }
+    }
+  }
+  w.move_to(d.cur_row, d.cur_col);
+  mScreen     = s::move(d.rows);
+  if (mListingOnce and not mListing.empty()) {
+    // zsh's listlist (list-expand): the listing is written below the line
+    // and left there; it isn't drawn again, nor cleared, by later
+    // refreshes, only written over.
+    auto rows = static_cast<s::size_t>(1 + s::count(mListing.begin(), mListing.end(), '\n'));
+    mScreen.resize(mScreen.size() - s::min(rows, mScreen.size()));
+    mListing.clear();
+    mListingLeft = true;
+  }
+  mListingOnce = false;
+  mCursorRow  = d.cur_row;
+  mCursorCol  = d.cur_col;
+  mEndRow     = d.end_row;
+  mNumScrolls = d.scrolls;
+  mCols       = cols;
+  mLines      = lines;
+  mDrawn      = true;
+  mTrashed    = false;
+  if (not w.out.empty()) write_out(w.out);
 }
 
 void Editor::finish_display() {
@@ -378,7 +759,8 @@ void Editor::finish_display() {
   refresh();
   mFinalDraw = false;
   mListing.clear();
-  write_out("\r\n");
+  // (A listing left below the line goes: zsh's trashzle with clearflag.)
+  write_out(s::exchange(mListingLeft, false) ? "\r\n" + tc("cd") : str("\r\n"));
   mDrawn     = false;
   mCursorRow = 0;
 }
@@ -392,6 +774,7 @@ void Editor::trash() {
   for (int row = mCursorRow; row <= mEndRow; ++row) seq += '\n';
   seq += tc("cd");
   write_out(seq);
+  mListingLeft = false;
   mDrawn     = false;
   mTrashed   = true;
   mCursorRow = 0;

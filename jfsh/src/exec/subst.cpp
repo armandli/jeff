@@ -6138,9 +6138,22 @@ struct Scan {
     strv last;
     bool paren_command = false;
     ForAt for_at = FOR_NONE;
+    // In a `[[ … ]]`, and the word before; `repeat` starting a command,
+    // its count to come.
+    bool cond = false, repeat = false;
+    str cond_prev;
     for (;;) {
       s::size_t p0 = lex.pos();
+      // After a command's first word a `(` starts a pattern's group, one
+      // word with it (zsh's lexer out of command position): not the `((`
+      // after a `for`, not after `repeat` or its count, and in a condition
+      // only after a pattern's operator.
+      bool argparen = not command and for_at == FOR_NONE and not repeat
+                  and (not cond or cond_prev == "=" or cond_prev == "==" or cond_prev == "!="
+                       or cond_prev == "=~");
+      if (argparen) lex.push_state(static_cast<LexFlags>(lex.state() | LEX_ARGPAREN));
       auto tok = lex.next_token();
+      if (argparen) lex.pop_state();
       if (tok.is_eof()) return {last, s.size(), command, paren_command};
       strv raw = s.substr(p0, lex.pos() - p0);
       for (;;) {
@@ -6180,7 +6193,12 @@ struct Scan {
                  or w == "nocorrect";
       if (w == "(") paren_command = command;
       for_at = w != "for" ? FOR_NONE : command ? FOR_COMMAND : FOR_WORD;
-      command = sep or (command and (assign or starts));
+      if (command and w == "[[") cond = true;
+      else if (cond and w == "]]") cond = false;
+      cond_prev = w;
+      // (After `repeat N` a command starts.)
+      bool count = s::exchange(repeat, command and w == "repeat");
+      command = sep or count or (command and (assign or starts));
       // (z) has no comments: one the lexer dropped from a word (`$(a # b)`,
       // `local a=(1 # x)`) stays.
       if (not array) {
@@ -6242,8 +6260,9 @@ struct Scan {
     s::size_t end = lex.pos();
     strv word = s.substr(at, end - at);
     if (for_at == FOR_NONE) {
+      // (A command starts after the arithmetic command.)
       out.emplace_back(word);
-      return {word, end, false};
+      return {word, end, true};
     }
     parts(s.substr(inner, end - 2 - inner));
     out.emplace_back("))");

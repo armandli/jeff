@@ -413,13 +413,15 @@ void before_exec(Executor& ex, const str& line, const CompiledProgram& prog) {
   run_hook(ex, "preexec", {line, job_text(prog), program_text(prog)});
 }
 
-void run_sched(Executor& ex, s::time_t now) {
+void run_sched(Executor& ex, s::time_t now, const func<void(const SchedEvent&)>& before) {
   ExecContext& ctx = ex.context();
   KeepStatus keep{ctx};
   auto& events = ctx.loop.sched;
   while (not events.empty() and events.front().when <= now and not ctx.exiting) {
-    str cmd = s::move(events.front().cmd);
+    SchedEvent e = s::move(events.front());
     events.erase(events.begin());
+    if (before) before(e);
+    str& cmd = e.cmd;
     if (ctx.opts.get(OPT_VERBOSE)) s::fprintf(stderr, "%s\n", cmd.c_str());
     EvalContextScope context{ctx, "sched"};
     ex.exec_string(cmd);

@@ -12,6 +12,7 @@
 
 #include <array>
 #include <cstdint>
+#include <ctime>
 
 #include <map>
 #include <memory>
@@ -85,6 +86,11 @@ struct ZleHooks {
     int  status = 0;
     bool error  = false;
   };
+  // What run_timed's functions did: put the line aside (sched -o) or exit.
+  struct Timed {
+    bool trashed = false;
+    bool exiting = false;
+  };
 
   // Runs the shell function `fn` for a user widget (zle -N), with $BUFFER,
   // $CURSOR, … set from `ed` and read back afterwards, and `args` as its
@@ -107,6 +113,10 @@ struct ZleHooks {
   // zsh's spckword for spell-word: `word` corrected, or as it was; `cmd`
   // in command position, `lead` its `~`, `$` or `=` (else NUL).
   func<str(const str& word, bool cmd, char lead)>         spell_word;
+  // zsh's timed functions (zsh/sched's checksched), run while the editor
+  // waits for a key: when the next is due, and running those due.
+  func<opt<s::time_t>()>                                  next_timed;
+  func<Timed(Editor& ed)>                                 run_timed;
 };
 
 // zle -F: a descriptor watched while a line is read, and its handler.

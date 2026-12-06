@@ -59,6 +59,7 @@
 #include <jfsh/editor/editor.h>
 #include <jfsh/editor/zle.h>
 #include <jfsh/exec/executor.h>
+#include <jfsh/exec/loop.h>
 #include <jfsh/exec/spell.h>
 #include <jfsh/exec/subst.h>
 #include <jfsh/history/history.h>
@@ -368,6 +369,25 @@ void install_zle_hooks(Executor& ex) {
 
   zle.hooks.spell_word = [&ex](const str& word, bool cmd, char lead) {
     return spell_word(ex, word, cmd, lead);
+  };
+
+  // zsh/sched's events, run while a line is read (checksched): a -o one
+  // puts the line aside first, the terminal in its normal modes (zsh's
+  // trashzle); the others write where the cursor is.
+  zle.hooks.next_timed = [&ctx]() -> opt<s::time_t> {
+    if (ctx.loop.sched.empty()) return s::nullopt;
+    return ctx.loop.sched.front().when;
+  };
+  zle.hooks.run_timed = [&ctx, &ex](Editor& ed) {
+    ZleHooks::Timed r;
+    run_sched(ex, s::time(nullptr), [&](const SchedEvent& e) {
+      if (not e.trash_zle or r.trashed) return;
+      ed.trash();
+      ed.suspend();
+      r.trashed = true;
+    });
+    r.exiting = ctx.exiting;
+    return r;
   };
 
   zle.hooks.trap_scope = [&ctx](Editor& ed, bool begin) {
@@ -816,10 +836,10 @@ int builtin_zle(vec<str>& args, ExecContext& ctx) {
     vec<str> wargs(args.begin() + static_cast<s::ptrdiff_t>(s::min(i, args.size())), args.end());
     opt<int> saved_numeric = ed->numeric();
     if (numeric) ed->set_numeric(*numeric);
-    bool ok = ed->call_widget(wname, wargs, set_bindk, nolast);
+    int st = ed->call_widget(wname, wargs, set_bindk, nolast);
     if (numeric) ed->set_numeric(saved_numeric);
     if (keymap_restore) ed->select_keymap(*keymap_restore);
-    return ok ? 0 : 1;
+    return st;
   }
 
   OptParse o;

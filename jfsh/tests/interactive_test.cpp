@@ -1101,54 +1101,57 @@ TEST(InteractiveM8Review, ExitInTheIntTrapAtThePromptLeavesAtOnce) {
 // Ctrl-C in vared goes through the INT trap as at the prompt (zsh 5.9):
 // untrapped it ends the command line with $? 130; a trap that returns
 // ends it with that status; a trap that doesn't break lets editing go on.
+// (The waits read what comes meanwhile: vared's tcsetattr(TCSADRAIN)
+// waits until what was written has been read, and a ^C before it is the
+// terminal's SIGINT.)
 TEST(InteractiveM8Review, CtrlCInVaredRunsTheIntTrap) {
   Pty sh;
   ASSERT_TRUE(sh.expect("% "));
-  std::this_thread::sleep_for(200ms);
+  sh.pump(200ms);
   sh.line("x=abc; vared x; echo st=$? x=$x");
   ASSERT_TRUE(sh.expect("abc")) << sh.out;
-  std::this_thread::sleep_for(300ms);
+  sh.pump(300ms);
   sh.send("d");
   sh.send("\x03");
-  std::this_thread::sleep_for(300ms);
+  sh.pump(300ms);
   sh.line("echo s1=$? x=$x");
   EXPECT_TRUE(sh.expect("s1=130 x=abc\r\n")) << sh.out;
   EXPECT_EQ(sh.out.find("st=1"), std::string::npos) << sh.out;   // the rest didn't run
   sh.line("trap 'echo T' INT; x=abc; vared x; echo st=$? x=$x");
-  std::this_thread::sleep_for(300ms);
+  sh.pump(300ms);
   sh.send("d");
   sh.send("\x03");
   EXPECT_TRUE(sh.expect("T")) << sh.out;
-  std::this_thread::sleep_for(300ms);
+  sh.pump(300ms);
   sh.send("\r");
   EXPECT_TRUE(sh.expect("st=0 x=abcd\r\n")) << sh.out;
   sh.line("trap - INT; TRAPINT() { return 6 }; vared x; echo st=$?");
-  std::this_thread::sleep_for(300ms);
+  sh.pump(300ms);
   sh.send("\x03");
-  std::this_thread::sleep_for(300ms);
+  sh.pump(300ms);
   sh.line("echo s2=$?");
   EXPECT_TRUE(sh.expect("s2=6\r\n")) << sh.out;
   // In a loop the trap's status stays; untrapped, the loop ends with 1,
   // as after an error (zsh's execfor and execwhile).
-  std::this_thread::sleep_for(200ms);
+  sh.pump(200ms);
   sh.line("for i in 1 2; do vared x; echo i=$i; done");
-  std::this_thread::sleep_for(500ms);
+  sh.pump(500ms);
   sh.send("\x03");
-  std::this_thread::sleep_for(300ms);
+  sh.pump(300ms);
   sh.line("echo s3=$?");
   EXPECT_TRUE(sh.expect("s3=6\r\n")) << sh.out;
-  std::this_thread::sleep_for(200ms);
+  sh.pump(200ms);
   sh.line("unfunction TRAPINT; while true; do vared x; done");
-  std::this_thread::sleep_for(500ms);
+  sh.pump(500ms);
   sh.send("\x03");
-  std::this_thread::sleep_for(300ms);
+  sh.pump(300ms);
   sh.line("echo s4=$?");
   EXPECT_TRUE(sh.expect("s4=1\r\n")) << sh.out;
-  std::this_thread::sleep_for(200ms);
+  sh.pump(200ms);
   sh.line("f() { for i in 1; do vared x; done }; f");
-  std::this_thread::sleep_for(500ms);
+  sh.pump(500ms);
   sh.send("\x03");
-  std::this_thread::sleep_for(300ms);
+  sh.pump(300ms);
   sh.line("echo s5=$?");
   EXPECT_TRUE(sh.expect("s5=1\r\n")) << sh.out;
 }
@@ -1236,6 +1239,25 @@ TEST(InteractiveM16b, ZleBracketedPasteIsSet) {
   EXPECT_EQ(sh.out.find("\x1b[?2004h", sh.out.find("echo done")), std::string::npos) << sh.out;
 }
 
+// zsh/sched's events run while the editor waits for a key (checksched as
+// a timed function): a -o one puts the line aside first, and the line is
+// drawn again below what it wrote.
+TEST(InteractiveM16d, SchedRunsWhileTheEditorWaits) {
+  Pty sh;
+  ASSERT_TRUE(sh.expect("% "));
+  sh.line("zmodload zsh/sched; sched -o +1 echo fired-o");
+  ASSERT_TRUE(sh.expect("% ")) << sh.out;
+  sh.send("abc");
+  ASSERT_TRUE(sh.expect("abc")) << sh.out;
+  EXPECT_TRUE(sh.expect("\x1b[Jfired-o\r\n", 4000ms)) << sh.out;
+  EXPECT_TRUE(sh.expect("\r\x1b[J% abc")) << sh.out;
+  sh.send("\x15" "echo done\r");
+  EXPECT_TRUE(sh.expect("done\r\n")) << sh.out;
+  sh.line("sched");
+  EXPECT_TRUE(sh.expect("% ")) << sh.out;
+  EXPECT_EQ(sh.out.find("fired-o", sh.out.find("done\r\n")), std::string::npos) << sh.out;
+}
+
 }  // namespace
 
 // ---- M9 review --------------------------------------------------------------
@@ -1266,7 +1288,8 @@ TEST(InteractiveM9Review, ExitInATrapAtThePromptLeavesTheScreen) {
   sh.send("abc");
   ASSERT_TRUE(sh.expect("abc")) << sh.out;
   sh.send("\x03");
-  EXPECT_TRUE(sh.expect("\r\x1b[5CTR\r\n\r\nEX\r\n")) << sh.out;
+  EXPECT_TRUE(sh.expect("TR\r\n\r\nEX\r\n")) << sh.out;
+  EXPECT_NE(sh.out.find("abcTR"), std::string::npos) << sh.out;
   int st = 0;
   ASSERT_TRUE(sh.exits(st)) << sh.out;
   EXPECT_EQ(WEXITSTATUS(st), 3);

@@ -2170,5 +2170,27 @@ TEST(SubstM15Review, KeysOfAnArraySearch) {
   EXPECT_EQ(out(sh, "echo ${(t)signals}; signals=(x y); echo $signals"), "array\nx y\n");
 }
 
+// (z) lexes as zsh's lexer: after a command's first word a `(` starts a
+// pattern's group, one word with it.
+TEST(SubstM16d, ZKeepsAGroupAfterTheCommandWord) {
+  Shell sh;
+  EXPECT_EQ(out(sh, "x='echo (a|b) c'; print -l ${(z)x}"), "echo\n(a|b)\nc\n");
+  EXPECT_EQ(out(sh, "x='ls (a|b)(c) d'; print -l ${(z)x}"), "ls\n(a|b)(c)\nd\n");
+  EXPECT_EQ(out(sh, "x='(a|b) c'; print -l ${(z)x}"), "(\na\n|\nb\n)\nc\n");
+  EXPECT_EQ(out(sh, "x='a=(1 2) (b|c)'; print -l ${(z)x}"), "a=(\n1\n2\n)\n(\nb\n|\nc\n)\n");
+  // Not in a condition but after a pattern's operator, nor after
+  // `repeat` and its count, nor after an arithmetic command.
+  EXPECT_EQ(out(sh, "x='if [[ (a) ]]; then :; fi'; print -r -- ${(j:|:)${(z)x}}"),
+            "if|[[|(|a|)|]]|;|then|:|;|fi\n");
+  EXPECT_EQ(out(sh, "x='[[ a == (b|c) ]] && ls (d|e)'; print -r -- ${(j:|:)${(z)x}}"),
+            "[[|a|==|(b|c)|]]|&&|ls|(d|e)\n");
+  EXPECT_EQ(out(sh, "x='repeat 3 (a)'; print -r -- ${(j:|:)${(z)x}}"), "repeat|3|(|a|)\n");
+  EXPECT_EQ(out(sh, "x='repeat 3 echo (a|b)'; print -r -- ${(j:|:)${(z)x}}"),
+            "repeat|3|echo|(a|b)\n");
+  EXPECT_EQ(out(sh, "x='(( x )) (y)'; print -r -- ${(j:|:)${(z)x}}"), "(( x ))|(|y|)\n");
+  EXPECT_EQ(out(sh, "x='(( x )) a=(1 2) (b)'; print -r -- ${(j:|:)${(z)x}}"),
+            "(( x ))|a=(|1|2|)|(|b|)\n");
+}
+
 }  // namespace
 }  // namespace jfsh

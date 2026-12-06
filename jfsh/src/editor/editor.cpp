@@ -37,6 +37,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <cwctype>
 #include <fcntl.h>
 #include <poll.h>
@@ -44,6 +45,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <chrono>
 
 #include <jfsh/core/aliases.h>
 #include <jfsh/core/utf8.h>
@@ -257,10 +259,11 @@ opt<str> Editor::run(str initial) {
     mUndo.push_back({{}, mBuf.text, 0, 0, mBuf.cursor, mHistIndex});
   mUndoGroup    = 0;
   mLastCol      = -1;
-  mMark.reset();
+  mMark = 0;   // zsh's zleread: the mark starts at the line's start
   mRegionActive = false;
   mMessage.clear();
   mListing.clear();
+  mListingOnce = mListingLeft = false;
   mRegionHighlights.clear();
   mPredisplay.clear();
   mPostdisplay.clear();
@@ -547,6 +550,8 @@ int Editor::read_byte(int timeout_ms) {
   // zsh's raw_getbyte: after a poll that failed for some other reason
   // than a signal, the `zle -F` descriptors aren't trusted any more.
   bool errtry = false;
+  // (A key timeout runs from here, however often the poll is woken.)
+  auto deadline = s::chrono::steady_clock::now() + s::chrono::milliseconds(s::max(timeout_ms, 0));
   for (;;) {
     // The terminal, the wake descriptor (when there is none, -1, which
     // poll leaves alone) and the zle -F ones, if any (only then on the
@@ -561,8 +566,41 @@ int Editor::read_byte(int timeout_ms) {
       fds  = with_watches.data();
       nfds = with_watches.size();
     }
-    int r = ::poll(fds, static_cast<nfds_t>(nfds), timeout_ms);
-    if (r == 0) return -1;
+    // zsh's calc_timeout: no longer than until the next timed function
+    // (a sched event) is due.
+    opt<s::time_t> due = mZle.hooks.next_timed ? mZle.hooks.next_timed() : s::nullopt;
+    int wait = -1;
+    if (timeout_ms >= 0) {
+      auto left = s::chrono::duration_cast<s::chrono::milliseconds>(
+          deadline - s::chrono::steady_clock::now()).count();
+      wait = static_cast<int>(s::max<long long>(0, left));
+    }
+    if (due) {
+      s::time_t left = s::max<s::time_t>(0, *due - s::time(nullptr));
+      int ms = static_cast<int>(s::min<s::time_t>(left, 86400) * 1000);
+      wait = wait < 0 ? ms : s::min(wait, ms);
+    }
+    int r = ::poll(fds, static_cast<nfds_t>(nfds), wait);
+    if (r == 0 and due and s::time(nullptr) >= *due and mZle.hooks.run_timed) {
+      // zsh's raw_getbyte with ZTM_FUNC: the functions due run; the line
+      // is drawn again if one put it aside.
+      ZleHooks::Timed t = mZle.hooks.run_timed(*this);
+      if (t.exiting) {
+        mEof = mQuit = true;
+        return -1;
+      }
+      if (t.trashed) {
+        enter_raw_mode();
+        refresh();
+      }
+      continue;
+    }
+    if (r == 0) {
+      // The key timeout, or a poll cut short for a timed function not
+      // quite due: wait on.
+      if (timeout_ms >= 0 and s::chrono::steady_clock::now() >= deadline) return -1;
+      continue;
+    }
     if (r < 0) {
       if (errno == EINTR) continue;
       if (not errtry and nfds > 2) {
@@ -577,13 +615,15 @@ int Editor::read_byte(int timeout_ms) {
       // its normal mode, then put the prompt and line back.
       exit_raw_mode();
       bool quit    = false;
-      bool printed = mWake(quit);
+      mWake(quit);
       if (quit) {
         mEof = mQuit = true;
         return -1;
       }
       enter_raw_mode();
-      if (printed or not mDrawn or terminal_width() != mCols) refresh();
+      // (Whether the hook printed or not, and after a SIGWINCH: drawn
+      // again, only what changed when it is still on the screen.)
+      refresh();
       continue;
     }
     if (fds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
@@ -765,6 +805,11 @@ bool Editor::run_widget(const str& name) {
     mRedo.clear();
     init_spot.reset();
   }
+  // A vi insert's changes are one step until vi-cmd-mode ends it (zsh's
+  // mergeundo); a command run in vicmd after the insert was left another
+  // way (`zle -K vicmd`) is a step of its own, as in zsh, which merges
+  // only in vi-cmd-mode.
+  if (mUndoGroup != 0 and in_vicmd()) mUndoGroup = 0;
   const UndoSpot& from = init_spot ? *init_spot : before;
   if (base != "undo" and base != "redo" and from.text != mBuf.text
       and mHistIndex == hist_before) {
@@ -839,6 +884,7 @@ bool Editor::dispatch(const str& name) {
       // No such function: the builtin of the widget's name, if any
       // (execimmortal).
       if (rc == -1) return Zle::is_builtin_widget(name) and dispatch("." + name);
+      mWidgetStatus = rc;
       mBuf.cursor = s::min(mBuf.cursor, mBuf.text.size());
       while (mBuf.cursor > 0 and mBuf.cursor < mBuf.text.size()
              and (static_cast<unsigned char>(mBuf.text[mBuf.cursor]) & 0xc0) == 0x80)
@@ -858,18 +904,19 @@ bool Editor::dispatch(const str& name) {
 // zsh's bin_zle_call: $WIDGET is the widget called only for a builtin one
 // or with -w (setbindk), back to the caller's after; with -f nolast
 // $LASTWIDGET stays as it was.
-bool Editor::call_widget(strv name, vec<str> args, bool set_bindk, bool nolast) {
-  if (not mReading) return false;
+int Editor::call_widget(strv name, vec<str> args, bool set_bindk, bool nolast) {
+  if (not mReading) return 1;
   ++mNestedCalls;
   mWidgetArgs = s::move(args);
   str w = mZle.resolve_widget(name);
   bool builtin = not w.empty() and not mZle.user_widgets.contains(w);
   str saved = mWidget, saved_last = mLastWidget;
   if (set_bindk or builtin) mWidget = str(name);
+  mWidgetStatus = 0;
   bool ok = run_widget(str(name));
   mWidget = s::move(saved);
   if (nolast) mLastWidget = s::move(saved_last);
-  return ok;
+  return ok ? 0 : mWidgetStatus > 0 ? mWidgetStatus : 1;
 }
 
 void Editor::call_hook(strv name, vec<str> args) {
@@ -962,10 +1009,9 @@ s::size_t Editor::suffix_chars() const {
   return code_point_count(strv(mBuf.text).substr(end - len, len));
 }
 
-// zsh's get_zle_state: there is no local history (set-local-history does
-// nothing), so it is always global.
+// zsh's get_zle_state: insert or overwrite, and local or global history
+// (set-local-history), sorted.
 str Editor::zle_state() const {
-  // Sorted, as zsh's get_zle_state.
   strv mode = mBuf.overwrite ? "overwrite" : "insert";
   strv hist = mZle.local_history ? "localhistory" : "globalhistory";
   return mode < hist ? str(mode) + " " + str(hist) : str(hist) + " " + str(mode);
@@ -2403,9 +2449,8 @@ bool Editor::incremental_search(bool backward) {
   }
 }
 
-// zsh's infernexthist: from two entries before `from` (the line being
-// edited is `from`) back, the first that is the line; the entry after it,
-// or -1.
+// zsh's movehistent with HIST_FOREIGN set: `n` entries on from `i`,
+// other shells' passed over.
 int Editor::local_step(int i, int n) const {
   const auto& e = mHist.entries();
   int size = static_cast<int>(e.size());
@@ -2417,6 +2462,9 @@ int Editor::local_step(int i, int n) const {
   return i;
 }
 
+// zsh's infernexthist: from two entries before `from` (the line being
+// edited is `from`) back, the first that is the line; the entry after it,
+// or -1.
 int Editor::infer_next(int from) const {
   const auto& e = mHist.entries();
   for (int i = local_step(s::min(from, static_cast<int>(e.size())), -2); i >= 0;
@@ -2434,11 +2482,13 @@ bool Editor::w_infer_next_history() {
 
 bool Editor::w_insert_last_word() {
   int hist = local_step(static_cast<int>(mHist.entries().size()), -1);
-  bool again = mLastWidget == "insert-last-word"
-           and mLastWordEnd <= mBuf.text.size() and mBuf.cursor == mLastWordEnd;
+  // (After any widget, as zsh's insertlastword checks the line.)
+  bool again = not mLastWord.empty() and mLastWordStart <= mBuf.cursor
+           and mBuf.cursor - mLastWordStart == mLastWord.size()
+           and strv(mBuf.text).substr(mLastWordStart, mLastWord.size()) == mLastWord;
   if (again) {
     hist = local_step(mLastWordHist, -1);
-    mBuf.erase(mLastWordStart, mLastWordEnd - mLastWordStart);
+    mBuf.erase(mLastWordStart, mLastWord.size());
     mBuf.cursor = mLastWordStart;
   }
   for (; hist >= 0; hist = local_step(hist, -1)) {
@@ -2448,8 +2498,8 @@ bool Editor::w_insert_last_word() {
     long idx = n > 0 ? static_cast<long>(words.size()) - n : -n;
     if (idx < 0 or idx >= static_cast<long>(words.size())) return false;
     mLastWordStart = mBuf.cursor;
-    mBuf.insert(words[static_cast<s::size_t>(idx)]);
-    mLastWordEnd   = mBuf.cursor;
+    mLastWord      = words[static_cast<s::size_t>(idx)];
+    mBuf.insert(mLastWord);
     mLastWordHist  = hist;
     return true;
   }
@@ -2523,21 +2573,39 @@ bool Editor::w_get_line() {
   return true;
 }
 
-bool Editor::w_expand_history() {
+// zsh's doexpandhist: the line lexed with history expansion, quietly
+// (noerrs: an error leaves it as it was).  The cursor stays with the text
+// it was in: before what changed, it stays; after it or in it, it moves
+// by what the length changed (not back past the change's start).
+bool Editor::expand_history_refs() {
   auto r = mHist.expand_buffer(mBuf.text);
-  if (not r) {
-    mMessage = "jfsh: " + r.error().message;
-    return false;
+  if (not r or not r->changed or r->text == mBuf.text) return false;
+  const str& old = mBuf.text;
+  const str& now = r->text;
+  s::size_t pre = 0;
+  while (pre < old.size() and pre < now.size() and old[pre] == now[pre]) ++pre;
+  s::size_t cs = mBuf.cursor;
+  if (cs > pre) {
+    long moved = static_cast<long>(cs) + static_cast<long>(now.size())
+               - static_cast<long>(old.size());
+    cs = static_cast<s::size_t>(s::max(static_cast<long>(pre), moved));
   }
-  if (not r->changed) return true;
-  mBuf.text   = r->text;
-  mBuf.cursor = mBuf.text.size();
-  mBuf.spaced = true;   // doexpandhist rebuilds the line: the region ends
+  mBuf.text   = now;
+  mBuf.cursor = s::min(cs, now.size());
+  while (mBuf.cursor > 0 and mBuf.cursor < now.size()
+         and (static_cast<unsigned char>(now[mBuf.cursor]) & 0xc0) == 0x80)
+    --mBuf.cursor;
+  mBuf.spaced = true;   // the line is rebuilt: the region ends
+  // (vi: the insert begins no later than the line's start.)
+  mViInsBegin = s::min(mViInsBegin, line_start(mBuf.cursor));
   return true;
 }
 
+// zsh's expandhistory: fails when nothing changed.
+bool Editor::w_expand_history() { return expand_history_refs(); }
+
 bool Editor::w_magic_space() {
-  w_expand_history();
+  expand_history_refs();
   mBuf.insert(" ");
   return true;
 }
@@ -2794,6 +2862,7 @@ void Editor::list_names(const vec<str>& names) {
     r.matches.push_back(s::move(m));
   }
   list_matches(r);
+  mListingOnce = true;
 }
 
 // getkeycmd runs the widget named as the key's own: $WIDGET and then
@@ -3111,12 +3180,8 @@ bool Editor::w_where_is() {
 // line start again below it.
 bool Editor::w_end_of_list() {
   if (mListing.empty() or not mDrawn) return false;
-  // Below the line's last row: the message's rows, then the listing's
-  // (refresh cuts each of their lines to one row).
-  auto rows = [](const str& t) {
-    return t.empty() ? 0 : 1 + static_cast<int>(s::count(t.begin(), t.end(), '\n'));
-  };
-  int end = mEndRow + rows(mMessage) + rows(mListing);
+  // Below the last row drawn: the message's rows, then the listing's.
+  int end = static_cast<int>(mScreen.size()) - 1;
   str seq = "\r";
   for (int row = mCursorRow; row <= end; ++row) seq += '\n';
   write_out(seq);

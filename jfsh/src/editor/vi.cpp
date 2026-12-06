@@ -85,12 +85,13 @@ void Editor::vi_clamp_cursor() {
 }
 
 // zsh's startvitext(1): insert mode, whatever OVERSTRIKE says (vi-replace
-// asks for overwrite after).
+// asks for overwrite after); the changes up to vi-cmd-mode are one undo
+// step (vistartchange).
 void Editor::vi_enter_insert() {
   mBuf.overwrite = false;
   select_keymap("main");
   mViInsBegin = mBuf.cursor;
-  if (mUndoGroup == 0) mUndoGroup = 1;
+  mUndoGroup  = 1;
 }
 
 str Editor::vi_read_char() {
@@ -482,9 +483,6 @@ bool Editor::vi_operator(ViOp op) {
   mLocalKeymap = saved_local;
   mKeymap = saved_keymap;
   if (not b or b->is_macro or w.empty() or w == "vi-cmd-mode" or w == "beep") return false;
-  // zsh's getvirange: no range at all in an empty buffer (dd stores
-  // nothing, cc stays in vicmd).
-  if (mBuf.text.empty()) return false;
   int n = n1 * (n2 ? *n2 : 1);
   if (mViReplaying) {
     // A repeat's count is the change's (or the one `.` was given): the
@@ -499,7 +497,37 @@ bool Editor::vi_operator(ViOp op) {
     mViRecording = join_vi_keys(k);
   }
 
-  s::size_t start = mBuf.cursor;
+  // j and k as motions cover lines, without going through the history.
+  bool line_motion = w == "down-line-or-history" or w == "vi-down-line-or-history"
+                  or w == "down-line" or w == "up-line-or-history"
+                  or w == "vi-up-line-or-history" or w == "up-line";
+  // zsh's getvirange: a motion that changed the line or went to another
+  // history line is no motion; both are put back.
+  const int hist1 = mHistIndex;
+  const str line1 = mBuf.text;
+  const s::size_t start = mBuf.cursor;
+  auto changed = [&] {
+    if (mHistIndex == hist1 and mBuf.text == line1) return false;
+    mHistIndex  = hist1;
+    mBuf.text   = line1;
+    mBuf.cursor = start;
+    return true;
+  };
+  // No range at all in an empty buffer (dd stores nothing, cc stays in
+  // vicmd), but a motion other than the operator again runs first, so a
+  // \r accepts the line.
+  if (mBuf.text.empty()) {
+    if (w != self and not line_motion) {
+      mViOperating = true;
+      mArg  = n;
+      mKeys = seq;
+      dispatch(w);
+      mViOperating = false;
+      mViObject.reset();
+      changed();
+    }
+    return false;
+  }
   // The operator twice (dd, cc, yy, gUU …): whole lines.
   if (w == self) {
     s::size_t from = line_start(start), to = from;
@@ -514,9 +542,7 @@ bool Editor::vi_operator(ViOp op) {
     vi_apply(op, from, to, true);
     return true;
   }
-  // j and k as motions cover lines, without going through the history.
-  if (w == "down-line-or-history" or w == "vi-down-line-or-history" or w == "down-line"
-      or w == "up-line-or-history" or w == "vi-up-line-or-history" or w == "up-line") {
+  if (line_motion) {
     bool down = w.find("down") != str::npos;
     s::size_t from = line_start(start), to = line_end(start);
     for (int k = 0; k < n; ++k) {
@@ -554,10 +580,15 @@ bool Editor::vi_operator(ViOp op) {
     motion = "vi-forward-word-end";
   } else if (not dispatch(w)) {
     mViOperating = false;
+    changed();
     mBuf.cursor = start;
     return false;
   }
   mViOperating = false;
+  if (changed()) {
+    mViObject.reset();
+    return false;
+  }
   s::size_t from, to;
   bool lines = false;
   if (mViObject) {
@@ -577,6 +608,9 @@ bool Editor::vi_operator(ViOp op) {
       to   = line_end(to);
     }
   }
+  // zsh's getvirange: a character-wise range leaves out a newline it ends
+  // with (`daa` just after a newline deletes nothing).
+  if (not lines and to > from and mBuf.text[to - 1] == '\n') --to;
   // zsh's viindent / viunindent: a motion within a line does nothing.
   if ((op == ViOp::Indent or op == ViOp::Unindent) and not lines) {
     mBuf.cursor = start;
@@ -792,22 +826,54 @@ bool Editor::w_put_replace_selection() {
   return true;
 }
 
+// zsh's vireplacechars: the count's characters on the line, or in visual
+// mode the region's (newlines too), each replaced by the key read; a
+// return replaces them all by one newline.  When there aren't that many
+// no key is read (but in a repeat).
 bool Editor::w_vi_replace_chars() {
   mBuf.overwrite = false;   // startvichange(1)
+  const str& t = mBuf.text;
+  s::size_t from = mBuf.cursor, to = mBuf.cursor;
+  int chars = 0;
+  bool fail = false;
+  if (mRegionActive and mLocalKeymap and mMark) {
+    from = s::min(*mMark, mBuf.cursor);
+    to   = s::max(*mMark, mBuf.cursor);
+    if (mRegionLines) {
+      from = line_start(from);
+      to   = line_end(to);
+    } else if (to < t.size()) {
+      to = next_char(t, to);
+    }
+    for (s::size_t i = from; i < to; i = next_char(t, i)) ++chars;
+    mRegionActive = false;
+    mRegionLines  = false;
+    mLocalKeymap.reset();
+  } else {
+    for (int k = count(); k > 0; --k) {
+      if (to >= t.size() or t[to] == '\n') {
+        fail = true;
+        break;
+      }
+      ++chars;
+      to = next_char(t, to);
+    }
+  }
+  if (fail or to == from) {
+    if (mViReplaying) vi_read_char();
+    return false;
+  }
   str ch = vi_read_char();
   if (ch.empty()) return false;
-  if (ch == "\r") ch = "\n";
-  s::size_t end = line_end(mBuf.cursor), to = mBuf.cursor;
-  int n = count();
-  for (int k = 0; k < n; ++k) {
-    if (to >= end) return false;
-    to = next_char(mBuf.text, to);
+  if (ch == "\r" or ch == "\n") {
+    mBuf.replace(from, to - from, "\n");
+    mBuf.cursor = from + 1;
+    return true;
   }
   str rep;
-  for (int k = 0; k < n; ++k) rep += ch;
-  mBuf.replace(mBuf.cursor, to - mBuf.cursor, rep);
-  mBuf.cursor += rep.size();
-  mBuf.cursor = prev_char(mBuf.text, mBuf.cursor);
+  for (int k = 0; k < chars; ++k) rep += ch;
+  mBuf.replace(from, to - from, rep);
+  mBuf.cursor = prev_char(t, from + rep.size());
   return true;
 }
 
@@ -1189,13 +1255,15 @@ bool Editor::vi_select_shell_word(bool in) {
       const str& w = tok.text;
       s::size_t k = 0;
       while (k < w.size() and (s::isalnum(static_cast<unsigned char>(w[k])) or w[k] == '_')) ++k;
-      bool assign = k > 0 and k < w.size() and w[k] == '=';
-      if (not argpos and not target and assign and w.compare(k, 2, "=(") == 0) {
-        // An array assignment: `name=(` is a word of its own (zsh's
-        // ENVARRAY), its elements are words after it.
+      // (`name=` or `name+=`.)
+      s::size_t eq = k < w.size() and w[k] == '+' ? k + 1 : k;
+      bool assign = k > 0 and eq < w.size() and w[eq] == '=';
+      if (not argpos and not target and assign and w.compare(eq, 2, "=(") == 0) {
+        // An array assignment: `name=(` (or `name+=(`) is a word of its
+        // own (zsh's ENVARRAY), its elements are words after it.
         while (at < t.size() and (t[at] == ' ' or t[at] == '\t')) ++at;
-        if (t.compare(at, k + 2, w, 0, k + 2) == 0) {
-          wend = at + k + 2;
+        if (t.compare(at, eq + 2, w, 0, eq + 2) == 0) {
+          wend = at + eq + 2;
           input.seek(wend);
           lex.emplace(input);
           array = true;
@@ -1209,6 +1277,39 @@ bool Editor::vi_select_shell_word(bool in) {
       target = array = false;
     }
     if (wend > cs) break;
+    if (tok.type == TokType::TK_FOR) {
+      // `for ((…))`: zsh's lexer gives the `((`, then the arithmetic up to
+      // and with each `;`, the last part with the `))`.
+      s::size_t p = wend;
+      while (p < t.size() and (t[p] == ' ' or t[p] == '\t')) ++p;
+      if (t.compare(p, 2, "((") != 0) continue;
+      vec<s::size_t> ends{p + 2};
+      int depth = 0;
+      for (s::size_t q = p + 2; q < t.size(); ++q) {
+        if (t[q] == '(') {
+          ++depth;
+        } else if (t[q] == ')') {
+          if (depth == 0 and q + 1 < t.size() and t[q + 1] == ')') {
+            ends.push_back(q + 2);
+            break;
+          }
+          if (depth > 0) --depth;
+        } else if (t[q] == ';' and depth == 0) {
+          ends.push_back(q + 1);
+        }
+      }
+      bool past = false;
+      for (s::size_t e : ends) {
+        starts[wcur] = wend;
+        wcur = (wcur + 1) % starts.size();
+        wend = e;
+        if ((past = wend > cs)) break;
+      }
+      if (past) break;
+      input.seek(wend);
+      lex.emplace(input);
+      argpos = false;
+    }
   }
   s::size_t from = starts[wcur], to = wend;
   if (in) {
