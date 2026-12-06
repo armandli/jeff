@@ -253,18 +253,26 @@ str tty_name(bool short_form) {
   return str(name);
 }
 
+// The sequence `hooks` give colour `colour` (zsh's set_colour_attribute
+// with $zle_highlight's codes), else `standard`.
+str coded(const PromptHooks* hooks, int colour, bool fg, str standard) {
+  if (not hooks or not hooks->colour_code) return standard;
+  str seq = hooks->colour_code(colour, fg);
+  return seq.empty() ? standard : seq;
+}
+
 // The SGR sequence for colour `spec` (a name, 0-255 or #rrggbb), as
 // foreground or background.
-str color_seq(strv spec, bool fg) {
+str color_seq(strv spec, bool fg, const PromptHooks* hooks = nullptr) {
   static constexpr const char* names[] = {
     "black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"};
   int base = fg ? 30 : 40;
-  str def = fg ? "\x1b[39m" : "\x1b[49m";
+  auto def = [hooks, fg] { return coded(hooks, -1, fg, fg ? "\x1b[39m" : "\x1b[49m"); };
   for (int i = 0; i < 8; ++i)
-    if (spec == names[i]) return "\x1b[" + s::to_string(base + i) + "m";
+    if (spec == names[i]) return coded(hooks, i, fg, "\x1b[" + s::to_string(base + i) + "m");
   if (not spec.empty() and spec[0] == '#') {
     strv hex = spec.substr(1);
-    if (hex.find_first_not_of("0123456789abcdefABCDEF") != strv::npos) return def;
+    if (hex.find_first_not_of("0123456789abcdefABCDEF") != strv::npos) return def();
     unsigned r, g, b;
     if (hex.size() == 6) {
       r = static_cast<unsigned>(s::stoul(str(hex.substr(0, 2)), nullptr, 16));
@@ -275,13 +283,14 @@ str color_seq(strv spec, bool fg) {
       g = static_cast<unsigned>(s::stoul(str(hex.substr(1, 1)), nullptr, 16)) * 17;
       b = static_cast<unsigned>(s::stoul(str(hex.substr(2, 1)), nullptr, 16)) * 17;
     } else {
-      return def;
+      return def();
     }
+    (void)coded(hooks, -2, fg, {});
     // zsh/nearcolor's hook: a palette colour, or none ("") for a terminal
     // with neither 256 nor 88 colours, which shows the default.
     if (truecolor_mapper) {
       str mapped = truecolor_mapper(r, g, b, fg);
-      return mapped.empty() ? def : mapped;
+      return mapped.empty() ? def() : mapped;
     }
     char buf[48];
     s::snprintf(buf, sizeof buf, "\x1b[%d;2;%u;%u;%um", fg ? 38 : 48, r, g, b);
@@ -289,24 +298,25 @@ str color_seq(strv spec, bool fg) {
   }
   if (not spec.empty() and spec.find_first_not_of("0123456789") == strv::npos) {
     int n = s::atoi(str(spec).c_str());
-    if (n > 255) return def;
-    if (n < 8) return "\x1b[" + s::to_string(base + n) + "m";
-    return "\x1b[" + s::to_string(fg ? 38 : 48) + ";5;" + s::to_string(n) + "m";
+    if (n > 255) return def();
+    if (n < 8) return coded(hooks, n, fg, "\x1b[" + s::to_string(base + n) + "m");
+    return coded(hooks, n, fg,
+                 "\x1b[" + s::to_string(fg ? 38 : 48) + ";5;" + s::to_string(n) + "m");
   }
-  return def;
+  return def();
 }
 
 // zsh's match_colour for a name in %F{…}: nullopt when it names no colour
 // (the escape then acts as %f / %k).
-opt<str> color_spec(strv name, bool fg) {
+opt<str> color_spec(strv name, bool fg, const PromptHooks* hooks = nullptr) {
   static constexpr strv names[] = {
     "black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"};
   for (strv n : names)
-    if (name == n) return color_seq(name, fg);
-  if (not name.empty() and name[0] == '#') return color_seq(name, fg);
+    if (name == n) return color_seq(name, fg, hooks);
+  if (not name.empty() and name[0] == '#') return color_seq(name, fg, hooks);
   if (not name.empty() and name.find_first_not_of("0123456789") == strv::npos
       and s::atoi(str(name).c_str()) < 256)
-    return color_seq(name, fg);
+    return color_seq(name, fg, hooks);
   return s::nullopt;
 }
 
@@ -476,7 +486,7 @@ struct PromptExpander {
       auto end = src.find('}', pos + 1);
       if (end == strv::npos) {
         pos = src.size();
-        return color_seq("0", fg);
+        return color_seq("0", fg, &r.mHooks);
       }
       strv inner = src.substr(pos + 1, end - pos - 1);
       pos = end + 1;
@@ -484,9 +494,9 @@ struct PromptExpander {
       sub.percent = true;
       sub.bang    = false;
       str name = PromptRenderer::strip_markers(sub.run(), true);
-      return color_spec(name, fg);
+      return color_spec(name, fg, &r.mHooks);
     }
-    return color_seq(s::to_string(num), fg);
+    return color_seq(s::to_string(num), fg, &r.mHooks);
   }
 
   void escape(str& out, char e, int num, bool has_num, bool minus, char stop) {
@@ -625,11 +635,17 @@ struct PromptExpander {
         }
         // Not a colour: %f / %k.
         (fg ? attrs.fg : attrs.bg).clear();
-        zero_width(out, fg ? "\x1b[39m" : "\x1b[49m");
+        zero_width(out, coded(&r.mHooks, -1, fg, fg ? "\x1b[39m" : "\x1b[49m"));
         break;
       }
-      case 'f': attrs.fg.clear(); zero_width(out, "\x1b[39m"); break;
-      case 'k': attrs.bg.clear(); zero_width(out, "\x1b[49m"); break;
+      case 'f':
+        attrs.fg.clear();
+        zero_width(out, coded(&r.mHooks, -1, true, "\x1b[39m"));
+        break;
+      case 'k':
+        attrs.bg.clear();
+        zero_width(out, coded(&r.mHooks, -1, false, "\x1b[49m"));
+        break;
       case '{':
         if (not in_literal) out += PROMPT_ZW_START;
         in_literal = true;

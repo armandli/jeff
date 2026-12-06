@@ -67,6 +67,10 @@ struct ColourCodes {
   str bg_start = "\x1b[4", bg_def = "9", bg_end = "m";
 };
 
+// What palette colour `colour` (0-255; -1 the default) is written with
+// through `codes`: start, the number or the default code, end.
+str   colour_code(const ColourCodes& codes, int colour, bool fg);
+
 // The SGR sequences that change the terminal from attributes `from` to
 // `to` (only the TXT_ATTR_ON_VALUES_MASK part of each counts), colours
 // through `codes`.

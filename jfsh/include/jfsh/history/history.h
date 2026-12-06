@@ -29,6 +29,8 @@ struct HistEntry {
   bool        saved     = false;  // already in the history file
   // Kept only until the next line comes (zsh's HIST_TMPSTORE).
   bool        transient = false;
+  // Another shell's, read by SHARE_HISTORY (zsh's HIST_FOREIGN).
+  bool        foreign   = false;
 };
 
 struct HistOptions {

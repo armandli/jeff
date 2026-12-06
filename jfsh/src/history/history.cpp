@@ -1534,7 +1534,8 @@ Result<void> HistoryManager::sync(strv path) {
   mFileOffset += static_cast<off_t>(data.size());
   mFileLines  += static_cast<s::size_t>(s::count(data.begin(), data.end(), '\n'));
   for (auto& e : parse_file(data)) {
-    e.num = mNextNum++;
+    e.num     = mNextNum++;
+    e.foreign = true;
     mEntries.push_back(s::move(e));
   }
   trim_to_limit();

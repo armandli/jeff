@@ -33,8 +33,14 @@ namespace jfsh {
 enum class EditorMode : s::uint8_t { Emacs, Vi };
 
 struct LineBuffer {
+  // Told before text is deleted and inserted at `at` (zsh's shiftchars,
+  // then spaceinline), so what follows the text moves: the mark,
+  // $region_highlight.
+  using ShiftFn = func<void(s::size_t at, strv removed, strv added)>;
+
   str       text;
   s::size_t cursor    = 0;      // byte offset, always at a character start
+  ShiftFn   shifted;
   bool      overwrite = false;
   // zsh's spaceinline and shiftchars (foredel, backdel) ran: text was
   // inserted or deleted, which ends an active region.  A rewrite in place
@@ -43,19 +49,23 @@ struct LineBuffer {
   bool      spaced    = false;
 
   void insert(strv s) {
+    if (shifted) shifted(cursor, {}, s);
     text.insert(cursor, s);
     cursor += s.size();
     spaced = true;
   }
   void insert_at(s::size_t at, strv s) {
+    if (shifted) shifted(at, {}, s);
     text.insert(at, s);
     spaced = true;
   }
   void erase(s::size_t at, s::size_t n) {
+    if (shifted) shifted(at, strv(text).substr(at, n), {});
     text.erase(at, n);
     spaced = true;
   }
   void replace(s::size_t at, s::size_t n, strv s) {   // foredel, then spaceinline
+    if (shifted) shifted(at, strv(text).substr(at, n), s);
     text.replace(at, n, s);
     spaced = true;
   }
@@ -247,6 +257,8 @@ protected:
   // Reads one byte: queued input first, then the terminal.  -1 on a
   // timeout (`timeout_ms` >= 0) or at EOF (mEof set).
   int  read_byte(int timeout_ms);
+  // Puts bytes read back, to be read (and recorded for `.`) again.
+  void unread(strv keys);
   // Reads the key sequence bound in the current keymap; `binding` gets
   // what it is bound to (null when unbound, `seq` holding the keys).
   str  read_binding(const KeyBinding*& binding);
@@ -254,6 +266,9 @@ protected:
   bool run_widget(const str& name);
   bool dispatch(const str& name);
   void beep();
+  // LineBuffer::shifted: moves the mark and $region_highlight's entries
+  // as zsh's shiftchars and spaceinline do.
+  void shift_line(s::size_t at, strv removed, strv added);
   // $zle_bracketed_paste's string `which` (0 on, 1 off), when it is an
   // array of two.
   str  bracketed_paste(int which) const;
@@ -320,7 +335,15 @@ protected:
   int  down_line(int n);
   void to_last_col();
   bool line_or(bool up, bool (Editor::*hist)());
+  // History entry `n` entries on from `i` (back when negative), other
+  // shells' passed over whatever set-local-history says (zsh's
+  // movehistent with HIST_FOREIGN); size() is the line being edited, -1
+  // none.
+  int  local_step(int i, int n) const;
   int  infer_next(int from) const;
+  // set-local-history: history entry `index` is another shell's, which
+  // the history widgets pass over.
+  bool skip_history(int index) const;
   bool history_matches(int index, strv prefix) const;
   // The words of history entry `index` (insert-last-word, copy-prev-word).
   vec<str> history_words(int index) const;
@@ -353,7 +376,11 @@ protected:
   // parameter or command substitution to expand, it is replaced by its
   // expansion.  False when the line wasn't changed, so completion goes on.
   // `fn` is the widget's completion function (empty for none).
-  bool try_expand(const str& fn);
+  // expand-word and list-expand go through it too: `kind` Word expands
+  // the word whatever it is (false when nothing changed), List only lists
+  // the expansion.
+  enum class ExpandKind : s::uint8_t { OrComplete, Word, List };
+  bool try_expand(const str& fn, ExpandKind kind = ExpandKind::OrComplete);
   bool is_completion_widget(strv name) const;
   // A completion widget acting like builtin widget `builtin`.
   bool complete_widget(strv builtin, const str& fn);
@@ -456,6 +483,8 @@ protected:
   bool w_reverse_menu_complete();
   bool w_list_choices();
   bool w_expand_word();
+  bool w_list_expand();
+  bool w_spell_word();
   bool w_run_help();
   bool w_which_command();
   bool w_reset_prompt();
@@ -566,6 +595,7 @@ protected:
   s::size_t vi_word_backward(s::size_t pos, bool blank) const;
   s::size_t vi_word_end_backward(s::size_t pos, bool blank) const;
   bool vi_select_word(bool around, bool blank);
+  bool vi_select_shell_word(bool in);
   bool vi_select_quoted(bool around);
   bool vi_select_bracketed(bool around);
   str  vi_read_char();
@@ -702,6 +732,9 @@ private:
   str                      mViLastChange;
   str                      mViRecording;
   bool                     mViRecord     = false;
+  // mViRecording is the line's opening insert (zsh's vichgflag 1): no
+  // command is a change of its own, and `.` fails, until vi-cmd-mode.
+  bool                     mViOpenInsert = false;
   bool                     mViReplaying  = false;
   umap<char, s::size_t>    mViMarks;
   // Set by a text object run as an operator's motion.

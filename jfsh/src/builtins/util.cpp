@@ -40,12 +40,30 @@
 #include <jfsh/core/aliases.h>
 #include <jfsh/core/utf8.h>
 #include <jfsh/core/warn.h>
+#include <jfsh/lexer/lexer.h>
 
 namespace jfsh {
 
 int builtin_error(strv cmd, strv msg) {
   zwarnnam(cmd, msg);
   return 1;
+}
+
+namespace {
+
+constexpr strv RESERVED[] = {
+  "!", "[[", "{", "}", "case", "coproc", "declare", "do", "done", "elif", "else", "end",
+  "esac", "export", "fi", "float", "for", "foreach", "function", "if", "integer", "local",
+  "nocorrect", "readonly", "repeat", "select", "then", "time", "typeset", "until", "while",
+};
+
+}  // namespace
+
+s::span<const strv> reserved_words() noexcept { return RESERVED; }
+
+bool is_reserved_word(strv name) {
+  return s::find(s::begin(RESERVED), s::end(RESERVED), name) != s::end(RESERVED)
+     and not Lexer::reserved_word_disabled(name);
 }
 
 bool is_identifier(strv s) noexcept {

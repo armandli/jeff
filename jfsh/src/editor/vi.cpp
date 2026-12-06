@@ -48,6 +48,8 @@
 
 #include <jfsh/core/aliases.h>
 #include <jfsh/core/utf8.h>
+#include <jfsh/lexer/input.h>
+#include <jfsh/lexer/lexer.h>
 
 namespace jfsh {
 
@@ -82,7 +84,10 @@ void Editor::vi_clamp_cursor() {
     mBuf.cursor = prev_char(mBuf.text, mBuf.cursor);
 }
 
+// zsh's startvitext(1): insert mode, whatever OVERSTRIKE says (vi-replace
+// asks for overwrite after).
 void Editor::vi_enter_insert() {
+  mBuf.overwrite = false;
   select_keymap("main");
   mViInsBegin = mBuf.cursor;
   if (mUndoGroup == 0) mUndoGroup = 1;
@@ -142,8 +147,8 @@ bool Editor::w_vi_open_line_above() {
 }
 
 bool Editor::w_vi_replace() {
-  mBuf.overwrite = true;
   vi_enter_insert();
+  mBuf.overwrite = true;
   return true;
 }
 
@@ -391,6 +396,35 @@ bool is_inclusive_motion(strv w) {
   return inclusive.contains(str(w));
 }
 
+// A change's keys as `.` keeps them: the register and count typed first
+// (in either order), and the rest.
+struct ViKeys {
+  str  count;
+  str  rest;
+  char reg = 0;
+};
+
+ViKeys split_vi_keys(strv keys) {
+  ViKeys k;
+  s::size_t p = 0;
+  for (; p < keys.size(); ++p) {
+    char c = keys[p];
+    if ((c >= '1' and c <= '9') or (c == '0' and not k.count.empty())) {
+      k.count += c;
+    } else if (c == '"' and p + 1 < keys.size()) {
+      k.reg = keys[++p];
+    } else {
+      break;
+    }
+  }
+  k.rest = keys.substr(p);
+  return k;
+}
+
+str join_vi_keys(const ViKeys& k) {
+  return (k.reg ? str{'"', k.reg} : str{}) + k.count + k.rest;
+}
+
 bool is_line_motion(strv w) {
   static const uset<str> lines = {
     "up-line-or-history", "down-line-or-history", "vi-up-line-or-history",
@@ -402,6 +436,7 @@ bool is_line_motion(strv w) {
 }  // namespace
 
 bool Editor::vi_operator(ViOp op) {
+  mBuf.overwrite = false;   // startvichange(1)
   // Visual mode: the region, at once.
   if (mRegionActive and mLocalKeymap and mMark) {
     s::size_t from = s::min(*mMark, mBuf.cursor), to = s::max(*mMark, mBuf.cursor);
@@ -420,6 +455,9 @@ bool Editor::vi_operator(ViOp op) {
     return true;
   }
   int n1 = count();
+  // zsh's zmod.tmult as the operator found it: the count typed before it,
+  // 1 without one.
+  int tmult = mTMult;
   str self = mZle.resolve_widget(mWidget);
   auto saved_local = mLocalKeymap;
   mLocalKeymap = mZle.keymap("viopp");
@@ -448,6 +486,18 @@ bool Editor::vi_operator(ViOp op) {
   // nothing, cc stays in vicmd).
   if (mBuf.text.empty()) return false;
   int n = n1 * (n2 ? *n2 : 1);
+  if (mViReplaying) {
+    // A repeat's count is the change's (or the one `.` was given): the
+    // motion's own goes (zsh's getvirange with viinrepeat).
+    n = n1;
+  } else if (mViRecord and not mViOpenInsert) {
+    // getvirange keeps mult1 * tmult as the change's count, tmult being
+    // the motion's count or else still the operator's: `3dw` is repeated
+    // as `9dw`, `d2w` as `2dw`.
+    ViKeys k = split_vi_keys(mViRecording);
+    k.count  = s::to_string(n1 * (n2 ? *n2 : tmult));
+    mViRecording = join_vi_keys(k);
+  }
 
   s::size_t start = mBuf.cursor;
   // The operator twice (dd, cc, yy, gUU …): whole lines.
@@ -456,7 +506,8 @@ bool Editor::vi_operator(ViOp op) {
     for (int k = 0; k < n; ++k) {
       to = line_end(to);
       if (k + 1 < n) {
-        if (to >= mBuf.text.size()) break;
+        // zsh's dovilinerange: fewer lines than the count is no range.
+        if (to >= mBuf.text.size()) return false;
         ++to;
       }
     }
@@ -742,6 +793,7 @@ bool Editor::w_put_replace_selection() {
 }
 
 bool Editor::w_vi_replace_chars() {
+  mBuf.overwrite = false;   // startvichange(1)
   str ch = vi_read_char();
   if (ch.empty()) return false;
   if (ch == "\r") ch = "\n";
@@ -890,6 +942,7 @@ bool Editor::vi_history_search(int dir, bool ask) {
   const auto& e = mHist.entries();
   int size = static_cast<int>(e.size());
   for (int i = mHistIndex + dir; i >= 0 and i < size; i += dir) {
+    if (skip_history(i)) continue;
     if (e[static_cast<s::size_t>(i)].text.find(mViSearch) != str::npos
         and e[static_cast<s::size_t>(i)].text != mBuf.text) {
       set_history_line(i);   // the cursor at the end, as zle_setline leaves it
@@ -907,35 +960,24 @@ bool Editor::w_vi_rev_repeat_search() { return vi_history_search(-mViSearchDir, 
 // ---- Repeating, visual mode ------------------------------------------------------
 
 bool Editor::w_vi_repeat_change() {
-  if (mViLastChange.empty() or mViReplaying) return false;
+  if (mViLastChange.empty() or mViReplaying or mViOpenInsert) return false;
   // zsh's virepeatchange keeps a change's count and register apart from
   // its keys (lastvichg.mod): split them off the recorded keys.  A count
   // given to `.` replaces the change's, a register too (both stay with
   // it); else a change from "1 to "8 goes on to the next register, so
   // "1p.. puts the deletions one after the other.
-  str count, rest;
-  char reg = 0;
-  s::size_t p = 0;
-  for (; p < mViLastChange.size(); ++p) {
-    char c = mViLastChange[p];
-    if ((c >= '1' and c <= '9') or (c == '0' and not count.empty())) {
-      count += c;
-    } else if (c == '"' and p + 1 < mViLastChange.size()) {
-      reg = mViLastChange[++p];
-    } else {
-      break;
-    }
-  }
-  rest = mViLastChange.substr(p);
-  if (mArg) count = s::to_string(*mArg);
-  if (mViRegister)                    reg = mViRegister;
-  else if (reg >= '1' and reg <= '8') ++reg;
-  mViLastChange = (reg ? str{'"', reg} : str{}) + count + rest;
+  ViKeys k = split_vi_keys(mViLastChange);
+  if (mArg) k.count = s::to_string(*mArg);
+  if (mViRegister)                        k.reg = mViRegister;
+  else if (k.reg >= '1' and k.reg <= '8') ++k.reg;
+  mViLastChange = join_vi_keys(k);
   // A put reads its count before the change's comes back (viputafter
   // takes zmult first, and `.` has ended its own): it puts once.
   str keys = mViLastChange;
-  if (not rest.empty() and (rest[0] == 'p' or rest[0] == 'P'))
-    keys = (reg ? str{'"', reg} : str{}) + rest;
+  if (not k.rest.empty() and (k.rest[0] == 'p' or k.rest[0] == 'P')) {
+    k.count.clear();
+    keys = join_vi_keys(k);
+  }
   mArg.reset();
   mTMult      = 1;
   mTMultSet   = false;
@@ -1103,8 +1145,106 @@ bool Editor::w_select_in_word()        { return vi_select_word(false, false); }
 bool Editor::w_select_a_word()         { return vi_select_word(true, false); }
 bool Editor::w_select_in_blank_word()  { return vi_select_word(false, true); }
 bool Editor::w_select_a_blank_word()   { return vi_select_word(true, true); }
-bool Editor::w_select_in_shell_word()  { return vi_select_word(false, true); }
-bool Editor::w_select_a_shell_word()   { return vi_select_word(true, true); }
+// zsh's selectargument: the shell word at the cursor (count words, the
+// last ending there) as the lexer reads the line, so a quoted string,
+// `$(…)` or `;` is one; `a` takes the blanks before it.  `in` leaves
+// those out, and the quotes of a "…", '…' or `…` word, or the $'…', $(…)
+// or ${…} around one.
+bool Editor::vi_select_shell_word(bool in) {
+  int n = count();
+  const str& t = mBuf.text;
+  if (n < 1 or 2 * static_cast<s::size_t>(n) > char_count(t) + 1) return false;
+  // Where each of the last `n` words starts (its blanks before it
+  // included), going round; the words up to the one past the character
+  // before the cursor.
+  vec<s::size_t> starts(static_cast<s::size_t>(n), 0);
+  s::size_t wcur = 0, wend = 0;
+  s::size_t cs = mBuf.cursor ? mBuf.cursor - 1 : 0;
+  StringInputSource input{t};
+  opt<Lexer> lex{s::in_place, input};
+  // After a command's first word a `(` starts a pattern's group, as for
+  // zsh's lexer out of command position (incmdpos); an assignment or a
+  // redirection's target leaves it there.
+  bool argpos = false, target = false, array = false;
+  for (;;) {
+    starts[wcur] = wend;
+    wcur = (wcur + 1) % starts.size();
+    s::size_t at = lex->pos();
+    if (argpos) lex->push_state(static_cast<LexFlags>(lex->state() | LEX_ARGPAREN));
+    auto tok = lex->next_token();
+    if (argpos) lex->pop_state();
+    if (tok.is_eof() or tok.type == TokType::TK_LEXERR) break;
+    s::size_t end = s::min(lex->pos(), t.size());
+    // (A `$(` not closed, outside quotes, is zsh's lexer error; a quote,
+    // `${` or backquote not closed takes the rest of the line.)
+    if (lex->incomplete()) {
+      strv raw = strv(t).substr(at, end - at);
+      s::size_t sub = raw.find("$(");
+      if (sub != strv::npos and raw.substr(0, sub).find_first_of("'\"") == strv::npos) break;
+    }
+    wend = end;
+    if (tok.type == TokType::TK_REDIR) {
+      target = true;
+    } else if (tok.is_word()) {
+      const str& w = tok.text;
+      s::size_t k = 0;
+      while (k < w.size() and (s::isalnum(static_cast<unsigned char>(w[k])) or w[k] == '_')) ++k;
+      bool assign = k > 0 and k < w.size() and w[k] == '=';
+      if (not argpos and not target and assign and w.compare(k, 2, "=(") == 0) {
+        // An array assignment: `name=(` is a word of its own (zsh's
+        // ENVARRAY), its elements are words after it.
+        while (at < t.size() and (t[at] == ' ' or t[at] == '\t')) ++at;
+        if (t.compare(at, k + 2, w, 0, k + 2) == 0) {
+          wend = at + k + 2;
+          input.seek(wend);
+          lex.emplace(input);
+          array = true;
+        }
+      }
+      if (not s::exchange(target, false) and not assign) argpos = true;
+    } else {
+      // (What follows an array assignment's `)` isn't in command
+      // position for zsh's lexer.)
+      argpos = array and tok.type == TokType::TK_RPAREN;
+      target = array = false;
+    }
+    if (wend > cs) break;
+  }
+  s::size_t from = starts[wcur], to = wend;
+  if (in) {
+    while (from < to and (t[from] == ' ' or t[from] == '\t')) ++from;
+    // A matching pair of quotes (after a `$`, brackets) goes too.
+    s::size_t start = from;
+    strv opens = "`'\"", closes = opens;
+    if (start < t.size() and t[start] == '$') {
+      opens  = "'({";
+      closes = "')}";
+      ++start;
+    }
+    s::size_t k = start < t.size() ? opens.find(t[start]) : strv::npos;
+    if (k != strv::npos and to > 0 and t[to - 1] == closes[k]) {
+      --to;
+      from = start + 1;
+    }
+  }
+  if (mViOperating) {
+    mViObject = s::make_pair(from, s::max(from, to));
+    mViObjectLines = false;
+    return true;
+  }
+  mMark = from;
+  if (not in_vicmd()) {
+    mRegionActive = true;
+    mBuf.cursor   = to;
+  } else {
+    // (Visual mode: the cursor on the last character.)
+    mBuf.cursor = to > 0 ? prev_char(t, to) : 0;
+  }
+  return true;
+}
+
+bool Editor::w_select_in_shell_word()  { return vi_select_shell_word(true); }
+bool Editor::w_select_a_shell_word()   { return vi_select_shell_word(false); }
 bool Editor::w_select_in_quoted()      { return vi_select_quoted(false); }
 bool Editor::w_select_a_quoted()       { return vi_select_quoted(true); }
 bool Editor::w_select_in_bracketed()   { return vi_select_bracketed(false); }

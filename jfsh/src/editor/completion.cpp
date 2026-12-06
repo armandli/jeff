@@ -2617,10 +2617,11 @@ bool Editor::use_tab() const {
   return strv(mBuf.text).substr(b, mBuf.cursor - b).find_first_not_of(" \t") == strv::npos;
 }
 
-bool Editor::try_expand(const str& fn) {
+bool Editor::try_expand(const str& fn, ExpandKind kind) {
   if (not mZle.hooks.expand_word or not mZle.completion) return false;
   // Going round a menu: the next match (zsh's docomplete, menucmp first).
-  if (mMenuActive and mLastCompleting and not mMenu.empty()) return false;
+  if (kind == ExpandKind::OrComplete and mMenuActive and mLastCompleting and not mMenu.empty())
+    return false;
   // The word as the lexer has it (zsh's get_comp_string): in a $( … ) or
   // `…` not closed before the cursor, the one in there.
   auto ctx = mZle.completion->build_context(mBuf.text, mBuf.cursor);
@@ -2673,44 +2674,49 @@ bool Editor::try_expand(const str& fn) {
     return exact and mOpts.get(OPT_RECEXACT);
   };
   enum class Lst : int { ExpandComplete, Expand, Complete };
-  Lst lst = Lst::ExpandComplete;
+  // expand-word and list-expand expand whatever the word is (zsh's
+  // COMP_EXPAND, COMP_LIST_EXPAND).
+  Lst lst = kind == ExpandKind::OrComplete ? Lst::ExpandComplete : Lst::Expand;
   s::size_t at = 0;
-  do {
-    while (at < w.size() and tok[at] != '$') ++at;
-    if (at < w.size() and at + 1 <= w.size()
-        and (at + 1 == w.size() or (w[at + 1] != '(' and w[at + 1] != '['))) {
-      ++at;
-      if (at < w.size() and w[at] == '{') {
-        s::size_t t = at;
-        if (skip_parens(w, '{', '}', t) == 0 and t == offs) lst = Lst::Expand;
-        at = t;
+  if (lst == Lst::ExpandComplete) {
+    do {
+      while (at < w.size() and tok[at] != '$') ++at;
+      if (at < w.size() and at + 1 <= w.size()
+          and (at + 1 == w.size() or (w[at + 1] != '(' and w[at + 1] != '['))) {
+        ++at;
+        if (at < w.size() and w[at] == '{') {
+          s::size_t t = at;
+          if (skip_parens(w, '{', '}', t) == 0 and t == offs) lst = Lst::Expand;
+          at = t;
+        } else {
+          while (at < w.size() and (w[at] == '^' or w[at] == '=' or w[at] == '~')) ++at;
+          if (at < w.size() and (w[at] == '#' or w[at] == '+')
+              and not (at + 1 < w.size() and w[at + 1] == '$'))
+            ++at;
+          s::size_t t = at;
+          if (at < w.size() and strchr("?*$!@", w[at])) ++at;   // (`-` is Dash)
+          else if (at < w.size() and s::isdigit(static_cast<unsigned char>(w[at])))
+            while (at < w.size() and s::isdigit(static_cast<unsigned char>(w[at]))) ++at;
+          else
+            while (at < w.size() and ident(w[at])) ++at;
+          if (offs == at and t < w.size()
+              and (s::isdigit(static_cast<unsigned char>(w[t]))
+                   or checkparams(w.substr(t, at - t))))
+            lst = Lst::Expand;
+        }
+        if (lst != Lst::Expand) lst = Lst::Complete;
       } else {
-        while (at < w.size() and (w[at] == '^' or w[at] == '=' or w[at] == '~')) ++at;
-        if (at < w.size() and (w[at] == '#' or w[at] == '+')
-            and not (at + 1 < w.size() and w[at + 1] == '$'))
-          ++at;
-        s::size_t t = at;
-        if (at < w.size() and strchr("?*$!@", w[at])) ++at;   // (`-` is Dash)
-        else if (at < w.size() and s::isdigit(static_cast<unsigned char>(w[at])))
-          while (at < w.size() and s::isdigit(static_cast<unsigned char>(w[at]))) ++at;
-        else
-          while (at < w.size() and ident(w[at])) ++at;
-        if (offs == at and t < w.size()
-            and (s::isdigit(static_cast<unsigned char>(w[t])) or checkparams(w.substr(t, at - t))))
-          lst = Lst::Expand;
+        break;
       }
-      if (lst != Lst::Expand) lst = Lst::Complete;
-    } else {
-      break;
-    }
-  } while (at < offs);
+    } while (at < offs);
+  }
   if (lst == Lst::ExpandComplete) {
     // Command substitution, or a `$` anywhere: expansion.
     bool any = s::any_of(tok.begin(), tok.end(), [](char c) { return c and c != 'p'; });
     lst = any ? Lst::Expand : Lst::Complete;
   }
   // zsh's cmphaswilds: a wildcard (not GLOB_COMPLETE's to match with).
-  if (not mOpts.get(OPT_GLOBCOMPLETE)) {
+  if (lst != Lst::Expand and not mOpts.get(OPT_GLOBCOMPLETE)) {
     bool ext = mOpts.get(OPT_EXTENDEDGLOB);
     s::size_t i = 0;
     if (w.size() == 1 and (w[0] == '[' or w[0] == ']')) i = w.size();
@@ -2757,6 +2763,11 @@ bool Editor::try_expand(const str& fn) {
   if (not r or r->empty() or (*r)[0].empty()) return false;
   // Nothing expanded: the word as it was, unquoted.
   if (r->size() == 1 and (*r)[0] == comp_unquote(strip_quotes(w), 0)) return false;
+  if (kind == ExpandKind::List) {
+    // Only the list: the line stays (zsh's listlist).
+    list_names(*r);
+    return true;
+  }
   str text;
   for (s::size_t i = 0; i < r->size(); ++i) {
     text += comp_quote((*r)[i], 0);
@@ -2766,6 +2777,35 @@ bool Editor::try_expand(const str& fn) {
   mBuf.cursor = wb + text.size();
   mAutoSuffix.reset();
   return true;
+}
+
+// zsh's expandword: the word's expansion, or a beep.
+bool Editor::w_expand_word() {
+  if (use_tab()) return w_self_insert();
+  return try_expand({}, ExpandKind::Word);
+}
+
+// zsh's listexpand: what the word expands to, listed.
+bool Editor::w_list_expand() { return try_expand({}, ExpandKind::List); }
+
+// zsh's spellword (docomplete with COMP_SPELL): the word at the cursor
+// put back corrected (spckword) and without its quotes, the cursor after
+// it; false when the correction is the word.
+bool Editor::w_spell_word() {
+  if (not mZle.completion or not mZle.hooks.spell_word) return false;
+  auto ctx = mZle.completion->build_context(mBuf.text, mBuf.cursor);
+  s::size_t wb = ctx.word_start, we = ctx.word_end;
+  if (ctx.context == "value" and ctx.comp_start > wb and ctx.comp_start <= mBuf.cursor)
+    wb = ctx.comp_start;
+  if (wb > we or mBuf.cursor < wb) return false;
+  strv w = strv(mBuf.text).substr(wb, we - wb);
+  str word = comp_unquote(strip_quotes(w), 0);
+  // A `~`, `$` or `=` the lexer takes as one (not quoted).
+  char lead = not w.empty() and strchr("~$=", w[0]) ? w[0] : '\0';
+  str x = mZle.hooks.spell_word(word, ctx.command_position, lead);
+  mBuf.replace(wb, we - wb, x);
+  mBuf.cursor = wb + x.size();
+  return x != word;
 }
 
 bool Editor::w_expand_or_complete() {

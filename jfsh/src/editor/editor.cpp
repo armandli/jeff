@@ -105,6 +105,31 @@ Editor::Editor(const OptionState& opts, HistoryManager& hist, PromptRenderer& pr
   if (mOpts.get(OPT_VI)) mZle.select_main(true);
 }
 
+void Editor::shift_line(s::size_t at, strv removed, strv added) {
+  // shiftchars(at, removed): what was after the text moves back, what was
+  // in it to `at`; then spaceinline(added) moves what is after `at` on.
+  if (mMark) {
+    s::size_t& m = *mMark;
+    if (m >= at + removed.size()) m -= removed.size();
+    else if (m > at) m = at;
+    if (m > at) m += added.size();
+  }
+  if (mRegionHighlights.empty()) return;
+  // In characters; a `P` entry counts from the start of $PREDISPLAY (and
+  // one in the deleted text goes to `to` without it, as in zsh).
+  int to  = static_cast<int>(char_count(strv(mBuf.text).substr(0, at)));
+  int cnt = static_cast<int>(char_count(removed));
+  int ct  = static_cast<int>(char_count(added));
+  int pre = static_cast<int>(char_count(mPredisplay));
+  for (auto& rh : mRegionHighlights) {
+    int sub = rh.predisplay ? pre : 0;
+    for (int* p : {&rh.start, &rh.end}) {
+      if (cnt > 0 and *p - sub > to) *p = *p - sub > to + cnt ? *p - cnt : to;
+      if (ct > 0 and *p - sub >= to) *p += ct;
+    }
+  }
+}
+
 Editor::~Editor() {
   if (mRawModeActive) exit_raw_mode();
   if (mZle.active == this) mZle.active = nullptr;
@@ -214,6 +239,9 @@ opt<str> Editor::edit(str initial, strv prompt, strv rprompt, strv init, strv fi
 
 opt<str> Editor::run(str initial) {
   mBuf = LineBuffer{};
+  mBuf.shifted = [this](s::size_t at, strv removed, strv added) {
+    shift_line(at, removed, added);
+  };
   mBuf.text   = s::move(initial);
   mBuf.cursor = mBuf.text.size();
   if (int at = s::exchange(mStartCursor, -1); at >= 0)
@@ -261,6 +289,7 @@ opt<str> Editor::run(str initial) {
   mLocalKeymap.reset();
   mViRegister   = 0;
   mViRecord     = false;
+  mViOpenInsert = false;
   if (not select_keymap("main")) select_keymap(".safe");
   if (mZle.next_hist_index >= 0 and not mVared and not mContinuation) {
     int idx = mZle.next_hist_index;
@@ -269,7 +298,21 @@ opt<str> Editor::run(str initial) {
   }
   // zsh's zleread: with main linked to viins, the read starts in a vi
   // insert (viinsert_init), so what is typed before Esc is one undo step.
-  if (mZle.keymap("main") == mZle.keymap("viins")) vi_enter_insert();
+  bool vi_insert = mZle.keymap("main") == mZle.keymap("viins");
+  if (vi_insert) vi_enter_insert();
+  // zsh's insmode = unset(OVERSTRIKE), after viinsert_init.
+  mBuf.overwrite = mOpts.get(OPT_OVERSTRIKE);
+  if (vi_insert) {
+    // viinsert_init's startvitext(-2): what is typed up to Esc is a change
+    // `.` repeats, as if begun with `o` on an empty line, else `i`, `a`
+    // or (overwriting) `R`.
+    mViRecording = mBuf.text.empty()                ? "o"
+                 : mBuf.overwrite                   ? "R"
+                 : mBuf.cursor < mBuf.text.size()   ? "i"
+                                                    : "a";
+    mViRecord     = true;
+    mViOpenInsert = true;
+  }
 
   if (mVared) {
     mPromptText  = mPrompt.expand(mVaredPrompt);
@@ -350,8 +393,9 @@ opt<str> Editor::run(str initial) {
   while (not mDone) {
     // vi: the keys of each command in vicmd are kept, so `.` can repeat
     // the last one that changed the buffer (through any insert it began).
-    bool vicmd = in_vicmd() and not mLocalKeymap;
-    if (vicmd and not mViRecord and not mViReplaying) {
+    // (Visual mode's too: its operators are changes, as zsh's call
+    // startvichange.)
+    if (in_vicmd() and not mViRecord and not mViReplaying) {
       mViRecording.clear();
       mViRecord = true;
     }
@@ -386,17 +430,21 @@ opt<str> Editor::run(str initial) {
       push_input(b->macro);
       continue;
     }
+    bool ok = false;
     if (b) {
       // $WIDGET is the widget a key ran (zsh's bindk), until the next key:
       // a trap sees it too.
       mWidget = b->widget;
-      run_widget(b->widget);
+      ok = run_widget(b->widget);
     } else {
       // A key bound to nothing runs undefined-key (getkeycmd).
       mWidget = "undefined-key";
       run_widget(mWidget);
     }
-    if (mViRecord and not mViReplaying and in_vicmd()) {
+    // (The line's opening insert, when zle-line-init went to vicmd, is
+    // still being recorded until vi-cmd-mode ends an insert: zsh's
+    // vichgflag 1, under which no command is a change of its own.)
+    if (mViRecord and not mViOpenInsert and not mViReplaying and in_vicmd()) {
       // A count or register still waiting for its command.
       bool prefix_only = mArg.has_value() or mViRegister != 0;
       if (not prefix_only or mBuf.text != text_before) {
@@ -404,13 +452,16 @@ opt<str> Editor::run(str initial) {
         // one.)
         str ran = b ? mZle.resolve_widget(b->widget) : str{};
         if (ran.starts_with('.')) ran.erase(0, 1);
-        if (mBuf.text != text_before and ran != "undo" and ran != "redo"
+        // (A yank is a change too, as its startvichange makes it.)
+        bool yank = ok and (ran == "vi-yank" or ran == "vi-yank-eol"
+                            or ran == "vi-yank-whole-line");
+        if ((mBuf.text != text_before or yank) and ran != "undo" and ran != "redo"
             and ran != "vi-repeat-change")
           mViLastChange = mViRecording;
         mViRecord = false;
       }
     } else if (mViRecord and not in_vicmd() and mKeymap != mZle.keymap("viins")) {
-      mViRecord = false;
+      mViRecord = mViOpenInsert = false;
     }
     // zsh's zlecore: zle-line-pre-redraw after each key's widget, then the
     // line is drawn unless keys pushed back (a macro's, kungetct) are
@@ -476,6 +527,14 @@ opt<str> Editor::run(str initial) {
   if (eof_key) return s::nullopt;
   if (mInterrupted) return str{};
   return mBuf.text;
+}
+
+void Editor::unread(strv keys) {
+  // Recorded for `.` when read again (zsh's getkeymapcmd takes them off
+  // curvichg).
+  if (mViRecord and strv(mViRecording).ends_with(keys))
+    mViRecording.resize(mViRecording.size() - keys.size());
+  push_input(keys);
 }
 
 int Editor::read_byte(int timeout_ms) {
@@ -609,7 +668,9 @@ str Editor::read_binding(const KeyBinding*& binding) {
     if (not prefix(seq)) break;
   }
   if (match) {
-    if (seq.size() > match_len) push_input(strv(seq).substr(match_len));
+    if (seq.size() > match_len) {
+      unread(strv(seq).substr(match_len));
+    }
     seq.resize(match_len);
     binding = match;
     return seq;
@@ -634,7 +695,7 @@ str Editor::read_binding(const KeyBinding*& binding) {
     int c = read_byte(50);
     if (c < 0) break;
     if ((c & 0xc0) != 0x80) {
-      push_input(str(1, static_cast<char>(c)));
+      unread(str(1, static_cast<char>(c)));
       break;
     }
     seq += static_cast<char>(c);
@@ -904,7 +965,10 @@ s::size_t Editor::suffix_chars() const {
 // zsh's get_zle_state: there is no local history (set-local-history does
 // nothing), so it is always global.
 str Editor::zle_state() const {
-  return mBuf.overwrite ? "globalhistory overwrite" : "globalhistory insert";
+  // Sorted, as zsh's get_zle_state.
+  strv mode = mBuf.overwrite ? "overwrite" : "insert";
+  strv hist = mZle.local_history ? "localhistory" : "globalhistory";
+  return mode < hist ? str(mode) + " " + str(hist) : str(hist) + " " + str(mode);
 }
 
 void Editor::set_cut_buffer(str s) {
@@ -1055,7 +1119,7 @@ bool Editor::w_accept_and_hold() {
 
 bool Editor::w_accept_line_and_down_history() {
   int size = static_cast<int>(mHist.entries().size());
-  if (mHistIndex < size) mZle.next_hist_index = mHistIndex + 1;
+  if (mHistIndex < size) mZle.next_hist_index = local_step(mHistIndex, 1);
   mDone = true;
   return true;
 }
@@ -1106,7 +1170,7 @@ bool Editor::read_rest_char(str& keys) {
     int c = read_byte(keytimeout());
     if (c < 0) return false;
     if ((c & 0xc0) != 0x80) {
-      push_input(str(1, static_cast<char>(c)));
+      unread(str(1, static_cast<char>(c)));
       return false;
     }
     keys += static_cast<char>(c);
@@ -1805,7 +1869,7 @@ bool Editor::w_universal_argument() {
       pref = pref * mArgBase + (c - '0');
       ++digits;
     } else {
-      push_input(str(1, static_cast<char>(c)));
+      unread(str(1, static_cast<char>(c)));
       break;
     }
   }
@@ -1846,7 +1910,14 @@ void Editor::set_history_line(int index, bool hook) {
   if (hook) call_hook("zle-history-line-set");   // zle_setline
 }
 
+bool Editor::skip_history(int index) const {
+  const auto& e = mHist.entries();
+  return mZle.local_history and index >= 0 and index < static_cast<int>(e.size())
+     and e[static_cast<s::size_t>(index)].foreign;
+}
+
 bool Editor::history_matches(int index, strv prefix) const {
+  if (skip_history(index)) return false;
   const auto& e = mHist.entries();
   const str& t = e[static_cast<s::size_t>(index)].text;
   if (not strv(t).starts_with(prefix)) return false;
@@ -1935,8 +2006,11 @@ bool Editor::w_up_history() {
   int idx = mHistIndex;
   for (int n = count(); n > 0; --n) {
     int prev = idx - 1;
+    while (skip_history(prev)) --prev;
     if (nodups)
-      while (prev >= 0 and e[static_cast<s::size_t>(prev)].text == mBuf.text) --prev;
+      while (prev >= 0
+             and (skip_history(prev) or e[static_cast<s::size_t>(prev)].text == mBuf.text))
+        --prev;
     if (prev < 0) break;
     idx = prev;
   }
@@ -1952,8 +2026,11 @@ bool Editor::w_down_history() {
   int idx = mHistIndex;
   for (int n = count(); n > 0; --n) {
     int next = idx + 1;
+    while (skip_history(next)) ++next;
     if (nodups)
-      while (next < size and e[static_cast<s::size_t>(next)].text == mBuf.text) ++next;
+      while (next < size
+             and (skip_history(next) or e[static_cast<s::size_t>(next)].text == mBuf.text))
+        ++next;
     if (next > size) break;
     idx = next;
   }
@@ -2112,10 +2189,12 @@ bool Editor::incremental_search(bool backward) {
         return true;
       }
       if (backward) {
-        if (--i < 0) return false;
+        do --i; while (skip_history(i));
+        if (i < 0) return false;
         pos = str::npos;
       } else {
-        if (++i > size) return false;
+        do ++i; while (skip_history(i));
+        if (i > size) return false;
         pos = 0;
       }
     }
@@ -2327,10 +2406,22 @@ bool Editor::incremental_search(bool backward) {
 // zsh's infernexthist: from two entries before `from` (the line being
 // edited is `from`) back, the first that is the line; the entry after it,
 // or -1.
+int Editor::local_step(int i, int n) const {
+  const auto& e = mHist.entries();
+  int size = static_cast<int>(e.size());
+  int dir = n < 0 ? -1 : 1;
+  for (int k = n * dir; k > 0; --k) {
+    do i += dir; while (i >= 0 and i < size and e[static_cast<s::size_t>(i)].foreign);
+    if (i < 0 or i > size) return -1;
+  }
+  return i;
+}
+
 int Editor::infer_next(int from) const {
   const auto& e = mHist.entries();
-  for (int i = s::min(from, static_cast<int>(e.size())) - 2; i >= 0; --i)
-    if (e[static_cast<s::size_t>(i)].text == mBuf.text) return i + 1;
+  for (int i = local_step(s::min(from, static_cast<int>(e.size())), -2); i >= 0;
+       i = local_step(i, -1))
+    if (e[static_cast<s::size_t>(i)].text == mBuf.text) return local_step(i, 1);
   return -1;
 }
 
@@ -2342,15 +2433,15 @@ bool Editor::w_infer_next_history() {
 }
 
 bool Editor::w_insert_last_word() {
-  int hist = static_cast<int>(mHist.entries().size()) - 1;
+  int hist = local_step(static_cast<int>(mHist.entries().size()), -1);
   bool again = mLastWidget == "insert-last-word"
            and mLastWordEnd <= mBuf.text.size() and mBuf.cursor == mLastWordEnd;
   if (again) {
-    hist = mLastWordHist - 1;
+    hist = local_step(mLastWordHist, -1);
     mBuf.erase(mLastWordStart, mLastWordEnd - mLastWordStart);
     mBuf.cursor = mLastWordStart;
   }
-  for (; hist >= 0; --hist) {
+  for (; hist >= 0; hist = local_step(hist, -1)) {
     vec<str> words = history_words(hist);
     if (words.empty()) continue;
     int n = mArg ? *mArg : 1;
@@ -2731,10 +2822,10 @@ bool Editor::w_vi_cmd_mode() {
   // Leaving insert mode: the cursor steps back onto the last character.
   if (mBuf.cursor > line_start(mBuf.cursor)) mBuf.cursor = prev_char(mBuf.text, mBuf.cursor);
   mUndoGroup = 0;
-  mBuf.overwrite = false;
+  mBuf.overwrite = mOpts.get(OPT_OVERSTRIKE);
   if (mViRecord and not mViReplaying) {
     mViLastChange = mViRecording;
-    mViRecord = false;
+    mViRecord = mViOpenInsert = false;
   }
   return true;
 }
@@ -2805,7 +2896,6 @@ bool Editor::w_vi_goto_column() {
   return true;
 }
 
-bool Editor::w_expand_word() { return use_tab() and w_self_insert(); }
 
 namespace {
 // zsh's quotename: special characters with a backslash.
@@ -3036,7 +3126,12 @@ bool Editor::w_end_of_list() {
   return true;
 }
 
-bool Editor::w_set_local_history() { return true; }
+// zsh's setlocalhistory: a numeric argument turns it on (not 0) or off,
+// none toggles it.
+bool Editor::w_set_local_history() {
+  mZle.local_history = mArg ? *mArg != 0 : not mZle.local_history;
+  return true;
+}
 
 bool Editor::w_split_undo() { return true; }
 
@@ -3158,7 +3253,7 @@ const umap<str, Editor::WidgetInfo>& Editor::widget_table() {
     {"kill-whole-line",                     {&Editor::w_kill_whole_line, KEEP}},
     {"kill-word",                           {&Editor::w_kill_word, KEEP}},
     {"list-choices",                        &Editor::w_list_choices},
-    {"list-expand",                         &Editor::w_expand_word},
+    {"list-expand",                         {&Editor::w_list_expand, KEEP}},
     {"magic-space",                         &Editor::w_magic_space},
     {"menu-complete",                       &Editor::w_menu_complete},
     {"menu-expand-or-complete",             &Editor::w_menu_complete},
@@ -3190,7 +3285,7 @@ const umap<str, Editor::WidgetInfo>& Editor::widget_table() {
     {"self-insert-unmeta",                  {&Editor::w_self_insert_unmeta, KEEP}},
     {"send-break",                          &Editor::w_send_break},
     {"set-mark-command",                    {&Editor::w_set_mark_command, PEND}},
-    {"spell-word",                          &Editor::w_expand_word},
+    {"spell-word",                          &Editor::w_spell_word},
     {"transpose-chars",                     &Editor::w_transpose_chars},
     {"transpose-words",                     &Editor::w_transpose_words},
     {"undefined-key",                       &Editor::w_undefined_key},

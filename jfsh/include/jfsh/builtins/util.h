@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdio>
 
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -30,6 +31,12 @@ int builtin_error(strv cmd, strv msg);
 // zsh's getkeystring with GETKEYS_SEP: the backslash escapes of a (p)
 // subscript flag's separator (`(pws:\t:)`).
 str unescape_sep(strv s);
+
+// zsh's reswdtab (hashtable.c): `in` and `always` aren't in it, the
+// typeset family is.
+s::span<const strv> reserved_words() noexcept;
+// One of them, not disabled.
+bool is_reserved_word(strv name);
 
 // A shell identifier: [A-Za-z_][A-Za-z0-9_]*.
 bool is_identifier(strv s) noexcept;

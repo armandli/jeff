@@ -104,6 +104,9 @@ struct ZleHooks {
   func<HookCall(const str& fn, const vec<str>& args)>     call_function;
   // Assigns scalar parameter `name` (zsh's setsparam): $ZLE_LINE_ABORTED.
   func<void(const str& name, const str& value)>           set_param;
+  // zsh's spckword for spell-word: `word` corrected, or as it was; `cmd`
+  // in command position, `lead` its `~`, `$` or `=` (else NUL).
+  func<str(const str& word, bool cmd, char lead)>         spell_word;
 };
 
 // zle -F: a descriptor watched while a line is read, and its handler.
@@ -149,6 +152,9 @@ struct Zle {
   // The terminal editors draw on (zsh's SHTTY/shout), opened by the shell
   // at startup; -1 for standard output.
   int                     tty_out         = -1;
+  // set-local-history: the history widgets pass over the lines other
+  // shells shared (zsh's hist_skip_flags with HIST_FOREIGN); for good.
+  bool                    local_history   = false;
   // $LASTWIDGET and $KEYS when the last read ended, for the next
   // editor's.
   str                     last_widget;

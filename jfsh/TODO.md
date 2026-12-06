@@ -7073,6 +7073,65 @@ output_highlight); hooks in `src/editor/editor.cpp`, drawing in
 - Tests: `EditorM16b.*` in `tests/editor_test.cpp`,
   `InteractiveM16b.ZleBracketedPasteIsSet`.
 
+**Phase 16c — done** (branch `jfsh-m16c-widgets`): 16b's leftovers and
+the widgets, checked against zsh 5.9 driven on a pty (`zsh -f -i`).
+- `$region_highlight`'s entries and the mark move with text inserted or
+  deleted before them (zsh's spaceinline and shiftchars, through
+  `LineBuffer::shifted`): undo, yank and kills too; a `P` entry counts
+  from `$PREDISPLAY`'s start, and one in deleted text goes to where the
+  text was (without the `$PREDISPLAY` length, as zsh has it).
+- The prompt's `%F`/`%K`/`%f`/`%k` (and `print -P`'s) are written with
+  `$zle_highlight`'s `*_code:` entries as zsh's set_colour_attribute
+  writes them: the standard sequence while the codes are zsh's own, the
+  entries read (allocate_colour_buffer) when a default or 24-bit colour
+  is written or the codes are custom (a new `PromptHooks::colour_code`).
+- set-local-history (a numeric argument sets it, none toggles it; it
+  stays from line to line): `$ZLE_STATE` says `localhistory`, and the
+  history widgets (up/down, history-search-*, history-beginning-search-*,
+  isearch, vi searches) pass over the lines SHARE_HISTORY read from other
+  shells (zsh's HIST_FOREIGN, `HistEntry::foreign`); insert-last-word,
+  infer-next-history and accept-line-and-down-history always do.  OVERSTRIKE starts
+  each line and vicmd in overwrite mode; vi-insert, vi-replace-chars and
+  the operators insert (zsh's insmode).
+- User widgets, ZLE hooks, `zle -F` handlers, the `zle -T` function and
+  completion functions leave `$?` and `$pipestatus` as they were (zsh's
+  doshfunc with noreturnval).  A read-only `$zle_bracketed_paste` makes
+  zsh/zle's boot an error that ends the command line; the builtin it was
+  autoloaded for doesn't run (status 1).
+- expand-word (`^X*`): the word's expansion whatever it is (zsh's
+  COMP_EXPAND, NULL_GLOB), a beep when nothing changes; list-expand
+  (`^Xg`): the expansion listed, the line kept; spell-word (`Esc-s`):
+  zsh's spckword (`src/exec/spell.cpp`: spdist, mindist, spname) on the
+  word at the cursor, which goes back unquoted with the cursor after it:
+  reserved words, aliases, functions, builtins and commands in command
+  position, a parameter after `$`, `=cmd`, files directory by directory
+  (`~` and `$x` prefixes expanded first), `$CORRECT_IGNORE`,
+  `$CORRECT_IGNORE_FILE`, `cdpath` under AUTO_CD.  (The reserved words
+  moved to `builtins/util.h`.)
+- Vi `.` with its own count: it replaces the change's count for good,
+  and a repeated operator takes it whatever its motion's; as zsh's
+  getvirange the change keeps mult1 * tmult, so `3dw` repeats as `9dw`.
+  The insert a vi line starts with is a change (`o` on an empty line,
+  else `i`, `a` or `R`); a yank is one too; `2dd` on fewer lines fails.
+  Keys read past a binding and pushed back are taken off the recorded
+  change (zsh's getkeymapcmd), so `cwZ<Esc>w.` no longer repeats the `w`.
+  A change in visual mode is recorded from its operator.  When
+  zle-line-init selects vicmd, the opening insert stays recorded (zsh's
+  vichgflag 1): no command is a change and `.` fails until an insert
+  ends.
+- `aa`/`ia` (select-a-shell-word, select-in-shell-word) are zsh's
+  selectargument: the lexer's words (a quoted string, `$(…)`, `${…}`,
+  `;` or `|` each one; a `(…)` group after the command word), counted
+  back from the one past the cursor (an array's `name=(` is a word, an
+  unclosed `$(` ends the words); `aa` takes the blanks before, `ia`
+  leaves them and the quotes (or `$'…'`, `$(…)`, `${…}`) out; in emacs
+  mode they set the region.
+- The plan's vi `:` ex commands (`:w`, `:q`, `:s/…/…/`, `:map`) don't
+  apply: zsh 5.9 has none (`:` is execute-named-cmd in vicmd, as in
+  jfsh).  The `menuselect` keymap is zsh/complist's menu selection,
+  phase 15d (see Left after 15c).
+- Tests: `EditorM16c.*` in `tests/editor_test.cpp`.
+
 **Left after 16a**
 - `zle-finish` (in the plan) and `$OLDKEYMAP` don't exist in zsh 5.9: the
   old keymap is `$1` of zle-keymap-select.
@@ -7088,25 +7147,29 @@ output_highlight); hooks in `src/editor/editor.cpp`, drawing in
   assignment shows (true of every ZLE special in jfsh).
 
 **Left after 16b**
-- `$region_highlight` entries aren't moved by text inserted or deleted
-  before them; zsh's spaceinline and shiftchars move them (`0 7` becomes
-  `0 8` after a character is typed in it).  (Seen comparing 16b.)
-- `$zle_highlight`'s `*_code:` entries are used for the line's colours
-  but not for the prompt's `%F`/`%K`, which zsh's set_colour_attribute
-  writes with them too.
-- `$ZLE_STATE` is always `globalhistory`: set-local-history does nothing
-  in jfsh.  A line doesn't start in overwrite mode under OVERSTRIKE
-  (zsh's `insmode = unset(OVERSTRIKE)`).
 - Assigning `$ISEARCHMATCH_START`/`_END` or `$SUFFIX_START`/`_END` does
   nothing (zsh 5.9 has no setter for them and crashes).
 
-**Widgets and keymaps**
-- `menuselect` keymap (from M15) and `expand-word`, `list-expand`,
-  `spell-word` fully implemented (M9 only beeps).
-- Vi `:` ex commands: `:w`, `:q`, `:wq`, `:q!`, `:s/.../.../`, `:set opt`,
-  `:map`.
-- Vi `.` repeat with its own count (not just the recorded one); `aa`/`ia`
-  shell-word text objects using the completion-side tokenizer.
+**Left after 16c**
+- spell-word: names as near as each other are taken in sorted order
+  within each table, zsh's in hash order (`eho` is `who` or `echo`).
+  The CORRECT and CORRECT_ALL options themselves (spckword asking with
+  `$SPROMPT`) are not done; `src/exec/spell.cpp` has the search.
+- expand-word, list-expand and expand-or-complete don't expand history
+  references first (zsh's doexpandhist).
+- list-expand's listing is drawn again by the next redraw; zsh's
+  (showinglist 0) is left on the screen and not redrawn.
+- `aa`/`ia` in a `for ((…))` and across a newline differ from zsh's
+  lexer (`for ((i=0;…` takes `i=0` and leaves the `;`).  `${(z)…}` splits
+  a `(a|b)` after the command word, where zsh's lexer gives one word.
+- insert-last-word goes on to the line before only right after itself
+  (`$LASTWIDGET`); zsh's also after other widgets, while the word it put
+  is still there before the cursor.
+- `zle complete-word` in a widget returns 0 when the completion function
+  returns non-zero after adding matches; zsh's returns 1 (also on main).
+- quote-region (and other region widgets) without a mark set do
+  nothing; zsh's mark starts at 0 (`'xy'c` from `xyc` with the cursor at
+  2).
 
 **Rendering**
 - SIGWINCH redraw of multi-row prompts fully reflowed, not just updated
@@ -7130,7 +7193,7 @@ output_highlight); hooks in `src/editor/editor.cpp`, drawing in
 - `tests/editor_test.cpp`: syntax highlight stays correct across edits;
   autosuggest doesn't leak past Enter.  (Hooks and `$region_highlight`:
   16a's `EditorM16.*`; the other ZLE parameters and `vared -i`/`-f`:
-  16b's `EditorM16b.*`.)
+  16b's `EditorM16b.*`; the widgets: 16c's `EditorM16c.*`.)
 
 ### M17. Remaining builtins, specials, history options, PRIVILEGED
 

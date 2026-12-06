@@ -47,6 +47,11 @@ struct PromptHooks {
   func<str()>     script_name;   // %N: the script, sourced file or function
   func<str()>     file_name;     // %x: the script or sourced file
   func<int()>     eval_depth;    // %e
+  // zsh's set_colour_attribute with $zle_highlight's *_code: entries: the
+  // sequence for palette colour `colour` (-1 the default) when the entries
+  // change it, empty for the standard one.  Called with -2 for a 24-bit
+  // colour, which is written as standard but reads the entries too.
+  func<str(int colour, bool fg)> colour_code;
 };
 
 struct PromptRenderer {
