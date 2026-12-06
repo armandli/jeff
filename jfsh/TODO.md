@@ -1916,7 +1916,7 @@ logout file, zshexit and HISTFILE in
   shell's clock on return. Reason: local specials are M17's.
 - `$funcfiletrace` and the other missing specials are M17's; zsh/datetime's
   `$EPOCHSECONDS` is loaded at startup (M10's decision; `zsh -f` doesn't).
-- PRIVILEGED doesn't skip the user's startup files (M17).
+- PRIVILEGED doesn't skip the user's startup files (M17; done in 17c).
 - A subshell that leaves by `exit` runs no `zshexit` hook; zsh's does (`(exit 4)` calls
   zexit, whose callhookfunc runs in the child). Reason: exit_child is M6's subshell exit
   path, without the hooks of the loop.
@@ -7639,7 +7639,142 @@ zsh 5.9 (`zsh -f -c`, script files, a pty for `-i -c`).
   (zsh shows the tie) and `Specials.UnsetKeepsTheSpecialMeaning` (was
   UnsetLosesTheSpecialMeaning) updated to zsh's output.
 
-**Left after 17b**
+**Phase 17c — done** (branch `jfsh-m17c-history-privileged`): 17b's
+approving review's minors, the small leftovers, the History options and
+PRIVILEGED, checked against zsh 5.9 (`zsh -f -c`, script files, `zsh -f
+-i` on a pty with `$HISTFILE`, `print -s`, `fc -R`/`-W`).
+- typeset after a name fails (zsh's errflag: every typeset_single error
+  is a zerr): the rest are still declared and assigned, silently, a number
+  value as 0 (zsh's matheval under errflag); a bad math value (`typeset -i
+  a=1+`) leaves 0, ends the line and doesn't fail typeset.  An array value
+  goes in only as its name is declared or as `typeset -T` ties it: not
+  after a bad option, nor with -p, -f or -m (the executor's assigning
+  loop after the builtin is gone).
+- A read-only side of a user's tie changes type made anew, still
+  read-only (and exported), a scalar's value carried to a number, the tie
+  and the other side gone; with the other side read-only too, zsh's
+  `read-only variable: OTHER` (status 0, the line ends).  `typeset -rT`
+  makes both sides read-only after the scalar's value, so an array value
+  is refused (`read-only variable: aa`); `typeset -T AA=x aa=(…)` is
+  `only one tied parameter can have value`.  `typeset AA` and `typeset
+  PATH` show a tie's scalar (read through its getter); a special array
+  (`$path`, `$argv`, `$pipestatus`, `$fpath`, …) can't change type.
+- `~[name]` and the `d` abbreviation from `zsh_directory_name` and
+  `$zsh_directory_name_functions` (zsh's subst_string_by_hook: the first
+  function that returns 0 with `$reply` an array; `$?` kept; `no directory
+  expansion: ~[x]` under NOMATCH): `~[a/b]rest` (the name runs to the
+  first `]`), in assignments after `:`; `%~`, `${(D)}`, `print -D` and
+  `dirs` take a `d` reply longer than what the table saves.  Completion's
+  `c` direction is left.
+- CHASE_LINKS: `~user` is the real path of the user's home (zsh's
+  xsymlink, for a home that doesn't exist the real path of what does).
+- `autoload -w file` says zsh's `can't open zwc file: file.zwc` or, for a
+  file that exists, `invalid zwc file: …` (jfsh reads no wordcode), status
+  1.
+- `zsystem flock` locks closed on exec (not `-e`) keep the last command
+  from running in place (zsh's fdtable_flocks: `ExecContext::flock_fds`).
+- History: HIST_EXPIRE_DUPS_FIRST as zsh's putoldhistentryontop — when
+  the history is full (HISTSIZE, and the file cut to SAVEHIST, which zsh
+  does by reading it back into a history that size), an older copy of a
+  line that comes again goes before the oldest line, found past at most
+  `$SAVEHIST` unique lines (so with SAVEHIST 0 or 1 it changes little);
+  room is made before a line comes in (prepnexthistent), loading and
+  sharing too.  HIST_LEX_WORDS: lines read from a file (`fc -R`, the
+  start; SHARE_HISTORY's reads always) are split at blanks for word
+  designators, `!?str?:%` and insert-last-word unless it was set when they
+  were read (zsh's histsplitwords).  HIST_SAVE_BY_COPY: every rewrite goes
+  to `file.new` (owner and mode kept, `rewriting … would change its
+  ownership`) renamed over the file under the lock; without it the file is
+  rewritten in place (through a symbolic link).  HIST_NO_FUNCTIONS: a line
+  whose first command is a function definition on its own (zsh's Z_SIMPLE
+  list: no `&`, redirection, `!` or `time`) stays only until the next line
+  (the interactive loop parses the line before the history write).
+- History file writes as zsh's savehistfile: at exit (also with
+  INC_APPEND_HISTORY/SHARE_HISTORY) what is left is appended, the exiting
+  line too, then the file is read back to SAVEHIST and rewritten (as
+  EXTENDED_HISTORY itself says, so SHARE_HISTORY's stamps go); without
+  APPEND_HISTORY the whole list is written, not cut to SAVEHIST.  `fc
+  -R`/`-W`/`-A` take the options as they are on that line.
+- PRIVILEGED (zsh's run_init_scripts): `-p` or `setopt privileged` reads
+  none of the user's files (`.jfshenv`, `.jfsh_profile`, `.jfshrc`,
+  `.jfsh_login`, and as zsh 5.9's binary does no `.jfsh_logout`), the
+  system ones still; `$PS4` isn't taken from the environment (zsh's
+  PM_DONTIMPORT_SUID) nor exported; a set-user-ID or set-group-ID start
+  turns it on; unsetting it (or `+p`) gives up the IDs as zsh's dosetopt
+  (group, supplementary groups as root, user; its `unsetopt` messages);
+  zsh/newuser isn't offered.  Not testable here as setuid.
+- Found already working (tests added): HIST_IGNORE_SPACE keeps the line
+  until the next one, so `!!` finds it (the M9 item); CSH_JUNKIE_HISTORY.
+- The plan was wrong, zsh followed: CSH_JUNKIE_HISTORY makes a lone `!`
+  (`!:2`, `!$`) the previous command rather than the last event looked at;
+  `!x` stays a prefix search.  HIST_EXPIRE_DUPS_FIRST works on HISTSIZE in
+  memory, bounded by SAVEHIST.  PRIVILEGED reads `/etc/zshenv` (jfsh's
+  system `jfshenv`) as always; there is no `/etc/zshenv.privileged`.
+  `$IFS` is never imported (already so), and nothing resets it on
+  assignment.
+- Matched zsh, deliberately not copied: `readonly BB bb` on a tie and then
+  `typeset -i bb` leaves zsh with a half-made tie (`typeset -rT BB bb=0`,
+  `typeset -ir bb=0`); jfsh leaves both as they were.  zsh 5.9's source
+  sources `.zlogout` under PRIVILEGED, its binary (`/bin/zsh`) doesn't;
+  jfsh follows the binary.  Unloading zsh/system closes jfsh's flock fds
+  (zsh keeps them, still locked).  zsh's default lock is a `.LOCK`
+  symlink (HIST_FCNTL_LOCK off); jfsh always takes an fcntl lock on the
+  file, which both shells' fcntl locks see (so with a HISTFILE in a
+  directory it can't write, zsh says `locking failed` and writes nothing,
+  jfsh appends and then can't rewrite by copy).  A line that begins with
+  a colon but isn't `: start:elapsed;` (`:x`, `: foo`, which jfsh builds
+  before 17c wrote unescaped) zsh reads as an empty entry and writes back
+  as an empty line; jfsh keeps it as it is (written back `\:x`), so such
+  files lose nothing on upgrade, and drops an empty `: start:elapsed;`
+  entry.  A file's last entry ending in a backslash right before the end
+  of the file is kept (`foo\`); zsh's readhistline drops it.  A negative
+  elapsed time (`: T:-3;`) is read as 0; zsh keeps -3.
+- Review round 1: a shell waiting for the history file's lock follows a
+  rewrite renamed over the path meanwhile (it locks again what the path
+  names, so its lines aren't written to the unlinked file); an exit for a
+  signal (SIGHUP, $TMOUT) only appends (zsh's HFILE_NO_REWRITE, also for
+  `fc -p` histories popped then); trimming and reading are linear without
+  HIST_EXPIRE_DUPS_FIRST and with it count copies once (200000 lines into
+  HISTSIZE 10000: 0.03 s, 2.2 s with the option, zsh 0.05 s and 7.9 s);
+  a read-only other side of a tie stops a change of type (`read-only
+  variable: aa`, status 0, the tie kept); `typeset -rT CC cc=(x y)` has
+  status 0; HIST_IGNORE_ALL_DUPS keeps the newest copy of lines read and
+  in the exit's read-back; the file escapes a leading `:` (`\:`) and
+  puts a blank after ending backslashes, and reads both back; a lock fd
+  closed by a redirection (`exec {fd}>&-`) no longer stops exec in
+  place (`ExecContext::flock_fds` holds the fds); a history file that
+  can't be written is told at exit (`failed to write history file F:
+  permission denied`; a read-only file is locked for reading, so a
+  rewrite by copy still works, as zsh's).
+- Review round 2: the file reader continues a line that ends in a
+  backslash before its newline whatever the number of backslashes (zsh's
+  readhistline), so `echo a \`⏎`b` survives the exit's read-back in every
+  mode and `fc -R` (checked byte for byte against zsh with 1–3 backslashes
+  before an embedded newline and at an entry's end, blanks after them,
+  plain/append/inc/share/extended, `fc -W/-A/-R`, and loading zsh's file);
+  a `: start:elapsed;` line is read as zsh's readhistfile reads it
+  (numbers in base 0, blanks before them), other `:` lines kept (review
+  round 3: files of earlier builds), and a line without a stamp is
+  stamped with the time it was read (zsh's `stim = tim`); the copy renamed over the file is
+  locked first, so the lock stays held until the save is done; a file of
+  another owner says `-- skipped` under an APPEND_HISTORY kind of option.
+- Tests: `BuiltinsM17c.*` in `tests/builtins_test.cpp`
+  (ANameThatFailsSilencesTheRest, TiesAndSpecialArrays,
+  DynamicNamedDirectories, ChaseLinksForAUsersHome,
+  AutoloadZwcFilesAndFlockFds), `HistoryM17c.*` in `tests/history_test.cpp`
+  (ExpireDupsFirstInMemory, ExpireDupsFirstCutsTheFile, SaveByCopy,
+  LexWordsForLinesReadFromAFile, TransientEntriesAndCshJunkie,
+  AWaitingWriterFollowsARename, NoRewriteOnlyAppends,
+  IgnoreAllDupsAndEscapesInTheFile, ReadingABigFileIsLinear,
+  BackslashesBeforeANewlineRoundTrip, ColonLinesOfEarlierBuildsSurvive) and
+  `tests/interactive_test.cpp` (NoFunctionsKeepsADefinitionUntilTheNextLine,
+  HangupAppendsAndFailuresAreTold),
+  `PrivilegedM17c.*` in the new `tests/privileged_test.cpp`
+  (NoUserStartupFiles, EnvironmentAndTheOption);
+  `HistoryFile.B39ExtendedAndMultiLineEntries` sets EXTENDED_HISTORY
+  itself (the exit rewrite writes as that option says).
+
+**Left after 17c** (M17's open items, all bound elsewhere)
 - NOTIFY while the shell waits for a foreground job: zsh prints a
   background job's done line (and its $REPORTTIME line) at once, from its
   SIGCHLD handler (`/bin/sleep 0.3 & /bin/sleep 1; echo fg` on a pty);
@@ -7649,35 +7784,23 @@ zsh 5.9 (`zsh -f -c`, script files, a pty for `-i -c`).
   runs their notices and the CHLD trap in the middle of the foreground
   wait, which changes how traps and SIGHUP are handled while waiting:
   left for M19 (async traps), with M14's open "Under NOTIFY zsh reports
-  each job as it ends, also during a foreground command".  Also there: after ^Z and `bg` of a timed
-  job zsh's done line says `done time /bin/sleep N` (and it prints the
-  `suspended` line twice); jfsh says `done /bin/sleep N` once.
-- `zsh_directory_name` (dynamic named directories, `~[…]`) and
-  CHASE_LINKS for a user's home in `~user` are not done.
+  each job as it ends, also during a foreground command".  Also there:
+  after ^Z and `bg` of a timed job zsh's done line says `done time
+  /bin/sleep N` (and it prints the `suspended` line twice); jfsh says
+  `done /bin/sleep N` once.
+- `time coproc …` is still a parse error (coproc is M19).
+- `read -p`, `print -p`, `read -u p`, `print -u p` with a coprocess and
+  `typeset -n` namerefs: M19 (see "Builtins (left after 17a)").
+- `autoload -w` can't load `.zwc` files until there is a `zcompile`
+  (wordcode files); it only gives zsh's errors.
+- zsh_directory_name's `c` direction (completing `~[`) is left to the
+  completion work.
 - `$REPORTTIME`/`$REPORTMEMORY` are looked up (two hash lookups) for each
   pipeline to decide whether to watch it; negligible next to a fork, so
   not cached.
-- `autoload -w` (which an M7 note put here) needs `.zwc` files, and
-  jfsh has no `zcompile`: `autoload -w x` succeeds silently where zsh
-  says `can't open zwc file: x.zwc`.  Belongs with zcompile.
-- `zsystem flock` fds (zsh's fdtable_flocks) don't keep a last command
-  from running in place.
-- `time coproc …` is still a parse error (coproc is M19).
-
-**History options**
-- `HIST_EXPIRE_DUPS_FIRST`: when trimming to `$SAVEHIST`, drop duplicates
-  before unique lines.
-- `HIST_LEX_WORDS`: lex-based word splitting for `fc` / `!$`.
-- `HIST_SAVE_BY_COPY`: write to a temp file and rename under the lock.
-- `HIST_NO_FUNCTIONS`: don't save a function-definition line.
-- `CSH_JUNKIE_HISTORY`: `!x` is `!?x?`, not `!x*`.
-- `HIST_IGNORE_SPACE` keeps the line until the next prompt so `!!` still
-  finds it (M9 left item).
-
-**PRIVILEGED mode**
-- Under `-p` / `PRIVILEGED`, do not read the user's rc files; use
-  `/etc/zshenv.privileged` if present, else `/etc/zshenv`.
-- Drop `IFS` back to the default at startup and after assignment.
+- Not done, seen on the way: `typeset -T PATH path=(…)` in a function
+  leaves `$PATH` empty after it returns (zsh gives the outer value back);
+  zsh's `zshaddhistory` hook isn't run.
 
 **Tests**
 - `tests/builtins_test.cpp`, `tests/vars_test.cpp`, `tests/history_test.cpp`,

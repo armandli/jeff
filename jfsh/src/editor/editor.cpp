@@ -1978,7 +1978,13 @@ bool Editor::history_matches(int index, strv prefix) const {
 vec<str> Editor::history_words(int index) const {
   const auto& e = mHist.entries();
   if (index < 0 or index >= static_cast<int>(e.size())) return {};
-  return HistoryManager::split_words(e[static_cast<s::size_t>(index)].text);
+  // The entry's words as zsh keeps them (he->words): a file's split at
+  // blanks without HIST_LEX_WORDS.
+  const HistEntry& entry = e[static_cast<s::size_t>(index)];
+  vec<str> words;
+  for (auto [b, end] : HistoryManager::entry_words(entry))
+    words.push_back(entry.text.substr(b, end - b));
+  return words;
 }
 
 // zsh's upline and downline: `n` lines up or down, to the column the

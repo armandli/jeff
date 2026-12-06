@@ -2663,5 +2663,178 @@ TEST(VarsM17b, AssigningUsername) {
   });
 }
 
+
+// ---- M17 phase 17c ----------------------------------------------------------
+
+TEST(BuiltinsM17c, ANameThatFailsSilencesTheRest) {
+  // zsh's errflag: after one name fails typeset declares and assigns the
+  // rest without a word, a number value as 0; an array value is assigned
+  // as its name is declared, not after a bad name or with -m (zsh 5.9).
+  expect_cases({
+    {"typeset -r x=1; typeset -i x=(2) y=(4); echo no",
+     "",
+     "jfsh:typeset:1: x: can't assign array value to non-array\n"},
+    {"typeset -ra x=(1); typeset -i y=(3) x=(2); echo no",
+     "",
+     "jfsh:typeset:1: y: inconsistent type for assignment\n"},
+    {"typeset -r x=1; eval 'typeset -i x=(2) y=4 z=(5)'; typeset -p y; echo ${z-unset}",
+     "typeset -i y=0\nunset\n",
+     "(eval):typeset:1: x: can't assign array value to non-array\n"},
+    {"typeset -r x=1; eval 'typeset x=3 y=(4) z=5'; echo $?; typeset -p y z",
+     "1\ntypeset -a y=( 4 )\ntypeset z=5\n",
+     "(eval):1: read-only variable: x\n"},
+    {"typeset -r r=(1); eval 'typeset a=(1) -r r=(2) b=(3) -i c=4'; typeset -p a b r c",
+     "typeset -a a=( 1 )\ntypeset -a b=( 3 )\ntypeset -ar r=( 1 )\ntypeset c=4\n",
+     "(eval):typeset:1: not valid in this context: -r\n"},
+    {"typeset -r r=1; eval 'typeset -A r=(2) b=(3 4) c=4 d'; typeset -p b d; echo ${c-unset}",
+     "typeset -A b=( [3]=4 )\ntypeset -A d=( )\nunset\n",
+     "(eval):1: bad set of key/value pairs for associative array\n"},
+    {"typeset 1a 2b; echo no",
+     "",
+     "jfsh:typeset:1: not an identifier: 1a\n"},
+    {"eval 'typeset -i a=1+ b'; echo $? $a $b; eval 'typeset -F f=1+'; echo $f",
+     "1 0 0\n0.0000000000\n",
+     "(eval):1: bad math expression: operand expected at end of string\n"
+     "(eval):1: bad math expression: operand expected at end of string\n"},
+    {"f() { typeset -i a=1+; echo in }; f; echo $?",
+     "",
+     "f: bad math expression: operand expected at end of string\n"},
+    {"typeset -m a=(1); typeset +m b=(1); typeset -p a b",
+     "",
+     "jfsh:typeset:1: no such variable: a\njfsh:typeset:1: no such variable: b\n"},
+  });
+}
+
+TEST(BuiltinsM17c, TiesAndSpecialArrays) {
+  // A read-only side of a user's tie changes type made anew (the tie and
+  // the other side gone); a read-only other side can't go.  -rT makes both
+  // sides read-only, before an array value; `typeset AA` shows a tie's
+  // scalar; a special array keeps its type (zsh 5.9).
+  expect_cases({
+    {"typeset -T AA aa=(a b); readonly aa; typeset -i aa; echo $?; typeset -p aa; echo ${AA-gone}",
+     "0\ntypeset -ir aa=0\ngone\n",
+     ""},
+    {"typeset -T AA aa=(12); readonly AA; typeset -i AA; typeset -p AA; echo ${aa-gone}",
+     "typeset -ir AA=12\ngone\n",
+     ""},
+    {"typeset -T AA aa=(a b); export AA; readonly AA; typeset -F AA=4; typeset -p AA",
+     "export -Fr AA=4.0000000000\n",
+     ""},
+    // (zsh then shows a half-made tie; jfsh leaves both as they were.)
+    {"typeset -T BB bb=(a); readonly BB bb; eval 'typeset -i bb'; echo $?",
+     "1\n",
+     "(eval):1: read-only variable: BB\n"},
+    {"eval 'typeset -rT AA aa=(a b)'; echo $?; typeset -p AA aa",
+     "1\ntypeset -rT AA aa=(  )\ntypeset -arT AA aa=(  )\n",
+     "(eval):1: read-only variable: aa\n"},
+    {"typeset -rT AA=x:y aa; typeset -p AA aa",
+     "typeset -rT AA aa=( x y )\ntypeset -arT AA aa=( x y )\n",
+     ""},
+    // (Review round 1: a read-only other side stops a change of type.)
+    {"typeset -T AA aa=(a b); readonly aa; typeset -i AA; echo no",
+     "",
+     "jfsh:1: read-only variable: aa\n"},
+    {"typeset -T AA aa=(a b); readonly aa; typeset -F AA; echo no",
+     "",
+     "jfsh:1: read-only variable: aa\n"},
+    {"typeset -T AA aa=(a b); readonly AA; typeset -i aa; echo no",
+     "",
+     "jfsh:1: read-only variable: AA\n"},
+    {"typeset -T AA=x aa=(a b); echo no",
+     "",
+     "jfsh:typeset:1: only one tied parameter can have value: AA\n"},
+    {"typeset -T AA aa=(a b); typeset AA",
+     "AA=a:b\n",
+     ""},
+    {"f() { local -A argv; }; f; echo no",
+     "",
+     "f:local: argv: can't change type of a special parameter\n"},
+    {"typeset -a path; echo $?",
+     "0\n",
+     ""},
+  });
+  // $path and $PATH as the shell has them; a special pair takes its value
+  // as a user's tie does.
+  EXPECT_EQ(run_binary("path=(/bin); typeset PATH"), (s::pair<str, int>{"PATH=/bin\n", 0}));
+  EXPECT_EQ(run_binary("typeset -T FPATH fpath=(/a /b); echo $FPATH"),
+            (s::pair<str, int>{"/a:/b\n", 0}));
+  // The refused array value of `-rT` leaves status 0 (zsh's zerr).
+  EXPECT_EQ(run_binary("typeset -rT CC cc=(x y)"),
+            (s::pair<str, int>{"jfsh:1: read-only variable: cc\n", 0}));
+  EXPECT_EQ(run_binary("typeset -T AA aa=(a b); readonly aa; typeset -i AA"),
+            (s::pair<str, int>{"jfsh:1: read-only variable: aa\n", 0}));
+  EXPECT_EQ(run_binary("typeset -i path; echo no"),
+            (s::pair<str, int>{"jfsh:typeset:1: path: can't change type of a special parameter\n",
+                               1}));
+}
+
+TEST(BuiltinsM17c, DynamicNamedDirectories) {
+  // zsh_directory_name and $zsh_directory_name_functions (zsh's
+  // subst_string_by_hook): `n` for ~[name], `d` for the abbreviation; the
+  // first that returns 0 with $reply an array; $? stays (zsh 5.9).
+  expect_cases({
+    {"zsh_directory_name() { [[ $1 == n && $2 == foo ]] && { reply=(/tmp/foo); return 0 }; "
+     "[[ $1 == d && $2 == /tmp/foo* ]] && { reply=(foo 8); return 0 }; return 1 }; "
+     "echo ~[foo] ~[foo]/x ~[foo]bar; a=~[foo]:~[foo]; echo $a; echo ${(D):-/tmp/foo/sub}; "
+     "print -D /tmp/foo/sub /tmp/foobar; echo \"~[foo]\" ~\"[foo]\"; echo ~[nope]; echo after",
+     "/tmp/foo /tmp/foo/x /tmp/foobar\n/tmp/foo:/tmp/foo\n~[foo]/sub\n~[foo]/sub ~[foo]bar\n"
+     "~[foo] ~[foo]\n",
+     "jfsh:1: no directory expansion: ~[nope]\n"},
+    {"h1() { [[ $1 == n && $2 == a ]] && { reply=(/A); return 0 }; return 1 }; "
+     "h2() { [[ $1 == n ]] && { reply=(/B extra); return 0 }; "
+     "[[ $1 == d && $2 == /B* ]] && { reply=(bee 2); return 0 }; return 1 }; "
+     "zsh_directory_name_functions=(h1 nosuch h2); echo ~[a] ~[b]/x; print -D /B/x /A/y; "
+     "false; echo ~[a] $?; setopt nonomatch; echo ~[zz]; HOME=/B; print -D /B/x; "
+     "hash -d BB=/B/x; print -D /B/x/y",
+     "/A /B/x\n~[bee]/x /A/y\n/A 1\n/B\n~/x\n~/x/y\n",
+     ""},
+    {"zsh_directory_name() { reply=/S; return 0 }; echo ~[b]",
+     "",
+     "jfsh:1: no directory expansion: ~[b]\n"},
+    {"zsh_directory_name() { echo called $1 $2 >&2; return 1 }; echo ~[a/b]x",
+     "",
+     "called n a/b\njfsh:1: no directory expansion: ~[a/b]\n"},
+  });
+}
+
+TEST(BuiltinsM17c, ChaseLinksForAUsersHome) {
+  // Under CHASE_LINKS ~user is the real path of the user's home (zsh's
+  // xsymlink: macOS's /var/root is /private/var/root).
+  struct passwd* pw = ::getpwnam("root");
+  ASSERT_NE(pw, nullptr);
+  str home = pw->pw_dir;
+  char buf[PATH_MAX];
+  str chased = ::realpath(home.c_str(), buf) ? str(buf) : home;
+  Shell sh;
+  EXPECT_EQ(sh.run("echo ~root/x").out, home + "/x\n");
+  EXPECT_EQ(sh.run("setopt chaselinks; echo ~root/x").out, chased + "/x\n");
+}
+
+TEST(BuiltinsM17c, AutoloadZwcFilesAndFlockFds) {
+  // `autoload -w` reads `.zwc` files, which jfsh can't (zsh's messages);
+  // a lock zsystem flock holds keeps a subshell's last command from
+  // running in its place, unless it is -e (left open across exec) or
+  // given back (zsh's fdtable_flocks).
+  TempDir dir;
+  auto bad = dir.file("bad.zwc", "not wordcode", sf::perms::owner_all);
+  Shell sh;
+  auto r = sh.run("autoload -w /nonexistent/x; echo $?; autoload -w /nonexistent/y.zwc z; "
+                  "echo $?; autoload -w " + (dir.path / "bad").string() + "; echo $?");
+  EXPECT_EQ(r.out, "1\n1\n1\n");
+  EXPECT_EQ(r.err, "jfsh:autoload:1: can't open zwc file: /nonexistent/x.zwc\n"
+                   "jfsh:autoload:1: can't open zwc file: /nonexistent/y.zwc\n"
+                   "jfsh:autoload:1: can't open zwc file: z.zwc\n"
+                   "jfsh:autoload:1: invalid zwc file: " + bad.string() + "\n");
+  str test = "p=$sysparams[pid]; /bin/sh -c \"[ \\$PPID = $p ] && echo forked || echo inplace\"";
+  // (A lock fd closed by a redirection isn't counted any more: zsh's
+  // zclose.)
+  r = sh.run("zmodload zsh/system; ( zsystem flock /dev/null; " + test + " ); "
+             "( zsystem flock -e /dev/null; " + test + " ); "
+             "( zsystem flock -f fd /dev/null; zsystem flock -u $fd; " + test + " ); "
+             "( zsystem flock -f fd /dev/null; exec {fd}>&-; " + test + " )");
+  EXPECT_EQ(r.out, "forked\ninplace\ninplace\ninplace\n");
+  EXPECT_EQ(r.err, "");
+}
+
 }  // namespace
 }  // namespace jfsh

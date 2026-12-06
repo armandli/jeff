@@ -165,7 +165,8 @@ bool fc_pop(ExecContext& ctx) {
     auto opts = ctx.history->options();
     opts.savehist = static_cast<int>(s::strtol(value("SAVEHIST").c_str(), nullptr, 10));
     ctx.history->set_options(opts);
-    if (auto r = ctx.history->save(file); not r)
+    // (An exit for a signal doesn't rewrite it: HFILE_NO_REWRITE.)
+    if (auto r = ctx.history->save(file, HistSave::Options, false, ctx.signal_exit); not r)
       zwarn(r.error().message);
   }
   ctx.history->pop_stack();
@@ -209,6 +210,8 @@ int fc_common(vec<str>& args, ExecContext& ctx, bool list_mode) {
       if (auto p = ctx.params.lookup("HISTFILE"); p and p->get().is_set()) file = p->get().scalar();
     if (file.empty()) return builtin_error(cmd, "no history file");
     bool skip_old = o.has('I');
+    // The options as they are now (HIST_LEX_WORDS, HIST_SAVE_BY_COPY, …).
+    hist.set_options(history_options(ctx));
     auto r = o.has('R') ? hist.load(file, skip_old)
            : hist.save(file, o.has('A') ? HistSave::Append : HistSave::Rewrite, skip_old);
     // zsh's savehistfile reports with zerr and fc goes on with 0.

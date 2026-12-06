@@ -31,6 +31,10 @@ struct HistEntry {
   bool        transient = false;
   // Another shell's, read by SHARE_HISTORY (zsh's HIST_FOREIGN).
   bool        foreign   = false;
+  // Read from a file without HIST_LEX_WORDS (or by SHARE_HISTORY): its
+  // words are split at blanks, not as the lexer reads them (zsh's
+  // histsplitwords).
+  bool        blank_words = false;
 };
 
 struct HistOptions {
@@ -52,6 +56,9 @@ struct HistOptions {
   bool verify        = false;
   bool bang          = true;   // BANG_HIST
   bool csh_junkie    = false;  // CSH_JUNKIE_HISTORY
+  bool expire_dups_first = false;  // HIST_EXPIRE_DUPS_FIRST
+  bool lex_words     = false;  // HIST_LEX_WORDS
+  bool save_by_copy  = true;   // HIST_SAVE_BY_COPY
   bool comments      = false;  // INTERACTIVE_COMMENTS: `#` at a word's start
   bool fcntl_lock    = true;   // HIST_FCNTL_LOCK
   str  histchars     = "!^#";  // bang, quick substitution, comment
@@ -187,7 +194,10 @@ struct HistoryManager {
   Result<void> load(strv path, bool skip_old = false);
   // zsh's savehistfile; `skip_old` (fc -WI, fc -AI, HFILE_SKIPOLD) writes
   // only the entries not read or written yet.
-  Result<void> save(strv path, HistSave mode = HistSave::Options, bool skip_old = false);
+  // `no_rewrite` (zsh's HFILE_NO_REWRITE, an exit for a signal): appended
+  // to, never read back and rewritten.
+  Result<void> save(strv path, HistSave mode = HistSave::Options, bool skip_old = false,
+                    bool no_rewrite = false);
   // SHARE_HISTORY: reads what other shells appended to the file since we
   // last read or wrote it.
   Result<void> sync(strv path);
@@ -211,10 +221,10 @@ struct HistoryManager {
   void set_command_lookup(CommandLookup f) { mFindCommand = s::move(f); }
 
   const HistOptions& options() const noexcept { return mOpts; }
-  // Marks entry `num` as written (one that is never to be).
-  void mark_written(s::uint32_t num) {
-    for (auto& e : mEntries)
-      if (e.num == num) e.saved = true;
+  // Keeps entry `num`, the newest, only until the next line comes (zsh's
+  // HIST_TMPSTORE): HIST_NO_FUNCTIONS's function definitions.
+  void make_transient(s::uint32_t num) {
+    if (not mEntries.empty() and mEntries.back().num == num) mEntries.back().transient = true;
   }
   void set_options(HistOptions opts) {
     mOpts = s::move(opts);
@@ -227,10 +237,18 @@ struct HistoryManager {
   static vec<str> split_words(strv text);
   // Where those words are in `text`, [begin, end) each.
   static vec<s::pair<s::size_t, s::size_t>> word_positions(strv text);
+  // An entry's words, as word designators see them: word_positions, or
+  // for one with `blank_words` the runs between blanks.
+  static vec<s::pair<s::size_t, s::size_t>> entry_words(const HistEntry& e);
 
 protected:
   bool should_suppress(strv text) const noexcept;
+  // Down to $HISTSIZE (zsh's resizehistents).
   void trim_to_limit();
+  // A new entry, with room made for it first (zsh's prepnexthistent).
+  void push_entry(HistEntry e);
+  // Several, each as push_entry adds it.
+  void push_entries(vec<HistEntry> incoming);
   // Parses history-file text into entries (marked saved).
   vec<HistEntry> parse_file(strv data) const;
   str format_entry(const HistEntry& e, bool extended) const;

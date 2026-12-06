@@ -1,6 +1,7 @@
 #include <jfsh/core/nameddir.h>
 
 #include <climits>
+#include <cstdlib>
 
 #include <algorithm>
 
@@ -61,6 +62,16 @@ opt<NamedDirs::Prefix> NamedDirs::find_prefix(strv path, strv home) const {
     best = Prefix{"~" + name, e.dir.size()};
     saved = diff;
     best_name = &name;
+  }
+  // zsh_directory_name's `d`: $reply is the name and the length of the
+  // prefix it stands for, used when that is longer than what the best so
+  // far saves (as zsh's finddir compares them).
+  if (dynamic) {
+    if (auto r = dynamic("d", path); r and r->size() >= 2) {
+      long len = s::strtol((*r)[1].c_str(), nullptr, 10);
+      if (len > saved)
+        best = Prefix{"~[" + (*r)[0] + "]", s::min(static_cast<s::size_t>(len), path.size())};
+    }
   }
   return best;
 }

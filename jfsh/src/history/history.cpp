@@ -43,6 +43,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <deque>
 
 #include <jfsh/core/aliases.h>
 
@@ -85,16 +86,45 @@ ShellError hist_error(str msg) {
   return ShellError{ErrorKind::ExecError, s::move(msg)};
 }
 
+// zsh's %e: strerror with its first letter in lower case.
+str lowered_strerror(int err) {
+  str w = s::strerror(err);
+  if (not w.empty()) w[0] = static_cast<char>(s::tolower(static_cast<unsigned char>(w[0])));
+  return w;
+}
+
 // An open, locked history file; unlocked and closed when it goes away.
 struct LockedFile {
-  int fd = -1;
+  int  fd = -1;
+  // Opened to write but only readable (mode 444): locked for reading, so a
+  // rewrite by copy still works and an append says why it can't (zsh's
+  // savehistfile opens the file to write apart from its lock).
+  bool read_only = false;
+  // Takes `fd` over, as it is.
+  explicit LockedFile(int open_fd) noexcept : fd(open_fd) {}
+  // The lock is taken on the file the path names once it is held: another
+  // shell may rename a rewritten file over the path while this one waits
+  // (HIST_SAVE_BY_COPY), and what is written to the old one would be lost;
+  // then the path is opened and locked again.
   LockedFile(strv path, bool write, bool lock) {
-    fd = ::open(str(path).c_str(), write ? O_RDWR | O_CREAT | O_CLOEXEC : O_RDONLY | O_CLOEXEC, 0600);
-    if (fd < 0 or not lock) return;
-    struct flock fl{};
-    fl.l_type   = static_cast<short>(write ? F_WRLCK : F_RDLCK);
-    fl.l_whence = SEEK_SET;
-    while (::fcntl(fd, F_SETLKW, &fl) < 0 and errno == EINTR) {}
+    str file(path);
+    int flags = write ? O_RDWR | O_CREAT | O_CLOEXEC : O_RDONLY | O_CLOEXEC;
+    for (int tries = 0;; ++tries) {
+      fd = ::open(file.c_str(), flags, 0600);
+      read_only = write and fd < 0 and errno == EACCES;
+      if (read_only) fd = ::open(file.c_str(), O_RDONLY | O_CLOEXEC);
+      if (fd < 0 or not lock) return;
+      struct flock fl{};
+      fl.l_type   = static_cast<short>(write and not read_only ? F_WRLCK : F_RDLCK);
+      fl.l_whence = SEEK_SET;
+      while (::fcntl(fd, F_SETLKW, &fl) < 0 and errno == EINTR) {}
+      struct stat held{}, named{};
+      if (tries >= 100 or ::fstat(fd, &held) != 0
+          or (::stat(file.c_str(), &named) == 0 and held.st_dev == named.st_dev
+              and held.st_ino == named.st_ino))
+        return;
+      ::close(fd);
+    }
   }
   ~LockedFile() { if (fd >= 0) ::close(fd); }   // closing drops the lock
   LockedFile(const LockedFile&) = delete;
@@ -126,6 +156,55 @@ struct LockedFile {
     return ::fstat(fd, &st) == 0 ? st.st_size : 0;
   }
 };
+
+// The locked file's text replaced by `data` (zsh's savehistfile without
+// HFILE_APPEND).  Under HIST_SAVE_BY_COPY it is written to `path.new`,
+// with the old file's owner and mode, and renamed over it while the lock
+// is held, and locked before that so the lock goes on with it; `f` then
+// holds the new file.  Else it is rewritten in place.  `appending` (an
+// APPEND_HISTORY kind of option is set) picks zsh's word for a file of
+// another owner.
+Result<void> replace_file(LockedFile& f, strv path, strv data, bool by_copy, bool appending) {
+  auto fail = [](str msg) { return s::unexpected(ShellError{ErrorKind::ExecError, s::move(msg)}); };
+  auto why = [] { return lowered_strerror(errno); };
+  str file(path);
+  if (not by_copy) {
+    if (f.read_only) return fail("failed to write history file " + file + ": "
+                                 + lowered_strerror(EACCES));
+    if (::ftruncate(f.fd, 0) != 0 or ::lseek(f.fd, 0, SEEK_SET) < 0 or not f.write_all(data))
+      return fail("failed to write history file " + file + ": " + why());
+    return {};
+  }
+  str tmp = file + ".new";
+  if (::unlink(tmp.c_str()) < 0 and errno != ENOENT)
+    return fail("failed to write history file " + tmp + ": " + why());
+  struct stat old{};
+  bool old_exists = ::stat(file.c_str(), &old) == 0;
+  uid_t euid = ::geteuid();
+  if (old_exists and euid != 0 and old.st_uid != euid)
+    return fail("rewriting " + file + " would change its ownership -- "
+                + (appending ? "skipped" : "history not saved"));
+  int fd = ::open(tmp.c_str(), O_CREAT | O_WRONLY | O_EXCL | O_CLOEXEC, 0600);
+  if (fd < 0) return fail("failed to write history file " + tmp + ": " + why());
+  if (old_exists) {
+    (void)::fchown(fd, old.st_uid, old.st_gid);
+    (void)::fchmod(fd, old.st_mode);
+  }
+  LockedFile out(fd);
+  if (not out.write_all(data)) return fail("failed to write history file " + tmp + ": " + why());
+  // Locked before it takes the path: a shell waiting for the lock gets it
+  // (on the file renamed over, then on this one) only once this save is
+  // done, so what it appends is read as theirs.
+  struct flock fl{};
+  fl.l_type   = F_WRLCK;
+  fl.l_whence = SEEK_SET;
+  (void)::fcntl(fd, F_SETLK, &fl);
+  if (::rename(tmp.c_str(), file.c_str()) < 0) return fail("can't rename " + tmp + " to $HISTFILE");
+  // The old file's lock goes with its fd (zsh closes flock_fd).
+  s::swap(f.fd, out.fd);
+  f.read_only = false;
+  return {};
+}
 
 bool is_blank(char c) { return c == ' ' or c == '\t' or c == '\n'; }
 
@@ -212,11 +291,149 @@ bool HistoryManager::should_suppress(strv text) const noexcept {
   return mOpts.no_store and is_history_command(text);
 }
 
+namespace {
+
+// An entry with the count of the entries that have its text (a node of
+// the map, which stays where it is), so the scan below needn't hash.
+struct Counted {
+  HistEntry entry;
+  int*      copies = nullptr;
+};
+
+// The entries of `list` counted in `copies`.
+s::deque<Counted> counted(vec<HistEntry>& list, umap<str, int>& copies) {
+  s::deque<Counted> out;
+  for (auto& e : list) {
+    int* n = &copies[e.text];
+    ++*n;
+    out.push_back({s::move(e), n});
+  }
+  return out;
+}
+
+vec<HistEntry> uncounted(s::deque<Counted>& list) {
+  vec<HistEntry> out;
+  out.reserve(list.size());
+  for (auto& c : list) out.push_back(s::move(c.entry));
+  return out;
+}
+
+// zsh's putoldhistentryontop with HIST_EXPIRE_DUPS_FIRST, down to `limit`
+// entries: an older copy of a line that comes again later (zsh's
+// HIST_DUP) goes before the oldest line, looked for past at most `budget`
+// unique entries ($SAVEHIST) in all, from where the last one was found;
+// once that runs out, the oldest.  Scanning from the oldest, the first
+// entry whose text more than one has is an older copy.
+void expire_dups(s::deque<Counted>& list, s::size_t limit, long budget, umap<str, int>& copies) {
+  s::size_t pos = 0;
+  bool oldest_only = false;
+  while (list.size() > limit) {
+    s::size_t victim = 0;
+    if (not oldest_only) {
+      s::size_t i = pos;
+      while (*list[i].copies < 2) {
+        if (budget-- <= 0 or i + 1 == list.size()) {
+          oldest_only = true;
+          break;
+        }
+        ++i;
+      }
+      if (not oldest_only) victim = pos = i;
+    }
+    auto it = list.begin() + static_cast<s::ptrdiff_t>(victim);
+    if (--*it->copies == 0) copies.erase(it->entry.text);
+    list.erase(it);
+  }
+}
+
+// `incoming` added to `list` one by one with room made for each first, as
+// zsh's prepnexthistent does (so a line coming in isn't a later copy
+// yet), to at most `limit` entries.  Without HIST_EXPIRE_DUPS_FIRST the
+// oldest go, in one go.
+void append_entries(vec<HistEntry>& list, vec<HistEntry> incoming, s::size_t limit,
+                    bool dups_first, long budget) {
+  limit = s::max<s::size_t>(limit, 1);
+  if (not dups_first) {
+    s::size_t total = list.size() + incoming.size();
+    if (total > limit) {
+      s::size_t drop = total - limit;
+      s::size_t from_list = s::min(drop, list.size());
+      list.erase(list.begin(), list.begin() + static_cast<s::ptrdiff_t>(from_list));
+      incoming.erase(incoming.begin(),
+                     incoming.begin() + static_cast<s::ptrdiff_t>(drop - from_list));
+    }
+    list.insert(list.end(), s::make_move_iterator(incoming.begin()),
+                s::make_move_iterator(incoming.end()));
+    return;
+  }
+  umap<str, int> copies;
+  s::deque<Counted> d = counted(list, copies);
+  for (auto& e : incoming) {
+    if (d.size() >= limit) expire_dups(d, limit - 1, budget, copies);
+    int* n = &copies[e.text];
+    ++*n;
+    d.push_back({s::move(e), n});
+  }
+  list = uncounted(d);
+}
+
+// `list` read into a history of `limit` entries, as zsh's savehistfile
+// reads the file back to cut it to $SAVEHIST.
+vec<HistEntry> read_into(vec<HistEntry> list, s::size_t limit, bool dups_first, long budget) {
+  if (list.size() <= limit) return list;
+  vec<HistEntry> out;
+  if (limit == 0) return out;
+  append_entries(out, s::move(list), limit, dups_first, budget);
+  return out;
+}
+
+// HIST_IGNORE_ALL_DUPS on lines read (zsh's addhistnode): only the newest
+// copy of each stays.
+void keep_newest_copies(vec<HistEntry>& list) {
+  uset<strv> seen;
+  vec<bool> drop(list.size());
+  bool any = false;
+  for (s::size_t i = list.size(); i-- > 0;)
+    if (not seen.insert(list[i].text).second) drop[i] = any = true;
+  if (not any) return;
+  vec<HistEntry> kept;
+  kept.reserve(seen.size());
+  for (s::size_t i = 0; i < list.size(); ++i)
+    if (not drop[i]) kept.push_back(s::move(list[i]));
+  list = s::move(kept);
+}
+
+}  // namespace
+
 void HistoryManager::trim_to_limit() {
-  s::size_t limit = static_cast<s::size_t>(s::max(mOpts.histsize, 1));
-  if (mEntries.size() > limit)
+  auto limit = static_cast<s::size_t>(s::max(mOpts.histsize, 1));
+  if (mEntries.size() <= limit) return;
+  if (not mOpts.expire_dups_first) {
     mEntries.erase(mEntries.begin(),
                    mEntries.begin() + static_cast<s::ptrdiff_t>(mEntries.size() - limit));
+    return;
+  }
+  // (zsh's resizehistents: one scan for all that go.)
+  umap<str, int> copies;
+  s::deque<Counted> d = counted(mEntries, copies);
+  expire_dups(d, limit, mOpts.savehist, copies);
+  mEntries = uncounted(d);
+}
+
+void HistoryManager::push_entries(vec<HistEntry> incoming) {
+  append_entries(mEntries, s::move(incoming), static_cast<s::size_t>(s::max(mOpts.histsize, 1)),
+                 mOpts.expire_dups_first, mOpts.savehist);
+}
+
+void HistoryManager::push_entry(HistEntry e) {
+  auto limit = static_cast<s::size_t>(s::max(mOpts.histsize, 1));
+  if (mEntries.size() < limit) {
+    mEntries.push_back(s::move(e));
+    return;
+  }
+  vec<HistEntry> one;
+  one.push_back(s::move(e));
+  push_entries(s::move(one));
 }
 
 // zsh's histreduceblanks: the words close up to one blank between them
@@ -270,8 +487,7 @@ s::uint32_t HistoryManager::add(str text, s::uint32_t elapsed) {
   e.timestamp = s::time(nullptr);
   e.elapsed   = elapsed;
   e.transient = tmp;
-  mEntries.push_back(s::move(e));
-  trim_to_limit();
+  push_entry(s::move(e));
   return mEntries.back().num;
 }
 
@@ -458,6 +674,25 @@ bool hist_subst(str& s, strv in, strv out, bool global) {
 
 }  // namespace
 
+vec<s::pair<s::size_t, s::size_t>> HistoryManager::entry_words(const HistEntry& e) {
+  if (not e.blank_words) return word_positions(e.text);
+  // zsh's histsplitwords without the lexer: runs of what isn't a blank or
+  // a newline, a backslash-newline counted as a blank.
+  vec<s::pair<s::size_t, s::size_t>> out;
+  strv t = e.text;
+  s::size_t i = 0;
+  for (;;) {
+    while (i < t.size()
+           and (is_blank(t[i]) or (t[i] == '\\' and i + 1 < t.size() and t[i + 1] == '\n')))
+      i += is_blank(t[i]) ? 1 : 2;
+    if (i >= t.size()) break;
+    s::size_t b = i;
+    while (i < t.size() and not is_blank(t[i])) ++i;
+    out.emplace_back(b, i);
+  }
+  return out;
+}
+
 vec<s::pair<s::size_t, s::size_t>> HistoryManager::word_positions(strv text) {
   vec<s::pair<s::size_t, s::size_t>> spans;
   s::size_t start = 0;
@@ -564,9 +799,16 @@ Result<HistExpansion> HistoryManager::expand_one(strv line, strv before, bool fi
     if (ev <= 0 or not e) return s::nullopt;
     return e->get().text;
   };
+  // The words of event `ev`, whose text is `text`.
+  auto spans_of = [&](long ev, const str& text) {
+    if (ev != curhist)
+      if (auto e = lookup(static_cast<int>(s::clamp(ev, 1L, static_cast<long>(INT_MAX)))))
+        return entry_words(e->get());
+    return word_positions(text);
+  };
   // zsh's getargs: words arg1 to arg2, as they are in the event.
-  auto get_args = [&](const str& text, long arg1, long arg2) -> opt<str> {
-    auto spans = word_positions(text);
+  auto get_args = [&](long ev, const str& text, long arg1, long arg2) -> opt<str> {
+    auto spans = spans_of(ev, text);
     long nwords = static_cast<long>(spans.size());
     if (arg2 < arg1 or arg1 >= nwords or arg2 >= nwords) return s::nullopt;
     if (arg1 == 0 and arg2 == nwords - 1) return text;
@@ -574,8 +816,8 @@ Result<HistExpansion> HistoryManager::expand_one(strv line, strv before, bool fi
     s::size_t p2 = spans[static_cast<s::size_t>(arg2)].second;
     return text.substr(p1, p2 - p1);
   };
-  auto argc_of = [&](const str& text) {
-    long n = static_cast<long>(word_positions(text).size());
+  auto argc_of = [&](long ev, const str& text) {
+    long n = static_cast<long>(spans_of(ev, text).size());
     return n ? n - 1 : 0;
   };
 
@@ -1109,7 +1351,7 @@ Result<HistExpansion> HistoryManager::expand_one(strv line, strv before, bool fi
           s::size_t at = it->text.find(buf);
           if (at == str::npos) continue;
           long t1 = 0;
-          auto spans = word_positions(it->text);
+          auto spans = entry_words(*it);
           while (t1 < static_cast<long>(spans.size())
                  and spans[static_cast<s::size_t>(t1)].first <= at)
             ++t1;
@@ -1175,7 +1417,7 @@ Result<HistExpansion> HistoryManager::expand_one(strv line, strv before, bool fi
       }
       auto ehist = event_text(defev = ev);
       if (not ehist) return err("no such event: " + s::to_string(ev));
-      long argc = argc_of(*ehist);
+      long argc = argc_of(defev, *ehist);
       if (c == ':') {
         cflag = true;
         c = in.get();
@@ -1183,7 +1425,7 @@ Result<HistExpansion> HistoryManager::expand_one(strv line, strv before, bool fi
           if (evset) return err("ambiguous history reference");
           ehist = event_text(defev = mMev);
           if (not ehist) return err("no such event: " + s::to_string(mMev));
-          argc = argc_of(*ehist);
+          argc = argc_of(defev, *ehist);
         }
       }
       // zsh's getargspec: -1 none, -2 an error.
@@ -1241,7 +1483,7 @@ Result<HistExpansion> HistoryManager::expand_one(strv line, strv before, bool fi
       }
       if (farg == -1) farg = 0;
       if (larg == -1) larg = argc;
-      auto args = get_args(*ehist, farg, larg);
+      auto args = get_args(defev, *ehist, farg, larg);
       if (not args) return err("no such word in event");
       sline = *args;
     }
@@ -1437,24 +1679,31 @@ vec<HistEntry> HistoryManager::parse_file(strv data) const {
   vec<HistEntry> out;
   str pending;
   bool continued = false;
+  // zsh's readhistfile: `: start:elapsed;` and the command, the numbers
+  // as strtol reads them (blanks before, `0x`, a sign); a line without
+  // one was read now.  Any other line that begins with a colon is kept as
+  // it is (files of earlier jfsh builds hold them), and `\:` starts one
+  // zsh escaped.
+  s::time_t now = s::time(nullptr);
   auto finish = [&](str text) {
     HistEntry e;
-    e.saved = true;
-    // `: start:elapsed;command`
-    if (text.starts_with(": ")) {
-      s::size_t k = 2;
-      s::size_t start_digits = k;
-      while (k < text.size() and isdigit(static_cast<unsigned char>(text[k]))) ++k;
-      if (k > start_digits and k < text.size() and text[k] == ':') {
-        s::time_t ts = static_cast<s::time_t>(s::strtoll(text.c_str() + start_digits, nullptr, 10));
-        s::size_t el = ++k;
-        while (k < text.size() and isdigit(static_cast<unsigned char>(text[k]))) ++k;
-        if (k < text.size() and text[k] == ';') {
-          e.timestamp = ts;
-          e.elapsed   = static_cast<s::uint32_t>(s::strtoul(text.c_str() + el, nullptr, 10));
-          text.erase(0, k + 1);
+    e.saved     = true;
+    e.timestamp = now;
+    if (text.starts_with(':')) {
+      const char* p = text.c_str() + 1;
+      char* end = nullptr;
+      long long start = s::strtoll(p, &end, 0);
+      if (end != p and *end == ':') {
+        const char* q = end + 1;
+        long long elapsed = s::strtoll(q, &end, 0);
+        if (end != q and *end == ';') {
+          if (start != 0) e.timestamp = static_cast<s::time_t>(start);
+          e.elapsed   = static_cast<s::uint32_t>(s::max(elapsed, 0LL));
+          text.erase(0, static_cast<s::size_t>(end + 1 - text.c_str()));
         }
       }
+    } else if (text.starts_with("\\:")) {
+      text.erase(0, 1);
     }
     if (text.empty()) return;
     e.text = s::move(text);
@@ -1465,16 +1714,21 @@ vec<HistEntry> HistoryManager::parse_file(strv data) const {
     auto nl = data.find('\n', at);
     strv line = data.substr(at, nl == strv::npos ? strv::npos : nl - at);
     at = nl == strv::npos ? data.size() : nl + 1;
-    s::size_t slashes = 0;
-    while (slashes < line.size() and line[line.size() - 1 - slashes] == '\\') ++slashes;
     str text = unmetafy(line);
     if (continued) pending += '\n';
-    if (slashes % 2 == 1) {   // a multi-line entry goes on
+    // zsh's readhistline: a line that ends in a backslash before its
+    // newline goes on, that one backslash dropped, however many there are.
+    if (nl != strv::npos and at < data.size() and not text.empty() and text.back() == '\\') {
       text.pop_back();
       pending += text;
       continued = true;
       continue;
     }
+    // A blank after the backslashes ending the entry is the writer's
+    // (end_backslashes).
+    if (auto last = text.find_last_not_of(' ');
+        last != str::npos and last + 1 < text.size() and text[last] == '\\')
+      text.pop_back();
     pending += text;
     continued = false;
     finish(s::move(pending));
@@ -1489,11 +1743,18 @@ str HistoryManager::format_entry(const HistEntry& e, bool extended) const {
   if (extended) {
     line = ": " + s::to_string(static_cast<long long>(e.timestamp ? e.timestamp : s::time(nullptr)))
          + ":" + s::to_string(e.elapsed) + ";";
+  } else if (e.text.starts_with(':')) {
+    line = "\\";   // not to be read as a time stamp (zsh's savehistfile)
   }
+  // A line that ends in backslashes (and blanks) gets a blank, so it isn't
+  // read as going on to the next.
+  bool end_backslashes = false;
   for (char c : e.text) {
     if (c == '\n') line += "\\\n";
     else           line += c;
+    end_backslashes = c == '\\' or (end_backslashes and c == ' ');
   }
+  if (end_backslashes) line += ' ';
   return metafy(line) + "\n";
 }
 
@@ -1506,12 +1767,15 @@ Result<void> HistoryManager::load(strv path, bool skip_old) {
   uset<str> have;
   if (skip_old)
     for (const auto& e : mEntries) have.insert(e.text);
+  vec<HistEntry> read;
   for (auto& e : parse_file(data)) {
     if (skip_old and not have.insert(e.text).second) continue;
     e.num = mNextNum++;
-    mEntries.push_back(s::move(e));
+    e.blank_words = not mOpts.lex_words;
+    read.push_back(s::move(e));
   }
-  trim_to_limit();
+  push_entries(s::move(read));
+  if (mOpts.ignore_all) keep_newest_copies(mEntries);
   return {};
 }
 
@@ -1533,48 +1797,52 @@ Result<void> HistoryManager::sync(strv path) {
   data.resize(last_nl + 1);
   mFileOffset += static_cast<off_t>(data.size());
   mFileLines  += static_cast<s::size_t>(s::count(data.begin(), data.end(), '\n'));
-  for (auto& e : parse_file(data)) {
+  vec<HistEntry> read = parse_file(data);
+  for (auto& e : read) {
     e.num     = mNextNum++;
     e.foreign = true;
-    mEntries.push_back(s::move(e));
+    e.blank_words = true;   // (a fast read: HFILE_FAST)
   }
-  trim_to_limit();
+  push_entries(s::move(read));
   return {};
 }
 
-Result<void> HistoryManager::save(strv path, HistSave mode, bool skip_old) {
+Result<void> HistoryManager::save(strv path, HistSave mode, bool skip_old, bool no_rewrite) {
   if (path.empty()) return {};
   if ((mode == HistSave::Options or mode == HistSave::Incremental) and mOpts.savehist <= 0)
     return {};
   LockedFile f(path, true, mOpts.fcntl_lock);
+  // zsh's savehistfile when the file can't be written to where it is.
+  auto write_failed = [&](int err) {
+    return s::unexpected(ShellError{ErrorKind::ExecError,
+        "failed to write history file " + str(path) + ": " + lowered_strerror(err)});
+  };
+  auto append_data = [&](strv data) -> Result<void> {
+    if (f.read_only) return write_failed(EACCES);
+    if (::lseek(f.fd, 0, SEEK_END) < 0 or not f.write_all(data)) return write_failed(errno);
+    return {};
+  };
   if (f.fd < 0)
   {
     // zsh's lockhistfile: "locking failed for FILE: error".
-    str why = s::strerror(errno);
-    if (not why.empty()) why[0] = static_cast<char>(s::tolower(static_cast<unsigned char>(why[0])));
-    return s::unexpected(
-        ShellError{ErrorKind::FileNotFound, "locking failed for " + str(path) + ": " + why});
+    return s::unexpected(ShellError{ErrorKind::FileNotFound,
+        "locking failed for " + str(path) + ": " + lowered_strerror(errno)});
   }
-  bool append = mode == HistSave::Incremental
-             or (mode == HistSave::Options and (mOpts.append or mOpts.inc_append or mOpts.share));
+  bool appending = mOpts.append or mOpts.inc_append or mOpts.share;
+  bool append = mode == HistSave::Incremental or (mode == HistSave::Options and appending);
 
   // The entries to keep when the file is rewritten: the newest SAVEHIST,
   // and with HIST_SAVE_NO_DUPS only the newest copy of each line.
-  auto keep = [&](vec<HistEntry> list, bool limit) {
-    if (mOpts.save_no_dups and mode == HistSave::Options) {
-      uset<str> seen;
-      vec<HistEntry> kept;
-      for (auto it = list.rbegin(); it != list.rend(); ++it)
-        if (seen.insert(it->text).second) kept.push_back(s::move(*it));
-      s::reverse(kept.begin(), kept.end());
-      list = s::move(kept);
-    }
+  // (Read back, HIST_IGNORE_ALL_DUPS does the same: zsh's
+  // `hist_ignore_all_dups |= HISTSAVENODUPS`.)
+  auto keep = [&](vec<HistEntry> list, bool limit, bool extended) {
+    if ((mOpts.save_no_dups or (limit and mOpts.ignore_all)) and mode == HistSave::Options)
+      keep_newest_copies(list);
     s::size_t max = static_cast<s::size_t>(s::max(mOpts.savehist, 0));
-    if (limit and list.size() > max)
-      list.erase(list.begin(), list.begin() + static_cast<s::ptrdiff_t>(list.size() - max));
+    if (limit) list = read_into(s::move(list), max, mOpts.expire_dups_first, mOpts.savehist);
     str data;
     for (const auto& e : list)
-      if (not e.transient) data += format_entry(e);
+      if (not e.transient) data += format_entry(e, extended);
     return data;
   };
 
@@ -1587,10 +1855,10 @@ Result<void> HistoryManager::save(strv path, HistSave mode, bool skip_old) {
       data += format_entry(e);
       if (skip_old) e.saved = true;
     }
-    bool ok = mode == HistSave::Append
-            ? ::lseek(f.fd, 0, SEEK_END) >= 0 and f.write_all(data)
-            : ::ftruncate(f.fd, 0) == 0 and ::lseek(f.fd, 0, SEEK_SET) >= 0 and f.write_all(data);
-    if (not ok) return s::unexpected(ShellError{ErrorKind::ExecError, "cannot write histfile"});
+    auto r = mode == HistSave::Rewrite
+           ? replace_file(f, path, data, mOpts.save_by_copy, appending)
+           : append_data(data);
+    if (not r) return r;
   } else if (append) {
     // B5: only the entries that aren't in the file yet.  With
     // SHARE_HISTORY, what other shells wrote meanwhile is read first.
@@ -1600,7 +1868,10 @@ Result<void> HistoryManager::save(strv path, HistSave mode, bool skip_old) {
       if (last_nl != str::npos) {
         theirs.resize(last_nl + 1);
         vec<HistEntry> others = parse_file(theirs);
-        for (auto& e : others) e.num = mNextNum++;
+        for (auto& e : others) {
+          e.num = mNextNum++;
+          e.blank_words = true;
+        }
         // Ours stay newest.
         auto first_new = s::find_if(mEntries.begin(), mEntries.end(),
                                     [](const HistEntry& e) { return not e.saved; });
@@ -1623,36 +1894,31 @@ Result<void> HistoryManager::save(strv path, HistSave mode, bool skip_old) {
     }
     if (mode == HistSave::Incremental and data.empty()) return {};
     mFileLines += static_cast<s::size_t>(s::count(data.begin(), data.end(), '\n'));
-    if (::lseek(f.fd, 0, SEEK_END) < 0 or not f.write_all(data))
-      return s::unexpected(ShellError{ErrorKind::ExecError, "cannot write histfile"});
-    if (rewrite) {
-      vec<HistEntry> all = parse_file(f.read_from(0));
-      s::size_t max = static_cast<s::size_t>(s::max(mOpts.savehist, 0));
-      if (all.size() > max)
-        all.erase(all.begin(), all.begin() + static_cast<s::ptrdiff_t>(all.size() - max));
+    if (auto r = append_data(data); not r) return r;
+    if (rewrite and not no_rewrite) {
+      vec<HistEntry> all = read_into(parse_file(f.read_from(0)), savehist,
+                                     mOpts.expire_dups_first, mOpts.savehist);
       str text;
       for (const auto& e : all) text += format_entry(e, mOpts.extended_set);
-      if (::ftruncate(f.fd, 0) != 0 or ::lseek(f.fd, 0, SEEK_SET) < 0 or not f.write_all(text))
-        return s::unexpected(ShellError{ErrorKind::ExecError, "cannot write histfile"});
+      if (auto r = replace_file(f, path, text, mOpts.save_by_copy, appending); not r) return r;
       // SHARE_HISTORY reads the file before each prompt and counts it
       // again then (readhistfile after a rewrite); INC_APPEND_HISTORY
       // goes on counting what it wrote.
       if (mOpts.share) mFileLines = all.size();
     }
-    // On the way out, a file grown past SAVEHIST is cut back to it.
-    if (mode == HistSave::Options) {
-      vec<HistEntry> all = parse_file(f.read_from(0));
-      if (all.size() > static_cast<s::size_t>(mOpts.savehist)) {
-        str trimmed = keep(s::move(all), true);
-        if (::ftruncate(f.fd, 0) != 0 or ::lseek(f.fd, 0, SEEK_SET) < 0
-            or not f.write_all(trimmed))
-          return s::unexpected(ShellError{ErrorKind::ExecError, "cannot write histfile"});
-      }
+    // On the way out the file is read back into a history of SAVEHIST
+    // entries and written again from it (zsh's savehistfile with
+    // HFILE_SKIPOLD), as EXTENDED_HISTORY itself says; not when a signal
+    // ends the shell (HFILE_NO_REWRITE).
+    if (mode == HistSave::Options and not no_rewrite) {
+      str trimmed = keep(parse_file(f.read_from(0)), true, mOpts.extended_set);
+      if (auto r = replace_file(f, path, trimmed, mOpts.save_by_copy, appending); not r) return r;
     }
   } else {
-    str data = keep(mEntries, mode == HistSave::Options);
-    if (::ftruncate(f.fd, 0) != 0 or ::lseek(f.fd, 0, SEEK_SET) < 0 or not f.write_all(data))
-      return s::unexpected(ShellError{ErrorKind::ExecError, "cannot write histfile"});
+    // Rewritten (no APPEND_HISTORY): the whole list, as zsh's
+    // savehistfile writes it from the oldest entry.
+    str data = keep(mEntries, false, mOpts.extended);
+    if (auto r = replace_file(f, path, data, mOpts.save_by_copy, appending); not r) return r;
     for (auto& e : mEntries) e.saved = true;
   }
   mFileOffset = f.size();

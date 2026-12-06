@@ -21,6 +21,11 @@ namespace jfsh {
 struct ExecContext;
 struct OptionState;
 
+// zsh's dosetopt on unsetting PRIVILEGED: the shell takes its real user
+// and group IDs as effective and saved ones too (the supplementary groups
+// as root), told under `unsetopt` when it can't, or could take them back.
+bool drop_privileges();
+
 // zsh's dosetopt: sets option `idx` to `value` in `new_opts` (the live
 // options or a copy of them); false when it can't be changed (setopt.cpp).
 bool dosetopt(OptIndex idx, bool value, OptionState& new_opts, ExecContext& ctx);

@@ -32,7 +32,11 @@
 // basis, and the Zsh Development Group have no obligation to provide
 // maintenance, support, updates, enhancements, or modifications.
 
+#include <cerrno>
 #include <cstdio>
+#include <grp.h>
+#include <pwd.h>
+#include <unistd.h>
 
 #include <algorithm>
 
@@ -44,8 +48,73 @@
 #include <jfsh/editor/zle.h>
 #include <jfsh/exec/executor.h>
 #include <jfsh/glob/glob.h>
+#include <jfsh/modules/support.h>
 
 namespace jfsh {
+
+namespace {
+
+// The real IDs as real, effective and saved ones.
+int set_group_ids(gid_t gid) {
+#ifdef __linux__
+  return ::setresgid(gid, gid, gid);
+#else
+  return ::setregid(gid, gid);
+#endif
+}
+int set_user_ids(uid_t uid) {
+#ifdef __linux__
+  return ::setresuid(uid, uid, uid);
+#else
+  return ::setreuid(uid, uid);
+#endif
+}
+
+}  // namespace
+
+bool drop_privileges() {
+  constexpr strv CMD = "unsetopt";
+  auto err = [] { return errno_text(errno); };
+  uid_t uid = ::getuid(), orig_euid = ::geteuid();
+  gid_t gid = ::getgid(), orig_egid = ::getegid();
+  // The group first: once the user isn't privileged it can't be changed.
+  if (set_group_ids(gid) != 0) {
+    zwarnnam(CMD, "PRIVILEGED: can't drop privileges; failed to change group ID: " + err());
+    return false;
+  }
+  bool failed = false;
+  if (::geteuid() == 0) {
+    struct passwd* pw = ::getpwuid(uid);
+    if (not pw) {
+      zwarnnam(CMD, "can't drop privileges; failed to get user information for uid "
+                        + s::to_string(uid) + ": " + err());
+      failed = true;
+    } else if (::initgroups(pw->pw_name, static_cast<int>(gid)) != 0) {
+      zwarnnam(CMD, "can't drop privileges; failed to set supplementary group list: " + err());
+      return false;
+    }
+  } else if (uid != 0 and (::geteuid() != uid or orig_egid != ::getegid())) {
+    zwarnnam(CMD, "PRIVILEGED: supplementary group list not changed due to lack of "
+                  "permissions: EUID=" + s::to_string(::geteuid()));
+    failed = true;
+  }
+  if (set_user_ids(uid) != 0) {
+    zwarnnam(CMD, "PRIVILEGED: can't drop privileges; failed to change user ID: " + err());
+    return false;
+  }
+  // Getting the old IDs back would mean they weren't given up.
+  if (uid != 0 and orig_egid != ::getegid()
+      and (::setgid(orig_egid) != -1 or ::setegid(orig_egid) != -1)) {
+    zwarnnam(CMD, "PRIVILEGED: can't drop privileges; was able to restore the egid");
+    return false;
+  }
+  if (uid != 0 and orig_euid != ::geteuid()
+      and (::setuid(orig_euid) != -1 or ::seteuid(orig_euid) != -1)) {
+    zwarnnam(CMD, "PRIVILEGED: can't drop privileges; was able to restore the euid");
+    return false;
+  }
+  return not failed;
+}
 
 // zsh's dosetopt: sets option `idx` to `value` in `new_opts` (the live
 // options or a copy of them).  False when it can't be changed: INTERACTIVE,
@@ -56,6 +125,9 @@ namespace jfsh {
 // picks its keymap.
 bool dosetopt(OptIndex idx, bool value, OptionState& new_opts, ExecContext& ctx) {
   switch (idx) {
+    case OPT_PRIVILEGED:
+      if (not value and not drop_privileges()) return false;
+      break;
     case OPT_RESTRICTED:
       if (ctx.opts.get(OPT_RESTRICTED)) return value;
       break;

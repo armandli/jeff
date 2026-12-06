@@ -1,7 +1,12 @@
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
+#include <chrono>
 #include <fstream>
 #include <iterator>
+#include <thread>
 
 #include <gtest/gtest.h>
 #include <shell_fixture.h>
@@ -321,7 +326,7 @@ TEST(HistoryFile, B39ExtendedAndMultiLineEntries) {
   // Written back in the extended format, newlines as \ continuations.
   str out = (dir.path / "out").string();
   HistOptions o;
-  o.extended = true;
+  o.extended = o.extended_set = true;   // EXTENDED_HISTORY
   HistoryManager w{o};
   w.add("multi\nline");
   ASSERT_TRUE(w.save(out));
@@ -903,6 +908,316 @@ TEST(HistoryM9Review, FcPushReadsWithItsSizes) {
   sh.run("fc -p " + saved + " 3 3; print -s one; fc -P");
   EXPECT_FALSE(s::filesystem::exists(saved));
   sh.ctx.history = nullptr;
+}
+
+
+// ---- M17 phase 17c: history options -----------------------------------------
+
+// HIST_EXPIRE_DUPS_FIRST (zsh's putoldhistentryontop): a full history drops
+// an older copy of a line that comes again before the oldest line, looked
+// for past at most $SAVEHIST unique lines; the line coming in doesn't count
+// as a later copy yet (zsh 5.9: HISTSIZE=6, these lines, `fc -l 1`).
+TEST(HistoryM17c, ExpireDupsFirstInMemory) {
+  auto run = [](int savehist, bool on) {
+    HistOptions o;
+    o.histsize = 6;
+    o.savehist = savehist;
+    o.expire_dups_first = on;
+    HistoryManager h{o};
+    for (const char* l : {"setopt", "echo x", "echo y", "echo a", "echo a", "echo z", "echo w",
+                          "fc -l 1"})
+      h.add(l);
+    return texts(h);
+  };
+  vec<str> plain{"echo y", "echo a", "echo a", "echo z", "echo w", "fc -l 1"};
+  vec<str> dups{"echo x", "echo y", "echo a", "echo z", "echo w", "fc -l 1"};
+  EXPECT_EQ(run(6, false), plain);
+  EXPECT_EQ(run(6, true), dups);
+  EXPECT_EQ(run(2, true), dups);   // 1 then 4 go
+  EXPECT_EQ(run(1, true), plain);   // no unique line may be passed
+  EXPECT_EQ(run(0, true), plain);
+}
+
+// The file is cut back to $SAVEHIST by reading it into a history that
+// size, so the same rule applies there (zsh 5.9: SAVEHIST=6 and these
+// lines over that file, then `exit`).
+TEST(HistoryM17c, ExpireDupsFirstCutsTheFile) {
+  test::TempDir dir;
+  str file = (dir.path / "hf").string();
+  auto run = [&](bool on) {
+    { s::ofstream{file} << "echo x1\necho a\necho x2\necho a\necho x3\n"; }
+    HistOptions o;
+    o.histsize = 100;
+    o.savehist = 6;
+    o.expire_dups_first = on;
+    HistoryManager h{o};
+    EXPECT_TRUE(h.load(file));
+    for (const char* l : {"setopt", "echo a", "echo 9", "echo a", "echo x2", "exit"}) h.add(l);
+    EXPECT_TRUE(h.save(file));
+    return read_file(file);
+  };
+  EXPECT_EQ(run(true), "echo x3\nsetopt\necho 9\necho a\necho x2\nexit\n");
+  EXPECT_EQ(run(false), "setopt\necho a\necho 9\necho a\necho x2\nexit\n");
+}
+
+// Without APPEND_HISTORY the whole list is written (not cut to $SAVEHIST);
+// under HIST_SAVE_BY_COPY a rewrite goes to `file.new`, renamed over the
+// file (a symbolic link is replaced, the mode kept); without it the file
+// is rewritten where the link points (zsh 5.9).
+TEST(HistoryM17c, SaveByCopy) {
+  test::TempDir dir;
+  str real = (dir.path / "real").string(), link = (dir.path / "hf").string();
+  auto run = [&](bool by_copy, bool append) {
+    s::filesystem::remove(link);
+    { s::ofstream{real} << "echo old\n"; }
+    s::filesystem::permissions(real, s::filesystem::perms::owner_read
+                                     | s::filesystem::perms::owner_write
+                                     | s::filesystem::perms::group_read);
+    s::filesystem::create_symlink("real", link);
+    HistOptions o;
+    o.histsize = 10;
+    o.savehist = 1;
+    o.append = append;
+    o.save_by_copy = by_copy;
+    HistoryManager h{o};
+    h.add("echo b");
+    h.add("exit");
+    EXPECT_TRUE(h.save(link));
+    return s::filesystem::is_symlink(link);
+  };
+  EXPECT_FALSE(run(true, true));
+  EXPECT_EQ(read_file(link), "exit\n");
+  EXPECT_EQ(read_file(real), "echo old\necho b\nexit\n");
+  EXPECT_EQ(s::filesystem::status(link).permissions() & s::filesystem::perms::all,
+            s::filesystem::perms::owner_read | s::filesystem::perms::owner_write
+                | s::filesystem::perms::group_read);
+  EXPECT_TRUE(run(false, true));
+  EXPECT_EQ(read_file(real), "exit\n");
+  EXPECT_FALSE(run(true, false));
+  EXPECT_EQ(read_file(link), "echo b\nexit\n");
+  EXPECT_EQ(read_file(real), "echo old\n");
+  EXPECT_FALSE(s::filesystem::exists(link + ".new"));
+}
+
+// A file's lines are split at blanks for word designators, unless
+// HIST_LEX_WORDS was set when it was read (zsh's histsplitwords; zsh 5.9
+// after `fc -R` of these two lines).
+TEST(HistoryM17c, LexWordsForLinesReadFromAFile) {
+  test::TempDir dir;
+  str file = (dir.path / "hl").string();
+  { s::ofstream{file} << "echo \"a b\" c\necho a\\\nb c\n"; }
+  for (bool lex : {false, true}) {
+    HistOptions o;
+    o.lex_words = lex;
+    HistoryManager h{o};
+    ASSERT_TRUE(h.load(file));
+    EXPECT_EQ(h.expand("echo !-2:1 / !-2:2").value_or("?"),
+              lex ? "echo \"a b\" / c" : "echo \"a / b\"") << lex;
+    EXPECT_EQ(h.expand("echo !-1:1 / !-1:$").value_or("?"), "echo a / c") << lex;
+    // A line typed in is lexed whatever the option says.
+    h.add("echo \"p q\" r");
+    EXPECT_EQ(h.expand("echo !!:1").value_or("?"), "echo \"p q\"") << lex;
+  }
+}
+
+// HIST_NO_FUNCTIONS and CSH_JUNKIE_HISTORY's lone `!`.
+TEST(HistoryM17c, TransientEntriesAndCshJunkie) {
+  HistoryManager h{HistOptions{}};
+  h.add("echo a");
+  h.make_transient(h.add("f() { :; }"));
+  EXPECT_EQ(h.expand("!!").value_or("?"), "f() { :; }");   // until the next line
+  h.add("fc -l");
+  EXPECT_EQ(texts(h), (vec<str>{"echo a", "fc -l"}));
+  // zsh 5.9: a lone `!` (`!:1`) is the last event looked at, or with
+  // CSH_JUNKIE_HISTORY the previous command.
+  HistOptions o;
+  HistoryManager j{o};
+  j.add("echo c1 c2");
+  j.add("echo d1 d2");
+  EXPECT_EQ(j.expand("echo !-2:1 !:2").value_or("?"), "echo c1 c2");
+  o.csh_junkie = true;
+  j.set_options(o);
+  EXPECT_EQ(j.expand("echo !-2:1 !:2").value_or("?"), "echo c1 d2");
+}
+
+
+// Review round 1.  A shell waiting for the lock while another renames a
+// rewritten file over the path (HIST_SAVE_BY_COPY) writes to the new file
+// once it has the lock, not to the one it opened (zsh opens the file to
+// write after it has the lock).
+TEST(HistoryM17c, AWaitingWriterFollowsARename) {
+  test::TempDir dir;
+  str file = (dir.path / "hist").string();
+  { s::ofstream{file} << "old\n"; }
+  int ready[2], go[2];
+  ASSERT_EQ(::pipe(ready), 0);
+  ASSERT_EQ(::pipe(go), 0);
+  pid_t pid = ::fork();
+  if (pid == 0) {
+    // Another shell: locks the file, then writes `file.new` and renames it
+    // over the file, and lets the lock go (exiting).
+    int fd = ::open(file.c_str(), O_RDWR);
+    struct flock fl{};
+    fl.l_type = F_WRLCK;
+    fl.l_whence = SEEK_SET;
+    if (fd < 0 or ::fcntl(fd, F_SETLKW, &fl) != 0) _exit(1);
+    (void)::write(ready[1], "x", 1);
+    char c;
+    (void)::read(go[0], &c, 1);
+    str tmp = file + ".new";
+    int nf = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    str data = "old\nother\n";
+    if (nf < 0 or ::write(nf, data.data(), data.size()) < 0) _exit(1);
+    ::close(nf);
+    ::rename(tmp.c_str(), file.c_str());
+    _exit(0);
+  }
+  char c;
+  ASSERT_EQ(::read(ready[0], &c, 1), 1);
+  HistOptions o;
+  o.savehist = 100;
+  o.inc_append = true;
+  HistoryManager h{o};
+  h.add("echo late");
+  Result<void> r;
+  s::thread writer([&] { r = h.save(file, HistSave::Incremental); });
+  s::this_thread::sleep_for(s::chrono::milliseconds(200));   // waiting for the lock
+  (void)::write(go[1], "x", 1);
+  writer.join();
+  int st = 0;
+  ::waitpid(pid, &st, 0);
+  for (int fd : {ready[0], ready[1], go[0], go[1]}) ::close(fd);
+  EXPECT_TRUE(r);
+  EXPECT_EQ(read_file(file), "old\nother\necho late\n");
+}
+
+// zsh's HFILE_NO_REWRITE (an exit for a signal): the file is appended to,
+// not read back and renamed.
+TEST(HistoryM17c, NoRewriteOnlyAppends) {
+  test::TempDir dir;
+  str file = (dir.path / "hist").string();
+  { s::ofstream{file} << "o1\no2\no3\n"; }
+  struct stat before{}, after{};
+  ASSERT_EQ(::stat(file.c_str(), &before), 0);
+  HistOptions o;
+  o.savehist = 2;
+  HistoryManager h{o};
+  h.add("echo a");
+  ASSERT_TRUE(h.save(file, HistSave::Options, false, true));
+  ASSERT_EQ(::stat(file.c_str(), &after), 0);
+  EXPECT_EQ(before.st_ino, after.st_ino);
+  EXPECT_EQ(read_file(file), "o1\no2\no3\necho a\n");
+  h.add("echo b");
+  ASSERT_TRUE(h.save(file));   // as zexit does otherwise: cut to SAVEHIST
+  EXPECT_EQ(read_file(file), "echo a\necho b\n");
+}
+
+// HIST_IGNORE_ALL_DUPS keeps the newest copy of a line read (`fc -R`) and,
+// with the exit's read-back, in the file; a line starting with `:` is
+// written `\:`, one ending in backslashes gets a blank, and both read back
+// as typed (zsh 5.9's savehistfile and readhistfile).
+TEST(HistoryM17c, IgnoreAllDupsAndEscapesInTheFile) {
+  test::TempDir dir;
+  str file = (dir.path / "hist").string();
+  { s::ofstream{file} << "o1\no2\no1\no3\n"; }
+  HistOptions o;
+  o.ignore_all = true;
+  o.savehist = 20;
+  HistoryManager h{o};
+  h.add("first");
+  ASSERT_TRUE(h.load(file));
+  EXPECT_EQ(texts(h), (vec<str>{"first", "o2", "o1", "o3"}));
+  { s::ofstream{file} << "o1\no2\no1\no3\n"; }
+  HistoryManager w{o};
+  w.add("echo z");
+  ASSERT_TRUE(w.save(file));
+  EXPECT_EQ(read_file(file), "o2\no1\no3\necho z\n");
+
+  str esc = (dir.path / "esc").string();
+  HistoryManager e{HistOptions{}};
+  for (const char* l : {": 12:0;echo hi", ": plain", "echo foo\\\\", "echo bar\\ "}) e.add(l);
+  ASSERT_TRUE(e.save(esc, HistSave::Rewrite));
+  EXPECT_EQ(read_file(esc), "\\: 12:0;echo hi\n\\: plain\necho foo\\\\ \necho bar\\  \n");
+  HistoryManager back{HistOptions{}};
+  ASSERT_TRUE(back.load(esc));
+  EXPECT_EQ(texts(back), (vec<str>{": 12:0;echo hi", ": plain", "echo foo\\\\", "echo bar\\ "}));
+}
+
+// Reading a file far over HISTSIZE stays linear without
+// HIST_EXPIRE_DUPS_FIRST (zsh 5.9 takes 0.05s for 200000 lines).
+TEST(HistoryM17c, ReadingABigFileIsLinear) {
+  test::TempDir dir;
+  str file = (dir.path / "big").string();
+  {
+    s::ofstream out{file};
+    for (int i = 0; i < 200000; ++i) out << "echo " << i % 50000 << "\n";
+  }
+  HistOptions o;
+  o.histsize = 10000;
+  HistoryManager h{o};
+  auto start = s::chrono::steady_clock::now();
+  ASSERT_TRUE(h.load(file));
+  EXPECT_LT(s::chrono::steady_clock::now() - start, s::chrono::seconds(2));
+  ASSERT_EQ(h.size(), 10000u);
+  EXPECT_EQ(h.entries().front().text, "echo 40000");
+}
+
+
+// Review round 2: a line that ends in a backslash before its newline goes
+// on whatever the number of backslashes (zsh's readhistline), so an entry
+// with a backslash before an embedded newline survives the exit's
+// read-back, in every mode, and `fc -R` (zsh 5.9's file bytes).
+TEST(HistoryM17c, BackslashesBeforeANewlineRoundTrip) {
+  test::TempDir dir;
+  str file = (dir.path / "hist").string();
+  const vec<str> lines{"echo a \\\nb", "true\\\n  more", "echo 'a\\\\\ny'", "echo x\\\\",
+                       "echo 's\\ '", "echo 't\\  \nu'"};
+  const str bytes = "o1\necho a \\\\\nb\ntrue\\\\\n  more\necho 'a\\\\\\\ny'\necho x\\\\ \n"
+                    "echo 's\\ '\necho 't\\  \\\nu'\n";
+  for (bool append : {true, false}) {
+    { s::ofstream{file} << "o1\n"; }
+    HistOptions o;
+    o.savehist = 100;
+    o.append = append;
+    HistoryManager h{o};
+    ASSERT_TRUE(h.load(file));
+    for (const auto& l : lines) h.add(l);
+    ASSERT_TRUE(h.save(file));   // as at exit
+    EXPECT_EQ(read_file(file), bytes) << append;
+    ASSERT_TRUE(h.save(file));   // and again: nothing changes
+    EXPECT_EQ(read_file(file), bytes) << append;
+    HistoryManager back{o};
+    ASSERT_TRUE(back.load(file));   // fc -R
+    vec<str> want{"o1"};
+    want.insert(want.end(), lines.begin(), lines.end());
+    EXPECT_EQ(texts(back), want) << append;
+  }
+}
+
+
+// Review round 3: only `: start:elapsed;` (as zsh writes it, numbers as
+// strtol reads them) is a time stamp; other lines that begin with a colon,
+// which earlier jfsh builds wrote unescaped, are kept and written back
+// escaped.  A line without a time stamp was read now (zsh's `stim = tim`).
+TEST(HistoryM17c, ColonLinesOfEarlierBuildsSurvive) {
+  test::TempDir dir;
+  str file = (dir.path / "hist").string();
+  { s::ofstream{file} << ": foo\n:x\n: ${a:=1}\n: 0x10: 2;hex\nplain\n"; }
+  HistOptions o;
+  o.savehist = 100;
+  HistoryManager h{o};
+  s::time_t before = s::time(nullptr);
+  ASSERT_TRUE(h.load(file));
+  EXPECT_EQ(texts(h), (vec<str>{": foo", ":x", ": ${a:=1}", "hex", "plain"}));
+  EXPECT_EQ(h.entries()[3].timestamp, 16);
+  EXPECT_EQ(h.entries()[3].elapsed, 2u);
+  EXPECT_GE(h.entries()[4].timestamp, before);
+  h.add("echo ok");
+  ASSERT_TRUE(h.save(file));
+  EXPECT_EQ(read_file(file), "\\: foo\n\\:x\n\\: ${a:=1}\nhex\nplain\necho ok\n");
+  HistoryManager back{o};
+  ASSERT_TRUE(back.load(file));
+  EXPECT_EQ(texts(back), (vec<str>{": foo", ":x", ": ${a:=1}", "hex", "plain", "echo ok"}));
 }
 
 }  // namespace

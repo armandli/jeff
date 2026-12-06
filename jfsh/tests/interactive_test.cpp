@@ -1578,3 +1578,66 @@ TEST(InteractiveM17a, ATimedJobStoppedAndContinuedIsReported) {
   EXPECT_TRUE(sh.expect("[1]  + continued  sleep 1")) << sh.out;
   EXPECT_TRUE(sh.expect("[sleep 1 done]")) << sh.out;
 }
+
+// HIST_NO_FUNCTIONS: a line whose first command is a function definition
+// on its own stays only until the next line (zsh 5.9 on a pty).
+TEST(HistoryM17c, NoFunctionsKeepsADefinitionUntilTheNextLine) {
+  Pty sh;
+  ASSERT_TRUE(sh.expect("% "));
+  sh.line("setopt histnofunctions");
+  sh.line("f() { :; }");
+  sh.line("fc -l -1");
+  EXPECT_TRUE(sh.expect("    1  setopt histnofunctions\r\n")) << sh.out;
+  sh.line("echo a; h() {}");
+  sh.line("k() {}; echo b");
+  sh.line("fc -l -2");
+  EXPECT_TRUE(sh.expect("    2  fc -l -1\r\n    3  echo a; h() {}\r\n")) << sh.out;
+  sh.line("m() {} >/dev/null");
+  sh.line("g() {}");
+  sh.line("!!");
+  sh.line("fc -l -2");
+  // (`!!` finds the definition, and is one itself.)
+  EXPECT_TRUE(sh.expect("g() {}\r\n")) << sh.out;
+  EXPECT_TRUE(sh.expect("    4  fc -l -2\r\n    5  m() {} >/dev/null\r\n")) << sh.out;
+}
+
+// Review round 1: a hangup ends the shell with the history appended, not
+// read back and renamed (zsh's HFILE_NO_REWRITE); a file that can't be
+// written is told at exit (zsh 5.9 on a pty).
+TEST(HistoryM17c, HangupAppendsAndFailuresAreTold) {
+  namespace sf = std::filesystem;
+  sf::path dir = sf::temp_directory_path() / ("jfsh_hup_" + std::to_string(::getpid()));
+  sf::create_directories(dir);
+  std::string file = (dir / "hist").string();
+  { std::ofstream{file} << "old\n"; }
+  struct stat before{}, after{};
+  ASSERT_EQ(::stat(file.c_str(), &before), 0);
+  {
+    Pty sh;
+    ASSERT_TRUE(sh.expect("% "));
+    sh.line("setopt rcs; HISTFILE=" + file + "; SAVEHIST=100 HISTSIZE=100");
+    sh.line("echo a");
+    ASSERT_TRUE(sh.expect("a\r\n")) << sh.out;
+    ASSERT_TRUE(sh.expect("% ")) << sh.out;
+    ::kill(sh.pid, SIGHUP);
+    int status = 0;
+    EXPECT_TRUE(sh.exits(status)) << sh.out;
+  }
+  ASSERT_EQ(::stat(file.c_str(), &after), 0);
+  EXPECT_EQ(before.st_ino, after.st_ino);
+  std::ifstream in{file};
+  std::string text(std::istreambuf_iterator<char>(in), {});
+  EXPECT_EQ(text, "old\nsetopt rcs; HISTFILE=" + file + "; SAVEHIST=100 HISTSIZE=100\necho a\n");
+
+  ::chmod(file.c_str(), 0444);
+  {
+    Pty sh;
+    ASSERT_TRUE(sh.expect("% "));
+    sh.line("setopt rcs; HISTFILE=" + file + "; SAVEHIST=100");
+    sh.line("exit");
+    EXPECT_TRUE(sh.expect("jfsh: failed to write history file " + file
+                          + ": permission denied")) << sh.out;
+  }
+  ::chmod(file.c_str(), 0644);
+  sf::remove_all(dir);
+}
