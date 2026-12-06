@@ -81,8 +81,10 @@ void before_prompt(Executor& ex, s::time_t now);
 // in full, as zsh's loop passes them.
 void before_exec(Executor& ex, const str& line, const CompiledProgram& prog);
 
-// Runs the `sched` events due at `now`, earliest first.
-void run_sched(Executor& ex, s::time_t now);
+// Runs the `sched` events due at `now`, earliest first, `before` called
+// with each before it runs (the line editor puts its line aside for a -o
+// one).
+void run_sched(Executor& ex, s::time_t now, const func<void(const SchedEvent&)>& before = {});
 
 // Checks $mailpath (or $MAILPATH, or $MAIL) and reports files that changed
 // since the last check, on stderr.

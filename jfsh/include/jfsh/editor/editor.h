@@ -74,6 +74,20 @@ struct LineBuffer {
   strv after_cursor()  const noexcept { return strv(text).substr(cursor); }
 };
 
+// One cell of the display as refresh.cpp lays it out: a character (a
+// wide one is one cell of width 2), or a piece of the prompt or of the
+// rows below the line, whose own escape sequences set its attributes.
+struct ScreenCell {
+  str        text;
+  zattr      atr    = 0;
+  s::uint16_t width = 0;
+  bool       opaque = false;   // the prompt's, a message's or a listing's
+  bool       gap    = false;   // blank columns before RPROMPT
+
+  bool operator==(const ScreenCell&) const = default;
+};
+using ScreenRow = vec<ScreenCell>;
+
 struct CompletionResult;
 struct CompCandidate;
 
@@ -148,8 +162,10 @@ struct Editor {
   const LineBuffer& buffer() const noexcept { return mBuf; }
   // Ends the line being edited as send-break does (an error in a widget).
   void abort_line() { mInterrupted = mDone = true; }
-  // Runs widget `name` (`zle name`); false when it failed or is unknown.
-  bool call_widget(strv name, vec<str> args = {}, bool set_bindk = false, bool nolast = false);
+  // Runs widget `name` (`zle name`): its status, 0 when it succeeded (a
+  // user widget's function's, a completion widget's function's when not
+  // 0), 1 when it failed otherwise or is unknown.
+  int  call_widget(strv name, vec<str> args = {}, bool set_bindk = false, bool nolast = false);
   // zsh's zlecallhook: runs widget `name` (zle-line-init, zle-keymap-select,
   // a `zle -F -w` handler, …) if there is one, as $WIDGET, with `args`;
   // it is $LASTWIDGET after.  An error in it doesn't end the line.
@@ -243,6 +259,11 @@ protected:
     s::size_t key_len = 0;
   };
 
+  // The display laid out (refresh.cpp), and what writes its rows and moves
+  // the cursor among them.
+  struct Display;
+  struct ScreenWriter;
+
   // A line and its cursor, where an undo step starts.
   struct UndoSpot {
     str       text;
@@ -282,11 +303,18 @@ protected:
   bool run_fd_handlers(const vec<short>& ready);
 
   // ---- Display (refresh.cpp) ---------------------------------------------
+  // Draws the prompt, the line and what is below it: only what changed
+  // since the last time (zsh's refreshline), or all of it from the
+  // prompt's first row when nothing is on the screen or the width changed.
   void refresh();
+  // Lays the display out in rows (zsh's nbuf), the line's rows windowed to
+  // the terminal's height.
+  Display lay_out(int cols);
   void finish_display();          // cursor below the line, for accept
   void write_out(strv data);
   // Terminal capability `cap` by its termcap name: `up` and `nd` move the
-  // cursor `n` rows up or columns right, `cd` clears to the end of the
+  // cursor `n` rows up or columns right, `ic` and `dc` insert or delete `n`
+  // characters, `ce` clears to the end of the row, `cd` to the end of the
   // screen, `cl` clears it.  Through the `zle -T tc` function when there
   // is one.
   str  tc(strv cap, int n = -1);
@@ -345,6 +373,9 @@ protected:
   // the history widgets pass over.
   bool skip_history(int index) const;
   bool history_matches(int index, strv prefix) const;
+  // zsh's doexpandhist: expands the line's history references; false when
+  // that changed nothing.
+  bool expand_history_refs();
   // The words of history entry `index` (insert-last-word, copy-prev-word).
   vec<str> history_words(int index) const;
   bool incremental_search(bool backward);
@@ -382,6 +413,10 @@ protected:
   enum class ExpandKind : s::uint8_t { OrComplete, Word, List };
   bool try_expand(const str& fn, ExpandKind kind = ExpandKind::OrComplete);
   bool is_completion_widget(strv name) const;
+  // zsh's docomplete: the line's history references are expanded before
+  // anything else (not while a menu is gone round); true when that changed
+  // the line, which is all the widget does.
+  bool history_before_completion();
   // A completion widget acting like builtin widget `builtin`.
   bool complete_widget(strv builtin, const str& fn);
   // -X / -x text for a listing: %% is %, attributes are left out.
@@ -645,9 +680,11 @@ private:
   int                      mWakeFd       = -1;   // set_wake's descriptor
   umap<int, str>           mHistEdits;
   str                      mSearchPrefix;     // history-search-*
-  int                      mLastWordIndex = 0;  // insert-last-word
-  int                      mLastWordHist  = 0;
-  s::size_t                mLastWordStart = 0, mLastWordEnd = 0;
+  // insert-last-word's last word (zsh's lastinsert, lastpos; lasthist is
+  // mLastWordHist below): while it is still just before the cursor, the
+  // next goes on back.
+  str                      mLastWord;
+  s::size_t                mLastWordStart = 0;
 
   // The last yank, for yank-pop: where it went, which buffer it came from
   // (-1 mCutBuf, else a vi register; -2 none) and its kill-ring place
@@ -685,9 +722,12 @@ private:
   bool                     mMenuActive   = false;
   bool                     mListed       = false;   // the last Tab listed
   int                      mCursorRow    = 0;   // cursor row, from the prompt's first row
+  int                      mCursorCol    = 0;
   int                      mEndRow       = 0;   // the buffer's last row, likewise
-  int                      mRowsDrawn    = 0;
-  int                      mCols         = 0;
+  int                      mCols         = 0;   // the width and height drawn for
+  int                      mLines        = 0;
+  int                      mNumScrolls   = 0;   // zsh's onumscrolls
+  vec<ScreenRow>           mScreen;             // as drawn, from the prompt's first row
   str                      mLastIsearch;
   str                      mMessage;            // zle -M, isearch, …
   str                      mListing;            // completion lists
@@ -713,7 +753,12 @@ private:
   // An isearch shows a match (zsh's isearch_active: it stays through
   // zle-isearch-exit).
   bool                     mIsearchActive  = false;
+  bool                     mListingOnce    = false;  // mListing is drawn once (listlist)
+  bool                     mListingLeft    = false;  // and is still below the line
   int                      mRunDepth       = 0;     // run_widget calls under way
+  // The last user or completion widget's function's status (zle's).
+  int                      mWidgetStatus   = 0;
+  int                      mLastWordHist   = 0;     // insert-last-word's history line
   s::size_t                mNestedCalls    = 0;     // widgets run with `zle name`
   uptr<CompletionResult>   mLastResult;             // the last matches, for old_list
   opt<AutoSuffix>          mAutoSuffix;

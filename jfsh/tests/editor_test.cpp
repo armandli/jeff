@@ -1223,8 +1223,9 @@ TEST(EditorM16, RegionHighlightColorsTheLine) {
   t.sh.run("hl() { region_highlight=(\"1 3 fg=red,bold\" \"2 4 underline\" \"0 1 bg=blue\" "
            "\"4 5 fg=green\" \"3 5 standout,fg=1\") }; zle -N hl; bindkey '^T' hl");
   t.type("abcdef\x14");
-  EXPECT_NE(t.raw.find("> \x1b[44ma\x1b[49m\x1b[1m\x1b[31mb\x1b[4mc\x1b[0m\x1b[7m\x1b[31mde"
-                       "\x1b[27m\x1b[39mf"),
+  // (Only what changed is written: not the `f`.)
+  EXPECT_NE(t.raw.find("\x1b[44ma\x1b[49m\x1b[1m\x1b[31mb\x1b[4mc\x1b[0m\x1b[7m\x1b[31mde"
+                       "\x1b[27m\x1b[39m"),
             str::npos) << t.raw;
   t.send("\r");
   EXPECT_EQ(t.finish(), "abcdef");
@@ -1236,24 +1237,25 @@ TEST(EditorM16, RegionHighlightColorsTheLine) {
 
   t.sh.run("zle_highlight=(default:fg=green special:underline region:bg=red,bold)");
   t.type("a\x16\x01" "bc\x00\x02\x02"s);
-  EXPECT_NE(t.raw.find("> \x1b[32ma\x1b[4m^A\x1b[24m\x1b[39m\x1b[1m\x1b[41mbc\x1b[0m"),
-            str::npos) << t.raw;
+  EXPECT_NE(t.raw.find("\x1b[32ma\x1b[39m\x1b[4m\x1b[32m^A\x1b[24m\x1b[39m"), str::npos) << t.raw;
+  EXPECT_NE(t.raw.find("\x1b[1m\x1b[41mb\x1b[0m"), str::npos) << t.raw;
   t.send("\r");
   t.finish();
   t.sh.run("zle_highlight=(none)");
   t.type("a\x16\x01" "bc\x00\x02\x02"s);
-  EXPECT_NE(t.raw.find("> a^Abc\r"), str::npos) << t.raw;
+  EXPECT_NE(t.raw.find("a^Abc\r"), str::npos) << t.raw;
   t.send("\r");
   t.finish();
 
   t.sh.run("unset zle_highlight");
   t.type("abc\x17\x19");
-  EXPECT_NE(t.raw.find("> \x1b[7mabc\x1b[27m"), str::npos) << t.raw;
+  EXPECT_NE(t.raw.find("\x1b[7mabc\x1b[27m"), str::npos) << t.raw;
   t.send("\r");
   t.finish();
   t.hist.add("echo abc");
   t.type("\x12" "ab");
-  EXPECT_NE(t.raw.find("> echo \x1b[4mab\x1b[24mc"), str::npos) << t.raw;
+  EXPECT_NE(t.raw.find("echo \x1b[4ma\x1b[24mbc"), str::npos) << t.raw;
+  EXPECT_NE(t.raw.find("\x1b[4mb\x1b[24m"), str::npos) << t.raw;
   t.send("\x07\r");
   t.finish();
 }
@@ -1309,8 +1311,9 @@ TEST(EditorM16, ZleFAndTAsZsh) {
 TEST(EditorM16, TcTransformation) {
   Rig t;
   t.sh.run("tcf() { REPLY=\"<$1${2:+:$2}>\" }; zle -T tc tcf");
-  t.type("ab");
-  EXPECT_NE(t.raw.find("\r<cd>> ab\r<RI:4>"), str::npos) << t.raw;
+  t.type("ab\x01\x06");
+  EXPECT_NE(t.raw.find("\r<cd>> "), str::npos) << t.raw;
+  EXPECT_NE(t.raw.find("ab\r<RI:2><nd>"), str::npos) << t.raw;
   t.send("\r");
   t.finish();
   t.sh.run("zle -Tr tc");
@@ -1406,7 +1409,7 @@ TEST(EditorM16b, PreAndPostDisplay) {
   t.type("abc\x14");
   EXPECT_EQ(t.screen.row(0), "> pre:abc post");
   EXPECT_EQ(t.screen.cursor(), (s::pair<int, int>{0, 9}));
-  EXPECT_NE(t.raw.find("> \x1b[31mpre\x1b[39m:\x1b[4ma\x1b[1mb\x1b[0m\x1b[4mc pos\x1b[24mt"),
+  EXPECT_NE(t.raw.find("\x1b[31mpre\x1b[39m:\x1b[4ma\x1b[1mb\x1b[0m\x1b[4mc pos\x1b[24mt"),
             str::npos) << t.raw;
   t.type("\x02");
   EXPECT_EQ(t.screen.cursor(), (s::pair<int, int>{0, 8}));
@@ -1565,11 +1568,11 @@ TEST(EditorM16b, ColourCodesFromZleHighlight) {
            "hl() { region_highlight=('0 2 fg=red' '2 4 bg=blue' '4 5 fg=#ff0000') }; "
            "zle -N hl; bindkey '^T' hl");
   t.line("abcdef\x14\r");
-  EXPECT_NE(t.raw.find("> \x1b[91m!ab\x1b[97m!\x1b[104mcd\x1b[10\x18m"
-                       "\x1b[38;2;255;0;0me\x1b[97m!f"), str::npos) << t.raw;
+  EXPECT_NE(t.raw.find("\x1b[91m!ab\x1b[97m!\x1b[104mcd\x1b[10\x18m"
+                       "\x1b[38;2;255;0;0me\x1b[97m!"), str::npos) << t.raw;
   t.sh.run("zle_highlight=()");
   t.line("abcdef\x14\r");
-  EXPECT_NE(t.raw.find("> \x1b[91m!ab\x1b[97m!\x1b[104mcd"), str::npos) << t.raw;
+  EXPECT_NE(t.raw.find("\x1b[91m!ab\x1b[97m!\x1b[104mcd"), str::npos) << t.raw;
 }
 
 // vared -i / -f: the widgets run in place of zle-line-init and
@@ -1754,7 +1757,7 @@ TEST(EditorM16c, WidgetsKeepTheStatus) {
 struct WordRig : Rig {
   TempDir dir;
   test::InDir in{dir.path};
-  WordRig() {
+  explicit WordRig(int cols = 80) : Rig(cols) {
     auto rw = s::filesystem::perms::owner_read | s::filesystem::perms::owner_write;
     for (strv f : {"Makefile", "README.md", "alpha.txt", "alpha2.txt"}) dir.file(f, "", rw);
     s::filesystem::create_directory(dir.path / "subdir");
@@ -1854,6 +1857,8 @@ TEST(EditorM16c, ViRepeatWithItsOwnCount) {
   EXPECT_EQ(t.line(ah + "\x1b" "0ve~w.\r"), "AB Cd ef gh ij kl mn op");
   EXPECT_EQ(t.line(ah + "\x1b" "0veyw.\r"), ah);
   EXPECT_EQ(t.line("ab cd ef\x1b" "0vlld.\r"), "cd ef");
+  // (On the line left empty, `.`'s operator runs its motion: the return.)
+  EXPECT_EQ(t.line("ab\x1b" "0Vd.\r"), "");
   // zle-line-init going to vicmd: the line's opening insert is still
   // recorded, so no command is a change and `.` fails, until an insert
   // ends (then all those keys are the change, as in zsh).
@@ -1917,6 +1922,364 @@ TEST(EditorM16c, ZleBootReadOnlyBracketedPaste) {
   r = sh2.run("typeset -r zle_bracketed_paste=x; bindkey -l >/dev/null; echo $?");
   EXPECT_EQ(r.out, "");
   EXPECT_EQ(r.rc, 1);
+}
+
+
+// ---- M16d: rendering, 16c's leftovers ---------------------------------------------
+
+// The letters a-z over and over: a long line whose rows can be told apart.
+str letters(s::size_t n) {
+  str t;
+  for (s::size_t i = 0; i < n; ++i) t += static_cast<char>('a' + i % 26);
+  return t;
+}
+
+// Only what changed is written: a key in the middle of a long line costs
+// a few bytes a row (characters inserted or deleted where the rest just
+// moves), not the rest of the line.
+TEST(EditorM16d, LongLineEditsWriteOnlyTheChanges) {
+  Rig t(80, 24);
+  str text = letters(1500);
+  t.type(text + "\x01\x1b" "7\x1b" "5\x1b" "0\x06");
+  auto check = [&](const str& now) {
+    str line = "> " + now;
+    for (int r = 0; r * 80 < static_cast<int>(line.size()); ++r)
+      EXPECT_EQ(t.screen.row(r), line.substr(static_cast<s::size_t>(r) * 80, 80)) << r;
+  };
+  t.raw.clear();
+  t.type("Q");
+  str now = text;
+  now.insert(750, "Q");
+  check(now);
+  EXPECT_LT(t.raw.size(), 300u) << t.raw.size();
+  t.raw.clear();
+  t.type("\x7f");   // deleted again
+  check(text);
+  EXPECT_LT(t.raw.size(), 300u) << t.raw.size();
+  t.raw.clear();
+  t.type("\x14");   // transposed: two characters
+  now = text;
+  s::swap(now[749], now[750]);
+  check(now);
+  EXPECT_LT(t.raw.size(), 40u) << t.raw.size();
+  t.raw.clear();
+  t.type("\x05");   // to the end: the cursor moves, nothing is written
+  EXPECT_LT(t.raw.size(), 32u) << t.raw;
+  t.send("\r");
+  EXPECT_EQ(t.finish(), now);
+}
+
+// Wide characters move by their columns: inserted and deleted as two.
+TEST(EditorM16d, WideCharactersEditedInPlace) {
+  Rig t(30, 10);
+  str wide;
+  for (int i = 0; i < 20; ++i) wide += i % 2 ? "日" : "本";
+  t.type(wide + "\x01\x06\x06\x06");
+  t.type("x");
+  // (Row 0: the prompt, 3 wide characters, the x and 10 more, the next
+  // not fitting in the last column; row 1 the other 7.)
+  EXPECT_EQ(t.screen.row(0), "> " + wide.substr(0, 9) + "x" + wide.substr(9, 30));
+  EXPECT_EQ(t.screen.row(1), wide.substr(39));
+  t.type("\x7f\x7f");
+  EXPECT_EQ(t.screen.row(0), "> " + wide.substr(0, 6) + wide.substr(9, 36));
+  EXPECT_EQ(t.screen.row(1), wide.substr(45));
+  t.send("\r");
+  EXPECT_EQ(t.finish(), wide.substr(0, 6) + wide.substr(9));
+}
+
+// A line taller than the terminal shows in a window around the cursor,
+// with `>....` above and ` <....` below for what is left out (zsh's
+// scrollwindow; the rows zsh 5.9 shows on an 8 x 40 terminal).
+TEST(EditorM16d, LongLineShowsInAWindow) {
+  Rig t(40, 8);
+  str text = letters(500);
+  t.type(text);
+  EXPECT_EQ(t.screen.row(0), "> >....");
+  for (int r = 1; r < 8; ++r)
+    EXPECT_EQ(t.screen.row(r), text.substr(static_cast<s::size_t>(40 * (r + 5) - 2), 40)) << r;
+  EXPECT_EQ(t.screen.cursor(), (s::pair<int, int>{7, 22}));
+  t.type("\x01");
+  EXPECT_EQ(t.screen.row(0), "> " + text.substr(0, 38));
+  for (int r = 1; r < 7; ++r)
+    EXPECT_EQ(t.screen.row(r), text.substr(static_cast<s::size_t>(40 * r - 2), 40)) << r;
+  EXPECT_EQ(t.screen.row(7), text.substr(278, 33) + " <....");
+  EXPECT_EQ(t.screen.cursor(), (s::pair<int, int>{0, 2}));
+  t.send("\r");
+  EXPECT_EQ(t.finish(), text);
+}
+
+// After the width changed, all is drawn again from the prompt's first row,
+// up the rows as drawn (zsh's count: on a terminal that reflowed them a
+// copy of the prompt may stay above, but no earlier output is cleared on
+// one that didn't).
+TEST(EditorM16d, WidthChangeRedrawsFromThePromptsFirstRow) {
+  Rig t(60, 10);
+  t.sh.params.set_scalar("PS1", "a-rather-long-first-line-of-the-prompt\n> ");
+  t.type("abc");
+  struct winsize ws{};
+  ws.ws_row = 10;
+  ws.ws_col = 25;
+  ::ioctl(t.slave, TIOCSWINSZ, &ws);
+  t.raw.clear();
+  t.type("d");
+  EXPECT_EQ(t.raw.find("\x1b[1A\r\x1b[J"), 0u) << t.raw;
+  auto row1 = t.raw.find("a-rather-long-first-line-\r");
+  EXPECT_NE(row1, str::npos) << t.raw;
+  EXPECT_NE(t.raw.find("\nof-the-prompt\r", row1), str::npos) << t.raw;
+  t.send("\r");
+  EXPECT_EQ(t.finish(), "abcd");
+}
+
+// After the height changed, all is drawn again (zsh's resetneeded), up no
+// further than the screen's top: the window is laid out for the new
+// height, as zsh shows it.
+TEST(EditorM16d, HeightChangeRedrawsTheWindow) {
+  Rig t(20, 10);
+  str text = letters(150);
+  t.type(text);
+  struct winsize ws{};
+  ws.ws_row = 5;
+  ws.ws_col = 20;
+  ::ioctl(t.slave, TIOCSWINSZ, &ws);
+  t.raw.clear();
+  t.type("Q");
+  EXPECT_EQ(t.raw.find("\x1b[4A\r\x1b[J"), 0u) << t.raw;
+  t.type("\x01");
+  // (The rig's screen keeps its 10 rows: the redraw starts on row 3.)
+  text += "Q";
+  EXPECT_EQ(t.screen.row(3), "> " + text.substr(0, 18));
+  for (int r = 1; r < 4; ++r)
+    EXPECT_EQ(t.screen.row(3 + r), text.substr(static_cast<s::size_t>(20 * r - 2), 20)) << r;
+  EXPECT_EQ(t.screen.row(7), text.substr(78, 13) + " <....");
+  EXPECT_EQ(t.screen.cursor(), (s::pair<int, int>{3, 2}));
+  t.send("\r");
+  EXPECT_EQ(t.finish(), text);
+}
+
+// With RPROMPT, a key typed changes one blank before it: one byte or so.
+TEST(EditorM16d, RightPromptCostsLittlePerKey) {
+  Rig t(30, 10);
+  t.sh.params.set_scalar("RPROMPT", "<rp>");
+  t.type("");
+  t.raw.clear();
+  t.type("abcdefghijklmnopqrstu");
+  EXPECT_EQ(t.screen.row(0), "> abcdefghijklmnopqrstu  <rp>");
+  EXPECT_LT(t.raw.size(), 50u) << t.raw;
+  t.send("\r");
+  EXPECT_EQ(t.finish(), "abcdefghijklmnopqrstu");
+}
+
+// A tab that reaches the margin goes to the next row, with no blanks
+// (zsh's zrefresh).
+TEST(EditorM16d, TabAtTheMarginWraps) {
+  Rig t(20, 10);
+  t.type("a\x16\tXX\x16\tb\x16\tc\x16\x01" "d");
+  EXPECT_EQ(t.screen.row(0), "> a     XX      b");
+  EXPECT_EQ(t.screen.row(1), "c^Ad");
+  t.send("\r");
+  EXPECT_EQ(t.finish(), "a\tXX\tb\tc\x01" "d");
+}
+
+// zle -M: a message wider than the terminal wraps (zsh's showmsg).
+TEST(EditorM16d, LongMessageWraps) {
+  Rig t(20, 10);
+  t.sh.run("m() { zle -M 0123456789012345678901234567890123456789abcdef }; zle -N m; "
+           "bindkey '^T' m");
+  t.type("ab\x14");
+  EXPECT_EQ(t.screen.row(1), "01234567890123456789");
+  EXPECT_EQ(t.screen.row(2), "01234567890123456789");
+  EXPECT_EQ(t.screen.row(3), "abcdef");
+  EXPECT_EQ(t.screen.cursor(), (s::pair<int, int>{0, 4}));
+  t.send("\r");
+  EXPECT_EQ(t.finish(), "ab");
+}
+
+// %G: a column of width for what %{…%} writes (zsh's Nularg); %N{ is
+// %{%NG.
+TEST(EditorM16d, PromptGlitch) {
+  Shell sh;
+  PromptRenderer p{sh.params, sh.opts};
+  str e = p.expand("%{XY%2G%}> ");
+  EXPECT_EQ(PromptRenderer::visual_width(e), 4);
+  EXPECT_EQ(PromptRenderer::strip_markers(e), "XY> ");
+  EXPECT_EQ(PromptRenderer::visual_width(p.expand("a%Gb")), 3);
+  EXPECT_EQ(PromptRenderer::strip_markers(p.expand("a%Gb")), "ab");
+  EXPECT_EQ(PromptRenderer::visual_width(p.expand("%3{abc%}x")), 4);
+  EXPECT_EQ(p.render("%{X%G%}y"), "Xy");
+  Rig t;
+  t.sh.params.set_scalar("PS1", "%{XY%2G%}> ");
+  t.type("ab\x01");
+  EXPECT_EQ(t.screen.row(0), "XY> ab");
+  EXPECT_EQ(t.screen.cursor(), (s::pair<int, int>{0, 4}));
+  t.send("\r");
+  EXPECT_EQ(t.finish(), "ab");
+}
+
+// 16c review: an operator on an empty line runs its motion all the same
+// (zsh's getvirange), so a return accepts the line; `a+=(` is an array
+// assignment's word too.
+TEST(EditorM16d, ViOperatorOnAnEmptyLine) {
+  ViRig t;
+  EXPECT_EQ(t.line("ab\x1b" "dd" "d\r"), "");
+  EXPECT_EQ(t.line("ab cd ef\x1b" "0Vd.\r"), "");
+  EXPECT_EQ(t.line("a+=(1 2) b\x1b" "0daa\r"), "1 2) b");
+  EXPECT_EQ(t.line("x+=(1) y\x1b" "0wwdaa\r"), "1) y");
+  // A motion that went to another history line or changed the line is
+  // none: both are put back (zsh's getvirange).  (zsh 5.9 puts back its
+  // lastline, which can be the line before: `d^P` there gives `q: hist`.)
+  t.hist.add(": hist");
+  EXPECT_EQ(t.line("\x1b" "dGiq\r"), "q");
+  EXPECT_EQ(t.line("\x1b" "d\x10iq\r"), "q");
+  EXPECT_EQ(t.line("ab cd\x1b" "0dGiq\r"), "qab cd");
+}
+
+// Visual `r` replaces the region's characters (zsh's vireplacechars); a
+// return replaces them all with one newline; with too few characters no
+// key is read.
+TEST(EditorM16d, ViReplaceChars) {
+  ViRig t;
+  EXPECT_EQ(t.line("abc def\x1b" "0verZ\r"), "ZZZ def");
+  EXPECT_EQ(t.line("abc def\x1b" "0verZiY\r"), "ZZYZ def");
+  EXPECT_EQ(t.line("abc def\x1b" "0Vrx\r"), "xxxxxxx");
+  EXPECT_EQ(t.line("abcdef\x1b" "03r\riX\r"), "\nXdef");
+  EXPECT_EQ(t.line("abcdef\x1b" "0r\riX\r"), "\nXbcdef");
+  EXPECT_EQ(t.line("abc\x1b" "$3rXiY\r"), "aYc");
+}
+
+// With zle-line-init going to vicmd (no vi-cmd-mode), each command is an
+// undo step of its own (zsh merges an insert's changes only there).
+// (`cwQ<Esc>w.` gives zsh 5.9 an empty line, from getvirange comparing
+// against a stale lastline: not copied.)
+TEST(EditorM16d, UndoAfterAHookSelectsVicmd) {
+  ViRig t;
+  t.sh.run("zle-line-init() { BUFFER=abcdef; CURSOR=0; zle -K vicmd }; zle -N zle-line-init");
+  EXPECT_EQ(t.line("xxu\r"), "bcdef");
+  EXPECT_EQ(t.line("xu\r"), "");
+  EXPECT_EQ(t.line("xxuu\r"), "");
+  EXPECT_EQ(t.line("xiZ\x1bu\r"), "bcdef");
+  EXPECT_EQ(t.line("xiZ\x1bxuu\r"), "bcdef");
+  t.sh.run("zle -D zle-line-init");
+  EXPECT_EQ(t.line("abc\x1bxiZY\x1bxuu\r"), "ab");
+  EXPECT_EQ(t.line("abc def\x1b" "0cwXY\x1buu\r"), "");
+}
+
+// `aa` / `ia` in `for ((…))` (zsh's lexer: `((`, each part with its `;`,
+// the last with `))`), and a newline that ends the range is left out
+// (getvirange).
+TEST(EditorM16d, ShellWordsInForAndAcrossNewlines) {
+  ViRig t;
+  str f = "for ((i=0;i<3;i++)) do x; done\x1b";
+  EXPECT_EQ(t.line(f + "0wdaa\r"), "fori=0;i<3;i++)) do x; done");
+  EXPECT_EQ(t.line(f + "0wwwdaa\r"), "for ((i<3;i++)) do x; done");
+  EXPECT_EQ(t.line(f + "0f<daa\r"), "for ((i=0;i++)) do x; done");
+  EXPECT_EQ(t.line(f + "0f+daa\r"), "for ((i=0;i<3; do x; done");
+  EXPECT_EQ(t.line(f + "0f;dia\r"), "for ((i<3;i++)) do x; done");
+  EXPECT_EQ(t.line(f + "0fddaa\r"), "for ((i=0;i<3;i++)) x; done");
+  EXPECT_EQ(t.line("for (( i = 0 ; i < 3 ; i++ )) do x; done\x1b" "0f<daa\r"),
+            "for (( i = 0 ; i++ )) do x; done");
+  EXPECT_EQ(t.line("echo a\x16\nb c\x1b" "0daa\r"), "echo a\nb c");
+  EXPECT_EQ(t.line("echo a\x16\nb c\x1b" "0wdaa\r"), "echo a\nb");
+  EXPECT_EQ(t.line("echo a;\x16\nb\x1b" "0daa\r"), "echo a;\nb");
+  EXPECT_EQ(t.line("echo a\x16\nbb c\x1b" "0ldaa\r"), "echo a\n c");
+}
+
+// History references are expanded before completion and expansion
+// (zsh's docomplete calls doexpandhist), the cursor staying with its
+// text; expand-history fails when nothing changed.
+TEST(EditorM16d, HistoryExpandedBeforeCompletion) {
+  WordRig t;
+  t.hist.add("echo foo");
+  EXPECT_EQ(t.line("echo !!\t\r"), "echo echo foo");
+  EXPECT_EQ(t.line("echo !!:1x\x18*\r"), "echo foox");
+  EXPECT_EQ(t.line("echo !$\x18gZ\r"), "echo fooZ");
+  EXPECT_EQ(t.line("echo !-1 zz\x02\x02\x02\x1bsQ\r"), "echo echo fooQ zz");
+  EXPECT_EQ(t.line("echo !! \x01\x06\x06\x18*Q\r"), "ecQho echo foo ");
+  EXPECT_EQ(t.line("echo !-1 zz\x02\x02\x02\x1b!Q\r"), "echo echo fooQ zz");
+  // In a reference: back by what the length changed, not before it.
+  t.hist.add("echo one two");
+  str in = "echo !!:1 x\x01\x06\x06\x06\x06\x06";
+  EXPECT_EQ(t.line(in + "\x06\x1b!Q\r"), "echo Qone x");
+  EXPECT_EQ(t.line(in + "\x06\x06\x06\x1b!Q\r"), "echo onQe x");
+  EXPECT_EQ(t.line("echo !-1:2 x\x01\x06\x06\x06\x06\x06\x06\x06\x06\x06\x1b!Q\r"),
+            "echo twQo x");
+  t.sh.run("w() { zle expand-history; hooklog+=($?) }; zle -N w; bindkey '^T' w");
+  EXPECT_EQ(t.line("echo bar\x14\r"), "echo bar");
+  EXPECT_EQ(t.line("echo !!\x14\r"), "echo echo one two");
+  EXPECT_EQ(take_hook_log(t.sh), "1\n0\n");
+}
+
+// list-expand's listing (zsh's listlist) is written once below the line
+// and left there: not drawn again (after ^L), nor cleared but by text
+// written over it; accepting the line clears it.
+TEST(EditorM16d, ListExpandListingIsLeftOnTheScreen) {
+  WordRig t;
+  t.type("echo al*\x18g");
+  EXPECT_EQ(t.screen.row(1), "alpha.txt   alpha2.txt");
+  t.type("\x0c");
+  EXPECT_EQ(t.screen.row(0), "> echo al*");
+  EXPECT_EQ(t.screen.row(1), "");
+  t.type("\x18g" "x");
+  EXPECT_EQ(t.screen.row(1), "alpha.txt   alpha2.txt");
+  EXPECT_EQ(t.screen.row(0), "> echo al*x");
+  t.send("\r");
+  EXPECT_EQ(t.finish(), "echo al*x");
+  EXPECT_EQ(t.screen.row(1), "");
+}
+
+// A row the line used and gave back is cleared, the rows of a listing
+// left below it stay (zsh clears only the rows it used).
+TEST(EditorM16d, ListExpandRowsBelowAShrunkLineStay) {
+  WordRig t(20);
+  t.type("echo *\x18g");
+  EXPECT_EQ(t.screen.row(1), "Makefile");
+  EXPECT_EQ(t.screen.row(2), "README.md");
+  t.type("xxxxxxxxxxxxxx");
+  EXPECT_EQ(t.screen.row(1), "xx");
+  t.type("\x7f\x7f\x7f\x7f");
+  EXPECT_EQ(t.screen.row(1), "");
+  EXPECT_EQ(t.screen.row(2), "README.md");
+  t.send("\r");
+  EXPECT_EQ(t.finish(), "echo *xxxxxxxxxx");
+}
+
+// insert-last-word goes on to the line before while the word it put is
+// still just before the cursor, whatever ran in between.
+TEST(EditorM16d, InsertLastWordAfterOtherWidgets) {
+  Rig t;
+  t.hist.add(": a b");
+  t.hist.add(": c d");
+  EXPECT_EQ(t.line("\x1b.\x02\x06\x1b.\r"), "b");
+  EXPECT_EQ(t.line("zz \x1b.\x01\x05\x1b.\r"), "zz b");
+  EXPECT_EQ(t.line("\x1b.x\x7f\x1b.\r"), "b");
+  EXPECT_EQ(t.line("\x1b.\x01\x1b.\r"), "dd");
+}
+
+// A completion widget's status is its function's when that isn't 0
+// (zsh's completecall), else the completion's.
+TEST(EditorM16d, CompletionWidgetStatusIsTheFunctions) {
+  Rig t;
+  t.sh.run("f1() { compadd foo; return 1 }; f2() { compadd foo }; f3() { return 1 }; "
+           "zle -C c1 complete-word f1; zle -C c2 complete-word f2; "
+           "zle -C c3 complete-word f3; "
+           "w() { zle c1; hooklog+=($?); zle c2; hooklog+=($?); zle c3; hooklog+=($?) }; "
+           "zle -N w; bindkey '^T' w");
+  EXPECT_EQ(t.line("echo \x14\r"), "echo foo foo");
+  EXPECT_EQ(take_hook_log(t.sh), "1\n0\n1\n");
+  // Any status, and a user widget's too.
+  t.sh.run("f4() { return 3 }; f5() { compadd bar; return 2 }; u3() { return 3 }; "
+           "zle -C c4 complete-word f4; zle -C c5 complete-word f5; zle -N u3; "
+           "w() { zle c4; hooklog+=($?); zle c5; hooklog+=($?); zle u3; hooklog+=($?) }");
+  EXPECT_EQ(t.line("echo \x14\r"), "echo bar");
+  EXPECT_EQ(take_hook_log(t.sh), "3\n2\n3\n");
+}
+
+// The mark starts at the line's start (zsh's zleread), so the region
+// widgets work before one is set.
+TEST(EditorM16d, MarkStartsAtTheLinesStart) {
+  Rig t;
+  EXPECT_EQ(t.line("xyc\x02\x1b\"\r"), "'xy'c");
+  EXPECT_EQ(t.line("abc\x02\x18\x18x\r"), "xabc");
+  EXPECT_EQ(t.line("abc def\x02\x02\x1bw\x05\x19\r"), "abc defabc d");
 }
 
 }  // namespace

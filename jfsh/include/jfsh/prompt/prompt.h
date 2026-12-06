@@ -25,6 +25,9 @@ namespace jfsh {
 // writing the prompt anywhere (strip_markers, or the editor's refresh).
 inline constexpr char PROMPT_ZW_START = '\x01';
 inline constexpr char PROMPT_ZW_END   = '\x02';
+// %G (zsh's Nularg): one column of width with nothing written, for an
+// escape sequence in %{…%} that moves the cursor.
+inline constexpr char PROMPT_GLITCH   = '\x03';
 
 struct PromptVars {
   str PS1;

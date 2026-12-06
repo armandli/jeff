@@ -63,7 +63,7 @@ struct CompState;
 struct SchedEvent {
   s::time_t when      = 0;
   str       cmd{};
-  bool      trash_zle = false;   // -o: clear the line editor first (no-op)
+  bool      trash_zle = false;   // -o: the line editor's line put aside first
 };
 
 // What the interactive loop remembers between prompts (M8).

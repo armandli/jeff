@@ -38,7 +38,8 @@
 namespace jfsh::test {
 
 // Enough of a VT100 for the editor's output: printing with auto-margins,
-// CR, LF, cursor motion (A B C D H), erasing (J K) and SGR (ignored).
+// CR, LF, cursor motion (A B C D H), erasing (J K), inserting and deleting
+// characters (@ P) and SGR (ignored).
 struct Screen {
   int rows, cols;
   vec<vec<str>> cell;   // each cell one character ("" for a wide one's right half)
@@ -82,6 +83,19 @@ struct Screen {
           case 'D': c = s::max(0, c - s::max(n, 1)); pending_wrap = false; break;
           case 'H': r = 0; c = 0; pending_wrap = false; break;
           case 'K': clear_from(r, c); break;
+          case '@': {   // insert blanks, what follows moving right
+            auto& line = cell[static_cast<s::size_t>(r)];
+            line.insert(line.begin() + c, static_cast<s::size_t>(s::max(n, 1)), " ");
+            line.resize(static_cast<s::size_t>(cols));
+            break;
+          }
+          case 'P': {   // delete characters, what follows moving left
+            auto& line = cell[static_cast<s::size_t>(r)];
+            int k = s::min(s::max(n, 1), cols - c);
+            line.erase(line.begin() + c, line.begin() + c + k);
+            line.resize(static_cast<s::size_t>(cols), " ");
+            break;
+          }
           case 'J':
             if (n == 2) { for (int y = 0; y < rows; ++y) clear_from(y, 0); }
             else { clear_from(r, c); for (int y = r + 1; y < rows; ++y) clear_from(y, 0); }

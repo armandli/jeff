@@ -236,6 +236,7 @@ struct CompletionResult {
   // From a completion function: the matches' groups (sorted, in listing
   // order), and what it left in $compstate.
   bool           function = false;
+  int            status   = 0;           // the function's
   vec<CompGroup> groups;
   str            unambiguous;          // as it goes into the line
   s::size_t      unambiguous_cursor = 0;

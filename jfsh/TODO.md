@@ -7132,6 +7132,73 @@ the widgets, checked against zsh 5.9 driven on a pty (`zsh -f -i`).
   phase 15d (see Left after 15c).
 - Tests: `EditorM16c.*` in `tests/editor_test.cpp`.
 
+**Phase 16d — done** (branch `jfsh-m16d-rendering`): rendering, 16c's
+leftovers and its review's findings, checked against zsh 5.9 driven on a
+pty (`zsh -f -i`, screens compared through a small terminal emulator).
+- **Rendering** (`src/editor/refresh.cpp`): the display is laid out in
+  rows of cells (zsh's video buffer, `ScreenCell`), and each refresh
+  writes only the cells that changed since the last (zsh's refreshline):
+  from the first that differs, over to the last, or with characters
+  inserted or deleted (`ic`/`dc`, `\e[N@`/`\e[NP`, through `zle -T tc`
+  as `ic`/`IC`/`dc`/`DC`) where the rest of a row just moved; rows no
+  longer used are cleared.  A key in the middle of a 1500-character line
+  writes a few bytes a row.  A line taller than the terminal shows in a
+  window (zsh's nextline/scrollwindow, with its numscrolls memory), with
+  `>....` after the prompt and ` <.... ` at the end of the last row, the
+  rows zsh shows.  RPROMPT goes on the prompt's row whenever that row
+  leaves room (zsh's put_rpmpt), not only when the whole line fits; the
+  blanks before it are a cell each, so a key typed costs a byte or so.
+  A tab that reaches the margin goes to the next row with no blanks
+  (zrefresh).  zle -M messages wider than the terminal wrap (showmsg).
+- **SIGWINCH**: a change of width or height draws it all again (zsh's
+  resetneeded) from the prompt's first row, up the rows as drawn and no
+  further than the screen's top, the window laid out for the new height.
+  (Counting the rows a reflowing terminal would make of them was tried:
+  on a terminal that doesn't reflow it cleared earlier output, so the
+  count is zsh's.)  Every wake of the editor (a signal, a trap)
+  refreshes; nothing is written when nothing changed.
+- **`%G`** (zsh's Nularg, `PROMPT_GLITCH`): a column of width with nothing
+  written; `%N{` is `%{%NG`; widths, truncation and RPROMPT count it.
+- **`sched`** events run while the editor waits for a key (zsh's
+  checksched as a timed function: the poll waits no longer than the next
+  is due); a `-o` one puts the line aside first (trashzle, the terminal in
+  its normal modes) and the line is drawn again after; an `exit` in one
+  ends the read.  (`ZleHooks::next_timed` and `run_timed`.)
+- History references are expanded before completion and expansion
+  (zsh's docomplete calling doexpandhist: expand-or-complete, complete-
+  word, menu-complete, list-choices, expand-word, list-expand,
+  spell-word, `zle -C` widgets), not while a menu is gone round; the
+  cursor stays with its text (in a reference, back by what the length
+  changed); expand-history fails when nothing changed, quietly.
+- list-expand's listing (zsh's listlist) is written once and left below
+  the line: not drawn again (after ^L), cleared only by text written over
+  it or when the line is accepted.
+- `aa`/`ia`: `for ((…))` as zsh's lexer gives it (`((`, each part with
+  its `;`, the last with `))`), and a character-wise range that ends with
+  a newline leaves it out (getvirange: `daa` just after a newline deletes
+  nothing).  `${(z)…}` keeps a `(a|b)` after the command word as one word
+  (not in `[[ … ]]` but after `=`, `==`, `!=`, `=~`; not after `repeat`
+  or its count, nor after `(( … ))`).
+- insert-last-word goes on back while the word it put is still just
+  before the cursor, whatever ran in between (zsh's lastinsert).
+- A `zle -C` widget's status is its function's when that isn't 0
+  (completecall), else the completion's; `zle widget` returns a user
+  widget's function's status (not just 0 or 1).
+- The mark starts at the line's start (zsh's zleread), so quote-region,
+  kill-region and the like work before one is set.
+- 16c review: a vi operator on an empty line runs its motion before it
+  fails (getvirange: `d<CR>` accepts the line, so does `Vd.<CR>`), and a
+  motion that changed the line or the history line is undone (`dG`);
+  `name+=(` is an array assignment's word for `aa`; visual `r` replaces
+  the region (zsh's vireplacechars: a return replaces the characters with
+  one newline, too few characters read no key); after zle-line-init went
+  to vicmd with `zle -K`, each command is an undo step of its own (zsh
+  merges an insert's changes only in vi-cmd-mode); stale comments fixed.
+- Tests: `EditorM16d.*` in `tests/editor_test.cpp`,
+  `InteractiveM16d.SchedRunsWhileTheEditorWaits`,
+  `SubstM16d.ZKeepsAGroupAfterTheCommandWord`; the rig's terminal
+  emulator does `\e[N@` and `\e[NP`.
+
 **Left after 16a**
 - `zle-finish` (in the plan) and `$OLDKEYMAP` don't exist in zsh 5.9: the
   old keymap is `$1` of zle-keymap-select.
@@ -7153,33 +7220,42 @@ the widgets, checked against zsh 5.9 driven on a pty (`zsh -f -i`).
 **Left after 16c**
 - spell-word: names as near as each other are taken in sorted order
   within each table, zsh's in hash order (`eho` is `who` or `echo`).
-  The CORRECT and CORRECT_ALL options themselves (spckword asking with
-  `$SPROMPT`) are not done; `src/exec/spell.cpp` has the search.
-- expand-word, list-expand and expand-or-complete don't expand history
-  references first (zsh's doexpandhist).
-- list-expand's listing is drawn again by the next redraw; zsh's
-  (showinglist 0) is left on the screen and not redrawn.
-- `aa`/`ia` in a `for ((…))` and across a newline differ from zsh's
-  lexer (`for ((i=0;…` takes `i=0` and leaves the `;`).  `${(z)…}` splits
-  a `(a|b)` after the command word, where zsh's lexer gives one word.
-- insert-last-word goes on to the line before only right after itself
-  (`$LASTWIDGET`); zsh's also after other widgets, while the word it put
-  is still there before the cursor.
-- `zle complete-word` in a widget returns 0 when the completion function
-  returns non-zero after adding matches; zsh's returns 1 (also on main).
-- quote-region (and other region widgets) without a mark set do
-  nothing; zsh's mark starts at 0 (`'xy'c` from `xyc` with the cursor at
-  2).
+  Won't match: zsh's order is its hash tables' layout.
 
-**Rendering**
-- SIGWINCH redraw of multi-row prompts fully reflowed, not just updated
-  (M9 left item).
-- Dirty-line tracking in `src/editor/refresh.cpp`: redraw only the differences
-  for very long buffers, so a 50 k-character line stays usable over a slow
-  link (M9 left item).
-- `%G` prompt escape honoured.
-- `sched -o` clears the editor line and runs events while the editor is
-  waiting for input (M8/M9 left item).
+**Left after 16d**
+- The CORRECT and CORRECT_ALL options (spckword asking with `$SPROMPT`
+  and the `nyae` answers before a command runs) are not done: they hook
+  into the parser's words, a piece of work of its own;
+  `src/exec/spell.cpp` has the search.
+- On a terminal that reflows its lines (iTerm2, VTE, kitty), getting
+  narrower can leave a copy of a prompt wider than the new width above
+  the redrawn one, as zsh 5.9 does: the redraw counts the rows as drawn,
+  since a terminal that doesn't reflow (xterm) would lose output to more.
+- zle -M messages (and other messages below the line) go at the next
+  key; zsh's stay until something clears the listing area (^L, accept, a
+  new listing).  The editor's one message line serves the isearch and
+  minibuffer status too, so this is a change of its own.
+- list-expand's (listlist) columns: zsh fits two 9-character names in 20
+  columns, jfsh needs 22.
+- With zle-line-init going to vicmd (or after any line), zsh 5.9's
+  getvirange puts back its lastline, which can be the line before:
+  `d^P` on an empty line gives `q: hist` after `: hist`.  Not copied: the
+  line goes back as it was.
+- The display's cells (`ScreenCell`, 40 bytes, a string each) are laid
+  out for the whole buffer on every refresh, though only the window is
+  drawn: about 1.2 ms a key on a 50 k-character line, fine; offsets into
+  one buffer and laying out from the window's first row would cut it.
+- `${(z)…}` and `aa`: `g ( x ) y` is one word `( x )` for zsh's lexer;
+  jfsh's lexer starts no group at a `(` followed by a blank.
+- `zle complete-word` (compctl's, without compinit) after other
+  completions in the same widget returns 1 in zsh 5.9 when it inserted a
+  match; jfsh's returns 0.
+- After a `sched` event without `-o`, zsh and jfsh both write over the
+  line where the cursor is, and the display is off until the next full
+  redraw (zsh's too).
+- With zle-line-init going to vicmd, `cwQ<Esc>w.` gives zsh 5.9 an empty
+  line: its getvirange compares against a stale lastline.  A zsh quirk,
+  not copied (jfsh changes the next word).
 
 **Syntax highlighting and autosuggestions**
 - Optional, built-in: tokenize the buffer as the user types, drive colors

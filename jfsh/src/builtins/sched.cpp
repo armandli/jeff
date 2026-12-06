@@ -39,7 +39,8 @@
 // An absolute hh:mm (am/pm after it adds 12 hours for p) is the next time
 // the clock shows it; plain seconds are since the epoch.  A `+` time counts
 // from now.  The interactive loop runs the events that are due before it
-// prints a prompt (run_sched).
+// prints a prompt (run_sched), and the line editor those that come due
+// while it waits for a key (-o puts its line aside first).
 
 #include <cctype>
 #include <cstdio>

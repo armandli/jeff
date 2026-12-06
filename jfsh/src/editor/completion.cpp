@@ -1808,11 +1808,12 @@ CompletionResult CompletionEngine::run_function(const CompContext& ctx, const st
     st.columns = s::atoi(p->get().scalar().c_str());
   CompState* outer = mState;
   mState = &st;
-  if (mSources.call_function) mSources.call_function(fn, st);
+  int status = mSources.call_function ? mSources.call_function(fn, st) : 0;
   mState = outer;
 
   CompletionResult r;
   r.function = true;
+  r.status   = status;
   r.haspattern = st.haspattern;
   r.quote    = st.param_name ? 0 : ctx.quote;
   r.start    = s::min(ctx.comp_start + st.qiprefix.size(), ctx.word_end);
@@ -2449,10 +2450,16 @@ bool Editor::do_complete(bool list_only, bool menu, bool reverse, const str& fn)
   if (not r.function) r.keys = req.keys;
   if (r.keys["old_list"] == "keep" and mLastResult) {
     auto keys = s::move(r.keys);
+    int status = r.status;
     r = *mLastResult;
-    r.keys = s::move(keys);
+    r.keys   = s::move(keys);
+    r.status = status;
   }
-  return apply_completion(r, reverse);
+  // zsh's completecall: the widget's status is the function's when that
+  // isn't 0, else the completion's.
+  bool ok = apply_completion(r, reverse);
+  mWidgetStatus = r.status;
+  return ok and r.status == 0;
 }
 
 // A parameter's name: `}` after it in braces, then a slash if its value
@@ -2593,9 +2600,15 @@ bool Editor::apply_completion(CompletionResult& r, bool reverse) {
   return true;
 }
 
+bool Editor::history_before_completion() {
+  if (mMenuActive and mLastCompleting and not mMenu.empty()) return false;
+  return expand_history_refs();
+}
+
 bool Editor::complete_widget(strv builtin, const str& fn) {
   strv w = builtin.starts_with('.') ? builtin.substr(1) : builtin;
   if (w == "delete-char-or-list" and mBuf.cursor < mBuf.text.size()) return w_delete_char();
+  if (history_before_completion()) return true;
   str saved = s::exchange(mWidgetStyle, str(builtin));
   bool list = w == "list-choices" or w == "delete-char-or-list";
   bool menu = w == "menu-complete" or w == "menu-expand-or-complete"
@@ -2782,17 +2795,22 @@ bool Editor::try_expand(const str& fn, ExpandKind kind) {
 // zsh's expandword: the word's expansion, or a beep.
 bool Editor::w_expand_word() {
   if (use_tab()) return w_self_insert();
+  if (history_before_completion()) return true;
   return try_expand({}, ExpandKind::Word);
 }
 
 // zsh's listexpand: what the word expands to, listed.
-bool Editor::w_list_expand() { return try_expand({}, ExpandKind::List); }
+bool Editor::w_list_expand() {
+  if (history_before_completion()) return true;
+  return try_expand({}, ExpandKind::List);
+}
 
 // zsh's spellword (docomplete with COMP_SPELL): the word at the cursor
 // put back corrected (spckword) and without its quotes, the cursor after
 // it; false when the correction is the word.
 bool Editor::w_spell_word() {
   if (not mZle.completion or not mZle.hooks.spell_word) return false;
+  if (history_before_completion()) return true;
   auto ctx = mZle.completion->build_context(mBuf.text, mBuf.cursor);
   s::size_t wb = ctx.word_start, we = ctx.word_end;
   if (ctx.context == "value" and ctx.comp_start > wb and ctx.comp_start <= mBuf.cursor)
@@ -2810,14 +2828,23 @@ bool Editor::w_spell_word() {
 
 bool Editor::w_expand_or_complete() {
   if (use_tab()) return w_self_insert();
+  if (history_before_completion()) return true;
   if (try_expand({})) return true;
   return do_complete(false, false);
 }
 
-bool Editor::w_complete_word() { return use_tab() ? w_self_insert() : do_complete(false, false); }
+bool Editor::w_complete_word() {
+  if (use_tab()) return w_self_insert();
+  return history_before_completion() or do_complete(false, false);
+}
 
-bool Editor::w_menu_complete() { return use_tab() ? w_self_insert() : do_complete(false, true); }
-bool Editor::w_reverse_menu_complete()  { return do_complete(false, true, true); }
-bool Editor::w_list_choices()           { return do_complete(true, false); }
+bool Editor::w_menu_complete() {
+  if (use_tab()) return w_self_insert();
+  return history_before_completion() or do_complete(false, true);
+}
+bool Editor::w_reverse_menu_complete() {
+  return history_before_completion() or do_complete(false, true, true);
+}
+bool Editor::w_list_choices() { return history_before_completion() or do_complete(true, false); }
 
 }  // namespace jfsh

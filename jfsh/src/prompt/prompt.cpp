@@ -368,6 +368,12 @@ struct PromptExpander {
     out += PROMPT_ZW_END;
   }
 
+  // zsh's %G: `n` columns of width, nothing written.
+  void glitch(str& out, int n) {
+    out.append(static_cast<s::size_t>(n), PROMPT_GLITCH);
+    line_width += n;
+  }
+
   str colors() const {
     str s;
     if (not attrs.fg.empty()) s += attrs.fg;
@@ -649,12 +655,16 @@ struct PromptExpander {
       case '{':
         if (not in_literal) out += PROMPT_ZW_START;
         in_literal = true;
+        // %N{: as %{%NG.
+        if (num > 0) glitch(out, num);
+        break;
+      case 'G':
+        glitch(out, num > 0 ? num : 1);
         break;
       case '}':
         if (in_literal) out += PROMPT_ZW_END;
         in_literal = false;
         break;
-      case 'G': break;
       case '[': {
         int arg = num;
         if (pos < src.size() and src[pos] >= '0' and src[pos] <= '9') {
@@ -827,6 +837,12 @@ struct PromptExpander {
         i = end;
         continue;
       }
+      if (text[i] == PROMPT_GLITCH) {
+        pieces.push_back({text.substr(i, 1), 1});
+        ++total;
+        ++i;
+        continue;
+      }
       s::size_t len;
       char32_t c = utf8_decode(text, i, len);
       int w = c == '\n' ? 0 : char_width(c);
@@ -908,6 +924,7 @@ str PromptRenderer::strip_markers(strv expanded, bool drop_zero_width) {
   for (char c : expanded) {
     if (c == PROMPT_ZW_START) { zw = true; continue; }
     if (c == PROMPT_ZW_END)   { zw = false; continue; }
+    if (c == PROMPT_GLITCH)   continue;
     if (zw and drop_zero_width) continue;
     out += c;
   }
@@ -920,9 +937,14 @@ int PromptRenderer::visual_width(strv expanded) noexcept {
     char c = expanded[i];
     if (c == PROMPT_ZW_START) {
       auto end = expanded.find(PROMPT_ZW_END, i);
-      i = end == strv::npos ? expanded.size() : end + 1;
+      if (end == strv::npos) end = expanded.size();
+      width += static_cast<int>(s::count(expanded.begin() + static_cast<long>(i),
+                                         expanded.begin() + static_cast<long>(end),
+                                         PROMPT_GLITCH));
+      i = end == expanded.size() ? end : end + 1;
       continue;
     }
+    if (c == PROMPT_GLITCH) { ++width; ++i; continue; }
     if (c == '\x1b') {   // an escape sequence outside %{…%}
       ++i;
       if (i < expanded.size() and expanded[i] == '[') {
