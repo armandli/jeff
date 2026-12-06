@@ -50,8 +50,6 @@
 #include <jfsh/exec/executor.h>
 #include <jfsh/modules/module.h>
 
-// TODO(math/output): output bases `$(( [#16] x ))` and C_BASES.
-
 namespace jfsh {
 
 s::int64_t MathNum::as_int() const noexcept {
@@ -67,6 +65,7 @@ MathOptions math_options(const OptionState& opts) noexcept {
   MathOptions m;
   m.force_float        = opts.get(OPT_FORCEFLOAT);
   m.octal_zeroes       = opts.get(OPT_OCTALZEROES);
+  m.c_bases            = opts.get(OPT_CBASES);
   m.c_precedences      = opts.get(OPT_CPRECEDENCES);
   m.ksh_arrays         = opts.get(OPT_KSH_ARRAYS);
   m.ksh_zero_subscript = opts.get(OPT_KSH_ZERO_SUBSCRIPT);
@@ -91,6 +90,38 @@ str format_math(const MathNum& n) {
   str s = buf;
   if (s.find_first_of(".e") == str::npos) s += '.';
   return s;
+}
+
+str format_math(const MathNum& n, const MathOutput& out, bool cbases, bool octal_zeroes) {
+  if (not n.is_float or out.radix != 0)
+    return convbase(n.as_int(), out.radix, cbases, octal_zeroes, out.underscore);
+  str text = format_math(n);
+  if (out.underscore <= 0) return text;
+  // zsh's convfloat_underscore: from the point, left in the whole part
+  // and right in the fraction.
+  auto group = static_cast<s::size_t>(out.underscore);
+  s::size_t k = text.starts_with('-') ? 1 : 0;
+  s::size_t whole = 0;
+  while (k + whole < text.size() and s::isdigit(static_cast<unsigned char>(text[k + whole])))
+    ++whole;
+  str res = text.substr(0, k);
+  for (s::size_t j = 0; j < whole; ++j) {
+    res += text[k + j];
+    if (j + 1 < whole and (whole - j - 1) % group == 0) res += '_';
+  }
+  k += whole;
+  if (k < text.size() and text[k] == '.') {
+    res += text[k++];
+    s::size_t frac = 0;
+    while (k + frac < text.size() and s::isdigit(static_cast<unsigned char>(text[k + frac])))
+      ++frac;
+    for (s::size_t j = 0; j < frac; ++j) {
+      res += text[k + j];
+      if (j + 1 < frac and (j + 1) % group == 0) res += '_';
+    }
+    k += frac;
+  }
+  return res + text.substr(k);
 }
 
 bool is_subscript_flags(strv sub) noexcept {
@@ -295,6 +326,9 @@ struct Frame {
 struct Scratch {
   vec<vec<Entry>> entries;
   vec<vec<Frame>> frames;
+  // `[#base]` and the like, kept across nested evaluations (zsh's
+  // outputradix and outputunderscore, reset at the top level).
+  MathOutput      output;
 };
 
 struct Arith {
@@ -738,13 +772,16 @@ MathNum Arith::setmathvar(Entry& e, MathNum v, bool plain) {
         if (failed()) return v;
         p = params.lookup(name);
       }
-      if (not p or not p->get().is_set()) {
+      // (A special that was unset is set through its setter below.)
+      if (not p or (not p->get().is_set() and not p->get().handlers)) {
         // A new parameter takes the type of the value, as in zsh.
         if (auto r = params.set_scalar(name, {}); not r) { fail(r.error().message); return v; }
         Param& param = params.lookup(name)->get();
         if (v.is_float) param.set(v.d);
         else            param.set(v.i);
-        take_base(param);
+        // An integer takes the base `[#base]` gave (zsh's setmathvar).
+        if (not v.is_float and scratch.output.radix != 0) param.base = scratch.output.radix;
+        else                                              take_base(param);
         return v;
       }
       Param& param = p->get();
@@ -761,8 +798,9 @@ MathNum Arith::setmathvar(Entry& e, MathNum v, bool plain) {
       }
       else if (fl)
         param.set(v.as_float());
-      else
-        check(params.set_scalar(name, format_math(v)));
+      else   // a scalar, in the format `[#base]` asked for (zsh's setnumvalue)
+        check(params.set_scalar(name, format_math(v, scratch.output, opts.c_bases,
+                                                  opts.octal_zeroes)));
       if (integer) return MathNum::of(v.as_int());
       if (fl)      return MathNum::of(v.as_float());
       return v;
@@ -993,6 +1031,68 @@ Tok Arith::lex() {
 
       case ':': return T_COLON;
       case ',': return T_COMMA;
+
+      // `[#16]`, `[##16]`, `[#16_4]`, `[#_]`: how the result is written,
+      // skipped as a blank is; `[16]77` a constant in that base (zsh's
+      // zzlex).
+      case '[': {
+        if (is_digit(at(pos))) {
+          ParsedLong b = zstrtol(s, pos, 10, false);
+          pos = b.end;
+          if (at(pos) != ']' or not is_digit(at(pos + 1))) {
+            fail("bad base syntax");
+            return T_EOI;
+          }
+          ParsedLong v = zstrtol(s, ++pos, static_cast<int>(b.value), false);
+          if (v.bad_base) {
+            fail("invalid base (must be 2 to 36 inclusive): " + s::to_string(b.value));
+            return T_EOI;
+          }
+          pos = v.end;
+          lastbase = static_cast<int>(b.value);
+          yyval = MathNum::of(v.value);
+          return T_NUM;
+        }
+        auto bofs = [&] {
+          fail("bad output format specification");
+          return T_EOI;
+        };
+        if (at(pos) != '#') return bofs();
+        int sign = 1;
+        if (at(++pos) == '#') {
+          sign = -1;
+          ++pos;
+        }
+        if (not is_digit(at(pos)) and at(pos) != '_') return bofs();
+        bool radix = false;
+        if (is_digit(at(pos))) {
+          ParsedLong r = zstrtol(s, pos, 10, false);
+          pos = r.end;
+          scratch.output.radix = sign * static_cast<int>(r.value);
+          radix = true;
+        }
+        if (at(pos) == '_') {
+          ++pos;
+          if (is_digit(at(pos))) {
+            ParsedLong u = zstrtol(s, pos, 10, false);
+            pos = u.end;
+            scratch.output.underscore = static_cast<int>(u.value);
+          } else {
+            scratch.output.underscore = 3;
+          }
+        }
+        if (at(pos) != ']') return bofs();
+        if (radix) {
+          int n = s::abs(scratch.output.radix);
+          if (n < 2 or n > 36) {
+            fail("invalid base (must be 2 to 36 inclusive): "
+                 + s::to_string(scratch.output.radix));
+            return T_EOI;
+          }
+        }
+        ++pos;
+        break;
+      }
 
       // POSIX says to ignore double quotes.
       case ' ': case '\t': case '\n': case '"':
@@ -1576,9 +1676,11 @@ ParsedLong zstrtol(strv s, s::size_t pos, int base, bool underscore) {
 Result<MathNum> math_eval(strv expr, ParamTable& params, const MathOptions& opts,
                           const MathFuncRegistry* funcs) {
   thread_local Scratch scratch;
+  scratch.output = {};
   Arith a{expr, params, opts, funcs, scratch, 0};
   MathNum v = a.matheval();
   if (opts.last_base) *opts.last_base = a.lastbase;
+  if (opts.output) *opts.output = scratch.output;
   if (a.failed())
     return s::unexpected(ShellError{ErrorKind::BadSubstitution, s::move(a.err)});
   return v;

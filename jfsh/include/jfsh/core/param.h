@@ -84,6 +84,11 @@ struct ParamHandlers {
   func<umap<str, str>()>          get_hash;   // M10 Phase 2: live hash views
   func<void(umap<str, str>)>      set_hash;
   func<void()>                    unset_fn;
+  // A local of the special saves what get_raw gives and has set_raw put
+  // it back when its scope ends, instead of the value ($SECONDS keeps
+  // counting from the clock it had: zsh's setrawseconds).
+  func<ParamValue()>              get_raw;
+  func<void(const ParamValue&)>   set_raw;
   // The scalar side of a tie: whether its array is set, which the scalar
   // follows (unsetting either side unsets both, as zsh).
   func<bool()>                    tied_set;
@@ -95,7 +100,17 @@ struct ParamHandlers {
   func<void(const str& key)>              unset_elem;
   // Keys that cannot be assigned (`$compstate[nmatches]`).
   func<bool(const str& key)>              readonly_elem;
+  // The scalar side of a tie: the character joining the elements.
+  char                                    tie_sep = ':';
 };
+
+// `v` written in `base` as zsh's convbase_underscore: `16#FF`, `-2#101`,
+// decimal for a base of -1 to 1, and with no `base#` for a negative one;
+// `cbases` (C_BASES) writes 16 as `0xFF` and with `octal_zeroes` 8 as
+// `010`.  `underscore` > 0 puts a `_` between each group of that many
+// digits from the right.
+str convbase(s::int64_t v, int base, bool cbases = false, bool octal_zeroes = false,
+             int underscore = 0);
 
 struct Param {
   str         name;
@@ -133,6 +148,12 @@ struct Param {
   // floats as `typeset -F` (`base` or 10 decimals) or, with PM_EFLOAT,
   // `typeset -E` (`base` or 10 significant digits).
   str             scalar()  const noexcept;
+  // scalar() as a substitution or the environment shows it: an integer
+  // under C_BASES (`cbases`, with `octal_zeroes`) as convbase writes it.
+  str scalar(bool cbases, bool octal_zeroes) const {
+    auto* i = s::get_if<s::int64_t>(&value);
+    return i and cbases ? convbase(*i, base, true, octal_zeroes) : scalar();
+  }
   s::int64_t      integer() const noexcept;
   double          floatv()  const noexcept;
   vec<str>        array()   const noexcept;
@@ -323,8 +344,9 @@ struct ParamTable {
   // Called when a plain scalar `p` is assigned `value`, or unset (null):
   // zsh's strsetfn keeps a named directory of that name in step.
   func<void(Param& p, const str* value)> named_dir_hook;
-  // The options it reads (AUTO_NAME_DIRS, INTERACTIVE); null for none.
-  const OptionState* named_dir_opts = nullptr;
+  // The options it reads (AUTO_NAME_DIRS, INTERACTIVE, and C_BASES and
+  // OCTAL_ZEROES for the environment); null for none.
+  const OptionState* opts = nullptr;
   // Whether assigning or unsetting `p` concerns a named directory: one it
   // stands for, or any under AUTO_NAME_DIRS in an interactive shell.
   bool tracks_named_dir(const Param& p) const noexcept;

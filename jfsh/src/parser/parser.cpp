@@ -378,10 +378,14 @@ bool Parser::par_sublist() {
     // encloses it.
     bool outer_cmplx = s::exchange(mCmplx, false);
     WordCode flags = eat(TokType::TK_BANG) ? WC_SUBLIST_NOT : 0;
-    // `time [!] pipeline` (zsh's par_time), the pipeline maybe left out.
+    // `time [!] pipeline` (zsh's par_time), the pipeline maybe left out;
+    // a `time` before a `|` times nothing, the first stage of the pipeline.
+    WordCode timed_first = 0;
     if (not mInTime and eat(TokType::TK_TIME)) {
-      flags |= WC_SUBLIST_TIMED;
-      if (eat(TokType::TK_BANG)) flags |= WC_SUBLIST_TIMED_NOT;
+      WordCode t = WC_SUBLIST_TIMED;
+      if (eat(TokType::TK_BANG)) t |= WC_SUBLIST_TIMED_NOT;
+      if (at(TokType::TK_PIPE) or at(TokType::TK_PIPEAMP)) timed_first = t;
+      else                                                 flags |= t;
     }
     if (flags & (WC_SUBLIST_NOT | WC_SUBLIST_TIMED)) mCmplx = true;
     // After `time` the end of the list (a newline too) leaves the pipeline
@@ -396,7 +400,7 @@ bool Parser::par_sublist() {
         ~InTime() { flag = saved; }
       } in_time{mInTime, s::exchange(mInTime, mInTime or (flags & WC_SUBLIST_TIMED))};
       if (no_pline) mNull = true;
-      else if (not par_pline()) return false;
+      else if (not par_pline(timed_first)) return false;
     }
     bool cmplx = mCmplx;
     mCmplx = outer_cmplx or cmplx;
@@ -443,12 +447,16 @@ bool Parser::par_sublist() {
 }
 
 // pipeline := WC_PIPE(count|stderr_mask) command{n}
-bool Parser::par_pline() {
+bool Parser::par_pline(WordCode timed_first) {
   s::size_t head = emit(make_wc_pipe(0, 0));
   WordCode n           = 0;
   WordCode stderr_mask = 0;
   for (;;) {
-    if (not par_cmd()) return false;
+    if (timed_first) {
+      if (not par_time(false, s::exchange(timed_first, 0))) return false;
+    } else if (not par_cmd()) {
+      return false;
+    }
     // A null command (zsh's par_pline): no pipeline, or after `|` an
     // error.
     if (mNull) {
@@ -483,6 +491,11 @@ bool Parser::par_cmd() {
   };
   bool ok = false;
   switch (mLex.peek().type) {
+    // (Inside a `time` it is a word.)
+    case TokType::TK_TIME:
+      if (mInTime) return tag_line(par_simple());
+      ok = par_time(true);
+      break;
     case TokType::TK_IF:       ok = par_if();      break;
     case TokType::TK_WHILE:
     case TokType::TK_UNTIL:    ok = par_while();   break;
@@ -507,6 +520,38 @@ bool Parser::par_cmd() {
       break; default: return tag_line(par_simple());
   }
   return tag_line(ok and par_trailing_redirs(start));
+}
+
+bool Parser::par_time(bool consume, WordCode flags) {
+  if (consume) {
+    mLex.consume();   // time
+    flags = WC_SUBLIST_TIMED | (eat(TokType::TK_BANG) ? +WC_SUBLIST_TIMED_NOT : 0);
+  }
+  mCmplx = true;
+  s::size_t head = emit(make_wc_cmd(WC_TIMED, 0, 0));
+  s::size_t sub  = emit(make_wc_sublist(0, 0));
+  bool empty = at_list_terminator() or at(TokType::TK_SEMI) or at(TokType::TK_NEWLINE)
+               or at(TokType::TK_AMPAMP) or at(TokType::TK_PIPEPIPE) or at(TokType::TK_PIPE)
+               or at(TokType::TK_PIPEAMP);
+  if (not empty) {
+    struct InTime {
+      bool& flag;
+      bool  saved;
+      ~InTime() { flag = saved; }
+    } in_time{mInTime, s::exchange(mInTime, true)};
+    if (not par_pline()) return false;
+    empty = s::exchange(mNull, false);
+  }
+  if (empty and (flags & WC_SUBLIST_TIMED_NOT)) {
+    // `time !` times an empty command, negated.
+    emit(make_wc_pipe(1, 0));
+    emit(make_wc(WC_SIMPLE, 0));
+  } else if (empty) {
+    emit(make_wc_pipe(0, 0));   // the shell's times
+  }
+  patch(sub,  make_wc_sublist(flags | WC_SUBLIST_END, words_after(*mProg, sub)));
+  patch(head, make_wc_cmd(WC_TIMED, 0, words_after(*mProg, head)));
+  return true;
 }
 
 bool Parser::par_trailing_redirs(s::size_t start) {

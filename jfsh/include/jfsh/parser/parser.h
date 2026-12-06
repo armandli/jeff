@@ -70,8 +70,14 @@ protected:
   bool par_list1();
   bool par_sublist();
   bool par_sublist2();
-  bool par_pline();
+  // `timed_first`: the pipeline starts with a `time` timing nothing
+  // (`time | cat`), these the sublist flags of its WC_TIMED.
+  bool par_pline(WordCode timed_first = 0);
   bool par_cmd();
+  // `time [!] pipeline` as a command (zsh's par_time), a pipeline's stage:
+  // WC_TIMED and a sublist with `flags`.  The pipeline is left out at a
+  // `|` or the end of the list; `consume`: the `time` (and `!`) are next.
+  bool par_time(bool consume, WordCode flags = 0);
   bool par_simple();
   bool par_if();
   bool par_while();

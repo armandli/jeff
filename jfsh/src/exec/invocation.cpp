@@ -108,6 +108,7 @@ opt<str> value_opt(Invocation& inv, strv name, str value) {
 Result<Invocation> parse_invocation(const vec<str>& argv) {
   Invocation inv;
   inv.arg0  = argv.empty() ? str("jfsh") : argv[0];
+  inv.argzero = inv.arg0;
   inv.login = not inv.arg0.empty() and inv.arg0[0] == '-';
 
   // The emulation, from the name the shell was started by, as zsh_main
@@ -247,6 +248,7 @@ done:
     // (A script becomes $0 once the startup files have been read.)
     if (inv.command) inv.arg0   = rest[0];
     else             inv.script = rest[0];
+    inv.argzero = rest[0];
     rest.erase(rest.begin());
   } else if (rest.empty() and not inv.command) {
     inv.shinstdin = true;

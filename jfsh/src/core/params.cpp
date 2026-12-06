@@ -13,21 +13,39 @@
 
 namespace jfsh {
 
+str convbase(s::int64_t v, int base, bool cbases, bool octal_zeroes, int underscore) {
+  // zsh's convbase_underscore: `16#FF`, `-2#101`; C_BASES writes `0xFF`
+  // (and with OCTAL_ZEROES `010`); a negative base no prefix at all.
+  if (base >= -1 and base <= 1) base = -10;
+  str out = v < 0 ? "-" : "";
+  if (base > 0) {
+    if (cbases and base == 16)                      out += "0x";
+    else if (cbases and base == 8 and octal_zeroes) out += "0";
+    else if (base != 10)                            out += s::to_string(base) + "#";
+  } else {
+    base = -base;
+  }
+  constexpr strv DIGITS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+  auto b = static_cast<s::uint64_t>(base);
+  auto n = v < 0 ? 0 - static_cast<s::uint64_t>(v) : static_cast<s::uint64_t>(v);
+  str digits;
+  do {
+    digits += DIGITS[n % b];
+    n /= b;
+  } while (n > 0);
+  // From the right, a `_` every `underscore` digits.
+  str grouped;
+  for (s::size_t k = 0; k < digits.size(); ++k) {
+    if (underscore > 0 and k > 0 and k % static_cast<s::size_t>(underscore) == 0) grouped += '_';
+    grouped += digits[k];
+  }
+  out.append(grouped.rbegin(), grouped.rend());
+  return out;
+}
+
 str Param::scalar() const noexcept {
   if (auto* s = s::get_if<str>(&value)) return *s;
-  if (auto* i = s::get_if<s::int64_t>(&value)) {
-    if (base == 0 or base == 10) return s::to_string(*i);
-    // As zsh's convbase: `16#FF`, `-2#101`.
-    constexpr strv kDigits = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
-    auto b = static_cast<s::uint64_t>(base);
-    auto n = *i < 0 ? 0 - static_cast<s::uint64_t>(*i) : static_cast<s::uint64_t>(*i);
-    str digits;
-    do {
-      digits.insert(digits.begin(), kDigits[n % b]);
-      n /= b;
-    } while (n > 0);
-    return (*i < 0 ? "-" : "") + s::to_string(base) + "#" + digits;
-  }
+  if (auto* i = s::get_if<s::int64_t>(&value)) return convbase(*i, base);
   if (auto* f = s::get_if<double>(&value)) {
     int digits = base > 0 ? base : 10;
     char buf[400];
@@ -267,6 +285,8 @@ Result<void> ParamTable::set_scalar(
       value = (p.handlers and p.handlers->get_scalar ? p.handlers->get_scalar() : p.scalar())
             + value;
     if (p.handlers and p.handlers->set_scalar) {
+      // A special that was unset is set again (zsh's assignsparam).
+      if (p.flags & PM_SPECIAL) p.flags &= ~PM_UNSET;
       p.handlers->set_scalar(s::move(value));   // read back when next looked up
       return {};
     }
@@ -429,6 +449,7 @@ Result<void> ParamTable::set_array(
         old.insert(old.end(), words.begin(), words.end());
         words = s::move(old);
       }
+      if (p.flags & PM_SPECIAL) p.flags &= ~PM_UNSET;
       p.handlers->set_array(s::move(words));
       return {};
     }
@@ -644,6 +665,7 @@ void ParamTable::tie(Param& scalar, str array, char sep) {
   int  scope   = scalar.scope;
   auto find = [this, array, special, scope] { return tied_array(array, special, scope); };
   scalar.handlers = s::make_unique<ParamHandlers>();
+  scalar.handlers->tie_sep = sep;
   scalar.handlers->get_scalar = [find, sep] {
     str out;
     Param* a = find();
@@ -656,13 +678,20 @@ void ParamTable::tie(Param& scalar, str array, char sep) {
     }
     return out;
   };
-  scalar.handlers->set_scalar = [this, find, array, sep](str text) {
+  scalar.handlers->set_scalar = [this, find, array, sep, name = scalar.name](str text) {
     vec<str> ws;
     for (s::size_t b = 0; not text.empty();) {
       s::size_t e = text.find(sep, b);
       ws.push_back(text.substr(b, e == str::npos ? str::npos : e - b));
       if (e == str::npos) break;
       b = e + 1;
+    }
+    // A scalar made -U keeps the words unique (zsh's colonarrsetfn).
+    if (auto sp = lookup_raw(name); sp and (sp->get().flags & PM_UNIQUE)) {
+      vec<str> kept;
+      for (auto& w : ws)
+        if (s::find(kept.begin(), kept.end(), w) == kept.end()) kept.push_back(s::move(w));
+      ws = s::move(kept);
     }
     // The array a plain name finds is set as any array (typeset -U,
     // read-only); one a hiding local shadows is set where it is.
@@ -714,7 +743,9 @@ void ParamTable::pop_scope() {
   for (auto& [name, p] : mScopes.back()) {
     if ((p.flags & PM_PRIVATE) and mPrivates > 0) --mPrivates;
     if (not p.restore or not p.handlers) continue;
-    if (auto* a = s::get_if<vec<str>>(&*p.restore); a and p.handlers->set_array)
+    if (p.handlers->set_raw)
+      p.handlers->set_raw(*p.restore);
+    else if (auto* a = s::get_if<vec<str>>(&*p.restore); a and p.handlers->set_array)
       p.handlers->set_array(*a);
     else if (p.handlers->set_scalar)
       p.handlers->set_scalar(
@@ -766,11 +797,13 @@ vec<str> ParamTable::make_envp() const {
   // ($userdirs reads the user database) cost each external command about
   // 25 ms.
   vec<str> env;
+  bool cbases = opts and opts->get(OPT_CBASES);
+  bool ozero  = opts and opts->get(OPT_OCTALZEROES);
   for_each([&](const Param& p) {
     if (auto pin = mEnvPinned.find(p.name); pin != mEnvPinned.end())
       env.push_back(p.name + "=" + pin->second);
     else if (p.is_scalar() or p.is_integer() or p.is_float())   // integers in their base
-      env.push_back(p.name + "=" + p.scalar());
+      env.push_back(p.name + "=" + p.scalar(cbases, ozero));
   }, [](const Param& p) {
     // A tie's scalar follows its array (`unset fpath` unsets $FPATH).
     if (not p.is_exported()) return false;
@@ -819,8 +852,8 @@ str param_type_text(const Param& p) {
 bool ParamTable::tracks_named_dir(const Param& p) const noexcept {
   if (not named_dir_hook) return false;
   if (p.flags & PM_NAMEDDIR) return true;
-  return named_dir_opts and named_dir_opts->interactive()
-     and named_dir_opts->get(OPT_AUTONAMEDIRS);
+  return opts and opts->interactive()
+     and opts->get(OPT_AUTONAMEDIRS);
 }
 
 str padded_value(const Param& p, str value, bool multibyte, bool cbases) {

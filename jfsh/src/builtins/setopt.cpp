@@ -150,7 +150,8 @@ bool set_matching(strv cmd, strv pattern, bool on, ExecContext& ctx) {
 // setopt/unsetopt: `on` is what a plain name does.
 int setopt_common(vec<str>& args, ExecContext& ctx, bool on) {
   strv cmd = args[0];
-  if (args.size() == 1) {
+  // `setopt --` alone lists as `setopt` does (zsh 5.9).
+  if (args.size() == 1 or (args.size() == 2 and args[1] == "--")) {
     if (ctx.opts.get(OPT_KSH_OPTION_PRINT)) {
       print_ksh_style(ctx.opts);
       return 0;
@@ -170,6 +171,11 @@ int setopt_common(vec<str>& args, ExecContext& ctx, bool on) {
   for (s::size_t i = 1; i < args.size(); ++i) {
     const str& a = args[i];
     if (a == "--") { match = false; continue; }
+    // A lone `-` or `+` ends the options (zsh's bin_setopt makes it `--`).
+    if (not names and (a == "-" or a == "+")) {
+      names = true;
+      continue;
+    }
     if (not names and a.size() > 1 and (a[0] == '-' or a[0] == '+')) {
       bool flag_on = (a[0] == '-') == on;
       for (s::size_t k = 1; k < a.size(); ++k) {

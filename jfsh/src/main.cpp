@@ -202,6 +202,7 @@ int main(int argc, char* argv[]) {
   // As zsh's setupvals.
   if (inv.command)            params.assign("ZSH_EXECUTION_STRING", *inv.command);
   if (inv.script) params.assign("ZSH_SCRIPT", *inv.script);
+  params.assign("ZSH_ARGZERO", inv.argzero);
 
   // The shipped modules, with zsh's autoload marks; zsh/main is loaded.  An
   // interactive shell has zsh/compctl too, and the modules it needs (zsh/zle,
@@ -321,7 +322,9 @@ int main(int argc, char* argv[]) {
     // A $ENV that failed to expand leaves zsh's errflag set: the string
     // doesn't run.
     if (startup_error) return finish(1);
-    int rc = executor.exec_string(*inv.command);
+    // Its last command may run in place of the shell (zsh's execstring
+    // with `exiting`).
+    int rc = executor.exec_string(*inv.command, false, 1, false, true);
     return finish(rc, not ctx.exiting);
   }
 

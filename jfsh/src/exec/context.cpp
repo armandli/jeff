@@ -7,14 +7,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
+#include <grp.h>
 #include <pwd.h>
+#include <sys/stat.h>
 #include <sys/utsname.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <chrono>
 #include <memory>
-#include <random>
 #include <tuple>
 
 #include <jfsh/core/aliases.h>
@@ -43,17 +44,21 @@ struct Handlers {
   func<vec<str>()>     get_array{};
   func<void(vec<str>)> set_array{};
   func<double()>       get_float{};
+  func<void()>         unset_fn{};
 };
 
 // Adds `name` with `flags` and the given handlers.  A value the environment
 // gave it goes through its setter, and keeps it exported, unless `import`
 // is false (zsh's PM_DONTIMPORT) or it is read-only.  An integer is shown
-// in base 10 (`typeset -i10`), as zsh's specials are.
+// in base 10 (`typeset -i10`), as zsh's specials are.  Unset, it stays
+// special (zsh's specials aren't PM_REMOVABLE): it reads as unset until
+// assigned, which goes through its setter.
 void special(ParamTable& params, str name, ParamValue initial, s::uint32_t flags,
              Handlers h, bool import = true) {
   opt<str> env;
   if (auto p = params.lookup(name); p and p->get().is_exported() and p->get().is_set())
     env = p->get().scalar();
+  str key = name;
   Param& p   = params.assign(s::move(name), s::move(initial), flags | PM_SPECIAL);
   if (flags & PM_INTEGER) p.base = 10;
   p.handlers = s::make_unique<ParamHandlers>();
@@ -62,6 +67,11 @@ void special(ParamTable& params, str name, ParamValue initial, s::uint32_t flags
   p.handlers->get_array  = s::move(h.get_array);
   p.handlers->set_array  = s::move(h.set_array);
   p.handlers->get_float  = s::move(h.get_float);
+  p.handlers->unset_fn   = s::move(h.unset_fn);
+  if (not p.handlers->unset_fn)
+    p.handlers->unset_fn = [&params, key] {
+      if (auto q = params.lookup_raw(key)) q->get().flags |= PM_UNSET;
+    };
   if (env and import and not (flags & PM_READONLY) and p.handlers->set_scalar) {
     p.handlers->set_scalar(s::move(*env));
     p.flags |= PM_EXPORTED;
@@ -148,7 +158,7 @@ void install_special_params(ExecContext& ctx) {
   // zsh's strsetfn and adduserdir: in an interactive shell a parameter
   // found as `~name` (or any under AUTO_NAME_DIRS) keeps its named
   // directory in step; a non-interactive one keeps no such entries.
-  params.named_dir_opts = &ctx.opts;
+  params.opts = &ctx.opts;
   params.named_dir_hook = [&ctx](Param& p, const str* value) {
     if (p.flags & PM_SPECIAL) return;
     bool autonamedirs = ctx.opts.get(OPT_AUTONAMEDIRS);
@@ -168,13 +178,35 @@ void install_special_params(ExecContext& ctx) {
     },
     .get_float  = [timer] { return timer->real(); },
   });
+  // `local SECONDS` puts the clock back when it ends, not the value, so
+  // the count goes on as if the local never was (zsh's setrawseconds).
+  // The clocks the locals hid, innermost last: a local keeps its index.
+  {
+    auto saved = s::make_shared<vec<SecondsTimer>>();
+    auto& h = *params.lookup_raw("SECONDS")->get().handlers;
+    h.get_raw = [timer, saved] {
+      saved->push_back(*timer);
+      return ParamValue{static_cast<s::int64_t>(saved->size() - 1)};
+    };
+    h.set_raw = [timer, saved](const ParamValue& v) {
+      auto* i = s::get_if<s::int64_t>(&v);
+      if (not i or *i < 0 or static_cast<s::size_t>(*i) >= saved->size()) return;
+      *timer = (*saved)[static_cast<s::size_t>(*i)];
+      saved->resize(static_cast<s::size_t>(*i));
+    };
+  }
 
-  // $RANDOM: 0 … 32767; assigning seeds the sequence, so it repeats.
-  auto rng = s::make_shared<s::minstd_rand>(
-      static_cast<s::uint32_t>(s::time(nullptr)) ^ static_cast<s::uint32_t>(::getpid()));
+  // $RANDOM: 0 … 32767; assigning seeds the sequence, so it repeats.  The
+  // C library's rand() as zsh's, so a seed gives zsh's numbers, seeded at
+  // start from the time (zsh's setupvals).
+  {
+    auto now = chr::duration_cast<chr::microseconds>(
+        chr::system_clock::now().time_since_epoch()).count();
+    ::srand(static_cast<unsigned>(now / 1'000'000 + now % 1'000'000));
+  }
   special(params, "RANDOM", s::int64_t{0}, PM_INTEGER, {
-    .get_scalar = [rng] { return s::to_string((*rng)() & 0x7fff); },
-    .set_scalar = [rng](str v) { rng->seed(static_cast<s::uint32_t>(to_int(v))); },
+    .get_scalar = [] { return s::to_string(::rand() & 0x7fff); },
+    .set_scalar = [](str v) { ::srand(static_cast<unsigned>(to_int(v))); },
   });
 
   // Read-only, as in zsh (also for `local LINENO`).
@@ -227,6 +259,22 @@ void install_special_params(ExecContext& ctx) {
     },
   });
 
+  // $ZSH_SUBSHELL: how many subshells deep the code runs, one more in
+  // each forked child (zsh's entersubsh).
+  special(params, "ZSH_SUBSHELL", s::int64_t{0}, PM_INTEGER | PM_READONLY, {
+    .get_scalar = [&ctx] { return s::to_string(ctx.zsh_subshell); },
+  }, /*import=*/false);
+  // $TTYIDLE: seconds since the shell's terminal was last read from (its
+  // access time), -1 without one (zsh's ttyidlegetfn).
+  special(params, "TTYIDLE", s::int64_t{-1}, PM_INTEGER | PM_READONLY, {
+    .get_scalar = [&ctx] {
+      struct stat st{};
+      int fd = ctx.signals.tty_fd();
+      if (fd < 0 or ::fstat(fd, &st) != 0) return str("-1");
+      return s::to_string(static_cast<s::int64_t>(s::time(nullptr) - st.st_atime));
+    },
+  }, /*import=*/false);
+
   // $PPID is the shell's parent when it started, also in subshells.
   params.assign("PPID", static_cast<s::int64_t>(::getppid()),
                 PM_INTEGER | PM_READONLY | PM_SPECIAL);
@@ -266,9 +314,14 @@ void install_special_params(ExecContext& ctx) {
   }, /*import=*/false);
 
   // $argv is the positional parameters.
+  // (Unset, it empties them too.)
   if (ctx.zsh_params) special(params, "argv", vec<str>{}, PM_ARRAY, {
     .get_array = [&ctx] { return ctx.positional; },
     .set_array = [&ctx](vec<str> v) { ctx.positional = s::move(v); },
+    .unset_fn  = [&ctx] {
+      ctx.positional.clear();
+      if (auto q = ctx.params.lookup_raw("argv")) q->get().flags |= PM_UNSET;
+    },
   });
 
   special(params, "OPTIND", s::int64_t{1}, PM_INTEGER, {
@@ -329,12 +382,24 @@ void install_special_params(ExecContext& ctx) {
   params.lookup_raw("EGID")->get().handlers->unset_fn = [&params] {
     if (auto p = params.lookup_raw("EGID")) p->get().flags |= PM_UNSET;
   };
+  // Assigning a user's name becomes that user (zsh's usernamesetfn: its
+  // groups, then its group and user IDs); a failure is only told.
   special(params, "USERNAME", str{}, PM_SCALAR, {
     .get_scalar = [] {
       struct passwd* pw = ::getpwuid(::getuid());
       return pw and pw->pw_name ? str(pw->pw_name) : str{};
     },
-  });
+    .set_scalar = [](str v) {
+      struct passwd* pw = v.empty() ? nullptr : ::getpwnam(v.c_str());
+      if (not pw or pw->pw_uid == ::getuid()) return;
+      // (What initgroups returns zsh doesn't look at.)
+      (void)::initgroups(v.c_str(), static_cast<int>(pw->pw_gid));
+      if (::setgid(pw->pw_gid) != 0)
+        zwarnf("failed to change group ID: %s", errno_text(errno).c_str());
+      else if (::setuid(pw->pw_uid) != 0)
+        zwarnf("failed to change user ID: %s", errno_text(errno).c_str());
+    },
+  }, /*import=*/false);
   // $LOGNAME, when the environment has none, as zsh sets it: the login
   // name, else the user's name.
   if (auto l = params.lookup("LOGNAME"); not l or not l->get().is_set()) {

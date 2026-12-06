@@ -75,6 +75,14 @@ struct MathNum {
   bool       truthy()   const noexcept { return is_float ? d != 0.0 : i != 0; }
 };
 
+// zsh's outputradix and outputunderscore: `[#16]` (`16#FF`), `[##16]`
+// (`FF`, no base) and `[#_3]` (digits grouped by `_`) in an expression
+// say how its result is written.  0 for none.
+struct MathOutput {
+  int radix      = 0;
+  int underscore = 0;
+};
+
 struct MathOptions {
   // Reads `name[(flags)…]`, a subscript with flags, through the expander
   // (words[(I)-x] in (( … ))), failing as the expander does; without it
@@ -87,8 +95,11 @@ struct MathOptions {
   // (`16#ff`, `0x10`, an OCTAL_ZEROES `010`), else -1.  An integer
   // parameter with no base of its own takes it when assigned.
   int* last_base = nullptr;
+  // Gets the output format the expression asked for (MathOutput).
+  MathOutput* output = nullptr;
   bool force_float        = false;   // FORCE_FLOAT
   bool octal_zeroes       = false;   // OCTAL_ZEROES
+  bool c_bases            = false;   // C_BASES: `0xFF` for base 16
   bool c_precedences      = false;   // C_PRECEDENCES
   bool ksh_arrays         = false;   // KSH_ARRAYS: 0-based subscripts
   bool ksh_zero_subscript = false;   // KSH_ZERO_SUBSCRIPT: $a[0] = $a[1]
@@ -113,6 +124,10 @@ Result<s::int64_t> arith_eval(strv expr, ParamTable& params, const MathOptions& 
 // with 17 significant digits and always a `.` or exponent (`10.`, `1.5`,
 // `1e+20`), or `Inf`, `-Inf`, `NaN`.
 str format_math(const MathNum& n);
+// The same in the format `out` asks for (zsh's arithsubst): an integer,
+// or with a radix a float made one, through convbase; a float's digits
+// grouped from the point.
+str format_math(const MathNum& n, const MathOutput& out, bool cbases, bool octal_zeroes);
 
 // Whether `sub` starts with subscript flags, `(…)` holding only zsh's
 // flag letters (w p f r R k K i I e, and s n b with a delimited argument);

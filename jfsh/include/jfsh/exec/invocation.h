@@ -29,6 +29,8 @@ struct Invocation {
   opt<str> command;            // -c: the command string
   opt<str> script;             // the script file, when not -c or -s (may be "")
   str      arg0;               // $0
+  str      argzero;            // $ZSH_ARGZERO: the -c name or script as given, else argv[0]
+                               // (zsh's posixzero)
   vec<str> positional;         // $1 …
 
   // Every other option, in the order given.
