@@ -156,6 +156,7 @@ add_library(jfsh_exec STATIC
   src/exec/loop.cpp
   src/exec/context.cpp
   src/exec/invocation.cpp
+  src/exec/spell.cpp
   src/builtins/builtins.cpp
   src/builtins/complete.cpp
   src/builtins/dirs.cpp
@@ -239,7 +240,7 @@ add_library(jfsh_editor STATIC
 )
 target_include_directories(jfsh_editor PUBLIC include)
 target_link_libraries(jfsh_editor PUBLIC
-  jfsh_core jfsh_history jfsh_prompt jfsh_glob
+  jfsh_core jfsh_lexer jfsh_history jfsh_prompt jfsh_glob
   jfsh_dep_curses jfsh_compiler_options)
 
 # ---------------------------------------------------------------------------

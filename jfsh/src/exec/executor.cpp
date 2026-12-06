@@ -882,6 +882,9 @@ int Executor::exec_simple_command(vec<str>&         args,
     bool marked = false;
     mod_def = mCtx.modules.resolve_builtin(args[0], &marked);
     if (not mod_def and marked) return 1;
+    // An error booting the module (zsh/zle's read-only
+    // $zle_bracketed_paste): the builtin doesn't run, status 1.
+    if (marked and mCtx.aborting) return 1;
   }
   const BuiltinDef* defp = def ? &def->get() : mod_def;
   if (only == Only::Builtin and not defp) {
@@ -5257,6 +5260,19 @@ PromptHooks Executor::prompt_hooks() {
   h.file_name   = [this] { return mCtx.source_name.empty() ? mCtx.arg0 : mCtx.source_name; };
   // zsh's %e: the depth of $funcstack (functions, sourced files, evals).
   h.eval_depth  = [this] { return static_cast<int>(mCtx.funcstack.size()); };
+  // zsh's set_colour_attribute: the standard sequence while the codes are
+  // zsh's own; otherwise (and for the default or a 24-bit colour) the
+  // colour buffer is allocated, which reads $zle_highlight's *_code:
+  // entries again, and the colour is written with them.
+  h.colour_code = [this](int colour, bool fg) -> str {
+    if (not mCtx.zle) return {};
+    ColourCodes& codes = mCtx.zle->colour_codes;
+    if (colour >= 0 and not codes.custom(fg)) return {};
+    auto p = mCtx.params.lookup("zle_highlight");
+    if (p and p->get().is_set() and p->get().is_array()) codes.update(p->get().array());
+    if (colour == -2 or not codes.custom(fg)) return {};
+    return colour_code(codes, colour, fg);
+  };
   return h;
 }
 

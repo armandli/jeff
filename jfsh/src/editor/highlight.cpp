@@ -235,6 +235,12 @@ str attr_sgr(zattr from, zattr to, const ColourCodes& codes) {
   return out;
 }
 
+str colour_code(const ColourCodes& codes, int colour, bool fg) {
+  if (colour < 0) return colour_reset(fg, codes);
+  return (fg ? codes.fg_start : codes.bg_start) + s::to_string(colour)
+       + (fg ? codes.fg_end : codes.bg_end);
+}
+
 void ColourCodes::update(const vec<str>& zle_highlight) {
   struct Code {
     strv prefix;

@@ -1597,5 +1597,327 @@ TEST(EditorM16b, VaredInitAndFinishWidgets) {
             "zli\nvw:vared: ZLE cannot be used recursively (yet)\n1\nzlf\n");
 }
 
+// ---- M16c: widgets, $region_highlight following edits, local history -------------
+// Expected values from zsh 5.9 driven on a pty (`zsh -f -i`).
+
+// Text inserted or deleted before them moves $region_highlight's entries
+// and the mark (zsh's spaceinline, shiftchars): a `P` entry counts from
+// $PREDISPLAY's start; one in deleted text goes to where it was.
+TEST(EditorM16c, RegionHighlightAndMarkFollowEdits) {
+  Rig t;
+  t.sh.run("setrh() { PREDISPLAY=PP; region_highlight=('0 7 bold' '2 4 fg=red' '5 5 bold' "
+           "'P0 3 underline' 'P3 6 bold' '6 9 bold') }; zle -N setrh; bindkey '^T' setrh; "
+           "show() { hooklog+=(\"$BUFFER $CURSOR $MARK ${(j:|:)region_highlight}\") }; "
+           "zle -N show; bindkey '^O' show");
+  t.line("abcdefghij\x14\x01\x06\x06\x06X\x0f\x06\x06\x08\x0f\x04\x04\x04\x0f" "b\x0f"
+         "\x05\x00\x01Z\x0f\x1f\x0f\x15\x0f\x19\x0f\r"s);
+  EXPECT_EQ(take_hook_log(t.sh),
+            "abcXdefghij 4 0 0 8 bold|2 5 fg=red|6 6 bold|P0 3 underline|P3 7 bold|7 10 bold\n"
+            "abcXdfghij 5 0 0 7 bold|2 5 fg=red|5 5 bold|P0 3 underline|P3 7 bold|6 9 bold\n"
+            "abcXdij 5 0 0 5 bold|2 5 fg=red|5 5 bold|P0 3 underline|P3 7 bold|5 6 bold\n"
+            "abcXdbij 6 0 0 6 bold|2 6 fg=red|6 6 bold|P0 3 underline|P3 8 bold|6 7 bold\n"
+            "ZabcXdbij 1 9 1 7 bold|3 7 fg=red|7 7 bold|P0 4 underline|P4 9 bold|7 8 bold\n"
+            "abcXdbij 0 8 0 6 bold|2 6 fg=red|6 6 bold|P0 3 underline|P3 8 bold|6 7 bold\n"
+            " 0 0 0 0 bold|0 0 fg=red|0 0 bold|P0 0 underline|P0 0 bold|0 0 bold\n"
+            "abcXdbij 8 0 8 8 bold|8 8 fg=red|8 8 bold|P0 0 underline|P0 0 bold|8 8 bold\n");
+}
+
+// The prompt's %F, %K, %f and %k are written with $zle_highlight's
+// *_code: entries as zsh's set_colour_attribute writes them: the
+// standard sequence while the codes are still zsh's own, the entries
+// read when a default or 24-bit colour is written; they stay after.
+TEST(EditorM16c, PromptColoursUseZleHighlightCodes) {
+  Shell sh;
+  auto r = sh.run("zle_highlight=('fg_start_code:\\e[9' 'fg_default_code:7' 'fg_end_code:Z' "
+                  "'bg_start_code:<'); "
+                  "print -P '%F{red}a%f%K{blue}b%k%F{196}c%F{#ff0000}d%F{default}e'; "
+                  "zle_highlight=(); print -P '%F{red}a%f'");
+  EXPECT_EQ(r.out, "\x1b[31ma\x1b[97Z<4mb<9m\x1b[9196Zc\x1b[38;2;255;0;0md\x1b[97Ze\n"
+                   "\x1b[91Za\x1b[97Z\n");
+}
+
+// set-local-history: $ZLE_STATE says `localhistory` and the history
+// widgets pass over the lines SHARE_HISTORY read from other shells; a
+// numeric argument turns it on (not 0) or off.  It stays from line to
+// line.
+TEST(EditorM16c, SetLocalHistory) {
+  Rig t;
+  TempDir dir;
+  auto file = dir.file("hist", ": 1:0;echo foreign\n", s::filesystem::perms::owner_all);
+  t.hist.add("echo local1");
+  t.hist.add(" print -r -- \": 1:0;echo foreign\" >> $HISTFILE");
+  ASSERT_TRUE(t.hist.sync(file.string()).has_value());
+  t.hist.add("echo local2");
+  t.sh.run("show() { hooklog+=(\"[$BUFFER] $ZLE_STATE\") }; zle -N show; bindkey '^T' show; "
+           "bindkey '^O' set-local-history");
+  t.line("\x10\x14\x10\x14\x10\x14\x10\x14\x15\r");
+  EXPECT_EQ(take_hook_log(t.sh),
+            "[echo local2] globalhistory insert\n"
+            "[echo foreign] globalhistory insert\n"
+            "[ print -r -- \": 1:0;echo foreign\" >> $HISTFILE] globalhistory insert\n"
+            "[echo local1] globalhistory insert\n");
+  t.line("\x0f\x10\x14\x10\x14\x10\x14\x0e\x14\x15\r");
+  EXPECT_EQ(take_hook_log(t.sh),
+            "[echo local2] insert localhistory\n"
+            "[ print -r -- \": 1:0;echo foreign\" >> $HISTFILE] insert localhistory\n"
+            "[echo local1] insert localhistory\n"
+            "[ print -r -- \": 1:0;echo foreign\" >> $HISTFILE] insert localhistory\n");
+  t.line("\x12" "echo\x14\x12\x14\x12\x14\x15\r");
+  t.line("\x0f\x12" "echo\x14\x12\x14\x12\x14\x15\r");
+  t.line("\x0f\x1bp\x14\x15\r");
+  EXPECT_EQ(take_hook_log(t.sh),
+            "[echo local2] insert localhistory\n"
+            "[echo local2] insert localhistory\n"
+            "[echo local2] insert localhistory\n"
+            "[echo local2] globalhistory insert\n"
+            "[echo local2] globalhistory insert\n"
+            "[echo local2] globalhistory insert\n"
+            "[echo local2] insert localhistory\n");
+  // A numeric argument turns it on (not 0) or off.
+  Rig n;
+  n.sh.run("show() { hooklog+=(\"$ZLE_STATE\") }; zle -N show; bindkey '^T' show; "
+           "bindkey '^O' set-local-history");
+  n.line("\x14\x1b" "1\x0f\x14\x1b" "1\x0f\x14\x1b" "0\x0f\x14\x0f\r");
+  n.line("\x14\r");
+  EXPECT_EQ(take_hook_log(n.sh),
+            "globalhistory insert\ninsert localhistory\ninsert localhistory\n"
+            "globalhistory insert\ninsert localhistory\n");
+}
+
+// OVERSTRIKE: a line starts in overwrite mode; in vi mode so does vicmd,
+// while vi-insert and the operators insert (zsh's insmode).
+TEST(EditorM16c, OverstrikeStartsInOverwriteMode) {
+  Rig t;
+  t.sh.run("setopt overstrike; show() { hooklog+=(\"$ZLE_STATE $BUFFER\") }; zle -N show; "
+           "bindkey '^T' show");
+  EXPECT_EQ(t.line("\x14" "abc\x01xy\x14\x18\x0f\x14\r"), "xyc");
+  EXPECT_EQ(take_hook_log(t.sh),
+            "globalhistory overwrite \nglobalhistory overwrite xyc\nglobalhistory insert xyc\n");
+  ViRig v;
+  v.sh.run("setopt overstrike; show() { hooklog+=(\"$ZLE_STATE $BUFFER\") }; zle -N show; "
+           "bindkey -M viins '^T' show; bindkey -M vicmd '^T' show");
+  EXPECT_EQ(v.line("\x14" "abc\x1b" "0\x14iXY\x14\x1b\x14" "dw\x14RZ\x14\x1b\x14" "rQ\x14\r"),
+            "Q");
+  EXPECT_EQ(take_hook_log(v.sh),
+            "globalhistory overwrite \n"
+            "globalhistory overwrite abc\n"
+            "globalhistory insert XYabc\n"
+            "globalhistory overwrite XYabc\n"
+            "globalhistory insert X\n"
+            "globalhistory overwrite Z\n"
+            "globalhistory overwrite Z\n"
+            "globalhistory insert Q\n");
+}
+
+// User widgets, hooks and zle -F handlers leave $? as it was (zsh's
+// doshfunc with noreturnval).
+TEST(EditorM16c, WidgetsKeepTheStatus) {
+  Rig t;
+  t.sh.run("zle-line-init() { false }; zle -N zle-line-init; w() { true }; zle -N w; "
+           "bindkey '^T' w");
+  t.sh.run("false | true | false");
+  t.line("\x14\r");
+  EXPECT_EQ(t.sh.run("echo $? $pipestatus").out, "1 1 0 1\n");
+  t.sh.run("true");
+  t.sh.run("zle-line-init() { true }; w() { false }");
+  t.line("\x14\r");
+  EXPECT_EQ(t.sh.run("echo $?").out, "0\n");
+  // A completion function, the zle -T function, a zle -F handler.
+  t.sh.run("zle -D zle-line-init; cf() { compadd foo; return 9 }; "
+           "zle -C cw complete-word cf; bindkey '^Xc' cw");
+  t.sh.run("false | true | (exit 3)");
+  EXPECT_EQ(t.line("echo \x18" "c\r").value_or("").substr(0, 8), "echo foo");
+  EXPECT_EQ(t.sh.run("echo $? $pipestatus").out, "3 1 0 3\n");
+  t.sh.run("tcf() { REPLY=\"$1\"; hooklog+=(tc); return 4 }; zle -T tc tcf");
+  t.sh.run("false | (exit 5)");
+  EXPECT_EQ(t.line("ab\r"), "ab");
+  EXPECT_EQ(t.sh.run("echo $? $pipestatus").out, "5 1 5\n");
+  EXPECT_NE(take_hook_log(t.sh), "\n");
+  t.sh.run("zle -Tr tc");
+  int p[2];
+  ASSERT_EQ(::pipe(p), 0);
+  ASSERT_EQ(::write(p[1], "x\n", 2), 2);
+  t.sh.run("h() { local l; read -r l <&$1; hooklog+=(h:$l); zle -F $1; false }; "
+           "zle -F " + s::to_string(p[0]) + " h");
+  t.sh.run("(exit 6)");
+  t.type("");
+  t.type("z");
+  t.send("\r");
+  EXPECT_EQ(t.finish(), "z");
+  EXPECT_EQ(t.sh.run("echo $? $pipestatus").out, "6 6\n");
+  EXPECT_EQ(take_hook_log(t.sh), "h:x\n");
+  ::close(p[0]);
+  ::close(p[1]);
+}
+
+// Files for expand-word, list-expand and spell-word.
+struct WordRig : Rig {
+  TempDir dir;
+  test::InDir in{dir.path};
+  WordRig() {
+    auto rw = s::filesystem::perms::owner_read | s::filesystem::perms::owner_write;
+    for (strv f : {"Makefile", "README.md", "alpha.txt", "alpha2.txt"}) dir.file(f, "", rw);
+    s::filesystem::create_directory(dir.path / "subdir");
+    sh.params.set_scalar("HOME", dir.path.string());
+  }
+};
+
+// expand-word (^X*): the word's expansion, whatever it is (globs with
+// NULL_GLOB); nothing to expand, a beep.
+TEST(EditorM16c, ExpandWord) {
+  WordRig t;
+  str home = t.dir.path.string();
+  EXPECT_EQ(t.line("echo al*\x18*\r"), "echo alpha.txt alpha2.txt ");
+  EXPECT_EQ(t.line("echo al*.txt foo\x02\x02\x02\x02\x18*X\r"),
+            "echo alpha.txt alpha2.txt X foo");
+  EXPECT_EQ(t.line("echo $HOME\x18*\r"), "echo " + home);
+  EXPECT_EQ(t.line("echo \"$HOME\"\x18*\r"), "echo " + home);
+  EXPECT_EQ(t.line("echo $(echo a b)\x18*\r"), "echo a b ");
+  EXPECT_EQ(t.line("echo {a,b}c\x18*\r"), "echo ac bc ");
+  EXPECT_EQ(t.line("echo $[1+2]\x18*\r"), "echo 3");
+  EXPECT_EQ(t.line("x=al*\x18*\r"), "x=alpha.txt alpha2.txt ");
+  EXPECT_EQ(t.line("ls ~\x18*\r"), "ls " + home);
+  for (strv w : {"echo foo", "echo zz*", "echo 'a b'", "echo $nosuch", "echo a\\ b"}) {
+    t.raw.clear();
+    EXPECT_EQ(t.line(str(w) + "\x18*\r"), w);
+    EXPECT_NE(t.raw.find('\a'), str::npos) << w;
+  }
+}
+
+// list-expand (^Xg): the expansion listed below the line, which stays.
+TEST(EditorM16c, ListExpand) {
+  WordRig t;
+  t.type("echo al* foo\x02\x02\x02\x02\x18g");
+  EXPECT_EQ(t.screen.row(0), "> echo al* foo");
+  EXPECT_EQ(t.screen.row(1), "alpha.txt   alpha2.txt");
+  EXPECT_EQ(t.screen.cursor(), (s::pair<int, int>{0, 10}));
+  t.send("\r");
+  EXPECT_EQ(t.finish(), "echo al* foo");
+}
+
+// spell-word (Esc-s): zsh's spckword on the word at the cursor, its
+// quotes gone, the cursor after it: commands, functions, aliases and
+// reserved words in command position, parameters after `$`, files
+// (directory by directory) elsewhere; $CORRECT_IGNORE and
+// $CORRECT_IGNORE_FILE leave names out.
+TEST(EditorM16c, SpellWord) {
+  WordRig t;
+  t.sh.run("alias myalias=ls; myfunc() { :; }; _foo() { :; }; show() { hooklog+=($CURSOR) }; "
+           "zle -N show; bindkey '^T' show");
+  EXPECT_EQ(t.line("ehco\x1bs\r"), "echo");
+  EXPECT_EQ(t.line("whiel\x1bs\r"), "while");
+  EXPECT_EQ(t.line("myalais\x1bs\r"), "myalias");
+  EXPECT_EQ(t.line("myfnuc\x1bs\r"), "myfunc");
+  EXPECT_EQ(t.line("echo Makfile foo\x02\x02\x02\x02\x1bs\x14\r"), "echo Makefile foo");
+  EXPECT_EQ(t.line("echo 'Makfile'\x1bs\x14\r"), "echo Makefile");
+  EXPECT_EQ(t.line("echo READEM.md\x1bs\r"), "echo README.md");
+  EXPECT_EQ(t.line("cd subdri\x1bs\r"), "cd subdir");
+  EXPECT_EQ(t.line("echo ~/subdri/\x1bs\r"), "echo ~/subdir/");
+  EXPECT_EQ(t.line("echo $HOME/subdri\x1bs\r"), "echo $HOME/subdir");
+  EXPECT_EQ(t.line("echo $HOEM\x1bs\r"), "echo $HOME");
+  EXPECT_EQ(t.line("ls /usr/bni\x1bs\r"), "ls /usr/bin");
+  // Unchanged (a beep), but the quotes go all the same.
+  EXPECT_EQ(t.line("echo 'hello'\x1bs\x14\r"), "echo hello");
+  for (strv w : {"x", "echo -lal", "%ehco", "echo ${HOEM}", "echo $HOEM/subdri", "if"})
+    EXPECT_EQ(t.line(str(w) + "\x1bs\r"), w);
+  EXPECT_EQ(take_hook_log(t.sh), "13\n13\n10\n");
+  t.sh.run("CORRECT_IGNORE='_*'; CORRECT_IGNORE_FILE='alpha*'");
+  EXPECT_EQ(t.line("_fo\x1bs\r"), "_fo");
+  EXPECT_EQ(t.line("echo alpah.txt\x1bs\r"), "echo alpah.txt");
+}
+
+// Vi `.`: a count given replaces the change's (for good), and a repeated
+// operator takes it whatever its motion's; zsh's getvirange keeps
+// mult1 * tmult as the change's count, so `3dw` is repeated as `9dw`.
+// The insert a line starts with is a change too (`o` on an empty line),
+// and a yank is one.
+TEST(EditorM16c, ViRepeatWithItsOwnCount) {
+  ViRig t;
+  str az = "a b c d e f g h i j k l m n o p q r s t u v w x y z";
+  EXPECT_EQ(t.line(az + "\x1b" "03dw.\r"), "m n o p q r s t u v w x y z");
+  EXPECT_EQ(t.line(az + "\x1b" "02dw..\r"), "k l m n o p q r s t u v w x y z");
+  EXPECT_EQ(t.line(az + "\x1b" "0d3w.\r"), "g h i j k l m n o p q r s t u v w x y z");
+  EXPECT_EQ(t.line(az + "\x1b" "02d3w.\r"), "m n o p q r s t u v w x y z");
+  EXPECT_EQ(t.line(az + "\x1b" "0d2w3..\r"), "i j k l m n o p q r s t u v w x y z");
+  EXPECT_EQ(t.line("a b c d e f g h\x1b" "02dw3.\r"), "f g h");
+  EXPECT_EQ(t.line("abcdefghijkl\x1b" "02x3..\r"), "ijkl");
+  EXPECT_EQ(t.line("a b c d e f\x1b" "0cwZ\x1bw2.\r"), "Z Z d e f");
+  // 2dd on one line fails: nothing to repeat but the line's insert.
+  EXPECT_EQ(t.line("abc def\x1b" "02dd.\r"), "abc def\nabc def");
+  EXPECT_EQ(t.line("abc\x1b" "03.\r"), "abc\nabc");
+  EXPECT_EQ(t.line("aaaa bbbb\x1b" "0yw3.\r"), "aaaa bbbb");
+  // A change in visual mode is the change `.` repeats (its keys, from the
+  // operator on).
+  str ah = "ab cd ef gh ij kl mn op";
+  EXPECT_EQ(t.line(ah + "\x1b" "0vedw.\r"), " cd ef gh ij kl mn op");
+  EXPECT_EQ(t.line(ah + "\x1b" "0vecQ\x1bw.\r"), "Q cd ef gh ij kl mn op");
+  EXPECT_EQ(t.line(ah + "\x1b" "0ve~w.\r"), "AB Cd ef gh ij kl mn op");
+  EXPECT_EQ(t.line(ah + "\x1b" "0veyw.\r"), ah);
+  EXPECT_EQ(t.line("ab cd ef\x1b" "0vlld.\r"), "cd ef");
+  // zle-line-init going to vicmd: the line's opening insert is still
+  // recorded, so no command is a change and `.` fails, until an insert
+  // ends (then all those keys are the change, as in zsh).
+  t.sh.run("zle-line-init() { BUFFER=abcdef; CURSOR=0; zle -K vicmd }; zle -N zle-line-init");
+  EXPECT_EQ(t.line("dw.\r"), "");
+  EXPECT_EQ(t.line("x\x1b.\r"), "bcdef");
+  EXPECT_EQ(t.line("x.\r"), "bcdef");
+  EXPECT_EQ(t.line("xiZ\x1b.\r"), "Zbcdef\nxiZ");
+  t.sh.run("zle -D zle-line-init");
+}
+
+// aa / ia (select-a-shell-word, select-in-shell-word): the shell word at
+// the cursor as the lexer reads it; `ia` without the blanks before it or
+// the quotes (or $( ), ${ }, $' ') around it.
+TEST(EditorM16c, ShellWordTextObjects) {
+  ViRig t;
+  EXPECT_EQ(t.line("echo 'a b' c\x1b" "0wwdaa\r"), "echo c");
+  EXPECT_EQ(t.line("echo 'a b' c\x1b" "0wwdia\r"), "echo '' c");
+  EXPECT_EQ(t.line("echo $(ls -l) x\x1b" "07ldaa\r"), "echo x");
+  EXPECT_EQ(t.line("echo $(ls -l) x\x1b" "07ldia\r"), "echo $() x");
+  EXPECT_EQ(t.line("echo a;b|c\x1b" "05ldaa\r"), "echo;b|c");
+  EXPECT_EQ(t.line("echo a;b|c\x1b" "07ldaa\r"), "echo ab|c");
+  EXPECT_EQ(t.line("echo \"x y\"z w\x1b" "07ldaa\r"), "echo w");
+  EXPECT_EQ(t.line("echo  foo   bar\x1b" "05ldaa\r"), "echo   bar");
+  EXPECT_EQ(t.line("echo  foo   bar\x1b" "05ldia\r"), "echo     bar");
+  EXPECT_EQ(t.line("echo foo   \x1b$daa\r"), "echo foo   ");
+  EXPECT_EQ(t.line("echo a\\ b c\x1b" "06ldaa\r"), "echo c");
+  EXPECT_EQ(t.line("echo ${x:-a b} c\x1b" "08lcaaZ\x1b\r"), "echoZ c");
+  EXPECT_EQ(t.line("a b c d\x1b" "04ld2aa\r"), "a d");
+  EXPECT_EQ(t.line("echo (a|b) c\x1b" "07ldaa\r"), "echo c");
+  EXPECT_EQ(t.line("x=1 (a|b) c\x1b" "06ldaa\r"), "x=1 (|b) c");
+  EXPECT_EQ(t.line("echo `ls` c\x1b" "07lvaad\r"), "echo c");
+  EXPECT_EQ(t.line("echo `ls` c\x1b" "07lviad\r"), "echo `` c");
+  EXPECT_EQ(t.line("a b\x1b" "03daa\r"), "a b");
+  // An array assignment's `name=(` is a word; after its `)` a `(` is a
+  // group.  A `$(` not closed is a lexer error: no word.
+  EXPECT_EQ(t.line("a=(1 2) b\x1b" "03ldaa\r"), "1 2) b");
+  EXPECT_EQ(t.line("x=(a) y=(b) c\x1b" "09ldaa\r"), "x=(a) c");
+  EXPECT_EQ(t.line("echo $(ls a\x1b" "daa\r"), "echo $(ls a");
+  EXPECT_EQ(t.line("echo ${a\x1b" "daa\r"), "echo");
+  // In emacs mode the region is the word.
+  Rig e;
+  e.sh.run("show() { hooklog+=(\"$CURSOR $MARK $REGION_ACTIVE\") }; zle -N show; "
+           "bindkey '^T' show; bindkey '^Xa' select-a-shell-word; "
+           "bindkey '^Xi' select-in-shell-word");
+  EXPECT_EQ(e.line("echo foo bar\x02\x02\x18" "a\x14\r"), "echo foo bar");
+  EXPECT_EQ(e.line("echo \"a b\" bar\x01\x06\x06\x06\x06\x06\x06\x06\x18i\x17\r"),
+            "echo \"a \" bar");
+  EXPECT_EQ(take_hook_log(e.sh), "12 8 1\n");
+}
+
+// zsh/zle's boot failing to set a read-only $zle_bracketed_paste is an
+// error that ends the command line; a builtin it autoloads for doesn't
+// run.
+TEST(EditorM16c, ZleBootReadOnlyBracketedPaste) {
+  Shell sh;
+  auto r = sh.run("typeset -r zle_bracketed_paste=x; zmodload zsh/zle; echo $?; echo after");
+  EXPECT_EQ(r.out, "");
+  EXPECT_NE(r.err.find("read-only variable: zle_bracketed_paste"), str::npos) << r.err;
+  Shell sh2;
+  r = sh2.run("typeset -r zle_bracketed_paste=x; bindkey -l >/dev/null; echo $?");
+  EXPECT_EQ(r.out, "");
+  EXPECT_EQ(r.rc, 1);
+}
+
 }  // namespace
 }  // namespace jfsh

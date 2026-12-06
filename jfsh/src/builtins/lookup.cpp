@@ -21,19 +21,6 @@ namespace jfsh {
 
 namespace {
 
-// zsh's reswdtab (hashtable.c): `in` and `always` aren't in it, the
-// typeset family is.
-constexpr strv RESERVED[] = {
-  "!", "[[", "{", "}", "case", "coproc", "declare", "do", "done", "elif", "else", "end",
-  "esac", "export", "fi", "float", "for", "foreach", "function", "if", "integer", "local",
-  "nocorrect", "readonly", "repeat", "select", "then", "time", "typeset", "until", "while",
-};
-
-bool is_reserved(strv name) {
-  return s::find(s::begin(RESERVED), s::end(RESERVED), name) != s::end(RESERVED)
-     and not Lexer::reserved_word_disabled(name);
-}
-
 bool is_executable(const str& path) {
   struct stat st{};
   return ::stat(path.c_str(), &st) == 0 and S_ISREG(st.st_mode)
@@ -154,7 +141,7 @@ bool whence_one(const str& name, const WhenceOpts& w, ExecContext& ctx) {
           "alias");
       if (not w.all) return true;
     }
-    if ((w.kinds & K_RESERVED) and is_reserved(name)) {
+    if ((w.kinds & K_RESERVED) and is_reserved_word(name)) {
       say(name, name + " is a reserved word", name + ": shell reserved word", "reserved");
       if (not w.all) return true;
     }
@@ -231,7 +218,7 @@ int whence_common(vec<str>& args, ExecContext& ctx, WhenceOpts w) {
         vec<str> names;
         for (const auto& [n, _] : ctx.aliases.regular) names.push_back(n);
         scan(K_ALIAS, s::move(names));
-        scan(K_RESERVED, vec<str>(s::begin(RESERVED), s::end(RESERVED)));
+        scan(K_RESERVED, vec<str>(reserved_words().begin(), reserved_words().end()));
         names.clear();
         for (const auto& [n, _] : ctx.functions) names.push_back(n);
         for (const auto& [n, _] : ctx.autoloads) names.push_back(n);

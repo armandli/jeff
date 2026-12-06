@@ -4,6 +4,7 @@
 
 #include <jfsh/builtins/builtins.h>
 #include <jfsh/core/aliases.h>
+#include <jfsh/core/warn.h>
 #include <jfsh/exec/executor.h>
 #include <jfsh/modules/attr.h>
 #include <jfsh/modules/cap.h>
@@ -57,8 +58,14 @@ void register_core_modules(ModuleManager& mm) {
                     {"zle",     builtin_zle,     BINF_NONE}};
     // zsh/zle's boot: the sequences that turn bracketed paste on and off,
     // a plain global (not a feature of the module).
+    // A read-only one is an error that ends the command line, as zsh's
+    // setaparam failing in boot_.
     out.on_boot = [&ctx] {
-      (void)ctx.params.set_array("zle_bracketed_paste", {"\x1b[?2004h", "\x1b[?2004l"});
+      if (auto r = ctx.params.set_array("zle_bracketed_paste", {"\x1b[?2004h", "\x1b[?2004l"});
+          not r) {
+        zwarn(r.error().message);
+        ctx.aborting = true;
+      }
     };
   });
   mm.register_builtin_module("zsh/complete", [](ModuleFeatures& out, ExecContext&) {

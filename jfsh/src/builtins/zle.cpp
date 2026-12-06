@@ -59,6 +59,7 @@
 #include <jfsh/editor/editor.h>
 #include <jfsh/editor/zle.h>
 #include <jfsh/exec/executor.h>
+#include <jfsh/exec/spell.h>
 #include <jfsh/exec/subst.h>
 #include <jfsh/history/history.h>
 #include <jfsh/prompt/prompt.h>
@@ -276,6 +277,8 @@ struct KeepStdFds {
   int saved[3] = {-1, -1, -1};
 };
 
+// Widgets, hooks, handlers and completion functions leave $? and
+// $pipestatus as they were (zsh calls them with doshfunc's noreturnval).
 int call_shell_function(ExecContext& ctx, const str& fn, vec<str> args) {
   KeepStdFds keep;
   auto it = ctx.functions.find(fn);
@@ -284,7 +287,12 @@ int call_shell_function(ExecContext& ctx, const str& fn, vec<str> args) {
   if (it == ctx.functions.end()) return -1;
   args.insert(args.begin(), fn);
   ProgRef body = it->second;
-  return ctx.executor->call_function(body, args);
+  int      last_exit  = ctx.last_exit;
+  vec<int> pipestatus = ctx.pipestatus;
+  int rc = ctx.executor->call_function(body, args);
+  ctx.last_exit  = last_exit;
+  ctx.pipestatus = s::move(pipestatus);
+  return rc;
 }
 
 Zle& zle_of(ExecContext& ctx) { return *ctx.zle; }
@@ -356,6 +364,10 @@ void install_zle_hooks(Executor& ex) {
     set_warn_silent(silent);
     if (failed) return s::nullopt;
     return s::move(*r);
+  };
+
+  zle.hooks.spell_word = [&ex](const str& word, bool cmd, char lead) {
+    return spell_word(ex, word, cmd, lead);
   };
 
   zle.hooks.trap_scope = [&ctx](Editor& ed, bool begin) {
