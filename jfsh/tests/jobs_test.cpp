@@ -190,7 +190,9 @@ TEST(JobText, PipelinesAndSimpleCommandsAsWritten) {
   EXPECT_EQ(text_of("a |& b"), "a 2>&1 | b");
   EXPECT_EQ(text_of("x=1 echo \"$y\" >out 2>&1"), "x=1 echo \"$y\" > out 2>&1");
   EXPECT_EQ(text_of("cat <(ls) <<< $w"), "cat <(ls) <<< $w");
-  EXPECT_EQ(text_of("typeset -i n=3"), "typeset -i n=3");
+  // (zsh's gettext2 leaves the blank after an assignment that ends it.)
+  EXPECT_EQ(text_of("typeset -i n=3"), "typeset -i n=3 ");
+  EXPECT_EQ(text_of("x=1 y=(a b)"), "x=1 y=(a b) ");
 }
 
 TEST(JobText, CompoundCommandsOnOneLine) {

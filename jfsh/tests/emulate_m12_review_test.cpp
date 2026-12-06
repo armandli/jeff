@@ -40,7 +40,8 @@ Proc run_named(const str& name, const vec<str>& args, const vec<str>& env = {}) 
     ::dup2(in, 0);
     ::dup2(fd, 1);
     ::dup2(fd, 2);
-    vec<char*> argv{const_cast<char*>(name.c_str())};
+    // (Not the system's zsh files: /etc/zprofile sets $PATH on macOS.)
+    vec<char*> argv{const_cast<char*>(name.c_str()), const_cast<char*>("--no-zsh-compat-rc")};
     for (const auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
     argv.push_back(nullptr);
     vec<str> envs = env;

@@ -29,7 +29,7 @@ struct Proc {
 };
 
 // Runs the jfsh binary with `args`, `env` added to the environment and
-// `input` on stdin.
+// `input` on stdin, without zsh's startup files (the system's differ).
 Proc jfsh(const vec<str>& args, const vec<str>& env = {}, strv input = "") {
   TempDir io;
   auto in_path = io.file("in", input, sf::perms::owner_read | sf::perms::owner_write);
@@ -43,7 +43,8 @@ Proc jfsh(const vec<str>& args, const vec<str>& env = {}, strv input = "") {
     ::dup2(out, 1);
     ::dup2(err, 2);
     for (const auto& e : env) ::putenv(const_cast<char*>(e.c_str()));
-    vec<char*> argv{const_cast<char*>(JFSH_BINARY), const_cast<char*>("--norouter")};
+    vec<char*> argv{const_cast<char*>(JFSH_BINARY), const_cast<char*>("--norouter"),
+                    const_cast<char*>("--no-zsh-compat-rc")};
     for (const auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
     argv.push_back(nullptr);
     ::execv(JFSH_BINARY, argv.data());

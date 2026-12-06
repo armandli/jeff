@@ -2999,8 +2999,11 @@ struct Scan {
                      : CompiledPattern::compile(*key, false, extended, opts().multibyte()).matches(text))
             : test(kind == 'i' or kind == 'I' ? *key : val);
         if (not hit) continue;
+        // (i) and (I) give the key, unless (v) asks for the value too or
+        // instead (zsh's getarg).
         if (kind == 'i' or kind == 'I') {
-          out.push_back(*key);
+          if (want_keys or not want_values) out.push_back(*key);
+          if (want_values) out.push_back(val);
         } else {
           if (want_keys) out.push_back(*key);
           if (want_values or not want_keys) out.push_back(val);
@@ -3009,7 +3012,7 @@ struct Scan {
       if (kind == 'R' or kind == 'I' or kind == 'K') {
         v.set = true;
         v.make_array(s::move(out));
-      } else if (want_keys and want_values and kind != 'i' and out.size() >= 2) {
+      } else if (want_keys and want_values and out.size() >= 2) {
         // (kv) with (r): the first hit's key and value.
         v.set = true;
         v.make_array({out[0], out[1]});

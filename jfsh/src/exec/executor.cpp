@@ -202,6 +202,12 @@ int Executor::exec_string(strv src, bool by_line, int first_line, bool shell_inp
     auto prog = parser.parse_line();
     if (not prog) return parse_failed(prog.error());
     bool ran = (*prog)->prog.size() > 1;
+    if (ran and mStringDepth == 1 and mTopCommandHook) {
+      mTopCommandHook(**prog);
+      // (An error in preexec doesn't stop the command: zsh's loop.)
+      mCtx.aborting = false;
+      if (mCtx.exiting) break;
+    }
     if (ran) rc = exec(**prog);
     // Between commands $LINENO is where reading has got to, as zsh's
     // lexer counts it (an EXIT trap at the end sees the line after).
@@ -4942,6 +4948,9 @@ void Executor::leave_shell(bool explicit_exec) {
     (void)mCtx.params.set_scalar("SHLVL", s::to_string(lvl - 1));
   }
   if (explicit_exec and mCtx.loop.save_history) mCtx.loop.save_history();
+  // What `limit` set for the shell's commands (zsh's execcmd: setlimits
+  // when not forked).
+  if (not mCtx.child_limits.empty()) apply_child_limits(mCtx);
 }
 
 int Executor::run_external(const vec<str>& args,
@@ -5348,6 +5357,8 @@ void Executor::fill_command_hash(bool keep) {
 void Executor::enter_child(ChildKind kind, bool again) {
   sigset_t keep = mCtx.signals.child_reset(kind, mCtx.opts.get(OPT_POSIXTRAPS));
   if (not again) ++mCtx.zsh_subshell;
+  // What `limit` set for the shell's commands (zsh's setlimits).
+  if (not mCtx.child_limits.empty()) apply_child_limits(mCtx);
   // The parent's jobs' times aren't the child's; its own commands run at
   // the next pipeline depth.
   mJobTimings.clear();
@@ -5433,11 +5444,43 @@ str Executor::current_job_text() const {
   return pipeline_text(*mPipeProg, mPipePc);
 }
 
+namespace {
+
+// Whether PROMPT_SUBST's text leaves a `…` or a $( open, which zsh's
+// parsestr fails on: there a backslash quotes neither a backquote nor a $.
+bool unclosed_subst(strv text) {
+  bool in_bq = false;
+  for (s::size_t i = 0; i < text.size(); ++i) {
+    if (text[i] == '`') in_bq = not in_bq;
+    else if (not in_bq and text[i] == '$' and i + 1 < text.size() and text[i + 1] == '(') {
+      s::size_t e = find_close(text, i + 1);
+      if (e == strv::npos) return true;
+      i = e;
+    }
+  }
+  return in_bq;
+}
+
+}  // namespace
+
 PromptHooks Executor::prompt_hooks() {
   PromptHooks h;
   h.subst = [this](strv text) -> str {
+    // zsh's promptexpand: a text that doesn't parse isn't substituted
+    // (its backquotes lose their backslashes).
+    if (unclosed_subst(text)) {
+      zwarn("parse error");
+      str out;
+      for (s::size_t i = 0; i < text.size(); ++i)
+        if (not (text[i] == '\\' and i + 1 < text.size() and text[i + 1] == '`')) out += text[i];
+      return out;
+    }
+    // ($? is the command's again after it: zsh's promptexpand keeps
+    // lastval.)
+    int last = mCtx.last_exit;
     Expander x(*this, mCtx);
     auto r = x.heredoc(text);
+    mCtx.last_exit = last;
     return r ? *r : str(text);
   };
   h.job_count   = [this] {

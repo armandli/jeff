@@ -125,6 +125,9 @@ TEST(Invocation, JfshLongOptions) {
   EXPECT_EQ(inv.provider, "anthropic");
   EXPECT_EQ(inv.llm_model, "m");
   EXPECT_TRUE(inv.zsh_compat_rc);
+  // zsh's startup files are read unless --no-zsh-compat-rc (M18).
+  EXPECT_TRUE(parse({"jfsh", "-c", "true"}).zsh_compat_rc);
+  EXPECT_FALSE(parse({"jfsh", "--no-zsh-compat-rc", "-c", "true"}).zsh_compat_rc);
   EXPECT_TRUE(parse({"jfsh", "--help"}).help);
   // -h is HIST_IGNORE_DUPS, as zsh's letter (sh's has none).
   EXPECT_FALSE(parse({"jfsh", "-h"}).help);
@@ -229,14 +232,17 @@ TEST(Specials, UnsetKeepsTheSpecialMeaning) {
 struct Rc {
   TempDir  dir;
   sf::path sys = dir.path / "etc";
+  sf::path zsys = dir.path / "etc" / "zsh";
   sf::path home = dir.path / "home";
   Shell    sh;
 
   Rc() {
-    sf::create_directories(sys);
+    sf::create_directories(zsys);
     sf::create_directories(home);
     for (auto n : {"jfshenv", "jfsh_profile", "jfshrc", "jfsh_login", "jfsh_logout"})
       write(sys / n, str("order+=(/") + n + ")\n");
+    for (auto n : {"zshenv", "zprofile", "zshrc", "zlogin", "zlogout"})
+      write(zsys / n, str("order+=(/") + n + ")\n");
     for (auto n : {".jfshenv", ".jfsh_profile", ".jfshrc", ".jfsh_login", ".jfsh_logout",
                    ".zshenv", ".zprofile", ".zshrc", ".zlogin", ".zlogout"})
       write(home / n, str("order+=(") + n + ")\n");
@@ -247,12 +253,12 @@ struct Rc {
   str start(bool login, bool interactive, bool zsh = false) {
     sh.opts.assign(OPT_LOGIN, login);
     sh.opts.assign(OPT_INTERACTIVE, interactive);
-    StartupConfig cfg{sys.string(), zsh};
+    StartupConfig cfg{sys.string(), zsh, zsys.string()};
     sh.call([&] { run_startup_files(sh.exec, cfg); return 0; });
     return out(sh, "echo $order");
   }
   str logout(bool zsh = false) {
-    StartupConfig cfg{sys.string(), zsh};
+    StartupConfig cfg{sys.string(), zsh, zsys.string()};
     sh.call([&] { run_logout_files(sh.exec, cfg); return 0; });
     return out(sh, "echo $order");
   }
@@ -301,11 +307,62 @@ TEST(Startup, ZdotdirSetInTheEnvFileMovesTheRest) {
   EXPECT_EQ(rc.start(false, true), "/jfshenv .jfshenv /jfshrc other\n");
 }
 
+// M18: zsh's own files, each before jfsh's, the system ones from zsh's
+// directory (/etc/zsh or /etc).
 TEST(Startup, ZshCompatAlsoReadsZshFiles) {
   Rc rc;
   EXPECT_EQ(rc.start(true, true, true),
-            "/jfshenv .jfshenv .zshenv /jfsh_profile .jfsh_profile .zprofile /jfshrc .jfshrc "
-            ".zshrc /jfsh_login .jfsh_login .zlogin\n");
+            "/zshenv /jfshenv .zshenv .jfshenv /zprofile /jfsh_profile .zprofile .jfsh_profile "
+            "/zshrc /jfshrc .zshrc .jfshrc /zlogin /jfsh_login .zlogin .jfsh_login\n");
+  EXPECT_EQ(rc.logout(true),
+            "/zshenv /jfshenv .zshenv .jfshenv /zprofile /jfsh_profile .zprofile .jfsh_profile "
+            "/zshrc /jfshrc .zshrc .jfshrc /zlogin /jfsh_login .zlogin .jfsh_login "
+            ".zlogout .jfsh_logout /zlogout /jfsh_logout\n");
+  Rc script;
+  EXPECT_EQ(script.start(false, false, true), "/zshenv /jfshenv .zshenv .jfshenv\n");
+}
+
+// NO_RCS (-f) leaves zshenv and jfshenv, as zsh reads /etc/zshenv;
+// NO_GLOBAL_RCS the other system files; PRIVILEGED the user's.
+TEST(Startup, ZshCompatFollowsRcsGlobalRcsAndPrivileged) {
+  Rc rc;
+  rc.sh.opts.unset(OPT_RCS);
+  EXPECT_EQ(rc.start(true, true, true), "/zshenv /jfshenv\n");
+  Rc global;
+  global.sh.opts.unset(OPT_GLOBALRCS);
+  EXPECT_EQ(global.start(true, true, true),
+            "/zshenv /jfshenv .zshenv .jfshenv .zprofile .jfsh_profile .zshrc .jfshrc "
+            ".zlogin .jfsh_login\n");
+  Rc priv;
+  priv.sh.opts.set(OPT_PRIVILEGED);
+  EXPECT_EQ(priv.start(true, true, true),
+            "/zshenv /jfshenv /zprofile /jfsh_profile /zshrc /jfshrc /zlogin /jfsh_login\n");
+  // .zshrc turning off GLOBAL_RCS stops /zlogin and /jfsh_login.
+  Rc off;
+  Rc::write(off.home / ".zshrc", "order+=(.zshrc); setopt no_global_rcs\n");
+  EXPECT_EQ(off.start(true, true, true),
+            "/zshenv /jfshenv .zshenv .jfshenv /zprofile /jfsh_profile .zprofile .jfsh_profile "
+            "/zshrc /jfshrc .zshrc .jfshrc .zlogin .jfsh_login\n");
+}
+
+// `exit` in .zshrc ends the shell before .jfshrc; in .zlogout it ends that
+// file only.
+TEST(Startup, ZshCompatExitInAZshFile) {
+  Rc rc;
+  Rc::write(rc.home / ".zshrc", "order+=(.zshrc); exit 4\n");
+  rc.sh.opts.set(OPT_INTERACTIVE);
+  StartupConfig in{rc.sys.string(), true, rc.zsys.string()};
+  run_startup_files(rc.sh.exec, in);
+  EXPECT_TRUE(rc.sh.ctx.exiting);
+  EXPECT_EQ(rc.sh.ctx.exit_val, 4);
+  EXPECT_EQ(out(rc.sh, "echo $order"), "/zshenv /jfshenv .zshenv .jfshenv /zshrc /jfshrc .zshrc\n");
+  Rc out_rc;
+  Rc::write(out_rc.home / ".zlogout", "order+=(.zlogout); exit 5\n");
+  out_rc.sh.opts.set(OPT_LOGIN);
+  out_rc.sh.opts.set(OPT_INTERACTIVE);
+  StartupConfig cfg{out_rc.sys.string(), true, out_rc.zsys.string()};
+  out_rc.sh.call([&] { run_logout_files(out_rc.sh.exec, cfg); return 0; });
+  EXPECT_EQ(out(out_rc.sh, "echo $order"), ".zlogout .jfsh_logout /zlogout /jfsh_logout\n");
 }
 
 TEST(Startup, ExitInAFileStopsTheRest) {
@@ -326,7 +383,7 @@ TEST(Startup, MissingFilesAreNoError) {
   sh.params.assign("ZDOTDIR", dir.path.string(), PM_SCALAR);
   sh.opts.set(OPT_LOGIN);
   sh.opts.set(OPT_INTERACTIVE);
-  StartupConfig cfg{(dir.path / "nope").string(), true};
+  StartupConfig cfg{(dir.path / "nope").string(), true, (dir.path / "nope").string()};
   auto r = sh.call([&] { run_startup_files(sh.exec, cfg); return 0; });
   EXPECT_EQ(r.err, "");
   EXPECT_EQ(r.out, "");
@@ -534,8 +591,10 @@ struct Proc {
 };
 
 // Runs the jfsh binary with `args`, `env` added to the environment and
-// `input` on stdin.
-Proc jfsh(const vec<str>& args, const vec<str>& env = {}, strv input = "") {
+// `input` on stdin; zsh's startup files only when `zsh_files` (the
+// system's /etc/zshrc sets a prompt and $HISTFILE on macOS).
+Proc jfsh(const vec<str>& args, const vec<str>& env = {}, strv input = "",
+          bool zsh_files = false) {
   TempDir io;
   auto in_path = io.file("in", input, sf::perms::owner_read | sf::perms::owner_write);
   sf::path out_path = io.path / "out", err_path = io.path / "err";
@@ -549,6 +608,8 @@ Proc jfsh(const vec<str>& args, const vec<str>& env = {}, strv input = "") {
     ::dup2(err, 2);
     for (const auto& e : env) ::putenv(const_cast<char*>(e.c_str()));
     vec<char*> argv{const_cast<char*>(JFSH_BINARY)};
+    str no_zsh = "--no-zsh-compat-rc";
+    if (not zsh_files) argv.push_back(no_zsh.data());
     for (const auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
     argv.push_back(nullptr);
     ::execv(JFSH_BINARY, argv.data());
@@ -662,6 +723,20 @@ TEST(Binary, B5HistoryFileGetsOnlyNewLines) {
   jfsh({"-i"}, env, "echo b\n");
   s::ifstream f{file};
   EXPECT_EQ(str(s::istreambuf_iterator<char>(f), {}), "echo a\necho b\n");
+}
+
+// M18: by default the user's .zshrc is read, then .jfshrc (-d leaves out
+// the system's files); --no-zsh-compat-rc reads only jfsh's.
+TEST(Binary, ZshStartupFilesByDefault) {
+  TempDir home;
+  home.file(".zshenv", "echo zshenv\n", sf::perms::owner_read | sf::perms::owner_write);
+  home.file(".zshrc", "echo zshrc\n", sf::perms::owner_read | sf::perms::owner_write);
+  home.file(".jfshrc", "echo jfshrc\n", sf::perms::owner_read | sf::perms::owner_write);
+  vec<str> env{"ZDOTDIR=" + home.path.string()};
+  EXPECT_EQ(jfsh({"-d", "-i"}, env, "echo i\n", true).out, "zshenv\nzshrc\njfshrc\ni\n");
+  EXPECT_EQ(jfsh({"-d", "-c", "echo c"}, env, "", true).out, "zshenv\nc\n");
+  EXPECT_EQ(jfsh({"-d", "-i"}, env, "echo i\n").out, "jfshrc\ni\n");
+  EXPECT_EQ(jfsh({"-f", "-i"}, env, "echo i\n", true).out, "i\n");
 }
 
 TEST(Binary, B54PromptsGoToStderrWithoutATerminal) {

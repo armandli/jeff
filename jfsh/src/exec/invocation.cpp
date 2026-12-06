@@ -194,8 +194,9 @@ Result<Invocation> parse_invocation(const vec<str>& argv) {
           if (auto err = value_opt(inv, key, s::move(value))) return fail(*err);
           break;
         }
-        if (name == "norouter")      { inv.norouter      = true; break; }
-        if (name == "zsh-compat-rc") { inv.zsh_compat_rc = true; break; }
+        if (name == "norouter")         { inv.norouter      = true;  break; }
+        if (name == "zsh-compat-rc")    { inv.zsh_compat_rc = true;  break; }
+        if (name == "no-zsh-compat-rc") { inv.zsh_compat_rc = false; break; }
         // `-` characters are allowed in long option names.
         s::replace(name.begin(), name.end(), '-', '_');
         setemulate();
@@ -265,10 +266,10 @@ str invocation_usage(strv prog) {
       "  -s                  read commands from standard input\n"
       "  -i                  force an interactive shell\n"
       "  -l, --login         act as a login shell\n"
-      "  -f                  read no startup files but /etc/jfshenv (NO_RCS)\n"
+      "  -f                  read no startup files but zshenv and jfshenv (NO_RCS)\n"
       "  -o NAME, +o NAME    set or unset an option; also --NAME, --no-NAME\n"
       "  -LETTER, +LETTER    set or unset the option with that letter (-x, -e, …)\n"
-      "  --zsh-compat-rc     also read ~/.zshenv, ~/.zprofile, ~/.zshrc, ~/.zlogin, ~/.zlogout\n"
+      "  --no-zsh-compat-rc  read jfsh's startup files only, not zsh's (~/.zshrc, …)\n"
       "  --version           print the version and exit\n"
       "System 1 router and LLM agent:\n"
       "  --norouter          disable AI routing (all commands run as shell)\n"

@@ -56,7 +56,9 @@ struct Pty {
       // vi editing would follow an $EDITOR that mentions vi.
       ::unsetenv("EDITOR");
       ::unsetenv("VISUAL");
-      ::execl(JFSH_BINARY, JFSH_BINARY, "--norouter", "-i", flag, static_cast<char*>(nullptr));
+      // (Nor the system's zsh files: /etc/zshrc sets a prompt on macOS.)
+      ::execl(JFSH_BINARY, JFSH_BINARY, "--norouter", "--no-zsh-compat-rc", "-i", flag,
+              static_cast<char*>(nullptr));
       _exit(127);
     }
   }
@@ -1639,5 +1641,103 @@ TEST(HistoryM17c, HangupAppendsAndFailuresAreTold) {
                           + ": permission denied")) << sh.out;
   }
   ::chmod(file.c_str(), 0644);
+  sf::remove_all(dir);
+}
+
+// M18: zshaddhistory and $zshaddhistory_functions get each line read
+// (with its newline, an empty one too) before it goes into the history:
+// status 1 keeps it only until the next line, 2 keeps it in memory but out
+// of the file, and a hook in the array counts as the function does (zsh
+// 5.9 on a pty).
+TEST(HistoryM18, ZshAddHistoryHook) {
+  namespace sf = std::filesystem;
+  sf::path dir = sf::temp_directory_path() / ("jfsh_addhist_" + std::to_string(::getpid()));
+  sf::create_directories(dir);
+  std::string file = (dir / "hf").string();
+  {
+    Pty sh;
+    ASSERT_TRUE(sh.expect("% "));
+    sh.line("setopt incappendhistory; HISTFILE=" + file + " SAVEHIST=10");
+    ASSERT_TRUE(sh.expect("% ")) << sh.out;
+    sh.line("zshaddhistory() { print -r -- \"h:${(q)1}\"; [[ $1 == *secret* ]] && return 1; "
+            "[[ $1 == *mem* ]] && return 2; return 0 }");
+    ASSERT_TRUE(sh.expect("% ")) << sh.out;
+    sh.line("echo one");
+    EXPECT_TRUE(sh.expect("h:echo\\ one$'\\n'\r\none\r\n")) << sh.out;
+    sh.line("echo secret");
+    EXPECT_TRUE(sh.expect("h:echo\\ secret$'\\n'\r\nsecret\r\n")) << sh.out;
+    sh.line("");
+    EXPECT_TRUE(sh.expect("h:$'\\n'\r\n")) << sh.out;
+    sh.line("echo mem");
+    EXPECT_TRUE(sh.expect("h:echo\\ mem$'\\n'\r\nmem\r\n")) << sh.out;
+    sh.line("fc -l 3");
+    EXPECT_TRUE(sh.expect("h:fc\\ -l\\ 3$'\\n'\r\n    3  echo one\r\n    4  echo mem\r\n"))
+        << sh.out;
+    // A hard error in the hook (`${x?}`) drops the line: not run, not
+    // kept, $? as it was.
+    sh.line("zshaddhistory() { [[ $1 == *e1* ]] && : ${undefined?boom}; return 0 }; false");
+    ASSERT_TRUE(sh.expect("% ")) << sh.out;
+    sh.line("echo e1");
+    EXPECT_TRUE(sh.expect("zshaddhistory: undefined: boom\r\n")) << sh.out;
+    sh.line("echo st $?");
+    EXPECT_TRUE(sh.expect("st 1\r\n")) << sh.out;
+    EXPECT_EQ(sh.out.find("e1\r\n", sh.out.find("boom")), std::string::npos) << sh.out;
+    sh.line("fc -ln -2");
+    EXPECT_TRUE(sh.expect("zshaddhistory() { [[ $1 == *e1* ]] && : ${undefined?boom}; return 0 "
+                          "}; false\r\necho st $?\r\n")) << sh.out;
+    sh.line("zshaddhistory_functions=(g); g() { return 3 }");
+    ASSERT_TRUE(sh.expect("% ")) << sh.out;
+    sh.line("echo gone");
+    EXPECT_TRUE(sh.expect("gone\r\n")) << sh.out;
+    sh.line("fc -l -1");
+    EXPECT_TRUE(sh.expect("    9  zshaddhistory_functions=(g); g() { return 3 }\r\n")) << sh.out;
+    sh.line("exit");
+    int status = 0;
+    EXPECT_TRUE(sh.exits(status)) << sh.out;
+  }
+  std::ifstream in{file};
+  std::string text(std::istreambuf_iterator<char>(in), {});
+  EXPECT_EQ(text, "setopt incappendhistory; HISTFILE=" + file + " SAVEHIST=10\n"
+                  "zshaddhistory() { print -r -- \"h:${(q)1}\"; [[ $1 == *secret* ]] && return 1; "
+                  "[[ $1 == *mem* ]] && return 2; return 0 }\n"
+                  "echo one\n"
+                  "fc -l 3\n"
+                  "zshaddhistory() { [[ $1 == *e1* ]] && : ${undefined?boom}; return 0 }; false\n"
+                  "echo st $?\nfc -ln -2\n"
+                  "zshaddhistory_functions=(g); g() { return 3 }\n");
+  sf::remove_all(dir);
+}
+
+// `fc -p` in zshaddhistory: the line goes into the pushed history, saved to
+// its file as the options say, and the history before comes back once the
+// line is in (zsh's hend and pophiststack, as zshmisc's example).
+TEST(HistoryM18, ZshAddHistoryPushesAHistory) {
+  namespace sf = std::filesystem;
+  sf::path dir = sf::temp_directory_path() / ("jfsh_addhistp_" + std::to_string(::getpid()));
+  sf::create_directories(dir);
+  std::string main = (dir / "main").string(), local = (dir / "local").string();
+  {
+    Pty sh;
+    ASSERT_TRUE(sh.expect("% "));
+    sh.line("setopt incappendhistory; HISTFILE=" + main + " SAVEHIST=10 HISTSIZE=10");
+    ASSERT_TRUE(sh.expect("% ")) << sh.out;
+    sh.line("zshaddhistory() { [[ $1 == *loc* ]] && fc -p " + local + " 10 10; return 0 }");
+    ASSERT_TRUE(sh.expect("% ")) << sh.out;
+    sh.line("echo loc");
+    EXPECT_TRUE(sh.expect("loc\r\n")) << sh.out;
+    sh.line("print -r -- ${HISTFILE:t}; fc -l -1");
+    // (fc -l leaves out the line running it.)
+    EXPECT_TRUE(sh.expect("main\r\n    2  zshaddhistory() { [[ $1 == *loc* ]] && fc -p " + local
+                          + " 10 10; return 0 }\r\n")) << sh.out;
+    sh.line("exit");
+    int status = 0;
+    EXPECT_TRUE(sh.exits(status)) << sh.out;
+  }
+  std::ifstream m{main}, l{local};
+  EXPECT_EQ(std::string(std::istreambuf_iterator<char>(m), {}),
+            "setopt incappendhistory; HISTFILE=" + main + " SAVEHIST=10 HISTSIZE=10\n"
+            "zshaddhistory() { [[ $1 == *loc* ]] && fc -p " + local + " 10 10; return 0 }\n"
+            "print -r -- ${HISTFILE:t}; fc -l -1\nexit\n");
+  EXPECT_EQ(std::string(std::istreambuf_iterator<char>(l), {}), "echo loc\n");
   sf::remove_all(dir);
 }

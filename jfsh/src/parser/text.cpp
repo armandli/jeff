@@ -428,6 +428,7 @@ struct Decompiler : Reader {
   }
 
   str command() {
+    bool trailing = false;
     vec<str> redirs;
     while (wc_code(peek()) == WC_REDIR) redirs.push_back(redir(nullptr));
     WordCode op = wc_code(peek());
@@ -440,11 +441,19 @@ struct Decompiler : Reader {
         else if (op == WC_REDIR)  redirs.push_back(redir(nullptr));
         else break;
       }
+      // zsh's gettext2 leaves a blank after each assignment; the words'
+      // own last blank goes (taddlist), so it shows when assignments end
+      // the command (`x=1 `, `typeset a=1 `).
+      trailing = not assigns.empty();
       parts = s::move(assigns);
       WordCode head = fetch();
       WordCode n    = wc_data(head);
-      for (WordCode i = 0; i < n; ++i)
-        parts.push_back(wc_code(peek()) == WC_ASSIGN ? assign() : next_str());
+      if (n) trailing = false;
+      for (WordCode i = 0; i < n; ++i) {
+        bool is_assign = wc_code(peek()) == WC_ASSIGN;
+        parts.push_back(is_assign ? assign() : next_str());
+        if (is_assign) trailing = true;
+      }
     } else {
       parts.push_back(compound());
     }
@@ -456,6 +465,7 @@ struct Decompiler : Reader {
       if (not out.empty() and out != " ") out += ' ';
       out += s;
     }
+    if (trailing and redirs.empty()) out += ' ';
     return out;
   }
 

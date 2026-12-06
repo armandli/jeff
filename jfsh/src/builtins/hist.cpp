@@ -150,8 +150,9 @@ int fc_push(const vec<str>& args, const OptParse& o, ExecContext& ctx) {
 }
 
 // fc -P: zsh's saveandpophiststack, the pushed history saved to its file
-// first if $SAVEHIST and $HISTFILE say so.
-bool fc_pop(ExecContext& ctx) {
+// first if $SAVEHIST and $HISTFILE say so (unless `save` is false: zsh's
+// pophiststack).
+bool fc_pop(ExecContext& ctx, bool save = true) {
   if (not ctx.history or ctx.history->stack_depth() == 0 or ctx.hist_stack_params.empty())
     return false;
   auto value = [&](strv name) -> str {
@@ -160,7 +161,7 @@ bool fc_pop(ExecContext& ctx) {
   };
   // (zsh's savehistfile writes nothing in a shell that isn't interactive.)
   str file = value("HISTFILE");
-  if (ctx.opts.get(OPT_INTERACTIVE) and not file.empty()
+  if (save and ctx.opts.get(OPT_INTERACTIVE) and not file.empty()
       and s::strtol(value("SAVEHIST").c_str(), nullptr, 10) > 0) {
     auto opts = ctx.history->options();
     opts.savehist = static_cast<int>(s::strtol(value("SAVEHIST").c_str(), nullptr, 10));
@@ -430,7 +431,7 @@ int fc_common(vec<str>& args, ExecContext& ctx, bool list_mode) {
 }  // namespace
 
 // fc [-e editor] [-lnrdfiD] [old=new …] [first [last]]; fc -s; fc -RWA.
-bool hist_stack_pop(ExecContext& ctx) { return fc_pop(ctx); }
+bool hist_stack_pop(ExecContext& ctx, bool save) { return fc_pop(ctx, save); }
 
 int builtin_fc(vec<str>& args, ExecContext& ctx) { return fc_common(args, ctx, false); }
 

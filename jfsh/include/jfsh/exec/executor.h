@@ -294,6 +294,10 @@ struct ExecContext {
   // What fc -p saved of $HISTFILE, $HISTSIZE and $SAVEHIST, one per
   // pushed history.
   vec<HistStackParams> hist_stack_params{};
+  // Resource limits `limit` and `unlimit` set without -s: {soft, hard} by
+  // resource, for the commands the shell starts (zsh's limits[] where they
+  // differ from current_limits[]).
+  umap<int, s::pair<s::uint64_t, s::uint64_t>> child_limits{};
   // The line editor's keymaps, widgets and completion (bindkey, zle,
   // vared, compdef); the Executor makes one when none is given.
   Zle*            zle      = nullptr;
@@ -526,6 +530,12 @@ struct Executor {
   // when read.  Lets a script read from standard input a chunk at a time
   // stop there.
   bool take_top_return() noexcept { return s::exchange(mTopReturn, false); }
+  // Called before each command a script or standard input runs at its top
+  // level (exec_string by line, not nested): zsh's loop runs preexec
+  // there too.
+  void set_top_command_hook(func<void(const CompiledProgram&)> hook) {
+    mTopCommandHook = s::move(hook);
+  }
   // Parses `src` as exec_string would, without running it.
   Result<ProgRef> parse_string(strv src, int first_line = 1, bool shell_input = false);
   void            report_parse_error(const ShellError& e);
@@ -952,6 +962,7 @@ private:
   ExecContext& mCtx;
   // The shell whose state messages named before this one (warn.h).
   ExecContext* mPrevWarnCtx = nullptr;
+  func<void(const CompiledProgram&)> mTopCommandHook;
   // The pipeline exec_pline is running, for current_job_text().
   const CompiledProgram* mPipeProg = nullptr;
   s::size_t              mPipePc   = 0;

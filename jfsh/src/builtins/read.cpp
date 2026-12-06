@@ -515,4 +515,21 @@ int builtin_read(vec<str>& args, ExecContext& ctx) {
   return eof ? 1 : 0;
 }
 
+int builtin_getln(vec<str>& args, ExecContext& ctx) {
+  s::size_t i = 1;
+  for (; i < args.size(); ++i) {
+    const str& a = args[i];
+    if (a == "--" or a == "-") break;
+    if (a.size() < 2 or a[0] != '-') break;
+    for (s::size_t k = a[1] == '-' ? 2 : 1; k < a.size(); ++k)
+      if (strv("AclneE").find(a[k]) == strv::npos) {
+        zwarnnamf(args[0].c_str(), "bad option: -%c", a[k]);
+        return 1;
+      }
+  }
+  vec<str> as_read{args[0], "-zr"};
+  as_read.insert(as_read.end(), args.begin() + 1, args.end());
+  return builtin_read(as_read, ctx);
+}
+
 }  // namespace jfsh

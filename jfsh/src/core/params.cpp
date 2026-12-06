@@ -740,9 +740,7 @@ void ParamTable::push_scope(bool prefix) {
 
 void ParamTable::pop_scope() {
   if (mScopes.size() <= 1) return;
-  for (auto& [name, p] : mScopes.back()) {
-    if ((p.flags & PM_PRIVATE) and mPrivates > 0) --mPrivates;
-    if (not p.restore or not p.handlers) continue;
+  auto put_back = [](const str& name, const Param& p) {
     if (p.handlers->set_raw)
       p.handlers->set_raw(*p.restore);
     else if (auto* a = s::get_if<vec<str>>(&*p.restore); a and p.handlers->set_array)
@@ -750,6 +748,13 @@ void ParamTable::pop_scope() {
     else if (p.handlers->set_scalar)
       p.handlers->set_scalar(
           Param{name, *p.restore, p.flags & ~PM_UNSET, 0, {}, {}, {}, {}}.scalar());
+  };
+  // A tied special's value goes back once the scope is gone, below, so
+  // its handler finds the outer array (`typeset -T PATH path` in a
+  // function makes both local).
+  for (auto& [name, p] : mScopes.back()) {
+    if ((p.flags & PM_PRIVATE) and mPrivates > 0) --mPrivates;
+    if (p.restore and p.handlers and not mTies.contains(name)) put_back(name, p);
   }
   if (mScopes.back().contains("PATH") or mScopes.back().contains("path"))
     note_assigned("PATH");
@@ -764,7 +769,10 @@ void ParamTable::pop_scope() {
         named_dir_hook(p, nullptr);
         named.push_back(name);
       }
+  auto gone = s::move(mScopes.back());
   mScopes.pop_back();
+  for (auto& [name, p] : gone)
+    if (p.restore and p.handlers and mTies.contains(name)) put_back(name, p);
   for (const auto& name : named)
     if (auto outer = lookup_noget(name); outer and (outer->get().flags & PM_NAMEDDIR)
                                          and outer->get().is_set() and outer->get().is_scalar())

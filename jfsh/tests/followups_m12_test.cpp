@@ -47,7 +47,7 @@ Proc run_jfsh(const vec<str>& args, const sf::path& dir, const str& input = {}) 
     ::dup2(out, 1);
     ::dup2(err, 2);
     if (::chdir(dir.c_str()) != 0) _exit(126);
-    vec<str> all{"jfsh", "--norouter"};
+    vec<str> all{"jfsh", "--norouter", "--no-zsh-compat-rc"};   // (not /etc/zshrc)
     all.insert(all.end(), args.begin(), args.end());
     vec<char*> argv;
     for (auto& a : all) argv.push_back(a.data());

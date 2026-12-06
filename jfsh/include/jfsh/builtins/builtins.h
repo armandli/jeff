@@ -102,8 +102,9 @@ int builtin_float     (vec<str>&, ExecContext&);
 
 // History
 int builtin_fc        (vec<str>&, ExecContext&);
-// fc -P: saves the pushed history (fc -p) and brings the one before back.
-bool hist_stack_pop(ExecContext& ctx);
+// fc -P: saves the pushed history (fc -p) and brings the one before back;
+// with `save` false it is dropped unsaved.
+bool hist_stack_pop(ExecContext& ctx, bool save = true);
 int builtin_history   (vec<str>&, ExecContext&);
 int builtin_r         (vec<str>&, ExecContext&);
 
@@ -119,6 +120,10 @@ int builtin_echo      (vec<str>&, ExecContext&);
 int builtin_print     (vec<str>&, ExecContext&);
 int builtin_printf    (vec<str>&, ExecContext&);
 int builtin_read      (vec<str>&, ExecContext&);
+// getln: `read -zr` with only -AclneE (zsh's bin_read as getln).
+int builtin_getln     (vec<str>&, ExecContext&);
+// pushln: `print -nz`, its arguments all words (zsh's bin_print as pushln).
+int builtin_pushln    (vec<str>&, ExecContext&);
 int builtin_source    (vec<str>&, ExecContext&);
 int builtin_hash      (vec<str>&, ExecContext&);
 int builtin_rehash    (vec<str>&, ExecContext&);
@@ -127,6 +132,11 @@ int builtin_true      (vec<str>&, ExecContext&);
 int builtin_false     (vec<str>&, ExecContext&);
 int builtin_test      (vec<str>&, ExecContext&);
 int builtin_ulimit    (vec<str>&, ExecContext&);
+int builtin_limit     (vec<str>&, ExecContext&);
+int builtin_unlimit   (vec<str>&, ExecContext&);
+// The limits `limit` set for the shell's commands, taken by a child (zsh's
+// setlimits in entersubsh).
+void apply_child_limits(ExecContext& ctx);
 int builtin_umask     (vec<str>&, ExecContext&);
 int builtin_zmodload  (vec<str>&, ExecContext&);
 int builtin_autoload  (vec<str>&, ExecContext&);

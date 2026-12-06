@@ -87,21 +87,45 @@ bool source_if_exists(Executor& ex, const str& path) {
 struct Startup {
   Executor&            ex;
   const StartupConfig& cfg;
+  // `exit` in a logout file ends that file only; its status is the shell's.
+  bool                 logout = false;
 
   ExecContext& ctx() { return ex.context(); }
   bool rcs()         { return ctx().opts.get(OPT_RCS); }
+  // False when the file exited the shell.
+  bool read(const str& path) {
+    bool going_on = source_if_exists(ex, path);
+    if (not logout) return going_on;
+    ctx().exiting = false;
+    return true;
+  }
 
-  bool system(strv name) {
-    if (not rcs() or not ctx().opts.get(OPT_GLOBALRCS)) return true;
-    return source_if_exists(ex, cfg.sysconfdir + "/" + str(name));
+  // zsh's system directory: /etc/zsh (Debian and others) when there is
+  // one, else /etc (macOS, the BSDs, zsh's default build).
+  str zsh_dir() {
+    if (not cfg.zsh_sysconfdir.empty()) return cfg.zsh_sysconfdir;
+    struct stat st{};
+    return ::stat("/etc/zsh", &st) == 0 and S_ISDIR(st.st_mode) ? "/etc/zsh" : "/etc";
+  }
+  // zshenv and jfshenv: read even with NO_RCS (or PRIVILEGED), as zsh
+  // reads /etc/zshenv.
+  bool env() {
+    if (cfg.zsh_compat and not read(zsh_dir() + "/zshenv")) return false;
+    return read(cfg.sysconfdir + "/jfshenv");
+  }
+  bool system(strv name, strv zsh_name) {
+    auto global = [&] { return rcs() and ctx().opts.get(OPT_GLOBALRCS); };
+    if (cfg.zsh_compat and global() and not read(zsh_dir() + "/" + str(zsh_name))) return false;
+    if (not global()) return true;
+    return read(cfg.sysconfdir + "/" + str(name));
   }
   // The user's own files: not under PRIVILEGED (zsh's run_init_scripts).
   bool user(strv name, strv zsh_name) {
-    if (not rcs() or ctx().opts.get(OPT_PRIVILEGED)) return true;
-    if (auto dir = zdotdir(ctx()); dir and not source_if_exists(ex, *dir + "/" + str(name)))
-      return false;
-    if (cfg.zsh_compat and rcs())
-      if (auto dir = zdotdir(ctx())) return source_if_exists(ex, *dir + "/" + str(zsh_name));
+    auto mine = [&] { return rcs() and not ctx().opts.get(OPT_PRIVILEGED); };
+    if (cfg.zsh_compat and mine())
+      if (auto dir = zdotdir(ctx()); dir and not read(*dir + "/" + str(zsh_name))) return false;
+    if (not mine()) return true;
+    if (auto dir = zdotdir(ctx())) return read(*dir + "/" + str(name));
     return true;
   }
 };
@@ -337,20 +361,18 @@ bool run_startup_files(Executor& ex, const StartupConfig& cfg) {
     return failed;
   }
   [&] {
-    // jfshenv is read even with NO_RCS (or PRIVILEGED), as zsh reads
-    // /etc/zshenv.
-    if (not source_if_exists(ex, cfg.sysconfdir + "/jfshenv")) return;
+    if (not st.env()) return;
     if (not st.user(".jfshenv", ".zshenv")) return;
     if (o.login()) {
-      if (not st.system("jfsh_profile")) return;
+      if (not st.system("jfsh_profile", "zprofile")) return;
       if (not st.user(".jfsh_profile", ".zprofile")) return;
     }
     if (o.interactive()) {
-      if (not st.system("jfshrc")) return;
+      if (not st.system("jfshrc", "zshrc")) return;
       if (not st.user(".jfshrc", ".zshrc")) return;
     }
     if (o.login()) {
-      if (not st.system("jfsh_login")) return;
+      if (not st.system("jfsh_login", "zlogin")) return;
       st.user(".jfsh_login", ".zlogin");
     }
   }();
@@ -362,19 +384,25 @@ void run_logout_files(Executor& ex, const StartupConfig& cfg) {
   ExecContext& ctx = ex.context();
   // zsh's zexit: only an interactive login shell with RCS reads them.
   if (not ctx.opts.login() or not ctx.opts.interactive() or not ctx.opts.get(OPT_RCS)) return;
-  Startup st{ex, cfg};
-  // `exit` in a logout file ends that file only; its status is the shell's.
+  Startup st{ex, cfg, true};
   ctx.exiting = false;
   st.user(".jfsh_logout", ".zlogout");
-  ctx.exiting = false;
-  st.system("jfsh_logout");
-  ctx.exiting = false;
+  st.system("jfsh_logout", "zlogout");
 }
 
-bool run_hook(Executor& ex, strv name, const vec<str>& args) {
+namespace {
+
+// What a hook's functions did: whether any ran, and the first status that
+// isn't 0 (zsh's callhookfunc and its retval).
+struct HookResult {
+  int  status = 0;
+  bool ran    = false;
+};
+
+HookResult call_hooks(Executor& ex, strv name, const vec<str>& args) {
   ExecContext& ctx = ex.context();
   KeepStatus keep{ctx};
-  bool ran = false;
+  HookResult r;
   for (const auto& fn : hook_functions(ctx, name)) {
     auto it = ctx.functions.find(fn);
     if (it == ctx.functions.end() and ctx.autoloads.count(fn) and ex.load_autoload(fn))
@@ -383,11 +411,29 @@ bool run_hook(Executor& ex, strv name, const vec<str>& args) {
     ProgRef body = it->second;   // the hook may redefine itself
     vec<str> argv{fn};
     argv.insert(argv.end(), args.begin(), args.end());
-    ex.call_function(body, argv);
-    ran = true;
+    int rc = ex.call_function(body, argv);
+    if (r.status == 0) r.status = rc;
+    r.ran = true;
     if (ctx.exiting) break;
   }
-  return ran;
+  return r;
+}
+
+}  // namespace
+
+bool run_hook(Executor& ex, strv name, const vec<str>& args) {
+  return call_hooks(ex, name, args).ran;
+}
+
+int add_history_hook(Executor& ex, const str& line) {
+  // zsh's hend: callhookfunc with the line read (its newline too); an
+  // error in a hook doesn't stop the line (a hard one, `${x?}`, does:
+  // ctx.hard_error is left for the caller).
+  ExecContext& ctx = ex.context();
+  bool aborting = ctx.aborting;
+  int status = call_hooks(ex, "zshaddhistory", {line}).status;
+  ctx.aborting = aborting or ctx.hard_error;
+  return status;
 }
 
 void before_prompt(Executor& ex, s::time_t now) {

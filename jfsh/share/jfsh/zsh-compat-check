@@ -1,0 +1,227 @@
+#!/usr/bin/env jfsh
+# zsh-compat-check: scans zsh startup files (a .zshrc and the like) for
+# what jfsh doesn't support yet, and prints a summary.
+#
+#   zsh-compat-check [-q] [-s shell] [file ...]
+#
+# With no file, the zsh startup files in ${ZDOTDIR:-$HOME} that exist
+# (.zshenv, .zprofile, .zshrc, .zlogin, .zlogout).  Each finding is a line
+#
+#   FILE:LINE: KIND: what
+#
+# KIND is `unsupported` (jfsh fails or does something else) or `no effect`
+# (accepted, but does nothing yet).  The file is also parsed with
+# `SHELL -n` (jfsh's, or the one -s names): a parse error is `unsupported`.
+# Run by zsh, the options and modules are asked of that jfsh too.
+# -q prints the summary line only.  The exit status is 0 when nothing was
+# found, 1 when something was, 2 for a usage error or an unreadable file.
+#
+# It reads the files only; nothing in them is run, so what a file sources
+# (oh-my-zsh.sh, a plugin) isn't looked at: name those files too.
+
+emulate zsh
+setopt extended_glob
+
+local quiet= shell=
+while [[ $1 == -* ]]; do
+  case $1 in
+    (-q) quiet=1 ;;
+    (-s) shift; shell=$1 ;;
+    (--) shift; break ;;
+    (-h|--help)
+      print -r -- "usage: zsh-compat-check [-q] [-s shell] [file ...]"
+      exit 0 ;;
+    (*)
+      print -ru2 -- "zsh-compat-check: bad option: $1"
+      exit 2 ;;
+  esac
+  shift
+done
+# The jfsh running this (its path from /proc on Linux, from ps on macOS),
+# else the one in $PATH.  The options and modules are this shell's own
+# when it is jfsh, else that jfsh's; with none, those checks and the
+# parse check are skipped, and the summary says so.
+local under_jfsh=
+[[ $ZSH_NAME == jfsh ]] && under_jfsh=1
+if [[ -z $shell && -n $under_jfsh ]]; then
+  if [[ -e /proc/$$/exe ]]; then
+    shell=${${:-/proc/$$/exe}:A}
+  else
+    shell=$(ps -o comm= -p $$ 2>/dev/null)
+  fi
+  [[ $shell == /* && -x $shell ]] || shell=
+fi
+[[ -n $shell ]] || shell=${commands[jfsh]:-}
+local skipped=
+[[ -z $under_jfsh && -z $shell ]] && skipped=1
+
+# Whether jfsh knows the option (`[[ -o ]]` is status 3 for one it
+# doesn't) and has the module.
+known_option() {
+  if [[ -n $under_jfsh ]]; then
+    [[ -o $1 ]] 2>/dev/null
+    (( $? != 3 ))
+  else
+    "$shell" -f -c '[[ -o $1 ]] 2>/dev/null; (( $? != 3 ))' x "$1" >/dev/null 2>&1
+  fi
+}
+known_module() {
+  if [[ -n $under_jfsh ]]; then
+    ( zmodload $1 ) 2>/dev/null
+  else
+    "$shell" -f -c 'zmodload $1' x "$1" >/dev/null 2>&1
+  fi
+}
+
+local -a files
+if (( $# )); then
+  files=("$@")
+else
+  local d=${ZDOTDIR:-$HOME} f
+  for f in .zshenv .zprofile .zshrc .zlogin .zlogout; do
+    [[ -f $d/$f ]] && files+=($d/$f)
+  done
+  if (( ! $#files )); then
+    print -r -- "zsh-compat-check: no zsh startup files in $d"
+    exit 0
+  fi
+fi
+
+# Option names as setopt reads them: case and `_` don't count.
+local -A no_effect_opts
+no_effect_opts=(
+  correct      'CORRECT: commands are not spelling-corrected yet'
+  correctall   'CORRECT_ALL: arguments are not spelling-corrected yet'
+  trapsasync   'TRAPS_ASYNC: traps still run after the foreground command'
+  posixtraps   'POSIX_TRAPS: not done yet'
+  posixjobs    'POSIX_JOBS: not done yet'
+  autocontinue 'AUTO_CONTINUE: not done yet'
+  autoresume   'AUTO_RESUME: not done yet'
+)
+
+local -i n_unsupported=0 n_no_effect=0 n_files=0 bad_file=0
+local file line word name err
+local -i lineno
+
+# check_option NAME ON: an option jfsh lacks, or one with no effect yet
+# being turned on (`unsetopt correct` and `setopt no_auto_resume` are
+# fine).  Uses $file and $lineno.
+check_option() {
+  local word=$1 name=${${(L)1}//_/}
+  local -i turned_on=$2
+  if [[ -z ${no_effect_opts[$name]} && $name == no* ]]; then
+    name=${name#no}
+    (( turned_on = ! turned_on ))
+  fi
+  if [[ -n ${no_effect_opts[$name]} ]]; then
+    (( turned_on )) && report $file $lineno 'no effect' ${no_effect_opts[$name]}
+    return
+  fi
+  [[ -n $skipped ]] && return
+  known_option $word || report $file $lineno unsupported "setopt $word: no such option"
+}
+
+report() {
+  # report FILE LINE KIND WHAT
+  if [[ $3 == unsupported ]]; then
+    (( n_unsupported++ ))
+  else
+    (( n_no_effect++ ))
+  fi
+  [[ -n $quiet ]] || print -r -- "$1:$2: $3: $4"
+}
+
+for file in $files; do
+  if [[ ! -r $file || -d $file ]]; then
+    print -ru2 -- "zsh-compat-check: can't read $file"
+    bad_file=1
+    continue
+  fi
+  (( n_files++ ))
+  lineno=0
+  for line in "${(@f)$(<$file)}"; do
+    (( lineno++ ))
+    # Its words, as the shell reads them, without a comment (a `#` in
+    # quotes or inside a word stays).
+    line=${(j: :)${(Z+C+)line}}
+    [[ -z ${line//[[:space:]]/} ]] && continue
+
+    if [[ $line == (|*[\;\&\|\(\{[:space:]])coproc([[:space:]]*|) ]]; then
+      report $file $lineno unsupported 'coproc: coprocesses are not supported yet'
+    fi
+    if [[ $line == (#b)(|*[\;\&\|\(\{[:space:]])(print|read)[[:space:]]##(-[[:alnum:]]#p[[:alnum:]]#|-u[[:space:]]#p)([[:space:]]*|) ]]; then
+      report $file $lineno unsupported "$match[2] -p: coprocess I/O needs coproc"
+    fi
+    if [[ $line == (#b)(|*[\;\&\|\(\{[:space:]])(typeset|local|declare)[[:space:]]##(-[[:alnum:]]#n[[:alnum:]]#)([[:space:]]*|) ]]; then
+      report $file $lineno unsupported "$match[2] -n: named references are not supported yet"
+    fi
+    if [[ $line == (|*[\;\&\|\(\{[:space:]])zcompile([[:space:]]*|) ]]; then
+      report $file $lineno unsupported 'zcompile: there are no compiled (.zwc) files; the sources are read'
+    elif [[ $line == *.zwc* ]]; then
+      report $file $lineno unsupported '.zwc: compiled files are not read'
+    fi
+    # setopt/unsetopt NAME…, `set -o NAME` and zmodload MODULE…: each
+    # command in the line, its words up to the next separator.
+    local cmd= pending_o=
+    local -i on=1
+    for word in ${(z)line}; do
+      if [[ $word == (\;|\;\;|\&|\&\&|\||\|\||\(|\)|\{|\}|then|do|else) ]]; then
+        cmd= pending_o=
+        continue
+      fi
+      if [[ -z $cmd ]]; then
+        case $word in
+          (setopt)   cmd=opt on=1 ;;
+          (unsetopt) cmd=opt on=0 ;;
+          (set)      cmd=set ;;
+          (zmodload) cmd=mod ;;
+          (*)        cmd=other ;;
+        esac
+        continue
+      fi
+      if [[ $cmd == set ]]; then
+        # `set -o NAME` turns it on, `set +o NAME` off.
+        if [[ $word == [-+]o ]]; then
+          pending_o=1
+          [[ $word == -o ]] && on=1 || on=0
+        elif [[ -n $pending_o ]]; then
+          pending_o=
+          check_option $word $on
+        fi
+        continue
+      fi
+      [[ $word == [-+]* || $word == *[\$\`\"\'\*\?\[]* ]] && continue
+      if [[ $cmd == opt ]]; then
+        check_option $word $on
+      elif [[ $cmd == mod && $word == [[:alnum:]_]##/[[:alnum:]_/]## && -z $skipped ]]; then
+        known_module $word || report $file $lineno unsupported "zmodload $word: no such module"
+      fi
+    done
+  done
+
+  # What doesn't parse.
+  if [[ -n $shell && -x $shell ]]; then
+    err=$("$shell" -n -f -- "$file" 2>&1 >/dev/null)
+    if [[ -n $err ]]; then
+      for line in "${(@f)err}"; do
+        if [[ $line == (#b)*:([0-9]##):[[:space:]]#(*) ]]; then
+          report $file $match[1] unsupported $match[2]
+        else
+          report $file 0 unsupported $line
+        fi
+      done
+    fi
+  fi
+done
+
+[[ -n $skipped ]] &&
+  print -r -- "zsh-compat-check: no jfsh found (give one with -s): options, modules and parsing not checked"
+local -i total=$(( n_unsupported + n_no_effect ))
+if (( total == 0 )); then
+  print -r -- "zsh-compat-check: $n_files file(s): nothing jfsh doesn't support"
+else
+  print -r -- "zsh-compat-check: $n_files file(s): $total finding(s), $n_unsupported unsupported, $n_no_effect with no effect"
+fi
+(( bad_file )) && exit 2
+(( total )) && exit 1
+exit 0

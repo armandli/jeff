@@ -182,7 +182,10 @@ int setstypat(ExecContext& ctx, Style& s, const str& pat, CompiledPattern prog,
 
 opt<vec<str>> evalstyle(ExecContext& ctx, const Stypat& p) {
   (void)ctx.params.unset("reply");
-  (void)ctx.executor->exec_parsed(*p.eval);
+  // The code may delete its own style (promptinit's `zstyle -d
+  // :prompt-theme restore`): it runs from a reference of its own.
+  ProgRef code = p.eval;
+  (void)ctx.executor->exec_parsed(*code);
   if (ctx.aborting) return s::nullopt;
   opt<vec<str>> ret;
   if (auto r = ctx.params.lookup("reply"); r and r->get().is_set())

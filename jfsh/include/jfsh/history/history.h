@@ -138,7 +138,9 @@ struct HistoryManager {
   explicit HistoryManager(HistOptions opts) : mOpts(s::move(opts)) {}
 
   // Returns the assigned history number, or 0 if suppressed.
-  s::uint32_t add(str text, s::uint32_t elapsed = 0);
+  // `hook_status` is zshaddhistory's: 2 keeps the line out of the file,
+  // another nonzero one keeps it only until the next line.
+  s::uint32_t add(str text, s::uint32_t elapsed = 0, int hook_status = 0);
   // HIST_REDUCE_BLANKS, as zsh's histreduceblanks: `line` with the blanks
   // between its `words` ([begin, end) from the lexer, zsh's chwords)
   // closed up.  The interactive loop applies it to the lines it reads.

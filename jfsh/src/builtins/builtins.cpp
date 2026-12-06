@@ -67,6 +67,8 @@ void BuiltinTable::register_all() {
   add({"printf",   builtin_printf,     BINF_PRINT});
 
   add({"read",     builtin_read,       BINF_NONE});
+  add({"getln",    builtin_getln,      BINF_NONE});
+  add({"pushln",   builtin_pushln,     BINF_PRINT});
 
   add({"fc",       builtin_fc,         BINF_NONE});
   add({"history",  builtin_history,    BINF_NONE});

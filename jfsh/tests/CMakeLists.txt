@@ -30,9 +30,11 @@ add_executable(jfsh_tests
   modules_m11_review_test.cpp
   zftp_m11_review_test.cpp
   compctl_m11_review_test.cpp
+  compat_rc_test.cpp
   params_test.cpp
   parser_test.cpp
   prompt_test.cpp
+  prompt_themes_test.cpp
   signals_test.cpp
   startup_test.cpp
   subst_m13_test.cpp
@@ -50,7 +52,8 @@ target_link_libraries(jfsh_tests PRIVATE
 )
 # The interactive tests drive the jfsh binary through a pseudo-terminal.
 add_dependencies(jfsh_tests jfsh)
-target_compile_definitions(jfsh_tests PRIVATE JFSH_BINARY="$<TARGET_FILE:jfsh>")
+target_compile_definitions(jfsh_tests PRIVATE JFSH_BINARY="$<TARGET_FILE:jfsh>"
+  JFSH_COMPAT_CHECK="${PROJECT_SOURCE_DIR}/share/jfsh/zsh-compat-check")
 # Lets the tests include the shared fixture as <shell_fixture.h>.
 target_include_directories(jfsh_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
