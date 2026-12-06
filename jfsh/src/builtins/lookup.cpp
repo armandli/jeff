@@ -4,6 +4,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <climits>
+#include <cwctype>
+#include <pwd.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -12,8 +14,10 @@
 #include <jfsh/builtins/builtins.h>
 #include <jfsh/builtins/util.h>
 #include <jfsh/core/aliases.h>
+#include <jfsh/core/utf8.h>
 #include <jfsh/core/warn.h>
 #include <jfsh/exec/executor.h>
+#include <jfsh/exec/subst.h>
 #include <jfsh/glob/glob.h>
 #include <jfsh/parser/parser.h>
 
@@ -317,12 +321,104 @@ int builtin_builtin(vec<str>& args, ExecContext& ctx) {
   return ctx.executor->call_builtin(rest[0], rest, ctx);
 }
 
-// hash [-dfLmrv] [name[=path] …]: shows or edits the command hash table.
+namespace {
+
+// zsh's IUSER characters: letters and digits (with MULTIBYTE in a
+// multibyte locale, any alphanumeric character), `_`, `-` and `.`.
+bool user_name_chars(strv name, bool multibyte) {
+  bool wide = multibyte and MB_CUR_MAX > 1;
+  for (s::size_t k = 0; k < name.size();) {
+    auto c = static_cast<unsigned char>(name[k]);
+    if (c < 0x80 or not wide) {
+      if (not (s::isalnum(c) or c == '_' or c == '-' or c == '.')) return false;
+      ++k;
+      continue;
+    }
+    s::size_t len = 1;
+    char32_t wc = utf8_decode(name, k, len);
+    if (not s::iswalnum(static_cast<wint_t>(wc))) return false;
+    k += s::max<s::size_t>(len, 1);
+  }
+  return true;
+}
+
+// zsh's printnameddirnode: `name=dir`, or with -L `hash -d name=dir`.
+void print_named_dir(const str& name, const str& dir, bool as_command) {
+  s::printf("%s%s%s=%s\n", as_command ? "hash -d " : "",
+            as_command and name.starts_with('-') ? "-- " : "", shell_quote(name).c_str(),
+            shell_quote(dir).c_str());
+}
+
+// hash -d: the named directories, as zsh's bin_hash on nameddirtab.
+int hash_named_dirs(vec<str>& args, const OptParse& o, ExecContext& ctx) {
+  strv cmd = args[0];
+  auto& named = ctx.params.named_dirs();
+  bool as_command = o.has('L');
+  if (o.has('r') or o.has('f')) {
+    if (o.next < args.size()) return builtin_error(cmd, "too many arguments");
+    if (o.has('r')) named.clear();
+    // -f: every user's home directory (zsh's fillnameddirtable), which
+    // only an interactive shell keeps.
+    if (o.has('f') and ctx.opts.interactive()) {
+      ::setpwent();
+      while (auto* pw = ::getpwent()) {
+        str dir = pw->pw_dir;
+        named.add_user_dir(pw->pw_name, &dir, true, true);
+      }
+      ::endpwent();
+    }
+    return 0;
+  }
+  if (o.next >= args.size()) {
+    for (const auto& [name, dir] : named.sorted()) print_named_dir(name, dir, as_command);
+    return 0;
+  }
+  int rc = 0;
+  for (s::size_t i = o.next; i < args.size(); ++i) {
+    const str& a = args[i];
+    if (o.has('m')) {
+      auto pat = CompiledPattern::compile(a);
+      for (const auto& [name, dir] : named.sorted())
+        if (pat.matches(name)) print_named_dir(name, dir, as_command);
+      continue;
+    }
+    s::size_t eq = a.find('=');
+    str name = a.substr(0, eq);
+    if (name.empty()) {
+      // zsh's getasg: the command line ends.
+      zwarn("bad assignment");
+      ctx.aborting = true;
+      return 1;
+    }
+    if (eq != str::npos) {
+      if (not user_name_chars(name, ctx.opts.multibyte())) {
+        builtin_error(cmd, "invalid character in directory name: " + name);
+        rc = 1;
+        continue;
+      }
+      named.set(name, a.substr(eq + 1));
+    } else if (not named_dir(name, ctx)) {
+      // (A parameter's or a user's directory is kept in an interactive
+      // shell.)
+      builtin_error(cmd, "no such directory name: " + name);
+      rc = 1;
+      continue;
+    }
+    if (o.has('v'))
+      if (auto d = named.dir(name)) print_named_dir(name, *d, false);
+  }
+  return rc;
+}
+
+}  // namespace
+
+// hash [-dfLmrv] [name[=path] …]: shows or edits the command hash table,
+// or with -d the named directories.
 int builtin_hash(vec<str>& args, ExecContext& ctx) {
   strv cmd = args[0];
   OptParse o;
   if (not parse_options(args, "dfLmrv", "", o)) return 1;
-  if (o.has('d')) return builtin_error(cmd, "-d: named directories are not implemented");
+  if (o.has('d')) return hash_named_dirs(args, o, ctx);
   auto& table = ctx.executor->command_hash();
   if (o.has('r')) table.clear();
   if (o.has('f')) ctx.executor->fill_command_hash();
@@ -513,9 +609,19 @@ int builtin_unhash(vec<str>& args, ExecContext& ctx) {
     return fn(a, ctx);
   };
   if (ops.isset('d')) {
-    if (pattern) return 1;
-    for (const auto& n : rest) builtin_error(args[0], "no such hash table element: " + n);
-    return 1;
+    auto& named = ctx.params.named_dirs();
+    int rc = pattern ? 1 : 0;
+    for (const auto& n : rest) {
+      if (pattern) {
+        auto pat = CompiledPattern::compile(n);
+        for (const auto& [name, dir] : named.sorted())
+          if (pat.matches(name) and named.remove(name)) rc = 0;
+      } else if (not named.remove(n)) {
+        builtin_error(args[0], "no such hash table element: " + n);
+        rc = 1;
+      }
+    }
+    return rc;
   }
   if (ops.isset('f')) return forward(builtin_unset, "-f");
   if (ops.isset('s')) return forward(builtin_unalias, "-s");

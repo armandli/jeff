@@ -9,6 +9,7 @@
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
+#include <sys/resource.h>
 #include <termios.h>
 
 #include <functional>
@@ -70,6 +71,9 @@ struct Job {
   JobStatus      status  = JobStatus::Running;
   s::uint32_t    flags   = 0;
   vec<Process>   procs;
+  // The processes `time` or $REPORTTIME watches (pid, the text %J gives),
+  // reported when the job is removed: one stopped, or in the background.
+  vec<s::pair<Pid, str>> timing;
   str            text;
   double         elapsed = 0.0;
   // Terminal modes saved when the job stopped, put back by `fg`.
@@ -104,8 +108,10 @@ struct JobTable {
 
   void add_process(int job_id, Process proc);
 
-  // Frees the slot and picks new current and previous jobs.
+  // Frees the slot and picks new current and previous jobs; a job with
+  // processes to report (Job::timing) goes to on_remove first.
   void remove(int job_id) noexcept;
+  func<void(Job&)> on_remove;
   // Forgets every job (a forked subshell starts with none).
   void clear() noexcept {
     mTable.clear();
@@ -193,6 +199,31 @@ private:
 };
 
 extern JobTable Jobs;
+
+// What one child used, from fork to reaping (zsh's bgtime, endtime and
+// ti), for `time` and $REPORTTIME.
+struct ChildUsage {
+  struct rusage ru{};
+  double        start = 0.0;   // seconds since the epoch
+  double        end   = 0.0;
+  bool          ended = false;
+};
+
+// The wall clock in seconds since the epoch.
+double wall_seconds() noexcept;
+// When the shell started (zsh's shtimer): `time` alone times the shell.
+double shell_start_seconds() noexcept;
+// Starts keeping `pid`'s usage (now is its start): the next reaping of it
+// by wait_child records it.
+void watch_child(Pid pid) noexcept;
+// waitpid() that, by wait4(), records the usage of a watched child that
+// ended.  Any reaping of a child that may be watched (a job's process)
+// goes through it.
+Pid wait_child(Pid pid, int* status, int options) noexcept;
+// `pid`'s usage, once (it is forgotten); none when it wasn't watched.
+opt<ChildUsage> take_child_usage(Pid pid) noexcept;
+// Whether a watched `pid` was reaped (its usage is kept).
+bool child_ended(Pid pid) noexcept;
 
 }  // namespace jfsh
 

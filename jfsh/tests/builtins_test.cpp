@@ -4,6 +4,7 @@
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
+#include <pwd.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -18,6 +19,8 @@
 
 #include <jfsh/core/aliases.h>
 #include <jfsh/core/options.h>
+#include <jfsh/editor/completion.h>
+#include <jfsh/editor/zle.h>
 #include <jfsh/exec/executor.h>
 #include <jfsh/history/history.h>
 #include <shell_fixture.h>
@@ -28,6 +31,7 @@ namespace {
 using test::Run;
 using test::Shell;
 using test::TempDir;
+using test::Utf8Ctype;
 namespace sf = s::filesystem;
 
 constexpr sf::perms RW = sf::perms::owner_read | sf::perms::owner_write;
@@ -423,7 +427,10 @@ TEST(Read, MoreOptions) {
   EXPECT_EQ(out(sh, "read 'x?prompt: ' <<< q; echo \"<$x>\""), "<q>\n");
   EXPECT_EQ(out(sh, "exec 9<<< fromfd; read -u 9 w; exec 9<&-; echo $w"), "fromfd\n");
   EXPECT_EQ(out(sh, "sleep 0.3 | { read -t 0.05 x; echo rc=$?; }"), "rc=1\n");
-  EXPECT_EQ(sh.run("read -z").err, "jfsh:read:1: -z: not implemented\n");
+  // -z: the editor's buffer stack (M17a), empty here.
+  auto r = sh.run("read -z");
+  EXPECT_EQ(r.rc, 1);
+  EXPECT_EQ(r.err, "");
 }
 
 // ---- ., source, eval, exec, exit, return ------------------------------------
@@ -1559,6 +1566,602 @@ TEST(BuiltinsM7Review, AFatalErrorEndsAScriptWithOne) {
     Shell sh2;
     EXPECT_EQ(sh2.run(src).rc, 0) << src;
   }
+}
+
+// ---- M17a: builtins ---------------------------------------------------------
+
+struct Case17a {
+  const char* script;
+  const char* out;
+  const char* err;
+};
+
+void expect_cases(const vec<Case17a>& cases) {
+  for (const auto& c : cases) {
+    Shell sh;
+    auto r = sh.run(c.script);
+    EXPECT_EQ(r.out, c.out) << c.script;
+    EXPECT_EQ(r.err, c.err) << c.script;
+  }
+}
+
+TEST(BuiltinsM17a, TypesetPaddingAndTags) {
+  // typeset -L/-R/-Z N pad what a substitution gives (zsh's getstrvalue),
+  // not what typeset -p or the environment shows; -t only tags.
+  Utf8Ctype utf8;
+  ASSERT_TRUE(utf8.ok);
+  expect_cases({
+    {"typeset -Z5 x=42; echo \"[$x]\"; typeset -p x",
+     "[00042]\ntypeset -Z5 x=42\n",
+     ""},
+    {"typeset -Z 5 x=42; echo \"[$x]\"",
+     "[00042]\n",
+     ""},
+    {"typeset -L5 x=abc; echo \"[$x]\"; typeset -p x",
+     "[abc  ]\ntypeset -L5 x=abc\n",
+     ""},
+    {"typeset -R5 x=ab; echo \"[$x]\"; typeset -p x",
+     "[   ab]\ntypeset -R5 x=ab\n",
+     ""},
+    {"typeset -R2 x=abcdef; echo \"[$x]\"; typeset -L2 y='  abcdef'; echo \"[$y]\"",
+     "[ef]\n[ab]\n",
+     ""},
+    {"typeset -Z5 -i x=42; echo \"[$x]\"; typeset -p x; echo $((x+1))",
+     "[00042]\ntypeset -iZ5 x=42\n43\n",
+     ""},
+    {"typeset -iZ5 x=-42; echo \"[$x]\"; typeset -i16 -Z8 y=255; echo \"[$y]\"; typeset -p y",
+     "[-0042]\n[16#000FF]\ntypeset -i16 -Z8 y=255\n",
+     ""},
+    {"typeset -Z5 x=ab; echo \"[$x]\"; typeset -Z5 y='  12'; echo \"[$y]\"",
+     "[   ab]\n[  012]\n",
+     ""},
+    {"typeset -LZ5 x=0012; echo \"[$x]\"; typeset -p x",
+     "[12   ]\ntypeset -L5 -Z5 x=0012\n",
+     ""},
+    {"typeset -L x=abc; x=abcdef; echo \"[$x]\"; typeset -p x",
+     "[abc]\ntypeset -L3 x=abcdef\n",
+     ""},
+    {"typeset -Z x; x=12; echo \"[$x]\"; x=123; echo \"[$x]\"; typeset -p x",
+     "[12]\n[23]\ntypeset -Z2 x=123\n",
+     ""},
+    {"typeset -Z5 x; typeset -p x; echo \"[$x]\"; typeset -Z5 -a a; typeset -p a",
+     "typeset -Z5 x=''\n[     ]\ntypeset -aZ5 a=(  )\n",
+     ""},
+    {"typeset -Z0 x=12; echo \"[$x]\"; typeset -p x",
+     "[12]\ntypeset -Z2 x=12\n",
+     ""},
+    {"typeset -RL5 x=ab; echo \"[$x]\"; typeset -p x",
+     "[ab]\ntypeset x=ab\n",
+     ""},
+    {"x=abc; typeset -R6 x; echo \"[$x]\"; typeset +R x; echo \"[$x]\"; typeset -p x",
+     "[   abc]\n[abc]\ntypeset x=abc\n",
+     ""},
+    {"typeset -R6 x=abc; typeset -L3 y; typeset -Z3 z; echo ${(t)x} ${(t)y} ${(t)z}",
+     "scalar-right_blanks scalar-left scalar-right_zeros\n",
+     ""},
+    {"typeset -R6 x=abc; echo \"${#x}\" \"[${x[1,2]}]\"; [[ $x == '   abc' ]] && echo eq; y="
+     "$x; echo \"[$y]\"",
+     "6 [  ]\neq\n[   abc]\n",
+     ""},
+    {"typeset -Z5 -F 2 f=3.5; echo \"[$f]\"; typeset -p f; typeset -FZ8 g=-1.5; echo \"[$g]\"",
+     "[03.50]\ntypeset -FZ5 f=3.50\n[00000000]\n",
+     ""},
+    {"typeset -R5 x=abc; typeset -L3 x; echo \"[$x]\"; typeset -p x; typeset -uL5 y=abc; ech"
+     "o \"[$y]\"",
+     "[abc]\ntypeset -L3 x=abc\n[ABC  ]\n",
+     ""},
+    {"typeset -Z3 x=1 y=2; typeset -Z; typeset +Z",
+     "x=1\ny=2\nx\ny\n",
+     ""},
+    {"typeset -Z 5x x=1; echo $?; typeset -i5x y=1; echo $?",
+     "1\n1\n",
+     "jfsh:typeset:1: bad width value: 5x\njfsh:typeset:1: bad base value: 5x\n"},
+    {"typeset -L5 -Z3 x=1; typeset -p x; typeset -Z99999999999 y=1; typeset -p y",
+     "typeset -L5 -Z5 x=1\ntypeset -Z1215752191 y=1\n",
+     ""},
+    {"typeset -Z5 x=1; typeset -Z x; typeset -p x; typeset +Z x; typeset -Z x; typeset -p x",
+     "typeset -Z5 x=1\ntypeset -Z5 x=1\n",
+     ""},
+    {"typeset -Z5 x=1; typeset -i x; typeset -p x; typeset -u y=abc; typeset -i y; typeset -p y",
+     "typeset -i x=1\ntypeset -i y=0\n",
+     ""},
+    {"typeset -L5 x; x=(a b); typeset -p x; export y=1; y=(c); typeset -p y",
+     "typeset -a x=( a b )\ntypeset -a y=( c )\n",
+     ""},
+    {"readonly -Z4 r=5; typeset -p r; export -Z4 e=5; typeset -p e; env | grep '^e='",
+     "typeset -Z4 -r r=5\nexport -Z4 e=5\ne=5\n",
+     ""},
+    {"typeset -Z4 x=5; f(){ typeset -p x; local x=3; typeset -p x }; f",
+     "typeset -g -Z4 x=5\ntypeset x=3\n",
+     ""},
+    {"typeset -Z4 x=5; x+=1; echo $x; typeset -p x; typeset -Z y=5; y+=12; echo $y",
+     "0051\ntypeset -Z4 x=51\n2\n",
+     ""},
+    {"typeset -iZ4 x; echo \"[$x]\"; typeset -p x; typeset -iZ y=7; typeset -p y",
+     "[0000]\ntypeset -iZ4 x=0\ntypeset -iZ1 y=7\n",
+     ""},
+    {"typeset -R3 x=1; typeset -pR; typeset +R",
+     "typeset -R3 x=1\nx\n",
+     ""},
+    {"typeset -Z4 x=5; echo ${x[2]} ${x[-1]} ${#x} ${x/0/a}",
+     "0 5 4 a005\n",
+     ""},
+    {"typeset -Z3 x=ééé4; echo \"[$x]\"; typeset -R5 y=héé; echo \"[$y]\"",
+     "[éé4]\n[  héé]\n",
+     ""},
+    {"integer -Z5 n=3; echo \"[$n]\"; typeset -p n",
+     "[00003]\ntypeset -iZ5 n=3\n",
+     ""},
+    {"typeset -t x=1; typeset -p x; echo ${(t)x}; typeset -t; typeset +t; typeset +t x; type"
+     "set -p x",
+     "typeset -t x=1\nscalar-tag\nx=1\nx\ntypeset x=1\n",
+     ""},
+    {"typeset -tL3 x=1; typeset -p x; typeset -t y=1; typeset -i y; typeset -p y",
+     "typeset -L3 -t x=1\ntypeset -i y=1\n",
+     ""},
+    {"typeset -Z5 x=1; unset x; x=2; typeset -p x",
+     "typeset x=2\n",
+     ""},
+  });
+}
+
+TEST(BuiltinsM17a, NamedDirectories) {
+  // hash -d, ~name, ${(D)…}, print -D, %~, dirs and $nameddirs; a
+  // non-interactive shell keeps no parameter's or user's directory.
+  expect_cases({
+    {"foo=/tmp; echo ~foo; hash -d",
+     "/tmp\n",
+     ""},
+    {"hash -d foo=/usr; echo ~foo ~foo/bin; hash -d; hash -dL",
+     "/usr /usr/bin\nfoo=/usr\nhash -d foo=/usr\n",
+     ""},
+    {"hash -d foo=/usr bar=/usr/bin; hash -d; hash -dm 'f*'; hash -dv foo",
+     "bar=/usr/bin\nfoo=/usr\nfoo=/usr\nfoo=/usr\n",
+     ""},
+    {"hash -d foo=/usr/bin; x=/usr/bin/env; print ${(D)x}; print -D /usr/bin/a /tmp",
+     "~foo/env\n~foo/a /tmp\n",
+     ""},
+    {"hash -d foo=/usr; unhash -d foo; echo ~foo; echo next",
+     "",
+     "jfsh:1: no such user or named directory: foo\n"},
+    {"hash -d foo=/usr; hash -dr; hash -d; echo $?",
+     "0\n",
+     ""},
+    {"hash -d nosuchdirname; echo $?; hash -d root; echo $?; hash -d",
+     "1\n0\n",
+     "jfsh:hash:1: no such directory name: nosuchdirname\n"},
+    {"hash -d foo=relative; echo ~foo; hash -d foo=/x/; echo ~foo/a; hash -d",
+     "relative\n/x//a\nfoo=/x/\n",
+     ""},
+    {"hash -d \"a b=/x\"; echo $?; hash -d \"a.b-c_d=/x\"; hash -d",
+     "1\na.b-c_d=/x\n",
+     "jfsh:hash:1: invalid character in directory name: a b\n"},
+    {"hash -d -- -x=/tmp; hash -dL; hash -dr foo; echo $?",
+     "hash -d -- -x=/tmp\n1\n",
+     "jfsh:hash:1: too many arguments\n"},
+    {"hash -d foo=/usr; unhash -d foo bar; echo $?; unhash -dm 'q*'; echo $?",
+     "1\n1\n",
+     "jfsh:unhash:1: no such hash table element: bar\n"},
+    {"hash -d foo=/usr fob=/x; unhash -dm 'fo*'; echo $?; hash -d",
+     "0\n",
+     ""},
+    {"hash -d \"=x\"; echo $?",
+     "",
+     "jfsh:1: bad assignment\n"},
+    {"hash -d f=/usr/bin; hash -d foo=/usr; print -D /usr/bin/x; hash -d ab=/usr/bin a=/usr;"
+     " print -D /usr/bin/x",
+     "~f/x\n~f/x\n",
+     ""},
+    {"HOME=/usr; hash -d u=/usr/bin; print -D /usr/bin/a /usr/a; hash -d l=/u; print -D /u/a",
+     "~u/a ~/a\n~l/a\n",
+     ""},
+    {"(hash -d foo=/usr; cd /usr/bin; print -P '%~ %(1~.y.n) %(2~.y.n) %1~'; dirs)",
+     "~foo/bin y y bin\n~foo/bin\n",
+     ""},
+    {"nameddirs[q]=/etc; echo ~q; hash -d; print -l ${(kv)nameddirs}",
+     "/etc\nq=/etc\nq\n/etc\n",
+     ""},
+    {"hash -d a=/x b=/y; nameddirs=(c /z); hash -d; unset 'nameddirs[c]'; echo ${#nameddirs}"
+     "; hash -d a=/x; nameddirs=(); hash -d",
+     "c=/z\n0\na=/x\n",
+     ""},
+    {"(setopt autonamedirs; d=/usr/lib; cd /usr/lib; print -P %~; hash -d)",
+     "/usr/lib\n",
+     ""},
+  });
+}
+
+TEST(BuiltinsM17a, NamedDirectoriesInAnInteractiveShell) {
+  // `~name` keeps a parameter's or a user's directory, and the parameter
+  // keeps it in step (zsh 5.9 -f -i on a pty).
+  struct passwd* pw = ::getpwnam("root");
+  ASSERT_NE(pw, nullptr);
+  str root = pw->pw_dir;
+  struct Case {
+    const char* script;
+    str         out;
+  };
+  vec<Case> cases = {
+    {"echo ~root >/dev/null; hash -d", "root=" + root + "\n"},
+    {"foo=/tmp; echo ~foo; hash -d; foo=/usr; hash -d; foo=rel; hash -d",
+     "/tmp\nfoo=/tmp\nfoo=/usr\n"},
+    {"foo=/tmp/; echo ~foo; hash -d; unset foo; hash -d", "/tmp/\nfoo=/tmp\n"},
+    {"hash -d foo=/x; foo=/y; hash -d", "foo=/x\n"},
+    {"hash -d foo; foo=/tmp; hash -d foo; hash -d", "foo=/tmp\n"},
+    {"f() { local foo=/usr; echo ~foo; }; f; hash -d", "/usr\n"},
+    {"foo=/tmp; echo ~foo; f() { local foo=/usr; echo ~foo; hash -d }; f; hash -d",
+     "/tmp\n/tmp\nfoo=/tmp\nfoo=/tmp\n"},
+    {"(setopt autonamedirs; cd /usr; d=/usr/lib; cd /usr/lib; print -P %~; hash -d)",
+     "~d\nOLDPWD=/usr\nPWD=/usr/lib\nd=/usr/lib\n"},
+  };
+  for (const auto& c : cases) {
+    Shell sh;
+    sh.opts.assign(OPT_INTERACTIVE, true);
+    auto r = sh.run(c.script);
+    EXPECT_EQ(r.out, c.out) << c.script;
+  }
+}
+
+TEST(BuiltinsM17a, TimeAndReportTime) {
+  // `time` reports each process its pipeline forks (not those of commands
+  // it runs in the shell); alone it times the shell; $REPORTTIME reports
+  // any job over it.
+  expect_cases({
+    {"TIMEFMT=\"[%J]\"; time (true); time { true }; time true | cat; time echo a b",
+     "a b\n",
+     "[( true; )]\n[true]\n[cat]\n"},
+    {"TIMEFMT=\"[%J]\"; time ! true; echo $?; ! time false; echo $?; time false || echo no",
+     "1\n0\nno\n",
+     ""},
+    {"TIMEFMT=\"[%J]\"; f() { :; }; time f; time builtin true; time sleep 0",
+     "",
+     "[sleep 0]\n"},
+    {"echo time; time=3; echo $time",
+     "time\n3\n",
+     ""},
+    {"TIMEFMT=\"[%J]\"; time { sleep 0; sleep 0 }; time sleep 0 | { sleep 0 }; time echo $(s"
+     "leep 0)",
+     "\n",
+     "[sleep 0]\n"},
+    {"TIMEFMT=\"[%J]\"; time (sleep 0; sleep 0); time sleep 0 > /dev/null; time x=1 sleep 0",
+     "",
+     "[( sleep 0; sleep 0; )]\n[sleep 0 > /dev/null]\n[x=1 sleep 0]\n"},
+    {"TIMEFMT=\"[%J]\"; time while false; do :; done; time sleep 0 | sleep 0 | sleep 0",
+     "",
+     "[sleep 0]\n[sleep 0]\n[sleep 0]\n"},
+    {"TIMEFMT=\"[%J]\"; time /bin/echo \"a  b\" 'c'; time sleep 0 |& cat",
+     "a  b c\n",
+     "[/bin/echo \"a  b\" 'c']\n[sleep 0 2>&1]\n[cat]\n"},
+    {"TIMEFMT=\"%J|%q %m %u %* %%|%\"; time sleep 0",
+     "",
+     "sleep 0|%q %m %u %* %|\n"},
+    {"TIMEFMT=; time sleep 0",
+     "",
+     "\n"},
+    {"TIMEFMT=%J; time; time ; echo x",
+     "x\n",
+     "shell\nchildren\nshell\nchildren\n"},
+    {"TIMEFMT=%J; time && echo y; time || echo z",
+     "y\n",
+     "shell\nchildren\nshell\nchildren\n"},
+    {"TIMEFMT=\"[%J]\"; if time false; then echo y; else echo n; fi; time true && echo t",
+     "n\nt\n",
+     ""},
+    {"echo $TIMEFMT",
+     "%J  %U user %S system %P cpu %*E total\n",
+     ""},
+    {"TIMEFMT=\"[%J]\"; setopt errexit; time false; echo after",
+     "",
+     ""},
+    {"TIMEFMT=\"[%J]\"; time if true; then sleep 0; fi; time repeat 2 sleep 0; time nocorrec"
+     "t sleep 0; time command sleep 0",
+     "",
+     "[sleep 0]\n[command sleep 0]\n"},
+    {"REPORTTIME=0; TIMEFMT=\"[%J]\"; sleep 0; echo x; true; (exit 3); echo $?",
+     "x\n3\n",
+     "[]\n[]\n"},
+    {"REPORTTIME=0; TIMEFMT=\"[%J]\"; sleep 0 | cat; true",
+     "",
+     "[sleep 0]\n[]\n"},
+    {"REPORTTIME=5; TIMEFMT=\"[%J]\"; sleep 0 | cat; true",
+     "",
+     ""},
+    {"f() { ! time true; time ! false; time; time true | cat; time ; }; functions f",
+     "f () {\n\t! time true\n\ttime ! false\n\ttime\n\ttime true | cat\n\ttime\n}\n",
+     ""},
+  });
+}
+
+TEST(BuiltinsM17a, TimeFormat) {
+  // $TIMEFMT's escapes, from what one `sleep` used.
+  Shell sh;
+  auto r = sh.run("TIMEFMT='%E|%U|%S|%P|%*E|%mE|%uE|%M|%F|%R|%w|%c'; time sleep 0.05");
+  s::regex line(R"(\d+\.\d\ds\|\d+\.\d\ds\|\d+\.\d\ds\|\d+%\|)"
+                R"(\d+\.\d{3}\|\d+ms\|\d+us(\|\d+){5}\n)");
+  EXPECT_TRUE(s::regex_match(r.err, line)) << r.err;
+  r = sh.run("TIMEFMT=%E; time sleep 0.1");
+  double elapsed = s::strtod(r.err.c_str(), nullptr);
+  EXPECT_GE(elapsed, 0.09) << r.err;
+  EXPECT_LT(elapsed, 2.0) << r.err;
+}
+
+TEST(BuiltinsM17a, PrintReadAndPrintf) {
+  // print -z and read -z share the editor's buffer stack; read -c/-l only
+  // in a compctl function; no coprocess; `--x` is `-x`; printf widths
+  // aren't capped.
+  expect_cases({
+    {"print -z foo; read -z x; echo \"[$x] $?\"; read -z y; echo \"[$y] $?\"",
+     "[foo] 0\n[] 1\n",
+     ""},
+    {"print -z a b; print -z c; read -z x; read -z y; read -z w; echo \"[$x][$y][$w] $?\"",
+     "[c][a b][] 1\n",
+     ""},
+    {"print -z -- \"a  b\"; read -z x y; echo \"[$x][$y]\"; print -zn foo; read -z x; echo "
+     "\"[$x]\"",
+     "[a][b]\n[foo]\n",
+     ""},
+    {"print -zr 'a\\tb'; read -z x; echo \"[$x]\"; print -zr 'a\\tb'; read -zr x; echo \"[$x]\"",
+     "[atb]\n[a\tb]\n",
+     ""},
+    {"print -z $'a\\nb'; read -z x; echo \"[$x]\"; print -z; read -z y; echo \"[$y] $?\"",
+     "[a\nb]\n[] 1\n",
+     ""},
+    {"print -zl a b; read -z x; echo \"[$x]\"; print -z a b; read -zA arr; echo $arr $#arr",
+     "[a b]\na b 2\n",
+     ""},
+    {"print -z abc; read -z -e; print -z abc; read -z -E x; echo \"<$x>\"; print -z ab c; re"
+     "ad -z; echo \"<$REPLY>\"",
+     "abc\nabc\n<abc>\n<ab c>\n",
+     ""},
+    {"print -z -- a; (read -z x; echo \"sub[$x]\"); read -z y; echo \"[$y]\"",
+     "sub[a]\n[a]\n",
+     ""},
+    {"print -zf '%s-%s' a b; read -z x; echo \"[$x]\"",
+     "[a-b]\n",
+     ""},
+    {"print -zv x a; echo $?; print -zs a; echo $?; print -zc a; echo $?; print -zu1 a; echo"
+     " $?; print -sv x a",
+     "1\n1\n1\n1\n",
+     "jfsh:print:1: only one of -s, -S, -v, or -z allowed\njfsh:print:1: only one of -s, -S"
+     ", -v, or -z allowed\njfsh:print:1: -c or -C not allowed with -s, -S, or -z\njfsh:prin"
+     "t:1: -p or -u not allowed with -s, -S, -v, or -z\njfsh:print:1: only one of -s, -S, -"
+     "v, or -z allowed\n"},
+    {"read -p x; echo $?; read -u p x; echo $?; print -u p x; echo $?; print -p x; echo $?",
+     "1\n1\n1\n1\n",
+     "jfsh:read:1: -p: no coprocess\njfsh:read:1: -p: no coprocess\njfsh:print:1: -p: no co"
+     "process\njfsh:print:1: -p: no coprocess\n"},
+    {"read -c x; echo $?; read -l x; echo $?; read -ln x; echo $?; echo hi | read -n x; echo"
+     " \"$? [$x]\"",
+     "1\n1\n1\n0 [hi]\n",
+     "jfsh:read:1: no loaded module provides read for completion context\njfsh:read:1: no l"
+     "oaded module provides read for completion context\njfsh:read:1: no loaded module prov"
+     "ides read for completion context\n"},
+    {"zmodload zsh/compctl; read -c x; echo $?; read -l x; echo $?",
+     "1\n1\n",
+     "jfsh:read:1: option valid only in functions called via compctl\njfsh:read:1: option v"
+     "alid only in functions called via compctl\n"},
+    {"print --abc x; print ---; print -- --abc; print -n--abc y; echo; print -a --b c; print"
+     " -l --- -a",
+     "x\n\n--abc\ny\n\nc\n-a\n",
+     ""},
+    {"print --abc; echo rc $?; print --x y; echo rc $?",
+     "rc 0\nrc 1\n",
+     "jfsh:print:1: positive integer expected after -x: y\n"},
+    {"for f in %0600d %.600f %600c %-600d %.1000e %0600x %2147483647d; do x=$(printf $f 1); "
+     "echo $f ${#x}; done; x=$(printf \"%*d\" 600 1); echo ${#x}",
+     "%0600d 600\n%.600f 602\n%600c 600\n%-600d 600\n%.1000e 1006\n%0600x 600\n%2147483647d"
+     " 0\n600\n",
+     ""},
+    {"suspend x; echo $?",
+     "1\n",
+     "jfsh:suspend:1: too many arguments\n"},
+    {"setopt posixbuiltins; export 1x=2; echo after $?",
+     "",
+     "jfsh:export:1: not an identifier: 1x\n"},
+    {"setopt posixbuiltins; typeset -i i=1+; echo after $?",
+     "",
+     "jfsh:1: bad math expression: operand expected at end of string\n"},
+    {"setopt posixbuiltins; unset -v 'a['; echo after $?",
+     "",
+     "jfsh:unset:1: a[: invalid parameter name\n"},
+    {"setopt posixbuiltins; break 0; echo after $?",
+     "",
+     "jfsh:break:1: argument is not positive: 0\n"},
+    {"setopt posixbuiltins; shift 5; echo after $?",
+     "after 1\n",
+     "jfsh:shift:1: shift count must be <= $#\n"},
+    {"setopt posixbuiltins; command set -o nosuch; echo after $?",
+     "after 1\n",
+     "jfsh:set:1: no such option: nosuch\n"},
+    {"typeset -n r=x; echo $?",
+     "1\n",
+     "jfsh:typeset:1: bad option: -n\n"},
+  });
+}
+
+TEST(BuiltinsM17a, ReadInACompctlFunction) {
+  // read -c (the words), -cn (the current word's index), -l (the line),
+  // -ln (the cursor), as zsh 5.9 gives them in a compctl -K function on a
+  // pty, completing `gen aa b` with the cursor after `aa`.
+  Shell sh;
+  auto r = sh.run("zmodload zsh/compctl\n"
+                  "_gen() { read -c a b c; read -cn n; read -l l; read -ln ln; read -cA arr;"
+                  " read -c one; got=\"[$a][$b][$c][$n][$l][$ln][${(j:,:)arr}][$one]\"; rep"
+                  "ly=() }\n"
+                  "compctl -K _gen gen");
+  ASSERT_EQ(r.rc, 0) << r.err;
+  (void)sh.ctx.zle->completion->complete("gen aa b", 6);
+  EXPECT_EQ(sh.get("got"), "[gen][aa][b][2][gen aa b][7][gen,aa,b][gen aa b]");
+}
+
+TEST(BuiltinsM17a, PrintZFeedsTheNextLine) {
+  // What print -z pushes is the next line edited, as zsh's bufstack.
+  Shell sh;
+  sh.run("print -z echo pushed; print -z first");
+  ASSERT_EQ(sh.ctx.zle->buffer_stack.size(), 2u);
+  EXPECT_EQ(sh.ctx.zle->buffer_stack.back(), "first");
+}
+
+TEST(BuiltinsM17a, FcPushWithoutAFileUnsetsHistfile) {
+  // zsh's bin_fc passes "" for no file: $HISTFILE is unset until fc -P.
+  Shell sh;
+  HistoryManager hist{HistOptions{}};
+  sh.ctx.history = &hist;
+  EXPECT_EQ(out(sh, "HISTFILE=h0 HISTSIZE=10 SAVEHIST=5; fc -p; echo \"[$HISTFILE] $HISTSIZE "
+                    "$SAVEHIST\"; fc -P; echo $HISTFILE $HISTSIZE $SAVEHIST"),
+            "[] 30 0\nh0 10 5\n");
+}
+
+TEST(BuiltinsM17a, FunctionTracing) {
+  // functions -t / -T (typeset -ft, autoload -t): XTRACE in the function,
+  // -T not in what it calls but anonymous functions; `# traced` in
+  // listings; a new definition isn't traced; emulate keeps it.
+  expect_cases({
+    {"f() { echo a; g }; g() { echo b }; functions -t f; f",
+     "a\nb\n",
+     "+f:0> echo a\n+f:0> g\n+g:0> echo b\n"},
+    {"f() { echo a; g }; g() { echo b }; functions -T f; f",
+     "a\nb\n",
+     "+f:0> echo a\n+f:0> g\n"},
+    {"f() { echo a; () { echo anon } }; functions -T f; f",
+     "a\nanon\n",
+     "+f:0> echo a\n+f:0> '(anon)'\n+(anon):0> echo anon\n"},
+    {"f() { echo a }; functions -t f; functions f; functions -t; functions +t; functions + ;"
+     " functions -T",
+     "f () {\n\t# traced\n\techo a\n}\nf () {\n\t# traced\n\techo a\n}\nf\nf\n",
+     ""},
+    {"f() { echo a }; functions -t f; functions +t f; f; functions f",
+     "a\nf () {\n\techo a\n}\n",
+     ""},
+    {"f() { echo a }; functions -t nosuch; echo $?",
+     "1\n",
+     ""},
+    {"f() { echo a }; functions -t f; f() { echo b }; f",
+     "b\n",
+     ""},
+    {"f() { echo a }; functions -t f; unfunction f; f() { echo c }; f",
+     "c\n",
+     ""},
+    {"functions -t f; echo $?; f() { echo a }; f",
+     "1\na\n",
+     ""},
+    {"f() { echo a }; typeset -ft f; f; typeset +ft f; f",
+     "a\na\n",
+     "+f:0> echo a\n"},
+    {"f() { echo a }; functions -tT f; f; functions f",
+     "a\nf () {\n\t# traced\n\techo a\n}\n",
+     "+f:0> echo a\n"},
+    {"f() { echo a }; g() { :; }; functions -tm 'f*'; f; g",
+     "a\n",
+     "+f:0> echo a\n"},
+    {"f() { echo a; setopt xtrace; }; functions -t f; f; echo x",
+     "a\nx\n",
+     "+f:0> echo a\n+f:0> setopt xtrace\n"},
+    {"f() { echo a }; autoload -t h; functions h; functions -t",
+     "h () {\n\t# undefined\n\t# traced\n\tbuiltin autoload -Xt\n}\nh () {\n\t# undefined\n"
+     "\t# traced\n\tbuiltin autoload -Xt\n}\n",
+     ""},
+    {"f() { echo a }; functions -t f; functions -x2 f",
+     "f () {\n  # traced\n  echo a\n}\n",
+     ""},
+    {"f() { local x=1; echo $x }; functions -t f; f",
+     "1\n",
+     "+f:0> local x=1\n+f:0> echo 1\n"},
+    {"setopt xtrace; () { echo anon } a \"b c\"",
+     "anon\n",
+     "+jfsh:1> '(anon)' a 'b c'\n+(anon):0> echo anon\n"},
+    {"g() { emulate -R zsh; echo c }; functions -T g; g; h() { emulate -R zsh; echo e }; h",
+     "c\ne\n",
+     "+g:0> emulate -R zsh\n+g:0> echo c\n"},
+  });
+}
+
+TEST(BuiltinsM17a, ReviewRound1) {
+  // Widths only from a whole value; `time !` negates inside the time
+  // (ERR_EXIT, ZERR and $pipestatus see the time's status); `time` inside
+  // a time is a word; no %J text for a command a function forks; a forked
+  // child's last command (which zsh execs) isn't reported, a background
+  // job is; a bad $REPORTTIME is reported; $HOME as it is for `~`; `--x`
+  // as `-x` for read and typeset, as `--` for set and setopt; typeset's
+  // numeric arguments with either sign; multibyte directory names.
+  Utf8Ctype utf8;
+  ASSERT_TRUE(utf8.ok);
+  expect_cases({
+    {"typeset -L x; x+=ab; x+=cde; echo \"[$x]\"; typeset -p x",
+     "[abcde]\ntypeset -L x=abcde\n",
+     ""},
+    {"typeset -Z x; x+=12; x+=3; echo \"[$x]\"; typeset -p x",
+     "[123]\ntypeset -Z x=123\n",
+     ""},
+    {"typeset -iZ x; x+=12; typeset -p x; typeset -R y; y[1]=abc; typeset -p y; y=ab; typeset -p y",
+     "typeset -iZ x=12\ntypeset -R y=abc\ntypeset -R2 y=ab\n",
+     ""},
+    {"TIMEFMT='[%J]'; setopt errexit; time ! /usr/bin/true; echo reached",
+     "",
+     "[/usr/bin/true]\n"},
+    {"trap 'echo ERR' ZERR; time ! true; echo after",
+     "ERR\nafter\n",
+     ""},
+    {"TIMEFMT='[%J]'; time /usr/bin/true | /usr/bin/false; echo $? $pipestatus",
+     "1 1\n",
+     "[/usr/bin/true]\n[/usr/bin/false]\n"},
+    {"TIMEFMT=%J; time time; TIMEFMT=; time !; echo $?",
+     "1\n",
+     "time\n"},
+    {"TIMEFMT='[%J]'; f() { time /usr/bin/true; }; f; :",
+     "",
+     "[]\n"},
+    {"TIMEFMT='[%J]'; f() { time /bin/echo a | /bin/cat; }; f",
+     "a\n",
+     "[/bin/echo a]\n[]\n"},
+    {"TIMEFMT='[%J]'; f() { time ( /bin/echo a ); }; f",
+     "a\n",
+     "[]\n"},
+    {"TIMEFMT='[%J]'; trap 'time /usr/bin/true' USR1; kill -USR1 $$; :",
+     "",
+     "[/usr/bin/true]\n"},
+    {"TIMEFMT='[%J]'; REPORTTIME=0; x=$(/usr/bin/true); echo $(/usr/bin/true) done",
+     "done\n",
+     ""},
+    {"TIMEFMT='[%J]'; REPORTTIME=0; ( /usr/bin/true ); ( /usr/bin/true; /usr/bin/true ); echo done",
+     "done\n",
+     "[]\n[]\n[]\n"},
+    {"TIMEFMT='[%J]'; REPORTTIME=0; cat <(/usr/bin/true); echo done",
+     "done\n",
+     "[]\n"},
+    {"TIMEFMT='[%J]'; REPORTTIME=0; /usr/bin/true & wait; echo done",
+     "done\n",
+     "[/usr/bin/true]\n"},
+    {"TIMEFMT='[%J]'; REPORTTIME='1+'; /usr/bin/true; echo done",
+     "done\n",
+     "jfsh:1: bad math expression: operand expected at end of string\n[]\n"},
+    {"(HOME=/usr/; cd /usr/lib; print -P %~; echo ${(D)PWD}; print -D $PWD; HOME=/usr; print"
+     " -D $PWD)",
+     "/usr/lib\n/usr/lib\n/usr/lib\n~/lib\n",
+     ""},
+    {"read --r x <<< 'a\\b'; print -r -- $x; typeset --x y=1; typeset -p y; export --r q=1; "
+     "typeset -p q",
+     "a\\b\nexport y=1\nexport -r q=1\n",
+     ""},
+    {"set --x; echo $#; set -- a b; set --o xtrace c; echo $# $1; setopt --x; setopt --xtrac"
+     "e; [[ -o xtrace ]] && echo on || echo off",
+     "0\n2 xtrace\noff\n",
+     ""},
+    {"typeset +L5 x=abc; typeset -p x; typeset -iL 5 y=1; typeset -p y; typeset -L -5 z=a",
+     "typeset x=abc\ntypeset -i5 y=1\n",
+     "jfsh:typeset:1: not valid in this context: -5\n"},
+    {"hash -d 'é=/usr'; echo $?; hash -d '€=/usr'; echo $?",
+     "0\n1\n",
+     "jfsh:hash:1: invalid character in directory name: €\n"},
+  });
+}
+
+TEST(BuiltinsM17a, SuspendRefusesALoginShell) {
+  Shell sh;
+  sh.opts.assign(OPT_LOGIN, true);
+  auto r = sh.run("suspend; echo $?");
+  EXPECT_EQ(r.out, "1\n");
+  EXPECT_EQ(r.err, "jfsh:suspend:1: can't suspend login shell\n");
 }
 
 }  // namespace

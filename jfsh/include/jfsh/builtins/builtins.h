@@ -90,6 +90,7 @@ int builtin_fg        (vec<str>&, ExecContext&);
 int builtin_jobs      (vec<str>&, ExecContext&);
 int builtin_wait      (vec<str>&, ExecContext&);
 int builtin_disown    (vec<str>&, ExecContext&);
+int builtin_suspend   (vec<str>&, ExecContext&);
 int builtin_kill      (vec<str>&, ExecContext&);
 
 // Variables / typeset

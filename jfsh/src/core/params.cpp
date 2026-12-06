@@ -7,6 +7,7 @@
 #include <iterator>
 
 #include <jfsh/core/aliases.h>
+#include <jfsh/core/options.h>
 #include <jfsh/core/param.h>
 #include <jfsh/core/utf8.h>
 
@@ -274,7 +275,12 @@ Result<void> ParamTable::set_scalar(
       for (char& ch : value) ch = static_cast<char>(s::toupper(static_cast<unsigned char>(ch)));
     if (p.flags & PM_LOWER)
       for (char& ch : value) ch = static_cast<char>(s::tolower(static_cast<unsigned char>(ch)));
+    // typeset -L/-R/-Z with no width take the length of the first value
+    // assigned whole (zsh's assignstrvalue; not `+=`).
+    if ((p.flags & PM_PADDED) and p.width == 0 and not append)
+      p.width = static_cast<int>(value.size());
     p.set(s::move(value));
+    if (p.is_scalar() and tracks_named_dir(p)) named_dir_hook(p, &s::get<str>(p.value));
     return {};
   }
   if (mScopes.empty()) mScopes.emplace_back();
@@ -283,6 +289,7 @@ Result<void> ParamTable::set_scalar(
   p.flags = PM_SCALAR;
   p.scope = 0;
   p.set(s::move(value));
+  if (tracks_named_dir(p)) named_dir_hook(p, &s::get<str>(p.value));
   return {};
 }
 
@@ -342,7 +349,12 @@ Result<void> ParamTable::set_slice(
     for (const auto& w : value) joined += w;
     s::size_t b = offset(at), f = offset(s::max(end, at));
     text.replace(b, f - b, joined);
-    return set_scalar(name, s::move(text));
+    // (A part assigned gives typeset -L/-R/-Z no width: zsh's
+    // assignstrvalue sets one only for the whole value.)
+    int width = p->get().width;
+    auto r = set_scalar(name, s::move(text));
+    if (auto q = lookup(name)) q->get().width = width;
+    return r;
   }
   // The array goes back as it was when the assignment fails.
   auto restore = [&] {
@@ -446,6 +458,12 @@ Result<void> ParamTable::set_array(
       p.set(s::move(map));
       return {};
     }
+    // A scalar becomes a new array (zsh's assignaparam): of its
+    // attributes only -U stays.
+    if (not p.is_array() and not (p.flags & (PM_SPECIAL | PM_TIED))) {
+      p.flags &= ~(PM_UPPER | PM_LOWER | PM_PADDED | PM_TAGGED | PM_HIDEVAL | PM_EXPORTED);
+      p.width = 0;
+    }
     if (append) {
       auto old = p.is_array() ? p.array()
                : (p.is_set() ? vec<str>{p.scalar()}
@@ -548,6 +566,8 @@ Result<void> ParamTable::unset(strv name) {
       it->second.handlers->unset_fn();
       return {};
     }
+    if (it->second.is_scalar() and not it->second.handlers and tracks_named_dir(it->second))
+      named_dir_hook(it->second, nullptr);
     // A special stored as a plain value (the prompt strings) stays one,
     // unset (zsh keeps the node of a special that isn't PM_REMOVABLE).
     bool keep = (it->second.flags & PM_SPECIAL) and not it->second.handlers;
@@ -697,13 +717,27 @@ void ParamTable::pop_scope() {
     if (auto* a = s::get_if<vec<str>>(&*p.restore); a and p.handlers->set_array)
       p.handlers->set_array(*a);
     else if (p.handlers->set_scalar)
-      p.handlers->set_scalar(Param{name, *p.restore, p.flags & ~PM_UNSET, 0, {}, {}}.scalar());
+      p.handlers->set_scalar(
+          Param{name, *p.restore, p.flags & ~PM_UNSET, 0, {}, {}, {}, {}}.scalar());
   }
   if (mScopes.back().contains("PATH") or mScopes.back().contains("path"))
     note_assigned("PATH");
   if (not mPrefixScopes.empty() and mPrefixScopes.back() == current_scope())
     mPrefixScopes.pop_back();
+  // A local named directory goes with its scope; the parameter it hid
+  // puts its own back (zsh's unsetparam_pm).
+  vec<str> named;
+  if (named_dir_hook)
+    for (auto& [name, p] : mScopes.back())
+      if ((p.flags & PM_NAMEDDIR) and p.is_scalar() and not p.handlers) {
+        named_dir_hook(p, nullptr);
+        named.push_back(name);
+      }
   mScopes.pop_back();
+  for (const auto& name : named)
+    if (auto outer = lookup_noget(name); outer and (outer->get().flags & PM_NAMEDDIR)
+                                         and outer->get().is_set() and outer->get().is_scalar())
+      named_dir_hook(outer->get(), &s::get<str>(outer->get().value));
 }
 
 void ParamTable::note_assigned(strv name) {
@@ -765,9 +799,13 @@ str param_type_text(const Param& p) {
   str t = p.is_hash() ? "association" : p.is_array() ? "array"
         : p.is_integer() ? "integer" : p.is_float() ? "float" : "scalar";
   if (p.flags & PM_LOCAL)    t += "-local";
+  if (p.flags & PM_LEFT)     t += "-left";
+  if (p.flags & PM_RIGHT_B)  t += "-right_blanks";
+  if (p.flags & PM_RIGHT_Z)  t += "-right_zeros";
   if (p.flags & PM_LOWER)    t += "-lower";
   if (p.flags & PM_UPPER)    t += "-upper";
   if (p.is_readonly())       t += "-readonly";
+  if (p.flags & PM_TAGGED)   t += "-tag";
   if (p.flags & PM_TIED)     t += "-tied";
   if (p.is_exported())       t += "-export";
   if (p.flags & PM_UNIQUE)   t += "-unique";
@@ -776,6 +814,58 @@ str param_type_text(const Param& p) {
   if (p.flags & PM_HIDEVAL)                t += "-hideval";
   if (p.flags & (PM_SPECIAL | PM_PRIVATE)) t += "-special";
   return t;
+}
+
+bool ParamTable::tracks_named_dir(const Param& p) const noexcept {
+  if (not named_dir_hook) return false;
+  if (p.flags & PM_NAMEDDIR) return true;
+  return named_dir_opts and named_dir_opts->interactive()
+     and named_dir_opts->get(OPT_AUTONAMEDIRS);
+}
+
+str padded_value(const Param& p, str value, bool multibyte, bool cbases) {
+  if (not (p.flags & PM_PADDED)) return value;
+  strv v = value;
+  auto chars = [&](strv t) { return multibyte ? code_point_count(t) : t.size(); };
+  auto offset = [&](strv t, s::size_t n) {
+    return multibyte ? code_point_offset(t, n) : s::min(n, t.size());
+  };
+  s::size_t len   = chars(v);
+  s::size_t width = p.width > 0 ? static_cast<s::size_t>(p.width) : len;
+  auto blank = [](char c) { return c == ' ' or c == '\t'; };
+  if (p.flags & PM_LEFT) {
+    // Leading blanks go (with -Z leading zeroes), then the first `width`
+    // characters, blanks after them up to the width.
+    s::size_t k = 0;
+    while (k < v.size() and ((p.flags & PM_RIGHT_Z) ? v[k] == '0' : blank(v[k]))) ++k;
+    strv rest = v.substr(k);
+    s::size_t take = s::min(width, chars(rest));
+    str out(rest.substr(0, offset(rest, take)));
+    out.append(width - take, ' ');
+    return out;
+  }
+  // Right-justified: the last `width` characters, or blanks (-Z: zeroes,
+  // where the value is a number) in front up to the width.
+  if (len >= width) return str(v.substr(offset(v, len - width)));
+  s::size_t start = 0;   // a sign, `0x` or `base#` stays in front of zeroes
+  bool zero = (p.flags & PM_RIGHT_Z) and not (p.flags & PM_RIGHT_B);
+  if (p.flags & PM_RIGHT_Z) {
+    s::size_t k = 0;
+    while (k < v.size() and blank(v[k])) ++k;
+    bool number = p.is_integer() or p.is_float();
+    if (number and k < v.size() and v[k] == '-') ++k;
+    if (p.is_integer()) {
+      if (cbases and v.substr(k).starts_with("0x")) k += 2;
+      else if (auto hash = v.find('#', k); hash != strv::npos) k = hash + 1;
+    }
+    start = k;
+    if (k == v.size()) zero = false;
+    else if (not number and not s::isdigit(static_cast<unsigned char>(v[k]))) zero = false;
+  }
+  str out(v.substr(0, start));
+  out.append(width - len, zero ? '0' : ' ');
+  out.append(v.substr(start));
+  return out;
 }
 
 vec<const s::pair<const str, str>*> sorted_entries(const umap<str, str>& h) {

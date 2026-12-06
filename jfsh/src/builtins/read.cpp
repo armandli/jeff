@@ -47,6 +47,7 @@
 #include <jfsh/builtins/util.h>
 #include <jfsh/core/aliases.h>
 #include <jfsh/core/warn.h>
+#include <jfsh/editor/zle.h>
 #include <jfsh/exec/executor.h>
 #include <jfsh/exec/subst.h>
 
@@ -161,6 +162,58 @@ opt<str> optional_number(const vec<str>& args, s::size_t& i, strv rest, s::size_
   return s::nullopt;
 }
 
+// What read -c and -l were asked for.
+struct CompctlReadOpts {
+  bool array;       // -A
+  bool line;        // -l (else -c)
+  bool number;      // -n
+  bool echo_only;   // -e
+  bool echo_too;    // -E
+};
+
+// read -c / -l in a compctl -K function (zsh's compctlread): -l the line
+// (-ln the cursor's place in it), -c the command's words (-cn the index of
+// the one at the cursor), 1-based.
+int compctl_read(strv cmd, const vec<str>& names, const CompctlReadOpts& o, ExecContext& ctx) {
+  if (not ctx.modules.is_loaded("zsh/compctl"))
+    return builtin_error(cmd, "no loaded module provides read for completion context");
+  if (not ctx.compctl_line)
+    return builtin_error(cmd, "option valid only in functions called via compctl");
+  const auto& cl = *ctx.compctl_line;
+  auto set = [&](const str& name, str value) {
+    return ctx.executor->assign_var(name, s::move(value));
+  };
+  str reply = names.empty() ? (o.array ? "reply" : "REPLY") : names[0];
+  auto echo = [&](const str& text) {
+    if (o.echo_only or o.echo_too) s::printf("%s\n", text.c_str());
+  };
+  if (o.number) {
+    str n = s::to_string((o.line ? cl.cursor : cl.word) + 1);
+    echo(n);
+    if (not o.echo_only and not set(reply, n)) return 1;
+    return 0;
+  }
+  if (o.line) {
+    echo(cl.line);
+    if (not o.echo_only and not set(reply, cl.line)) return 1;
+    return 0;
+  }
+  if (o.array and not o.echo_only) {
+    if (auto r = ctx.params.set_array(reply, cl.words); not r) zwarn(r.error().message);
+    return 0;
+  }
+  for (const auto& w : cl.words) echo(w);
+  if (o.echo_only) return 0;
+  // A word for each name; the last takes the rest, joined by blanks.
+  s::size_t k = 0;
+  for (; k + 1 < s::max<s::size_t>(names.size(), 1) and k < cl.words.size(); ++k)
+    if (not set(names[k], cl.words[k])) return 1;
+  str rest;
+  for (s::size_t j = k; j < cl.words.size(); ++j) rest += (j > k ? " " : "") + cl.words[j];
+  str last = names.empty() ? reply : names[s::min(k, names.size() - 1)];
+  return set(last, s::move(rest)) ? 0 : 1;
+}
+
 }  // namespace
 
 // read [-rszqeEA] [-k [n]] [-d delim] [-t [secs]] [-u fd] [name[?prompt] …]
@@ -176,6 +229,8 @@ int builtin_read(vec<str>& args, ExecContext& ctx) {
   strv cmd = args[0];
   bool raw = false, array = false, silent = false, query = false;
   bool echo_only = false, echo_too = false;
+  bool from_stack = false;   // -z
+  bool words = false, line_of = false, number = false;   // -c, -l, -n
   opt<s::size_t> nchars;
   char   delim   = '\n';
   double timeout = -1;
@@ -186,7 +241,8 @@ int builtin_read(vec<str>& args, ExecContext& ctx) {
     const str& a = args[i];
     if (a == "--" or a == "-") { ++i; break; }
     if (a.size() < 2 or a[0] != '-') break;
-    for (s::size_t k = 1; k < a.size(); ++k) {
+    // `--r` is `-r` (zsh's execbuiltin skips one dash).
+    for (s::size_t k = a[1] == '-' ? 2 : 1; k < a.size(); ++k) {
       char c = a[k];
       strv rest = strv(a).substr(k + 1);
       switch (c) {
@@ -217,6 +273,8 @@ int builtin_read(vec<str>& args, ExecContext& ctx) {
           if (c == 'd') {
             delim = value.empty() ? '\0' : value[0];
           } else {
+            // `-u p` is the coprocess's, which there never is.
+            if (value == "p") return builtin_error(cmd, "-p: no coprocess");
             char* end = nullptr;
             long n = s::strtol(value.c_str(), &end, 10);
             if (value.empty() or *end != '\0' or n < 0)
@@ -227,9 +285,12 @@ int builtin_read(vec<str>& args, ExecContext& ctx) {
           k = a.size();
           break;
         }
-        case 'z': case 'c': case 'l': case 'n': case 'p':
-          zwarnnamf("read", "-%c: not implemented", c);
-          return 1;
+        case 'z': from_stack = true; break;
+        case 'c': words = true; break;
+        case 'l': line_of = true; break;
+        case 'n': number = true; break;
+        // jfsh has no coprocesses (M19).
+        case 'p': return builtin_error(cmd, "-p: no coprocess");
         default:
           zwarnnamf("read", "bad option: -%c", c);
           return 1;
@@ -238,6 +299,8 @@ int builtin_read(vec<str>& args, ExecContext& ctx) {
   }
   vec<str> names(args.begin() + static_cast<s::ptrdiff_t>(i), args.end());
   if (array and names.size() > 1) return builtin_error(cmd, "only one array argument allowed");
+  if (words or line_of)
+    return compctl_read(cmd, names, {array, line_of, number, echo_only, echo_too}, ctx);
   // -q and -k read the terminal, not stdin, unless -u says (zsh's SHTTY).
   struct CloseFd {
     ~CloseFd() { if (fd >= 0) ::close(fd); }
@@ -309,19 +372,36 @@ int builtin_read(vec<str>& args, ExecContext& ctx) {
     return eof ? 1 : 0;
   }
 
+  // -z: the input is the top of the editor's buffer stack (print -z),
+  // all of it: no delimiter ends it.
+  opt<str> stacked;
+  s::size_t spos = 0;
+  if (from_stack) {
+    stacked.emplace();
+    if (ctx.zle and not ctx.zle->buffer_stack.empty()) {
+      stacked = s::move(ctx.zle->buffer_stack.back());
+      ctx.zle->buffer_stack.pop_back();
+    }
+  }
+  auto next = [&](char& c) {
+    if (not stacked) return read_byte(ctx, fd, timeout, deadline, watch, ready, c);
+    if (spos >= stacked->size()) return Got::End;
+    c = (*stacked)[spos++];
+    return Got::Char;
+  };
   // Characters quoted by a backslash are marked so they don't split.
   str line;
   vec<bool> quoted;
   bool eof = false;
   for (;;) {
     char c;
-    Got g = read_byte(ctx, fd, timeout, deadline, watch, ready, c);
+    Got g = next(c);
     if (g == Got::Interrupted) return interrupted_status(ctx);
     if (g == Got::Timeout) return 1;
     if (g == Got::End) { eof = true; break; }
-    if (c == delim) break;
+    if (c == delim and not stacked) break;
     if (c == '\\' and not raw) {
-      g = read_byte(ctx, fd, timeout, deadline, watch, ready, c);
+      g = next(c);
       if (g == Got::Interrupted) return interrupted_status(ctx);
       if (g == Got::Timeout) return 1;
       if (g == Got::End) { eof = true; break; }
@@ -333,6 +413,8 @@ int builtin_read(vec<str>& args, ExecContext& ctx) {
     line += c;
     quoted.push_back(false);
   }
+  // (-z: the end of the buffer is no failure, an empty one is.)
+  if (stacked) eof = stacked->empty();
   // -e and -E echo each word as it is taken (bin_read), -e without
   // assigning it.
   auto echo = [&](const str& w) {

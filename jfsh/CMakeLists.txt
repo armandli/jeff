@@ -25,6 +25,7 @@ include(Dependencies)
 add_library(jfsh_core STATIC
   src/core/init.cpp
   src/core/params.cpp
+  src/core/nameddir.cpp
   src/core/options.cpp
   src/core/jobs.cpp
   src/core/signals.cpp

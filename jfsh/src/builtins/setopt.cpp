@@ -166,13 +166,20 @@ int setopt_common(vec<str>& args, ExecContext& ctx, bool on) {
   }
   int rc = 0;
   bool match = false;
+  bool names = false;   // the options ended: the rest are names
   for (s::size_t i = 1; i < args.size(); ++i) {
     const str& a = args[i];
     if (a == "--") { match = false; continue; }
-    if (a.size() > 1 and (a[0] == '-' or a[0] == '+')) {
+    if (not names and a.size() > 1 and (a[0] == '-' or a[0] == '+')) {
       bool flag_on = (a[0] == '-') == on;
       for (s::size_t k = 1; k < a.size(); ++k) {
         char c = a[k];
+        // A `-` among the letters ends the options, the rest of the word
+        // dropped (zsh's bin_setopt: `setopt --x` sets nothing).
+        if (c == '-') {
+          names = true;
+          break;
+        }
         if (c == 'm') { match = true; continue; }
         if (c == 'o') {
           if (i + 1 >= args.size())
@@ -230,8 +237,15 @@ int builtin_set(vec<str>& args, ExecContext& ctx) {
     if (a.size() < 2 or (a[0] != '-' and a[0] != '+')) break;
     bool on = a[0] == '-';
     plus_seen = plus_seen or not on;
+    // A `-` among the letters ends the options, the rest of the word
+    // dropped (zsh's bin_set: `set --x` is `set --`).
+    bool ended = false;
     for (s::size_t k = 1; k < a.size(); ++k) {
       char c = a[k];
+      if (c == '-') {
+        ended = true;
+        break;
+      }
       if (c == 'o') {
         str name = a.substr(k + 1);
         if (name.empty()) {
@@ -271,6 +285,11 @@ int builtin_set(vec<str>& args, ExecContext& ctx) {
       }
       if (c == 's') { sort = true; reverse = not on; continue; }
       if (not set_letter(cmd, c, on, ctx)) failed = true;
+    }
+    if (ended) {
+      ++i;
+      positional_given = true;
+      break;
     }
   }
   // As zsh's bin_set, whose errors are zerrnam's: the command line ends
@@ -430,6 +449,14 @@ const char* emulation_name(OptionState::Emulation e) {
 // mode are set on top of it; with -c the command runs under all that, as
 // `eval` runs it, which then goes back, and functions defined in it keep
 // it (sticky emulation).
+// zsh's installemulation: an emulation set inside a traced function
+// (functions -t / -T) keeps XTRACE on.
+static void keep_trace(const ExecContext& ctx, OptionState& opts) {
+  if (ctx.funcstack.empty() or ctx.funcstack.back().kind != ExecContext::Frame::Function) return;
+  auto f = ctx.functions.find(ctx.funcstack.back().name);
+  if (f != ctx.functions.end() and f->second->trace) opts.set(OPT_XTRACE);
+}
+
 int builtin_emulate(vec<str>& args, ExecContext& ctx) {
   strv nam = args[0];
   ZOps ops;
@@ -450,6 +477,7 @@ int builtin_emulate(vec<str>& args, ExecContext& ctx) {
     OptionState listed = ctx.opts;
     OptionState& target = opt_l ? listed : ctx.opts;
     target.apply_emulation(e, opt_R);
+    keep_trace(ctx, target);
     if (opt_L) {
       target.set(OPT_LOCALOPTIONS);
       target.set(OPT_LOCALTRAPS);
@@ -465,6 +493,7 @@ int builtin_emulate(vec<str>& args, ExecContext& ctx) {
 
   OptionState new_opts = ctx.opts;
   new_opts.apply_emulation(e, opt_R);
+  keep_trace(ctx, new_opts);
   auto parsed = parse_emulate_options(nam, args, i, new_opts, ctx);
   if (not parsed) return 1;
   if (parsed->next < args.size())

@@ -74,6 +74,8 @@ enum WCOpcode : WordCode {
 //   sublist  := WC_SUBLIST(flags, skip)  pipeline  [sublist]
 //                 flags: connector to the NEXT element (WC_SUBLIST_END, _AND,
 //                        _OR) | WC_SUBLIST_NOT (negate this pipeline)
+//                        | WC_SUBLIST_TIMED (`time`), WC_SUBLIST_TIMED_NOT
+//                        (`time !`)
 //                 skip:  words in this element's pipeline
 //                 The chain continues while the connector is AND or OR.
 //   pipeline := WC_PIPE(count|stderr_mask)  command{n}
@@ -159,7 +161,13 @@ inline constexpr WordCode WC_SUBLIST_TYPE = 3u;    // mask for END/AND/OR
 // redirection, subshell, select, `|`, `!` or `&` anywhere in it, zsh's
 // cmplx clear): zsh runs it by execsimple, which leaves $_ alone.
 inline constexpr WordCode WC_SUBLIST_SIMPLE = 8u;
-inline constexpr int      WC_SUBLIST_FLAG_BITS = 4;
+// `time pipeline` (zsh's WC_TIMED): the pipeline's processes are timed.
+// With no pipeline (WC_PIPE of no stages) the shell itself is.
+inline constexpr WordCode WC_SUBLIST_TIMED = 16u;
+// `time ! pipeline`: negated inside the `time` (WC_SUBLIST_NOT is a `!`
+// in front of it).
+inline constexpr WordCode WC_SUBLIST_TIMED_NOT = 32u;
+inline constexpr int      WC_SUBLIST_FLAG_BITS = 6;
 
 inline constexpr WordCode WC_ASSIGN_APPEND = 1u;   // name+=value
 inline constexpr WordCode WC_ASSIGN_ARRAY  = 2u;   // name=(…)
@@ -318,11 +326,16 @@ constexpr WordCode wc_cmd_skip(WordCode w) noexcept {
 struct StickyEmulation;
 struct CompiledPattern;
 
+// functions -t (zsh's PM_TAGGED): XTRACE is on while the function runs.
+// functions -T (PM_TAGGED_LOCAL): the same, but off again in the
+// functions it calls (not in an anonymous one).
+inline constexpr s::uint8_t FN_TRACED       = 1;
+inline constexpr s::uint8_t FN_TRACED_LOCAL = 2;
+
 struct CompiledProgram {
   vec<WordCode> prog;      // bytecode stream
   vec<str>      strs;      // string literal table
   int    flags      = 0;
-  int    shf_flags  = 0;              // set when this is a shell function body
   int    ref_count  = 0;
   vec<s::uint32_t> line_map; // prog index → source line number
   // Subtracted from line_map for $LINENO: a function body counts lines
@@ -337,6 +350,8 @@ struct CompiledProgram {
   // Loaded from its file for the call about to run it: that call runs it
   // in zsh's "loadautofunc" context ($ZSH_EVAL_CONTEXT).
   bool             fresh_autoload = false;
+  // A function's `functions -t` / `-T` (FN_TRACED, FN_TRACED_LOCAL).
+  s::uint8_t       trace = 0;
   // A function defined inside `emulate … -c` runs in that emulation
   // (zsh's shf->sticky); null for any other.
   sptr<const StickyEmulation> sticky{};

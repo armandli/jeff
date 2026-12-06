@@ -200,6 +200,11 @@ struct SignalManager {
   // terminal and the process group go back to the group the shell was
   // started in, so the program that started it is in the foreground again.
   void release_terminal() noexcept;
+  // `suspend` (zsh's bin_suspend): stops the shell with SIGTSTP to the
+  // group it was started in (with job control, back in that group first),
+  // and once continued takes its own group and the terminal again.
+  void suspend() noexcept;
+
   // The terminal modes the shell keeps between jobs.
   void save_shell_modes() noexcept;
   void restore_shell_modes() noexcept;
@@ -293,6 +298,10 @@ struct SignalManager {
 
 protected:
   void install(int sig) noexcept;
+  // zsh's acquire_pgrp: waits until the shell is in the foreground of its
+  // terminal (mTtyFd), then leads a process group of its own and gives it
+  // the terminal.  False when the terminal can't be had.
+  bool acquire_pgrp() noexcept;
   // Records once which signals were ignored when the shell started.
   void scan_start() noexcept;
   // A subshell that traps a signal it inherited blocked (mKeepBlocked)

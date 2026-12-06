@@ -1566,3 +1566,15 @@ TEST(InteractiveM14Review, SuspendInAPipelineStageWaitIsNoJob) {
   EXPECT_TRUE(sh.expect("w=")) << sh.out;
   EXPECT_EQ(sh.out.find("suspended  cat", from), std::string::npos) << sh.out;
 }
+
+TEST(InteractiveM17a, ATimedJobStoppedAndContinuedIsReported) {
+  // zsh keeps each process's usage and reports the job when it is
+  // deleted, after `fg` (zsh 5.9 on a pty).
+  Pty sh;
+  ASSERT_TRUE(sh.expect("% "));
+  sh.line("TIMEFMT='[%J done]'; time sleep 1");
+  ASSERT_TRUE(sh.key_until("\x1a", "jfsh: suspended  sleep 1")) << sh.out;
+  sh.line("fg");
+  EXPECT_TRUE(sh.expect("[1]  + continued  sleep 1")) << sh.out;
+  EXPECT_TRUE(sh.expect("[sleep 1 done]")) << sh.out;
+}

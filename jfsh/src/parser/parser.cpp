@@ -378,11 +378,38 @@ bool Parser::par_sublist() {
     // encloses it.
     bool outer_cmplx = s::exchange(mCmplx, false);
     WordCode flags = eat(TokType::TK_BANG) ? WC_SUBLIST_NOT : 0;
-    if (flags & WC_SUBLIST_NOT) mCmplx = true;
-    if (not par_pline()) return false;
+    // `time [!] pipeline` (zsh's par_time), the pipeline maybe left out.
+    if (not mInTime and eat(TokType::TK_TIME)) {
+      flags |= WC_SUBLIST_TIMED;
+      if (eat(TokType::TK_BANG)) flags |= WC_SUBLIST_TIMED_NOT;
+    }
+    if (flags & (WC_SUBLIST_NOT | WC_SUBLIST_TIMED)) mCmplx = true;
+    // After `time` the end of the list (a newline too) leaves the pipeline
+    // out.
+    bool no_pline = (flags & WC_SUBLIST_TIMED)
+                    and (at_list_terminator() or at(TokType::TK_SEMI) or at(TokType::TK_NEWLINE)
+                         or at(TokType::TK_AMPAMP) or at(TokType::TK_PIPEPIPE));
+    {
+      struct InTime {
+        bool& flag;
+        bool  saved;
+        ~InTime() { flag = saved; }
+      } in_time{mInTime, s::exchange(mInTime, mInTime or (flags & WC_SUBLIST_TIMED))};
+      if (no_pline) mNull = true;
+      else if (not par_pline()) return false;
+    }
     bool cmplx = mCmplx;
     mCmplx = outer_cmplx or cmplx;
-    if (mNull) {
+    if (mNull and (flags & WC_SUBLIST_TIMED_NOT)) {
+      // `time !` times an empty command, negated (status 1).
+      mNull = false;
+      emit(make_wc_pipe(1, 0));
+      emit(make_wc(WC_SIMPLE, 0));
+    } else if (mNull and (flags & WC_SUBLIST_TIMED)) {
+      // `time` alone times the shell: a pipeline of no stages.
+      mNull = false;
+      emit(make_wc_pipe(0, 0));
+    } else if (mNull) {
       if (flags & WC_SUBLIST_NOT) {
         // `! nocorrect` keeps its sublist, an empty command negated
         // (status 1), as zsh's par_sublist2.
@@ -719,7 +746,9 @@ bool Parser::par_simple() {
     if (expand_alias(cmdpos)) continue;
     // `always` is no reserved word in zsh (par_subsh looks for the
     // string): a command word too.
-    if (words.empty() and tok.type == TokType::TK_ALWAYS) {
+    // Nor is `time` inside a `time` (mInTime).
+    if (words.empty() and (tok.type == TokType::TK_ALWAYS
+                           or (mInTime and tok.type == TokType::TK_TIME))) {
       words.push_back(tok.text);
       if (typeset) items.push_back({tok.text});
       mLex.consume();

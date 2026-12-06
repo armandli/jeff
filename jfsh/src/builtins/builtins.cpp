@@ -53,6 +53,7 @@ void BuiltinTable::register_all() {
   add({"jobs",     builtin_jobs,       BINF_NONE});
   add({"wait",     builtin_wait,       BINF_NONE});
   add({"disown",   builtin_disown,     BINF_NONE});
+  add({"suspend",  builtin_suspend,    BINF_NONE, 0, 0});
   add({"kill",     builtin_kill,       BINF_NONE});
 
   add({"typeset",  builtin_typeset,    BINF_TYPESET | BINF_ASSIGN});

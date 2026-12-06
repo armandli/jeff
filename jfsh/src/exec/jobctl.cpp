@@ -42,7 +42,7 @@ int wait_foreground_job(ExecContext& ctx, int jid) {
   while (not j.settled()) {
     int status = 0;
     sig.let_kept_through(true);
-    pid_t pid = ::waitpid(-j.pgid, &status, WUNTRACED);
+    pid_t pid = wait_child(-j.pgid, &status, WUNTRACED);
     sig.let_kept_through(false);
     if (pid < 0) {
       if (errno == EINTR) {
@@ -223,7 +223,7 @@ int wait_background_process(ExecContext& ctx, int jid, s::size_t proc_index) {
     int status = 0;
     Pid target = p.pid;
     ctx.signals.let_kept_through(true);
-    pid_t pid = ::waitpid(-1, &status, jc ? WUNTRACED : 0);
+    pid_t pid = wait_child(-1, &status, jc ? WUNTRACED : 0);
     ctx.signals.let_kept_through(false);
     if (pid < 0) {
       if (errno == EINTR) continue;
@@ -243,6 +243,113 @@ int wait_background_process(ExecContext& ctx, int jid, s::size_t proc_index) {
       ctx.executor->children_ended();
     }
   }
+}
+
+namespace {
+
+// zsh's printhhmmss: `h:mm:ss.ss`, `m:ss.ss` or `s.sss`.
+str hhmmss(double secs) {
+  int mins  = static_cast<int>(secs) / 60;
+  int hours = mins / 60;
+  secs -= 60 * mins;
+  mins -= 60 * hours;
+  char buf[64];
+  if (hours)     s::snprintf(buf, sizeof buf, "%d:%02d:%05.2f", hours, mins, secs);
+  else if (mins) s::snprintf(buf, sizeof buf, "%d:%05.2f", mins, secs);
+  else           s::snprintf(buf, sizeof buf, "%.3f", secs);
+  return buf;
+}
+
+double seconds(const struct timeval& tv) {
+  return static_cast<double>(tv.tv_sec) + static_cast<double>(tv.tv_usec) / 1e6;
+}
+
+}  // namespace
+
+void print_times(const ParamTable& params, double elapsed, const struct rusage& ru, strv desc) {
+  double user  = seconds(ru.ru_utime);
+  double sys   = seconds(ru.ru_stime);
+  double total = user + sys;
+  int percent = elapsed > 0 ? static_cast<int>(100.0 * total / elapsed) : 0;
+  auto per_second = [&](long v) {
+    return total != 0.0 ? static_cast<long>(static_cast<double>(v) / total) : 0L;
+  };
+  str fmt = "%J  %U user %S system %P cpu %*E total";
+  if (auto p = params.lookup("TIMEFMT"); p and p->get().is_set()) fmt = p->get().scalar();
+  str out;
+  auto fixed = [&](const char* f, double v) {
+    char buf[64];
+    s::snprintf(buf, sizeof buf, f, v);
+    out += buf;
+  };
+  // The time of `E`, `U` or `S` after %m, %u or %*; nullopt for another.
+  auto pick = [&](char c) -> opt<double> {
+    if (c == 'E') return elapsed;
+    if (c == 'U') return user;
+    if (c == 'S') return sys;
+    return s::nullopt;
+  };
+  for (s::size_t i = 0; i < fmt.size(); ++i) {
+    if (fmt[i] != '%') {
+      out += fmt[i];
+      continue;
+    }
+    if (++i == fmt.size()) break;
+    char c = fmt[i];
+    switch (c) {
+      case 'E': fixed("%4.2fs", elapsed);
+      break; case 'U': fixed("%4.2fs", user);
+      break; case 'S': fixed("%4.2fs", sys);
+
+      break; case 'm': case 'u': case '*': {
+        opt<double> v = i + 1 < fmt.size() ? pick(fmt[i + 1]) : s::nullopt;
+        if (not v) {
+          out += '%';
+          out += c;
+        } else {
+          ++i;
+          if (c == 'm')      fixed("%0.fms", *v * 1000.0);
+          else if (c == 'u') fixed("%0.fus", *v * 1000000.0);
+          else               out += hhmmss(*v);
+        }
+      }
+
+      break; case 'P': out += s::to_string(percent) + "%";
+      break; case 'W': out += s::to_string(ru.ru_nswap);
+      break; case 'X': out += s::to_string(per_second(ru.ru_ixrss));
+      break; case 'D': out += s::to_string(per_second(ru.ru_idrss + ru.ru_isrss));
+      break; case 'K': out += s::to_string(per_second(ru.ru_ixrss + ru.ru_idrss + ru.ru_isrss));
+      break; case 'M': out += s::to_string(ru.ru_maxrss / 1024);
+      break; case 'F': out += s::to_string(ru.ru_majflt);
+      break; case 'R': out += s::to_string(ru.ru_minflt);
+      break; case 'I': out += s::to_string(ru.ru_inblock);
+      break; case 'O': out += s::to_string(ru.ru_oublock);
+      break; case 'r': out += s::to_string(ru.ru_msgrcv);
+      break; case 's': out += s::to_string(ru.ru_msgsnd);
+      break; case 'k': out += s::to_string(ru.ru_nsignals);
+      break; case 'w': out += s::to_string(ru.ru_nvcsw);
+      break; case 'c': out += s::to_string(ru.ru_nivcsw);
+      break; case 'J': out += desc;
+      break; case '%': out += '%';
+
+      break; default:
+        out += '%';
+        out += c;
+    }
+  }
+  out += '\n';
+  s::fflush(stdout);
+  s::fwrite(out.data(), 1, out.size(), stderr);
+  s::fflush(stderr);
+}
+
+void print_shell_times(const ParamTable& params) {
+  struct rusage ru{};
+  double elapsed = wall_seconds() - shell_start_seconds();
+  ::getrusage(RUSAGE_SELF, &ru);
+  print_times(params, elapsed, ru, "shell");
+  ::getrusage(RUSAGE_CHILDREN, &ru);
+  print_times(params, elapsed, ru, "children");
 }
 
 int hangup_jobs(ExecContext& ctx) {

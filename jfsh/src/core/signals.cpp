@@ -513,30 +513,17 @@ void SignalManager::init(bool interactive, int tty) {
     return;
   }
 
-  // Started in the background (`jfsh &` from another shell): wait until
-  // brought to the foreground.
-  for (;;) {
-    Pid fg = ::tcgetpgrp(high);
-    if (fg < 0 or fg == ::getpgrp()) break;
-    ::kill(-::getpgrp(), SIGTTIN);
-  }
-
-  mTtyFd      = high;
-  mJobControl = true;
-  for (int sig : JOB_CONTROL_SIGNALS) install(sig);
-
-  // Our own process group, unless we already lead one (a session leader
-  // can't call setpgid).
+  // (Started in the background, `jfsh &` from another shell, it waits
+  // until brought to the foreground.)
+  mTtyFd    = high;
   mOrigPgid = ::getpgrp();
-  if (::getpgrp() != ::getpid()) ::setpgid(0, 0);
-  mShellPgid = ::getpgrp();
-  if (::tcsetpgrp(mTtyFd, mShellPgid) != 0) {
-    mJobControl = false;
-    for (int sig : JOB_CONTROL_SIGNALS) install(sig);
+  if (not acquire_pgrp()) {
     if (not mBorrowedTty) ::close(mTtyFd);
     mTtyFd = -1;
     return;
   }
+  mJobControl = true;
+  for (int sig : JOB_CONTROL_SIGNALS) install(sig);
   save_shell_modes();
 }
 
@@ -553,6 +540,37 @@ void SignalManager::release_terminal() noexcept {
   if (mTtyFd >= 0) ::tcsetpgrp(mTtyFd, mOrigPgid);
   ::setpgid(0, mOrigPgid);
   mShellPgid = mOrigPgid;
+}
+
+void SignalManager::suspend() noexcept {
+  constexpr int stops[] = {SIGTTIN, SIGTSTP, SIGTTOU};
+  Pid group = mJobControl and mOrigPgid > 0 ? mOrigPgid : ::getpgrp();
+  if (mJobControl) {
+    for (int sig : stops) ::signal(sig, SIG_DFL);
+    release_terminal();
+  }
+  ::killpg(group, SIGTSTP);
+  if (not mJobControl) return;
+  (void)acquire_pgrp();
+  for (int sig : stops) install(sig);
+}
+
+bool SignalManager::acquire_pgrp() noexcept {
+  // In the foreground first: SIGTTIN stops the shell until it is.
+  for (;;) {
+    Pid fg = ::tcgetpgrp(mTtyFd);
+    if (fg < 0 or fg == ::getpgrp()) break;
+    ::kill(-::getpgrp(), SIGTTIN);
+  }
+  // Our own process group, unless we already lead one (a session leader
+  // can't call setpgid); taking the terminal for it from what is then a
+  // background group needs SIGTTOU ignored.
+  auto ttou = ::signal(SIGTTOU, SIG_IGN);
+  if (::getpgrp() != ::getpid()) ::setpgid(0, 0);
+  mShellPgid = ::getpgrp();
+  bool ok = ::tcsetpgrp(mTtyFd, mShellPgid) == 0;
+  ::signal(SIGTTOU, ttou);
+  return ok;
 }
 
 void SignalManager::save_shell_modes() noexcept {
@@ -672,7 +690,7 @@ int SignalManager::pending_trapped(int except) const noexcept {
 void SignalManager::reap(JobTable& jobs) {
   for (;;) {
     int status = 0;
-    pid_t pid = ::waitpid(-1, &status, WNOHANG | WUNTRACED | WCONTINUED);
+    pid_t pid = wait_child(-1, &status, WNOHANG | WUNTRACED | WCONTINUED);
     if (pid < 0 and errno == EINTR) continue;
     if (pid <= 0) break;
     jobs.update(pid, status);

@@ -379,7 +379,7 @@ int main(int argc, char* argv[]) {
       }
       if (opts.monitor() and opts.get(jfsh::OPT_NOTIFY) and ctx.jobs.has_changes()) {
         if (not printed) ed.trash();
-        executor.report_jobs();
+        executor.report_jobs(false, true);
         printed = true;
       }
       s::fflush(nullptr);

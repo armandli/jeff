@@ -155,6 +155,12 @@ private:
   opt<vec<str>> mGlobAssign;   // see glob_assign
 };
 
+// zsh's getnameddir: the directory `~name` stands for, from the named
+// directories, a scalar parameter holding an absolute path, or the user
+// database (the last two kept as named directories in an interactive
+// shell).  None when there is none.
+opt<str> named_dir(const str& name, ExecContext& ctx);
+
 // Removes one level of shell quoting ('…', "…", $'…', backslash) from `w`
 // without expanding anything; used by ${(Q)x}.
 str remove_quotes(strv w);

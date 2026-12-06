@@ -57,15 +57,10 @@ long param_long(const ParamTable& params, strv name) {
   return s::strtol(param_str(params, name).c_str(), nullptr, 10);
 }
 
-// $PWD with $HOME replaced by `~` (only at a component boundary, B36).
+// $PWD with $HOME replaced by `~`, or a named directory by `~name` (only
+// at a component boundary, B36), as zsh's finddir.
 str tilde_path(const ParamTable& params, const str& dir) {
-  str home = param_str(params, "HOME");
-  while (home.size() > 1 and home.back() == '/') home.pop_back();
-  if (home.empty() or home == "/") return dir;
-  if (dir == home) return "~";
-  if (dir.starts_with(home) and dir.size() > home.size() and dir[home.size()] == '/')
-    return "~" + dir.substr(home.size());
-  return dir;
+  return params.named_dirs().abbreviate(dir, param_str(params, "HOME"));
 }
 
 str current_dir(const ParamTable& params) {
@@ -709,11 +704,9 @@ struct PromptExpander {
       case 'c': case '.': case '~': case '/': case 'C': {
         str d = current_dir(params);
         if (t == 'c' or t == '.' or t == '~') {
-          str home = param_str(params, "HOME");
-          while (home.size() > 1 and home.back() == '/') home.pop_back();
-          if (not home.empty() and home != "/" and (d == home or d.starts_with(home + "/"))) {
+          if (auto pre = params.named_dirs().find_prefix(d, param_str(params, "HOME"))) {
             --arg;
-            d = d.substr(home.size());
+            d = d.substr(pre->len);
           }
         }
         // `/' gives 0, `/any' gives 1, etc.

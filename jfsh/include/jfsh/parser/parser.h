@@ -186,6 +186,9 @@ private:
   // zsh's cmplx: what was parsed since the enclosing sublist began has a
   // command word, a redirection, a subshell, select, `|`, `!` or `&`.
   bool             mCmplx = false;
+  // Inside a `time`'s pipeline another `time` is a word (zsh's
+  // inpartime): `time time` runs the time command.
+  bool             mInTime = false;
   bool             mBodyRedirs = false;   // a function body took redirections
   vec<s::size_t> mPendingHeredocs;   // strs indices awaiting bodies
   // Redirections at [mid, end) that go in front of the command at start.

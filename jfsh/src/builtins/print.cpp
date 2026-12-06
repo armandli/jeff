@@ -47,6 +47,7 @@
 #include <jfsh/core/aliases.h>
 #include <jfsh/core/utf8.h>
 #include <jfsh/core/warn.h>
+#include <jfsh/editor/zle.h>
 #include <jfsh/exec/executor.h>
 #include <jfsh/glob/glob.h>
 #include <jfsh/history/history.h>
@@ -209,6 +210,23 @@ int emit(strv cmd, int fd, strv data) {
 }
 
 // ---- printf -----------------------------------------------------------------
+
+namespace {
+
+// `v` formatted by the printf directive `spec`, added to `out`, as long as
+// it comes (zsh prints with the C library's own printf: no width is too
+// large but one it refuses, which prints nothing).
+template <typename T>
+void append_formatted(str& out, const str& spec, T v) {
+  int n = s::snprintf(nullptr, 0, spec.c_str(), v);
+  if (n <= 0) return;
+  s::size_t at = out.size();
+  out.resize(at + static_cast<s::size_t>(n) + 1);
+  s::snprintf(out.data() + at, static_cast<s::size_t>(n) + 1, spec.c_str(), v);
+  out.resize(at + static_cast<s::size_t>(n));
+}
+
+}  // namespace
 
 // zsh's addunprintable: the bytes of a character that can't be shown,
 // as $'…' escapes.
@@ -377,7 +395,6 @@ struct Printf {
       if (j >= fmt.size()) return invalid();
       char conv = fmt[j];
       i = j;
-      char buf[512];
       switch (conv) {
         case 's': case 'b': case 'q': {
           auto a = take(pos);
@@ -416,29 +433,23 @@ struct Printf {
           // The first byte, or NUL without one, as zsh's print_val.
           auto a = take(pos);
           spec += 'c';
-          int n = s::snprintf(buf, sizeof buf, spec.c_str(), a and not a->empty() ? (*a)[0] : '\0');
-          out.append(buf, static_cast<s::size_t>(s::clamp(n, 0, static_cast<int>(sizeof buf) - 1)));
+          append_formatted(out, spec, a and not a->empty() ? (*a)[0] : '\0');
           break;
         }
         case 'd': case 'i': {
           spec += "lld";
-          s::snprintf(buf, sizeof buf, spec.c_str(),
-                      static_cast<long long>(number(take(pos)).as_int()));
-          out += buf;
+          append_formatted(out, spec, static_cast<long long>(number(take(pos)).as_int()));
           break;
         }
         case 'o': case 'u': case 'x': case 'X': {
           spec += "ll";
           spec += conv;
-          s::snprintf(buf, sizeof buf, spec.c_str(),
-                      static_cast<unsigned long long>(number(take(pos)).as_int()));
-          out += buf;
+          append_formatted(out, spec, static_cast<unsigned long long>(number(take(pos)).as_int()));
           break;
         }
         case 'e': case 'E': case 'f': case 'g': case 'G': {
           spec += conv;
-          s::snprintf(buf, sizeof buf, spec.c_str(), number(take(pos)).as_float());
-          out += buf;
+          append_formatted(out, spec, number(take(pos)).as_float());
           break;
         }
         default:
@@ -568,12 +579,21 @@ int builtin_print(vec<str>& args, ExecContext& ctx) {
       ++i;
     }
     o.next = i;
-  } else if (not parse_options(args, "abcDilmnNoOpPrsSz", "CfuvxX", o)) {
+  } else if (not parse_options(args, "abcDilmnNoOpPrsSz-", "CfuvxX", o)) {
     return 1;
   }
   vec<str> words(args.begin() + static_cast<s::ptrdiff_t>(o.next), args.end());
-  // There are no coprocesses yet.
-  if (o.has('p')) return builtin_error(cmd, "-p: no coprocess");
+  // Where the output goes: one place only (zsh's bin_print).
+  bool to_text = o.has('z') or o.has('s') or o.has('S');
+  if (static_cast<int>(o.has('z')) + o.has('s') + o.has('S') + (o.arg('v') != nullptr) > 1)
+    return builtin_error(cmd, "only one of -s, -S, -v, or -z allowed");
+  if (to_text and (o.has('c') or o.arg('C')))
+    return builtin_error(cmd, "-c or -C not allowed with -s, -S, or -z");
+  if ((to_text or o.arg('v')) and (o.has('p') or o.arg('u')))
+    return builtin_error(cmd, "-p or -u not allowed with -s, -S, -v, or -z");
+  // There are no coprocesses yet (M19); `-u p` is the coprocess too.
+  if (o.has('p') or (o.arg('u') and *o.arg('u') == "p"))
+    return builtin_error(cmd, "-p: no coprocess");
   int fd = STDOUT_FILENO;
   if (auto* u = o.arg('u')) {
     char* end = nullptr;
@@ -612,6 +632,10 @@ int builtin_print(vec<str>& args, ExecContext& ctx) {
     pargs.insert(pargs.end(), words.begin(), words.end());
     str out;
     int rc = do_printf(cmd, fmt, pargs, 1, ctx, out);
+    if (o.has('z')) {
+      if (ctx.zle) ctx.zle->buffer_stack.push_back(s::move(out));
+      return rc;
+    }
     if (auto* v = o.arg('v')) {
       assign(*v, s::move(out));
       return rc;
@@ -648,7 +672,14 @@ int builtin_print(vec<str>& args, ExecContext& ctx) {
     if (ctx.history) ctx.history->add(line);
     return 0;
   }
-  if (o.has('z')) return 0;   // no line editor buffer to push onto yet
+  // -z: onto the editor's buffer stack, for the next line edited (or
+  // read -z), the words joined by blanks.
+  if (o.has('z')) {
+    str line;
+    for (s::size_t k = 0; k < words.size(); ++k) line += (k ? " " : "") + words[k];
+    if (ctx.zle) ctx.zle->buffer_stack.push_back(s::move(line));
+    return 0;
+  }
   str out;
   if (o.has('c') or o.arg('C')) {
     // The terminal's width; without one (no $COLUMNS), one column.

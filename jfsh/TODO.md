@@ -7378,33 +7378,168 @@ jfsh's own (zsh has neither), checked against zsh 5.9 driven on a pty
 
 ### M17. Remaining builtins, specials, history options, PRIVILEGED
 
-**Builtins**
-- `typeset -Z N`, `-L N`, `-R N` padding; `-t` tagged (per-param tracing).
-  (`typeset -T` and `-h`/`-H` came in M15c.)
-- `typeset -n ref=name`: nameref semantics (M19 implements the lookup; this
-  milestone wires the flag through the typeset builtin).
-- `autoload -X` (mark as "file is a function body, parse as body on first
-  call"; current `-U` is already there).
-- `read -z` (one `NUL`-terminated record), `-c`, `-l`, `-n`, `-p`
-  (co-process input from M19).
-- `print -z` (push to the editor buffer), `-p` (co-process output).
-- `fc -p [file [histsize [savehist]]]`, `fc -P`: history stack.
-- `hash -d name=path`: named directories. Builtin lists `-d` entries in
-  zsh's format; fills `$nameddirs`.
-- `suspend [-f]`.
-- `time pipeline` and `time` with no pipeline; `$TIMEFMT`; `JOB_TIMED` flag
-  on jobs; `$REPORTTIME` threshold.
-- Special-builtin errors (`set -o nosuch`, `unset readonly`) exit a
-  non-interactive shell under `POSIX_BUILTINS` (M7 left item).
-- A forked pipeline stage's `HASH_CMDS` hit flows back to the parent through
-  the self-pipe, so a path hashed inside a `|` is visible after (M7 left
-  item).
-- Functions added by `zsh -f` are defined (M7 left item; the function bodies are
-  M18's problem; the default aliases `run-help` and `which-command` are M9's review's).
-- `printf %0600d 0`: zsh caps a width at 511 (seen in the M13 review);
-  `print --abc` prints an empty line in zsh, jfsh says `bad option: --`.
-- Error messages name the shell as `zsh:` under emulation (zsh's line numbers and
-  `(eval)` came in the follow-ups to M12's review).
+**Phase 17a — done** (branch `jfsh-m17a-builtins`): the Builtins list,
+checked against zsh 5.9 (`zsh -f -c`, and `zsh -f -i` on a pty for the
+interactive parts).
+- `typeset -L N`, `-R N`, `-Z N` (zsh's PM_LEFT, PM_RIGHT_B, PM_RIGHT_Z
+  and `width`): a substitution pads or cuts the value (`$x`, `${x[1,2]}`,
+  `${#x}`, `[[ $x = … ]]`), not `typeset -p`, the environment or
+  arithmetic; characters counted with MULTIBYTE; -L drops leading blanks
+  (with -Z leading zeroes), -R/-Z keep the last N characters, -Z pads
+  with zeroes after a sign, `0x` (C_BASES) or `base#` where the value is a
+  number (blanks for other text, leading blanks kept); no N takes the
+  length of the first value assigned whole (`x=12`, typeset, integers as
+  written; not `x+=…` nor `x[1]=…`, as zsh's assignstrvalue); -L with -R
+  or -R with -Z cancel each other;
+  `-Z 5x` "bad width value"; widths wrap as zsh's int.  `typeset -p`
+  shows `-Z5`, `-iZ5`, `-L5 -Z5`, `-i16 -Z8`, `-FZ5`, `-aZ5`; the
+  listing words `left justified 3`, `right justified`, `zero filled`;
+  `${(t)x}` `-left`, `-right_blanks`, `-right_zeros`, `-tag`.
+  `typeset -t` tags (PM_TAGGED): `-t` in `typeset -p` (after -r),
+  `tagged` in listings, `typeset -t`/`+t` list the tagged.  A numeric
+  option argument is zsh's `:%` one everywhere (`-i5x`, `-F2x` are bad
+  values, not `-5`), with either sign (`+L5`), the next word taken when
+  the rest of the word isn't a number (`-iL 5` is `-i5`), `-5` a name;
+  `-pR` is -p and -R, `+p` is -p.
+- Function tracing, which earlier reviews left to this item (`functions
+  -t`/`-T`, `+t`/`+T`, `-tm pat`, `typeset -ft`, `autoload -t`/`-T`;
+  zsh's PM_TAGGED and PM_TAGGED_LOCAL, kept on the body so a new
+  definition isn't traced): XTRACE is on while the function runs and
+  goes back after; under -T a function it calls runs untraced, but an
+  anonymous one; `functions -t` lists the traced, `functions +t` their
+  names; `# traced` in listings (also an autoload's stub); `emulate`
+  inside a traced function keeps XTRACE (zsh's installemulation).  An
+  anonymous function's call is traced as `'(anon)' args`, as zsh's.
+- A change of type (`typeset -i` on a scalar, …) makes a new parameter
+  as zsh's typeset_single: attributes not given go (-u, -l, -U, -L/-R/-Z,
+  -t, -H), read-only and exported stay; an array assigned to a scalar
+  keeps only -U (no -u, no export).
+- **Named directories** (`include/jfsh/core/nameddir.h`, kept in the
+  ParamTable so prompts can abbreviate): `hash -d name=dir` (as given,
+  `invalid character in directory name`), `hash -d` / `-dL` (`hash -d --
+  -x=…`) / `-dm pat` / `-dv` / `-dr` (`too many arguments` with names) /
+  `-df` (the users, interactive only), `hash -d name` (`no such directory
+  name`), `unhash -d` and `-dm`; `~name` is zsh's getnameddir: the table,
+  a scalar parameter holding an absolute path, a user's home; in an
+  interactive shell the last two go into the table (a user's never over
+  an explicit one), and such a parameter (PM_NAMEDDIR) keeps it in step
+  when assigned, unset or a local of it ends; AUTO_NAME_DIRS adds any
+  absolute path a parameter is assigned ($PWD and $OLDPWD never shown as
+  `~PWD`), trailing slashes dropped.  zsh's finddir abbreviates in `%~`,
+  `%(~…)`, `%c`/`%.`, `dirs`, cd/pushd's listing, `print -D` and
+  `${(D)…}`: the entry saving the most characters (`$HOME` first, as it
+  is: `HOME=/usr/` abbreviates nothing under `/usr`).  `hash -d` names
+  take alphanumeric characters of a multibyte locale (zsh's IUSER).
+  `$nameddirs` is live: reading, `nameddirs[k]=…`, `unset 'nameddirs[k]'`,
+  `nameddirs=(…)` replacing all but the users' (an empty one changes
+  nothing).
+- **`time`** (a reserved word before a sublist, WC_SUBLIST_TIMED and
+  WC_SUBLIST_TIMED_NOT for `time !`, which negates inside the time: no
+  ERR_EXIT/ZERR exemption; `$pipestatus` is the time's status; inside a
+  `time` another `time` is a word, zsh's inpartime; `time !` alone times
+  an empty command, status 1; `functions` and job texts show it):
+  each process the pipeline forks itself (stages, a forked last stage, an
+  external command or subshell) is reported with its own wall time and
+  rusage (`wait4` through `wait_child` wherever children are reaped,
+  `watch_child` at fork), not those of commands run in the shell (`time
+  f`, `time { … }`, `$(…)` print nothing); `time` alone, or before a list
+  end or `&&`/`||`, prints the shell's and the children's times (zsh's
+  shelltime); the job is JOB_TIMED; a background `time …` reports when it
+  ends.  `$TIMEFMT` (zsh's default set at start): %E %U %S %P %J %%,
+  %mE/%mU/%mS, %uE/%uU/%uS, %*E/%*U/%*S (h:mm:ss.ss), %W %X %D %K %M %F
+  %R %I %O %r %s %k %w %c from rusage as zsh on macOS, an unknown one
+  kept as written, a trailing `%` dropped.  Texts as zsh's: a stage's own
+  text, a command forked from the shell named only when timed or under
+  job control and never inside a function (execcmd's `!sfcontext`).
+  `$REPORTTIME` (and `$REPORTMEMORY`) report any job whose first process
+  used that many whole CPU seconds (kilobytes), read as an arithmetic
+  expression (a bad one warns, as 0); not while the editor runs.  A job
+  that stops (^Z) or runs in the background keeps its processes on the
+  Job and is reported when it is removed (zsh's dumptime from
+  update_job).  In a forked child (subshell, `$(…)`, `<(…)`) the last
+  pipeline of its own list, which zsh execs in place of the child, isn't
+  reported (the parent reports the child).
+- `read -z` reads all of the top of the editor's buffer stack (no
+  delimiter; status 1 only for an empty one, which an empty stack gives);
+  `print -z` (also `-zf`) pushes the words joined by blanks; zsh's
+  `only one of -s, -S, -v, or -z`, `-c or -C not allowed with -s, -S, or
+  -z`, `-p or -u not allowed with -s, -S, -v, or -z`.  `read -c`/`-cn`/
+  `-cA`/`-l`/`-ln` (with -e/-E) in a compctl -K function (zsh's
+  compctlread: the words, the current word's index, the line, the
+  cursor); outside one `option valid only in functions called via
+  compctl`, or `no loaded module provides read for completion context`
+  without zsh/compctl; `-n` alone is ignored.  `read -p`, `read -u p`,
+  `print -u p` say `-p: no coprocess`.
+- `suspend [-f]` (zsh's bin_suspend): SIGTSTP to the group the shell
+  started in (with job control back in it first, its own group and the
+  terminal taken again when continued); `can't suspend login shell`
+  without -f.
+- `fc -p` with no file unsets `$HISTFILE` until `fc -P` (zsh passes "").
+- Generic option parsing (parse_options) as zsh's execbuiltin: `--x` is
+  `-x`, and print's `-` among its letters ends the options after that
+  word (`print --abc x` is `print -abc x`, `print ---` an empty line);
+  read and typeset take `--x` as `-x` too; for set and setopt a `-` among
+  the letters ends the options, the rest of the word dropped (`set --x`
+  is `set --`).
+- `suspend` and the shell's start share `acquire_pgrp` (zsh's): wait to
+  be in the foreground, lead a group, take the terminal with SIGTTOU
+  ignored.
+- printf: widths and precisions are not capped (zsh 5.9 prints
+  `%0600d` as 600 characters, not 511 as the plan said; one the C library
+  refuses, `%2147483647d`, prints nothing).
+- Found already working (tests added where missing): `autoload -X`
+  (bodies from fpath or a dir, `-XU`, `-Xk`, outside a function `bad
+  autoload`); `fc -p file size save`, `fc -P`, `fc -ap` popped at
+  function exit; special-builtin errors under POSIX_BUILTINS (`set -o
+  nosuch`, `unset` of a read-only, `export 1x=2`, `typeset -i i=1+`,
+  `unset -v 'a['`, `break 0`, failed redirections, `.` of a missing
+  file; not `shift 5`, not after `command`), `-c` and as a script.
+- Matched zsh, no change: a forked pipeline stage's command hash does not
+  flow back in zsh either (`ls | true; hash` is empty in both, `true |
+  ls` hashes ls in the parent in both); `zsh -f` (and `zsh -f -i`) defines
+  no functions; zsh's messages always say `zsh:` (its own name, whatever
+  `$0`, `exec -a`, `emulate sh` or a symlink called `sh` say), so jfsh's
+  always say `jfsh:`.
+- Tests: `BuiltinsM17a.*` in `tests/builtins_test.cpp` (padding and
+  tags, type changes, named directories non-interactive and interactive,
+  `time` and `$REPORTTIME`, `$TIMEFMT` escapes, print/read -z, read -c/-l
+  in a compctl function, coprocess messages, `--x` options, printf
+  widths, `fc -p`, suspend, POSIX_BUILTINS errors, `typeset -n`,
+  function tracing, the review's round 1 cases),
+  `InteractiveM17a.ATimedJobStoppedAndContinuedIsReported`,
+  `Parser.TimeMarksTheSublist`, `Read.MoreOptions` updated.
+
+**Builtins** (left after 17a)
+- `read -p`, `print -p`, `read -u p`, `print -u p`: coprocess I/O, once
+  `coproc` exists (M19); they say `-p: no coprocess` now, as zsh does
+  without one.
+- `typeset -n ref=name`: zsh 5.9 has no `-n` (`bad option: -n`, jfsh the
+  same); namerefs come with zsh 5.10's semantics in M19.
+
+**Left after 17a**
+- jfsh never execs the last command of a `-c` string in place of the
+  shell (zsh does, when nothing is timed or trapped): `zsh -c
+  'REPORTTIME=0; sleep 0'` reports nothing, jfsh reports the `sleep`.
+- C_BASES output: `setopt cbases; typeset -i16 x=255; echo $x` is `0xFF`
+  in zsh, `16#FF` in jfsh (Param::scalar() doesn't see options; the
+  TODO(math/output) item).  Padding already keeps a `0x` in front.
+- `time` is a sublist flag in jfsh, a command in zsh: `a | time b` and
+  `time coproc …` are parse errors in jfsh; `time | cat` and `time
+  2>/dev/null` (zsh's %J ` 2> /dev/null`, with a leading blank: an empty
+  command with a redirection) differ.
+- `zsh_directory_name` (dynamic named directories, `~[…]`) and
+  CHASE_LINKS for a user's home in `~user` are not done.
+- A background job of a sublist (`a && b &`) runs in a child that
+  reports its own commands under `$REPORTTIME`; zsh's child execs the last.
+- Not 17a's, seen in its review: `typeset -ru x=abc; typeset -i x` is
+  `typeset -ir x=0` in zsh, `read-only variable` in jfsh; `typeset -p`
+  of a `typeset -T` pair doesn't show `-T` (M15c).
+- `$REPORTTIME`/`$REPORTMEMORY` are looked up (two hash lookups) for each
+  pipeline to decide whether to watch it; negligible next to a fork, so
+  not cached.
+- `autoload -w` (which an M7 note put here) needs `.zwc` files, and
+  jfsh has no `zcompile`: `autoload -w x` succeeds silently where zsh
+  says `can't open zwc file: x.zwc`.  Belongs with zcompile.
 
 **Specials**
 - `$IFS` as a parameter with zsh's default ` \t\n\0` (`echo "[$IFS]"`); jfsh splits

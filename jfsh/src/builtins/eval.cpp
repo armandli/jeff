@@ -126,7 +126,11 @@ opt<int> status_arg(vec<str>& args, ExecContext& ctx) {
 
 // What `functions` prints for an autoload function not yet loaded.
 str autoload_stub(const ExecContext& ctx, const str& name) {
-  return name + " () {\n\t# undefined\n\t" + autoload_stub_body(ctx, name) + "\n}";
+  str traced;
+  if (auto m = ctx.autoloads.find(name);
+      m != ctx.autoloads.end() and m->second.flags.find_first_of("tT") != str::npos)
+    traced = "# traced\n\t";
+  return name + " () {\n\t# undefined\n\t" + traced + autoload_stub_body(ctx, name) + "\n}";
 }
 
 }  // namespace
@@ -384,7 +388,7 @@ int builtin_functions(vec<str>& args, ExecContext& ctx) {
   // listusermathfunc): there are none, since jfsh can't define them yet;
   // _user_math_func asks when completing in $(( )).
   if (a2.size() == 2 and (a2[1] == "-M" or a2[1] == "+M")) return 0;
-  if (not parse_options(a2, "mukzU", "x", o, true)) return 1;
+  if (not parse_options(a2, "mukzUtT", "x", o, true)) return 1;
   // -x N: N spaces for each level of indentation (0: none), as zsh's
   // printshfuncexpand.
   opt<s::size_t> indent;
@@ -427,6 +431,62 @@ int builtin_functions(vec<str>& args, ExecContext& ctx) {
     if (not ctx.disabled_functions.contains(name)) all.push_back(name);
   s::sort(all.begin(), all.end());
   all.erase(s::unique(all.begin(), all.end()), all.end());
+  // -t / -T (+t / +T): tracing on (off) for the functions named, or with
+  // no names a listing of those traced so (zsh's PM_TAGGED and
+  // PM_TAGGED_LOCAL).
+  auto bits = [&](bool t, bool T) {
+    return static_cast<s::uint8_t>((t ? FN_TRACED : 0) | (T ? FN_TRACED_LOCAL : 0));
+  };
+  s::uint8_t on  = bits(o.has('t'), o.has('T'));
+  s::uint8_t off = bits(o.has_plus('t'), o.has_plus('T'));
+  auto trace_of = [&](const str& name) -> s::uint8_t {
+    if (auto fn = ctx.functions.find(name); fn != ctx.functions.end()) return fn->second->trace;
+    if (auto m = ctx.autoloads.find(name); m != ctx.autoloads.end())
+      return bits(m->second.flags.find('t') != str::npos, m->second.flags.find('T') != str::npos);
+    return 0;
+  };
+  auto set_trace = [&](const str& name) {
+    s::uint8_t t = static_cast<s::uint8_t>((trace_of(name) | on) & ~off);
+    if (auto fn = ctx.functions.find(name); fn != ctx.functions.end()) {
+      fn->second->trace = t;
+    } else if (auto m = ctx.autoloads.find(name); m != ctx.autoloads.end()) {
+      // The letters stay in zsh's "UtTkzc" order.
+      str flags;
+      for (char c : strv("UtTkzc"))
+        if (c == 't' ? (t & FN_TRACED) : c == 'T' ? (t & FN_TRACED_LOCAL)
+                                                   : m->second.flags.find(c) != str::npos)
+          flags += c;
+      m->second.flags = s::move(flags);
+    }
+  };
+  if (on | off) {
+    if (requested.empty()) {
+      s::uint8_t want = on | off;
+      names_only = names_only or off;
+      vec<str> traced;
+      for (const auto& n : all)
+        if ((trace_of(n) & want) == want) traced.push_back(n);
+      all = s::move(traced);
+    } else {
+      int rc = 0;
+      for (const auto& r : requested) {
+        bool any = false;
+        if (o.has('m')) {
+          auto pat = CompiledPattern::compile(r);
+          for (const auto& n : all)
+            if (pat.matches(n)) {
+              set_trace(n);
+              any = true;
+            }
+        } else if (s::binary_search(all.begin(), all.end(), r)) {
+          set_trace(r);
+          any = true;
+        }
+        if (not any) rc = 1;
+      }
+      return rc;
+    }
+  }
   auto print = [&](const str& name) {
     if (names_only) {
       s::printf("%s\n", name.c_str());

@@ -110,9 +110,15 @@ Executor::Executor(ExecContext& ctx) : mCtx(ctx) {
   set_pattern_options(&mCtx.opts);
   set_pattern_params(&mCtx.params);
   set_pattern_disables(&mCtx.pattern_disables);
+  // A timed or watched job that wasn't done when its pipeline returned.
+  mCtx.jobs.on_remove = [this](Job& j) {
+    JobTiming t{s::move(j.timing), 0, (j.flags & JOB_TIMED) != 0};
+    report_job_times(t, true);
+  };
 }
 
 Executor::~Executor() {
+  mCtx.jobs.on_remove = nullptr;
   if (mCtx.zle == mOwnZle.get()) mCtx.zle = nullptr;
   if (WarnCtx == &mCtx) {
     WarnCtx = mPrevWarnCtx;
@@ -1114,7 +1120,8 @@ int Executor::exec_list(ExecState& es, ExecFlags flags) {
       // A lone pipeline (no && || !) is exec'd by the child itself, so the
       // job's pid is the command's own.
       WordCode    sl   = es.peek();
-      bool        lone = (wc_sublist_flags(sl) & (WC_SUBLIST_TYPE | WC_SUBLIST_NOT))
+      bool        lone = (wc_sublist_flags(sl) & (WC_SUBLIST_TYPE | WC_SUBLIST_NOT
+                                                  | WC_SUBLIST_TIMED | WC_SUBLIST_TIMED_NOT))
                          == WC_SUBLIST_END;
       // A lone pipeline's stages are forked straight from the shell, so
       // $! is the last one, as in zsh.
@@ -1157,12 +1164,20 @@ int Executor::exec_list(ExecState& es, ExecFlags flags) {
         p.text   = text;
         p.status = ProcStatus::Running;
         mCtx.jobs.add_process(jid, s::move(p));
+        // $REPORTTIME: reported when it is removed.
+        if (reporting()) {
+          watch_child(pid);
+          mCtx.jobs.get(jid)->get().timing.emplace_back(pid, text);
+        }
         mCtx.last_bg_pid = pid;
         // On the terminal, with job control only, as zsh (`[1] 4242`).
         if (job_control()) write_tty("[" + s::to_string(jid) + "] " + s::to_string(pid) + "\n");
         rc = mCtx.last_exit = 0;
       }
     } else {
+      // The last list of a forked child's own commands: zsh execs its last
+      // command in place of the child (see mExecLastNext).
+      mFinalList = (wc_list_flags(w) & WC_LIST_END) and mPlineDepth + 1 == mChildTopDepth;
       rc = exec_sublist(es, flags);
     }
     es.pc = end;
@@ -1260,6 +1275,7 @@ void Executor::on_command_error(int rc) {
 int Executor::exec_sublist(ExecState& es, ExecFlags flags) {
   int  rc   = 0;
   bool skip = false;
+  bool final_list = s::exchange(mFinalList, false);
   // A failed autoload's mark lasts as long as the error it came with: a
   // command run with no error pending starts without it.
   if (not mCtx.aborting) mCtx.lookup_error = false;
@@ -1271,14 +1287,25 @@ int Executor::exec_sublist(ExecState& es, ExecFlags flags) {
     if (not skip) {
       // Only the last pipeline of a && / || chain, not negated, can set
       // off ZERR and ERR_EXIT; everything the others run is exempt.
+      // (`time ! cmd` negates inside the timed command: no exemption.)
       bool exempt = type != WC_SUBLIST_END or (f & WC_SUBLIST_NOT);
       bool counts = failure_counts(*es.prog, es.pc);
       auto runs   = mCtx.code_runs;
       mCtx.err_reported = false;
       if (exempt) { ++mCtx.noerrexit; ++mCtx.noerrreturn; }
       mSimpleSublist = f & WC_SUBLIST_SIMPLE;
+      mTimeNext = f & WC_SUBLIST_TIMED;
+      mExecLastNext = final_list and type == WC_SUBLIST_END
+                      and not (f & (WC_SUBLIST_NOT | WC_SUBLIST_TIMED));
       rc = exec_pline(es, static_cast<ExecFlags>(flags & ~EF_NOERRCHECK));
       if (exempt) { --mCtx.noerrexit; --mCtx.noerrreturn; }
+      // `time ! pipeline`, inside the `time`.
+      if ((f & WC_SUBLIST_TIMED_NOT) and not mCtx.lookup_failing()) {
+        rc = (rc == 0) ? 1 : 0;
+        if (mCtx.returning) mCtx.return_val = rc;
+      }
+      // The `time` is zsh's command of its own: $pipestatus is its status.
+      if (f & WC_SUBLIST_TIMED) mCtx.pipestatus.assign(1, rc);
       // A TRAPxxx's abort leaves its status, or whatever came after it, in
       // $?: what an enclosing { }, if, loop or function returns doesn't
       // replace it, as zsh's lastval.
@@ -1321,6 +1348,105 @@ int Executor::exec_sublist(ExecState& es, ExecFlags flags) {
 // pipeline before `&`) every stage forks from the shell, and $! is the
 // last one.
 int Executor::exec_pline(ExecState& es, ExecFlags flags) {
+  bool timed = s::exchange(mTimeNext, false);
+  bool exec_last = s::exchange(mExecLastNext, false);
+  struct Depth {
+    explicit Depth(int& count) : d(count) { ++d; }
+    ~Depth() { --d; }
+    Depth(const Depth&) = delete;
+    Depth& operator=(const Depth&) = delete;
+    int& d;
+  } depth{mPlineDepth};
+  // `time` alone times the shell.
+  if (timed and wc_pipe_count(es.peek()) == 0) {
+    es.fetch();
+    print_shell_times(mCtx.params);
+    return 0;
+  }
+  // A forked child's last command, which zsh would exec in its place
+  // (no job of its own: what it used is the child's, reported by the
+  // parent), isn't reported.
+  bool exec_in_place = exec_last and wc_pipe_count(es.peek()) == 1;
+  bool watch = timed or (not exec_in_place and reporting());
+  if (not watch) return exec_pline_stages(es, flags);
+  mJobTimings.push_back(JobTiming{{}, mPlineDepth, timed});
+  int rc = exec_pline_stages(es, flags);
+  JobTiming t = s::move(mJobTimings.back());
+  mJobTimings.pop_back();
+  report_job_times(t);
+  return rc;
+}
+
+bool Executor::reporting() const {
+  // (The thresholds are read when the job is done, as zsh's.)
+  for (strv name : {"REPORTTIME", "REPORTMEMORY"})
+    if (auto p = mCtx.params.lookup(name); p and p->get().is_set()) return true;
+  return false;
+}
+
+s::int64_t Executor::report_threshold(strv name) {
+  auto p = mCtx.params.lookup(name);
+  if (not p or not p->get().is_set()) return -1;
+  if (p->get().is_integer()) return p->get().integer();
+  // A string is an expression (zsh's getintvalue); an error is reported
+  // and counts as 0.
+  auto v = math_eval(p->get().scalar(), mCtx.params, math_options(mCtx),
+                     &mCtx.modules.math_funcs());
+  if (not v) zwarn(v.error().message);
+  return v ? v->as_int() : 0;
+}
+
+void Executor::note_job_process(Pid pid, str text, bool stage) {
+  if (not timing_job()) return;
+  JobTiming& t = mJobTimings.back();
+  // zsh names a command forked from the shell only in a timed job or
+  // under job control, and never in a function (execcmd's `!sfcontext`;
+  // a trap's string has none).
+  if (not stage and (not (t.timed or job_control()) or mCtx.func_depth > 0)) text.clear();
+  watch_child(pid);
+  t.procs.emplace_back(pid, s::move(text));
+}
+
+void Executor::report_job_times(JobTiming& t, bool removed) {
+  if (t.procs.empty()) return;
+  // A job not done yet (stopped, or in the background) is reported when it
+  // is removed, as zsh's update_job does.
+  bool done = s::all_of(t.procs.begin(), t.procs.end(),
+                        [](const auto& p) { return child_ended(p.first); });
+  if (not done and not removed) {
+    for (int id : mCtx.jobs.ids()) {
+      Job& j = mCtx.jobs.get(id)->get();
+      if (s::any_of(j.procs.begin(), j.procs.end(),
+                    [&](const Process& p) { return p.pid == t.procs.front().first; })) {
+        j.timing = s::move(t.procs);
+        if (t.timed) j.flags |= JOB_TIMED;
+        return;
+      }
+    }
+  }
+  vec<s::pair<ChildUsage, str*>> used;
+  for (auto& [pid, text] : t.procs)
+    if (auto u = take_child_usage(pid); u and u->ended) used.emplace_back(*u, &text);
+  if (used.empty()) return;
+  bool report = t.timed;
+  if (not report and removed and mEditing) return;
+  // zsh's should_report_time: the first process's whole seconds of CPU
+  // time against $REPORTTIME, its largest size against $REPORTMEMORY.
+  const struct rusage& first = used.front().first.ru;
+  if (not report)
+    if (s::int64_t rt = report_threshold("REPORTTIME"); rt >= 0) {
+      rt -= first.ru_utime.tv_sec + first.ru_stime.tv_sec;
+      if (first.ru_utime.tv_usec + first.ru_stime.tv_usec >= 1000000) --rt;
+      report = rt <= 0;
+    }
+  if (not report)
+    if (s::int64_t rm = report_threshold("REPORTMEMORY"); rm >= 0)
+      report = first.ru_maxrss / 1024 > rm;
+  if (not report) return;
+  for (auto& [u, text] : used) print_times(mCtx.params, u.end - u.start, u.ru, *text);
+}
+
+int Executor::exec_pline_stages(ExecState& es, ExecFlags flags) {
   s::size_t pipe_pc = es.pc;
   WordCode w     = es.fetch();  // WC_PIPE
   WordCode n     = wc_pipe_count(w);
@@ -1458,6 +1584,9 @@ int Executor::exec_pline(ExecState& es, ExecFlags flags) {
     if (i) text += " | ";
     text += texts[i];
   }
+  if (timing_job())
+    for (s::size_t i = 0; i < pids.size(); ++i)
+      note_job_process(pids[i], i < texts.size() ? texts[i] : str{}, true);
   auto add_process = [&](int jid, s::size_t i, pid_t pid) {
     Process p;
     p.pid    = pid;
@@ -1481,11 +1610,14 @@ int Executor::exec_pline(ExecState& es, ExecFlags flags) {
     }
     return 0;
   }
-  int jid = mCtx.jobs.alloc(pgid, jc ? +JOB_PGRP : 0, s::move(text), false);
+  bool timed = timing_job() and mJobTimings.back().timed;
+  int jid = mCtx.jobs.alloc(pgid, (jc ? +JOB_PGRP : 0) | (timed ? +JOB_TIMED : 0), s::move(text),
+                            false);
   for (s::size_t i = 0; i < pids.size(); ++i) add_process(jid, i, pids[i]);
 
   // The last stage, in the shell with its stdin from the last pipe.
   PipeLast last;
+  if (timing_job() and not texts.empty()) last.text = texts.back();
   int last_rc = 0;
   if (not fork_last) {
     SavedFds in;
@@ -1530,7 +1662,7 @@ int Executor::exec_pline(ExecState& es, ExecFlags flags) {
       int status = 0;
       while (not p.done()) {
         mCtx.signals.let_kept_through(true);
-        pid_t got = ::waitpid(p.pid, &status, 0);
+        pid_t got = wait_child(p.pid, &status, 0);
         mCtx.signals.let_kept_through(false);
         if (got > 0) {
           mCtx.jobs.update(got, status);
@@ -2217,6 +2349,12 @@ int Executor::exec_funcdef(ExecState& es, WordCode head) {
     // $_ is its last argument, as for any command.
     mCtx.underscore = args->empty() ? str{} : args->back();
     args->insert(args->begin(), "(anon)");
+    // Traced as a command of that name with its arguments, as zsh's.
+    if (mCtx.opts.xtrace()) {
+      str traced;
+      for (const auto& w : *args) traced += (traced.empty() ? "" : " ") + trace_quote(w);
+      trace_text(traced);
+    }
     return call_function(body, *args);
   }
   // The names are expanded as words, as zsh's execfuncdef does: `'if'()`
@@ -3758,6 +3896,10 @@ static Result<void> set_numeric(ExecContext& ctx, Param& p, const Assignment& a)
   }
   // $SECONDS, $RANDOM, …: their setter decides what the value means.
   if (p.handlers) return ctx.params.set_scalar(a.name, s::to_string(n.as_int()));
+  // typeset -L/-R/-Z with no width take the first value's length, as
+  // written (zsh's assignstrvalue).
+  if ((p.flags & PM_PADDED) and p.width == 0 and not a.append)
+    p.width = static_cast<int>(a.value.size());
   if (p.is_float()) {
     p.set(n.as_float());
   } else {
@@ -4225,6 +4367,7 @@ static Result<void> prefix_param(ParamTable& params, const str& name, bool expor
     p = &params.assign(name, s::move(value), o.flags & ~drop);
     if (handlers) p->handlers = s::move(handlers);
     p->base = o.base;
+    p->width = o.width;
     // It stands for the original, so `typeset -p` in a function says -g
     // just when it would for that one.
     p->scope = level;
@@ -4458,6 +4601,21 @@ int Executor::call_function(const ProgRef& body,
     mCtx.opts.apply_sticky(*body->sticky);
   }
   mCtx.opts.unset(OPT_PRINTEXITVALUE);
+  // functions -t / -T (zsh's doshfunc): XTRACE on in a traced function;
+  // off in one a -T function calls, but an anonymous one, which is traced
+  // as it is.
+  s::uint8_t trace = body->trace;
+  if (trace) {
+    mCtx.opts.set(OPT_XTRACE);
+  } else if (mFuncTrace & FN_TRACED_LOCAL) {
+    if (args[0] == "(anon)") trace = FN_TRACED_LOCAL;
+    else                     mCtx.opts.unset(OPT_XTRACE);
+  }
+  struct TraceScope {
+    s::uint8_t& current;
+    s::uint8_t  saved;
+    ~TraceScope() { current = saved; }
+  } trace_scope{mFuncTrace, s::exchange(mFuncTrace, trace)};
   if (mCtx.opts.get(OPT_FUNCTIONARGZERO)) mCtx.arg0 = args[0];
   // Outside a trap, an EXIT trap set before the call is put away for it.
   bool in_trap = mTrapDepth > 0;
@@ -4808,6 +4966,8 @@ pid_t Executor::fork_command(ExecFlags flags, ChildKind kind) {
   PipeLast* last = (flags & EF_PIPELAST) ? mPipeLast : nullptr;
   pid_t pid = fork_child(0, true, kind);
   if (pid > 0 and last) last->pid = pid;
+  if (pid > 0 and timing_job())
+    note_job_process(pid, last ? last->text : current_job_text(), false);
   return pid;
 }
 
@@ -4815,7 +4975,9 @@ int Executor::wait_command(pid_t pid) {
   if (mPipeLast and mPipeLast->pid == pid) return 0;
   if (job_control()) {
     Pid pgid = mChildPgid > 0 ? mChildPgid : pid;
-    int jid = mCtx.jobs.alloc(pgid, JOB_PGRP, current_job_text(), false);
+    bool timed = timing_job() and mJobTimings.back().timed;
+    int jid = mCtx.jobs.alloc(pgid, JOB_PGRP | (timed ? +JOB_TIMED : 0), current_job_text(),
+                              false);
     Process p;
     p.pid = pid;
     mCtx.jobs.add_process(jid, s::move(p));
@@ -4824,7 +4986,7 @@ int Executor::wait_command(pid_t pid) {
   int status = 0;
   for (;;) {
     mCtx.signals.let_kept_through(true);
-    pid_t got = ::waitpid(pid, &status, 0);
+    pid_t got = wait_child(pid, &status, 0);
     mCtx.signals.let_kept_through(false);
     if (got >= 0) break;
     if (errno != EINTR) {
@@ -5092,6 +5254,8 @@ bool Executor::load_autoload(const str& name) {
     (*prog)->sticky = stub_sticky;
     (*prog)->keeps_patterns = true;
     (*prog)->fresh_autoload = true;
+    (*prog)->trace = static_cast<s::uint8_t>((has('t') ? FN_TRACED : 0)
+                                             | (has('T') ? FN_TRACED_LOCAL : 0));
     mCtx.functions[name] = *prog;
     if (ksh_style) {
       (*prog)->run_after = true;
@@ -5162,6 +5326,10 @@ void Executor::fill_command_hash(bool keep) {
 
 void Executor::enter_child(ChildKind kind) {
   sigset_t keep = mCtx.signals.child_reset(kind, mCtx.opts.get(OPT_POSIXTRAPS));
+  // The parent's jobs' times aren't the child's; its own commands run at
+  // the next pipeline depth.
+  mJobTimings.clear();
+  mChildTopDepth = mPlineDepth + 1;
   mCtx.jobs.clear();
   mExitTrapRan = false;
   // A `[[ ]]` the child runs (in a command substitution of the parent's)
@@ -5373,8 +5541,13 @@ void Executor::scan_jobs() {
 
 // zsh's scanjobs as the prompt runs it too: every job change not
 // reported yet, on the terminal; the jobs reported done go.
-void Executor::report_jobs(bool background) {
+void Executor::report_jobs(bool background, bool editing) {
   if (not job_control()) return;
+  struct Editing {
+    bool& flag;
+    bool  saved;
+    ~Editing() { flag = saved; }
+  } scope{mEditing, s::exchange(mEditing, editing)};
   // (A done job reported already, by `wait`, goes too.)
   for (int id : mCtx.jobs.ids()) {
     auto found = mCtx.jobs.get(id);

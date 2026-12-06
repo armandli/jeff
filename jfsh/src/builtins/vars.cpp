@@ -21,6 +21,11 @@ namespace {
 // Attributes typeset can give a parameter, from its option letters.
 struct TypesetAttrs {
   opt<int>    base{};   // -i N (output base), -F N / -E N (digits)
+  // -L N, -R N, -Z N: the width each gave (the first of them that is on
+  // counts, as zsh's typeset_setwidth).
+  opt<int>    width_left{};
+  opt<int>    width_right{};
+  opt<int>    width_zero{};
   s::uint32_t on     = 0;   // PM_EXPORTED, PM_READONLY, PM_UPPER, PM_LOWER, …
   s::uint32_t off    = 0;
   char        type   = 0;   // 'a', 'A', 'i' or 'F'; 0 for scalar
@@ -303,8 +308,18 @@ static int typeset_one_param(strv cmd, strv arg, const TypesetAttrs& attrs,
     // RPS1 at the start, stays unset: `export RPS1`).
     p->set(str{});
   }
+  // A change of type makes a new parameter (zsh's typeset_single): the
+  // attributes not given now go, but read-only and exported.
+  if (not created and not (p->flags & PM_SPECIAL)
+      and ((attrs.type == 'a' and not p->is_array()) or (attrs.type == 'A' and not p->is_hash())
+           or (attrs.type == 'i' and not p->is_integer())
+           or (attrs.type == 'F' and not p->is_float()))) {
+    p->flags &= ~(PM_UPPER | PM_LOWER | PM_UNIQUE | PM_PADDED | PM_TAGGED | PM_HIDEVAL);
+    p->width = 0;
+  }
   s::uint32_t flags = (p->flags | attrs.on) & ~attrs.off;
   value = fold_case(s::move(value), flags);
+  auto value_size = static_cast<int>(value.size());
   int last_base = -1;
   auto math = [&](strv text) -> opt<MathNum> {
     MathOptions mo = math_options(ctx);
@@ -381,6 +396,17 @@ static int typeset_one_param(strv cmd, strv arg, const TypesetAttrs& attrs,
       }
   }
   p->flags = (p->flags | attrs.on) & ~attrs.off;
+  // -L/-R/-Z N set the width; a new parameter without N has none until a
+  // value gives it its length (zsh's typeset_setwidth, assignstrvalue).
+  if (attrs.on & PM_PADDED) {
+    opt<int> width = (attrs.on & PM_LEFT) and attrs.width_left     ? attrs.width_left
+                   : (attrs.on & PM_RIGHT_B) and attrs.width_right ? attrs.width_right
+                   : (attrs.on & PM_RIGHT_Z) and attrs.width_zero  ? attrs.width_zero
+                                                                   : s::nullopt;
+    if (width) p->width = *width;
+    else if (created) p->width = 0;
+  }
+  if (has_value and (p->flags & PM_PADDED) and p->width == 0) p->width = value_size;
   // The base or digits given stay until another is; a parameter that
   // becomes an integer or a float starts from the default.
   if (attrs.base) p->base = *attrs.base;
@@ -390,6 +416,9 @@ static int typeset_one_param(strv cmd, strv arg, const TypesetAttrs& attrs,
   // (`typeset -i x=16#ff` is 16#FF).
   if (has_value and p->is_integer() and p->base == 0 and last_base >= 2) p->base = last_base;
   if ((p->flags & PM_UNIQUE) and p->is_array()) p->set(unique(p->array()));
+  // A named directory follows the value, as an assignment's does.
+  if (has_value and p->is_scalar() and not p->handlers and ctx.params.tracks_named_dir(*p))
+    if (auto* v = s::get_if<str>(&p->value)) ctx.params.named_dir_hook(*p, v);
   if (posix_unset) p->flags |= PM_UNSET;
   return 0;
 }
@@ -404,8 +433,9 @@ bool ro_by_design(const Param& p) {
 }
 
 // The attributes of `p` in zsh's pmtypes order, each as `letter` (for
-// `typeset -p`) or `word` (for a bare `typeset`).  An export shows only
-// on a local, an array or an association (printparamnode).
+// `typeset -p`) or `word` (for a bare `typeset`), with the base or width
+// that follows it (0 for none).  An export shows only on a local, an
+// array or an association (printparamnode).
 template <typename Fn>
 void for_each_attr(const Param& p, Fn&& fn) {
   if (p.flags & PM_AUTOLOAD) fn(0, "undefined", 0);
@@ -414,9 +444,13 @@ void for_each_attr(const Param& p, Fn&& fn) {
   if (p.is_array())   fn('a', "array", 0);
   if (p.is_hash())    fn('A', "association", 0);
   if (p.scope > 0)    fn(0, "local", 0);
+  if (p.flags & PM_LEFT)     fn('L', "left justified", p.width);
+  if (p.flags & PM_RIGHT_B)  fn('R', "right justified", p.width);
+  if (p.flags & PM_RIGHT_Z)  fn('Z', "zero filled", p.width);
   if (p.flags & PM_LOWER)    fn('l', "lowercase", 0);
   if (p.flags & PM_UPPER)    fn('u', "uppercase", 0);
   if (p.is_readonly())       fn('r', "readonly", 0);
+  if (p.flags & PM_TAGGED)   fn('t', "tagged", 0);
   if (p.is_exported() and (p.scope > 0 or (p.flags & (PM_LOCAL | PM_ARRAY | PM_HASH))))
     fn('x', "exported", 0);
   if (p.flags & PM_UNIQUE)   fn('U', "unique", 0);
@@ -621,7 +655,7 @@ int typeset_common(vec<str>& args, ExecContext& ctx, strv implied) {
         if (on) (c == 'E' ? attrs.on : attrs.off) |= PM_EFLOAT;
         return true;
       case 'g': attrs.global = on; return true;
-      case 'p': attrs.print = on; return true;
+      case 'p': attrs.print = true; return true;   // +p too, as zsh's OPT_ISSET
       // ±m and ±f both mean it; +f lists the names only.
       case 'm': attrs.pattern = true; return true;
       case 'f': attrs.functions = true; attrs.names_only |= not on; return true;
@@ -633,8 +667,12 @@ int typeset_common(vec<str>& args, ExecContext& ctx, strv implied) {
       case 'U': (on ? attrs.on : attrs.off) |= PM_UNIQUE;   return true;
       case 'H': (on ? attrs.on : attrs.off) |= PM_HIDEVAL;  return true;
       case 'h': (on ? attrs.on : attrs.off) |= PM_HIDE;     return true;
-      // Accepted, no effect yet: -t tags, -k and -z are for functions.
-      case 't': case 'k': case 'z': attrs.no_list = on; return true;
+      case 'L': (on ? attrs.on : attrs.off) |= PM_LEFT;     return true;
+      case 'R': (on ? attrs.on : attrs.off) |= PM_RIGHT_B;  return true;
+      case 'Z': (on ? attrs.on : attrs.off) |= PM_RIGHT_Z;  return true;
+      case 't': (on ? attrs.on : attrs.off) |= PM_TAGGED;   return true;
+      // Accepted, no effect: -k and -z are for functions.
+      case 'k': case 'z': attrs.no_list = on; return true;
       default:  return false;
     }
   };
@@ -646,43 +684,51 @@ int typeset_common(vec<str>& args, ExecContext& ctx, strv implied) {
     if (a == "--") { ++i; break; }
     if (a == "+") { attrs.names_only = true; continue; }
     if (a.size() < 2 or (a[0] != '-' and a[0] != '+')) break;
-    for (s::size_t k = 1; k < a.size(); ++k) {
+    auto is_digit = [](char c) { return s::isdigit(static_cast<unsigned char>(c)) != 0; };
+    auto digit = [&](strv t) { return not t.empty() and is_digit(t[0]); };
+    // `-5` is no option but a name (zsh's execbuiltin), and `--x` is `-x`.
+    if (is_digit(a[1])) break;
+    for (s::size_t k = a[0] == '-' and a[1] == '-' ? 2 : 1; k < a.size(); ++k) {
       if (a[0] == '+') plus += a[k];
       if (not apply(a[k], a[0] == '-')) {
         zwarnnamf(cmd, "bad option: %c%c", a[0], a[k]);
         return 1;
       }
-      // -p takes an optional number, attached or as the next word: 1 puts
-      // array elements on lines of their own (zsh's PRINT_LINE).
-      if (a[0] == '-' and a[k] == 'p') {
-        str n = a.substr(k + 1);
-        if (n.empty() and i + 1 < args.size() and not args[i + 1].empty()
-            and s::isdigit(static_cast<unsigned char>(args[i + 1][0])))
-          n = args[++i];
-        if (n.empty()) continue;
-        if (n != "0" and n != "1") return builtin_error(cmd, "bad argument to -p: " + n);
-        attrs.lines = n == "1";
-        break;
-      }
-      // -i, -F and -E take a number, attached (`-F2`) or as the next word.
-      if (a[0] != '-' or (a[k] != 'i' and a[k] != 'F' and a[k] != 'E')) continue;
-      auto number = [](strv t) {
-        return not t.empty() and s::all_of(t.begin(), t.end(), [](char c) {
-          return s::isdigit(static_cast<unsigned char>(c));
-        });
-      };
+      // -p, -i, -F, -E, -L, -R and -Z take a number (zsh's `:%`), with
+      // either sign: the rest of the word when it starts with a digit, or
+      // the next word when that does (the rest of this one then goes).
+      // It must be all digits.
+      if (strv("pFELRZi").find(a[k]) == strv::npos) continue;
       str digits = a.substr(k + 1);
-      if (not number(digits)) {
-        // A next word that starts as a number must be one, as in zsh.
-        bool next = k + 1 == a.size() and i + 1 < args.size();
-        if (next and not number(args[i + 1]) and not args[i + 1].empty()
-            and s::isdigit(static_cast<unsigned char>(args[i + 1][0])))
-          return builtin_error(cmd, str(a[k] == 'i' ? "bad base value: " : "bad precision value: ")
-                                        + args[i + 1]);
-        if (not next or not number(args[i + 1])) continue;
+      if (not digit(digits)) {
+        if (i + 1 >= args.size() or not digit(args[i + 1])) continue;
         digits = args[++i];
       }
-      attrs.base = static_cast<int>(s::min(s::strtol(digits.c_str(), nullptr, 10), 9999L));
+      // 1 puts array elements on lines of their own (zsh's PRINT_LINE).
+      if (a[k] == 'p') {
+        if (digits != "0" and digits != "1")
+          return builtin_error(cmd, "bad argument to -p: " + digits);
+        attrs.lines = digits == "1";
+        break;
+      }
+      if (a[0] == '+') break;   // (a number for an attribute taken away)
+      bool base = strv("iFE").find(a[k]) != strv::npos;
+      if (not s::all_of(digits.begin(), digits.end(), is_digit)) {
+        strv what = a[k] == 'i' ? "bad base value: "
+                  : base        ? "bad precision value: "
+                                : "bad width value: ";
+        return builtin_error(cmd, str(what) + digits);
+      }
+      if (base) {
+        attrs.base = static_cast<int>(s::min(s::strtol(digits.c_str(), nullptr, 10), 9999L));
+        break;
+      }
+      // An int, as zsh keeps it (a larger one wraps).
+      auto width = static_cast<int>(
+          static_cast<s::uint32_t>(s::strtoull(digits.c_str(), nullptr, 10)));
+      if (a[k] == 'L')      attrs.width_left  = width;
+      else if (a[k] == 'R') attrs.width_right = width;
+      else                  attrs.width_zero  = width;
       break;
     }
   }
@@ -690,6 +736,11 @@ int typeset_common(vec<str>& args, ExecContext& ctx, strv implied) {
   if ((attrs.on & PM_UPPER) and (attrs.on & PM_LOWER)) attrs.on &= ~(PM_UPPER | PM_LOWER);
   if (attrs.on & PM_UPPER) attrs.off |= PM_LOWER;
   if (attrs.on & PM_LOWER) attrs.off |= PM_UPPER;
+  // -L and -Z go together (left-justified, leading zeroes dropped); -R
+  // with either cancels both.
+  if (attrs.on & (PM_LEFT | PM_RIGHT_Z)) attrs.off |= PM_RIGHT_B;
+  if (attrs.on & PM_RIGHT_B) attrs.off |= PM_LEFT | PM_RIGHT_Z;
+  attrs.on &= ~(attrs.off & PM_PADDED);
   if (attrs.type == 'i' and attrs.base and (*attrs.base < 2 or *attrs.base > 36))
     return builtin_error(cmd, "invalid base (must be 2 to 36 inclusive): "
                                   + s::to_string(*attrs.base));
@@ -711,6 +762,9 @@ int typeset_common(vec<str>& args, ExecContext& ctx, strv implied) {
     // typeset -fu / -fU: autoload (-u and -U are their letters here).
     if (attrs.on & PM_UPPER)  fargs.emplace_back("-u");
     if (attrs.on & PM_UNIQUE) fargs.emplace_back("-U");
+    // typeset -ft / +ft: tracing.
+    if (attrs.on & PM_TAGGED)  fargs.emplace_back("-t");
+    if (attrs.off & PM_TAGGED) fargs.emplace_back("+t");
     fargs.insert(fargs.end(), names.begin(), names.end());
     return builtin_functions(fargs, ctx);
   }
