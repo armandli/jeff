@@ -6841,7 +6841,9 @@ opt<str> named_dir(const str& name, ExecContext& ctx) {
   }
   auto* pw = ::getpwnam(name.c_str());
   if (not pw) return s::nullopt;
-  str dir = pw->pw_dir;
+  // Under CHASE_LINKS a user's home is its real path (zsh's xsymlink).
+  str dir = ctx.opts.get(OPT_CHASELINKS) and pw->pw_dir[0] == '/'
+          ? Scan::chrealpath(pw->pw_dir, 'P') : str(pw->pw_dir);
   if (keep) named.add_user_dir(name, &dir, true, true);
   return dir;
 }
@@ -6850,6 +6852,18 @@ opt<str> named_dir(const str& name, ExecContext& ctx) {
 // Expander.
 // ---------------------------------------------------------------------------
 namespace {
+
+// Where the name of the `~` at text[p] ends: at a `/` (or, with
+// `colon`, a `:`), but `~[name]` runs to the first active `]` after it,
+// which may come past a `/` (zsh's filesubstr).
+s::size_t tilde_end(const Field& f, s::size_t p, bool colon) {
+  if (p + 2 < f.text.size() and f.text[p + 1] == '[' and f.unlit(p + 1))
+    for (s::size_t k = p + 2; k < f.text.size(); ++k)
+      if (f.text[k] == ']' and f.unlit(k)) return k + 1;
+  s::size_t end = p + 1;
+  while (end < f.text.size() and f.text[end] != '/' and not (colon and f.text[end] == ':')) ++end;
+  return end;
+}
 
 // `~`, `~+`, `~-`, `~user` at text[p] (unquoted); `end` bounds the name,
 // which may be quoted or come from an expansion (`~"root"`, `~$user`), as
@@ -6882,6 +6896,18 @@ Result<void> tilde_at(Field& f, s::size_t p, s::size_t end, ExecContext& ctx) {
     if (n >= stack.size())
       return s::unexpected(subst_error("not enough directory stack entries."));
     dir = name[0] == '-' ? stack[stack.size() - 1 - n] : stack[n];
+  } else if (name.size() >= 2 and name[0] == '[' and name.back() == ']' and f.unlit(p + 1)
+             and f.unlit(end - 1)) {
+    // `~[name]`: zsh_directory_name's `n` (its first word).
+    str inner = name.substr(1, name.size() - 2);
+    if (auto r = ctx.params.named_dirs().dynamic ? ctx.params.named_dirs().dynamic("n", inner)
+                                                  : opt<vec<str>>{};
+        r and not r->empty())
+      dir = (*r)[0];
+    if (not dir) {
+      if (not ctx.opts.nomatch() or not ctx.opts.get(OPT_EXEC)) return {};
+      return s::unexpected(subst_error("no directory expansion: ~[" + inner + "]"));
+    }
   } else {
     for (char c : name)
       if (not is_name_char(c) and c != '-' and c != '.') return {};
@@ -6955,9 +6981,7 @@ Result<Field> file_expand(const Field& from, bool assign, Expander& ex, ExecCont
     s::size_t before = f.text.size();
     s::size_t end    = p + 1;
     if (f.text[p] == '~') {
-      while (end < f.text.size() and f.text[end] != '/'
-             and not (colon_end and f.text[end] == ':'))
-        ++end;
+      end = tilde_end(f, p, colon_end);
       if (auto r = tilde_at(f, p, end, ctx); not r) return s::unexpected(r.error());
     } else if (f.text[p] == '=') {
       while (end < f.text.size() and not (colon_end and f.text[end] == ':')) ++end;
@@ -7006,9 +7030,7 @@ Result<Field> file_expand(const Field& from, bool assign, Expander& ex, ExecCont
 Result<void> tilde_expand(Field& f, ExecContext& ctx) {
   if (ctx.lookup_failing()) return {};   // none under errflag (a failed autoload)
   if (f.text.empty() or f.text[0] != '~' or not f.unlit(0)) return {};
-  s::size_t end = 1;
-  while (end < f.text.size() and f.text[end] != '/') ++end;
-  return tilde_at(f, 0, end, ctx);
+  return tilde_at(f, 0, tilde_end(f, 0, false), ctx);
 }
 
 }  // namespace

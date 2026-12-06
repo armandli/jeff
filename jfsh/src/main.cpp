@@ -16,6 +16,7 @@
 #include <jfsh/agent/agent.h>
 #include <jfsh/agent/provider.h>
 #include <jfsh/builtins/builtins.h>
+#include <jfsh/builtins/util.h>
 #include <jfsh/core/aliases.h>
 #include <jfsh/core/jobs.h>
 #include <jfsh/core/options.h>
@@ -51,6 +52,21 @@ namespace s = std;
 using jfsh::opt;
 using jfsh::str;
 using jfsh::vec;
+
+// HIST_NO_FUNCTIONS's test (zsh's should_ignore_line): the first command
+// of the line is a function definition on its own, in a list zsh's parser
+// makes Z_SIMPLE (run at once, one sublist, no redirection, `!` or `time`).
+bool defines_function(const jfsh::CompiledProgram& prog) {
+  const auto& pc = prog.prog;
+  if (pc.size() < 4 or jfsh::wc_code(pc[0]) != jfsh::WC_LIST
+      or (jfsh::wc_list_flags(pc[0]) & jfsh::WC_LIST_ASYNC))
+    return false;
+  s::uint32_t sub = jfsh::wc_sublist_flags(pc[1]);
+  return jfsh::wc_code(pc[1]) == jfsh::WC_SUBLIST
+     and (sub & jfsh::WC_SUBLIST_TYPE) == jfsh::WC_SUBLIST_END
+     and (sub & jfsh::WC_SUBLIST_SIMPLE) and jfsh::wc_code(pc[2]) == jfsh::WC_PIPE
+     and jfsh::wc_pipe_count(pc[2]) == 1 and jfsh::wc_code(pc[3]) == jfsh::WC_FUNCDEF;
+}
 
 // The System 1 router the options ask for:
 //   --router jeff       → local jeff-server HTTP client (default port 8765)
@@ -153,6 +169,10 @@ int main(int argc, char* argv[]) {
   // zsh's init_builtins: `repeat` is no reserved word outside zsh.
   if (inv.emulation != jfsh::OptionState::Emulation::ZSH)
     jfsh::Lexer::disable_reserved_word("repeat");
+  // A shell run set-user-ID or set-group-ID is PRIVILEGED (zsh's
+  // parseopts_setemulate), unless told otherwise.
+  bool set_id = ::getuid() != ::geteuid() or ::getgid() != ::getegid();
+  opts.assign(jfsh::OPT_PRIVILEGED, set_id);
   opts.assign(jfsh::OPT_INTERACTIVE,   interactive);
   opts.assign(jfsh::OPT_SHINSTDIN,     inv.shinstdin);
   // MONITOR needs a terminal: zsh's init_io turns it off when it finds none.
@@ -172,6 +192,8 @@ int main(int argc, char* argv[]) {
   // HASH_DIRS defaults to INTERACTIVE, as zsh's init sets it.
   opts.assign(jfsh::OPT_HASHDIRS,      interactive);
   for (auto [idx, on] : inv.options) opts.assign(idx, on);
+  // `+p` gives the IDs up, as unsetting it does.
+  if (set_id and not opts.get(jfsh::OPT_PRIVILEGED)) (void)jfsh::drop_privileges();
 
   for (char** ep = environ; ep and *ep; ++ep) {
     str env(*ep);
@@ -223,8 +245,9 @@ int main(int argc, char* argv[]) {
   // zsh/newuser (M11): an interactive shell with no user startup files
   // offers to write a starter ~/.jfshrc first, so the one it writes is
   // read straight away.
-  if (interactive and ctx.opts.get(jfsh::OPT_RCS) and ::isatty(STDIN_FILENO)
-      and jfsh::newuser_needed(ctx) and ctx.modules.require("zsh/newuser") == 0)
+  if (interactive and ctx.opts.get(jfsh::OPT_RCS) and not ctx.opts.get(jfsh::OPT_PRIVILEGED)
+      and ::isatty(STDIN_FILENO) and jfsh::newuser_needed(ctx)
+      and ctx.modules.require("zsh/newuser") == 0)
     (void)executor.exec_string("zsh-newuser-install");
 
   jfsh::StartupConfig startup;
@@ -271,16 +294,15 @@ int main(int argc, char* argv[]) {
     if (history.size() == 0) return;
     auto hist_opts = jfsh::history_options(ctx);
     history.set_options(hist_opts);
-    // Written line by line already, the history gets only what is left;
-    // with INC_APPEND_HISTORY_TIME alone the line that is exiting never
-    // finished, and is left out.
-    if (hist_opts.inc_append or hist_opts.share) {
-      if (ctx.hist_line and not hist_opts.share and not opts.get(jfsh::OPT_INCAPPENDHISTORY))
-        history.mark_written(ctx.hist_line);
-      (void)history.save(hist_opts.histfile, jfsh::HistSave::Incremental);
-      return;
-    }
-    (void)history.save(hist_opts.histfile);
+    // Written line by line already (INC_APPEND_HISTORY and the like), the
+    // history gets only what is left, the line that is exiting too; then
+    // the file is cut back to $SAVEHIST (zsh's zexit: a full savehistfile),
+    // but not when a signal ends the shell (HFILE_NO_REWRITE).  What fails
+    // is told.
+    if (auto r = history.save(hist_opts.histfile, jfsh::HistSave::Options, false,
+                              ctx.signal_exit);
+        not r)
+      jfsh::zwarn(r.error().message);
   };
   ctx.loop.save_history = write_history;
 
@@ -600,6 +622,10 @@ int main(int argc, char* argv[]) {
       // SHARE_HISTORY) only with $SAVEHIST, as zsh's savehistfile.
       str stored = history_text(line);
       ctx.hist_line = history.add(stored);
+      // Parsed now: zsh's hend sees the program (HIST_NO_FUNCTIONS).
+      auto prog = executor.parse_string(line, first_line, true);
+      if (prog and hist_opts.no_functions and ctx.hist_line and defines_function(**prog))
+        history.make_transient(ctx.hist_line);
       bool inc_append = not hist_opts.histfile.empty() and hist_opts.savehist > 0
           and (hist_opts.share or opts.get(jfsh::OPT_INCAPPENDHISTORY));
       if (inc_append and ctx.hist_line)
@@ -626,7 +652,7 @@ int main(int argc, char* argv[]) {
         // 7–8. The line is parsed, preexec sees it, then it runs; $? and
         // ZERR come from the executor.
         ctx.ran_jobs = false;
-        if (auto prog = executor.parse_string(line, first_line, true); not prog) {
+        if (not prog) {
           executor.report_parse_error(prog.error());
           ctx.last_exit = 1;
         } else {

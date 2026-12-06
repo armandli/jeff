@@ -974,27 +974,6 @@ int Executor::exec_simple_command(vec<str>&         args,
       if (fake_exec) mFakeExec = true;
       rc = call_function(body, args);
     } else {
-      // `typeset -r a=(…)`: the value goes in although -r was just given,
-      // and into a read-only one typeset made anew: of another type (zsh's
-      // typeset_single on a change of type) or a local hiding it.
-      constexpr s::uint32_t ARRAYS = PM_ARRAY | PM_HASH;
-      struct Before {
-        s::uint32_t kind  = 0;
-        int         scope = -1;
-        bool        readonly = false;
-        bool        hash     = false;   // a set association
-      };
-      vec<Before> before;
-      for (const auto& a : typeset_arrays) {
-        Before b;
-        if (auto p = mCtx.params.lookup(a.name)) {
-          b.kind     = p->get().flags & ARRAYS;
-          b.scope    = p->get().scope;
-          b.readonly = p->get().is_readonly();
-          b.hash     = p->get().is_set() and p->get().is_hash();
-        }
-        before.push_back(b);
-      }
       mTrapReturned = false;
       mTrapAbort.reset();
       mCtx.signal_in_builtin = false;
@@ -1005,11 +984,9 @@ int Executor::exec_simple_command(vec<str>&         args,
       if (fake_exec) mFakeExec = true;
       vec<ExecContext::TypesetArray> arrays;
       for (s::size_t k = 0; k < typeset_arrays.size(); ++k)
-        arrays.push_back({&typeset_arrays[k], typeset_array_tail[k], false});
+        arrays.push_back({&typeset_arrays[k], typeset_array_tail[k]});
       auto outer_arrays = s::exchange(mCtx.typeset_arrays, s::move(arrays));
       rc = mod_def ? BuiltinFn(defp->fn)(args, mCtx) : defp->fn(args, mCtx);
-      vec<bool> done;
-      for (const auto& t : mCtx.typeset_arrays) done.push_back(t.done);
       mCtx.typeset_arrays = s::move(outer_arrays);
       // A failed autoload of a parameter it set (`read exnosuch`): the
       // assignment failed, so the builtin did (zsh's setsparam returns NULL).
@@ -1061,31 +1038,6 @@ int Executor::exec_simple_command(vec<str>&         args,
       if (via_command and erred and not mCtx.hard_error) mCtx.aborting = mCtx.abort_line = false;
       mTrapReturned = false;
       mTrapAbort.reset();
-      for (s::size_t k = 0; k < typeset_arrays.size() and rc == 0; ++k) {
-        if (done[k]) continue;   // typeset assigned it
-        const auto& a = typeset_arrays[k];
-        auto p = mCtx.params.lookup(a.name);
-        const Before& b = before[k];
-        bool lift = p and p->get().is_readonly()
-                    and (not b.readonly or (p->get().flags & ARRAYS) != b.kind
-                         or p->get().scope != b.scope);
-        if (lift) p->get().flags &= ~PM_READONLY;
-        auto r = mCtx.params.set_array(a.name, a.elements, a.append);
-        if (lift) {
-          if (auto q = mCtx.params.lookup(a.name)) q->get().flags |= PM_READONLY;
-        }
-        if (not r) {
-          // As zsh's zerr in assignaparam: the command line ends; typeset
-          // fails when it kept the association (zsh's typeset_single gets
-          // nothing back), not for one it made.
-          zwarn(r.error().message);
-          auto q = mCtx.params.lookup(a.name);
-          if (b.hash and q and q->get().scope == b.scope)
-            rc = mCtx.last_exit = 1;
-          mCtx.aborting = true;
-          break;
-        }
-      }
     }
   }
   s::fflush(nullptr);
@@ -3306,11 +3258,14 @@ bool Executor::apply_redirects(const vec<Redirection>& redirs,
     }
     return place(fd, dst, output);
   };
+  // (A lock `zsystem flock` holds on it is no longer counted: zsh's
+  // zclose.)
   auto close_fd = [&](int dst) {
     if (not finish(dst)) return abandon();
     streams.erase(dst);
     saved.save(dst);
     ::close(dst);
+    s::erase(mCtx.flock_fds, dst);
     return true;
   };
   // `&>file`, `>&file`, `N>&file`: the file goes to N (1 by default) and
@@ -3352,6 +3307,7 @@ bool Executor::apply_redirects(const vec<Redirection>& redirs,
       if (::close(*fd) != 0)
         zwarnf("failed to close file descriptor %d: %s", *fd,
                errno_text(errno).c_str());
+      s::erase(mCtx.flock_fds, *fd);
       return true;
     }
     int fd = -1;
@@ -5690,6 +5646,7 @@ void Executor::untrapped_signal(int sig) {
       mCtx.exiting  = true;
       mCtx.exit_now = false;
       mCtx.exit_val = SIGALRM;
+      mCtx.signal_exit = true;
     }
   } else if (sig == SIGHUP) {
     // zsh's zexit(SIGHUP, …): the status is the signal's number, 1.
@@ -5697,6 +5654,7 @@ void Executor::untrapped_signal(int sig) {
     mCtx.exiting  = true;
     mCtx.exit_now = false;
     mCtx.exit_val = SIGHUP;
+    mCtx.signal_exit = true;
   }
 }
 

@@ -166,6 +166,35 @@ void install_special_params(ExecContext& ctx) {
     p.flags |= PM_NAMEDDIR;
     ctx.params.named_dirs().add_user_dir(p.name, value, false, autonamedirs);
   };
+  // zsh's subst_string_by_hook: zsh_directory_name, then each function of
+  // $zsh_directory_name_functions, until one returns 0 with $reply an
+  // array; $? stays as it was (doshfunc's noreturnval).
+  params.named_dirs().dynamic = [&ctx](strv how, strv arg) -> opt<vec<str>> {
+    auto run = [&](const str& fn) -> opt<vec<str>> {
+      auto it = ctx.functions.find(fn);
+      if (it == ctx.functions.end() and ctx.autoloads.contains(fn) and ctx.executor
+          and ctx.executor->load_autoload(fn))
+        it = ctx.functions.find(fn);
+      if (it == ctx.functions.end() or not ctx.executor) return s::nullopt;
+      ProgRef  body = it->second;
+      vec<str> args{fn, str(how), str(arg)};
+      int      last_exit  = ctx.last_exit;
+      vec<int> pipestatus = ctx.pipestatus;
+      int rc = ctx.executor->call_function(body, args);
+      ctx.last_exit  = last_exit;
+      ctx.pipestatus = s::move(pipestatus);
+      auto reply = ctx.params.lookup("reply");
+      if (rc != 0 or not reply or not reply->get().is_set() or not reply->get().is_array())
+        return s::nullopt;
+      return reply->get().array();
+    };
+    if (auto r = run("zsh_directory_name")) return r;
+    auto hooks = ctx.params.lookup("zsh_directory_name_functions");
+    if (not hooks or not hooks->get().is_array()) return s::nullopt;
+    for (const auto& fn : hooks->get().array())   // (a copy: the function may change it)
+      if (auto r = run(fn)) return r;
+    return s::nullopt;
+  };
 
   // $SECONDS: seconds since the shell started; assigning sets the count.
   // `typeset -F SECONDS` makes it count fractions of a second.
@@ -446,7 +475,10 @@ void install_special_params(ExecContext& ctx) {
   else if (sh_like) ps1 = ::geteuid() == 0 ? "# " : "$ ", ps2 = "> ";
   if (not params.lookup("PS1")) params.assign("PS1", ps1);
   if (not params.lookup("PS2")) params.assign("PS2", ps2);
-  if (not params.lookup("PS4")) params.assign("PS4", str(sh_like ? "+ " : "+%N:%i> "));
+  // (Under PRIVILEGED $PS4 isn't taken from the environment either:
+  // zsh's PM_DONTIMPORT_SUID.)
+  if (not params.lookup("PS4") or ctx.opts.get(OPT_PRIVILEGED))
+    params.assign("PS4", str(sh_like ? "+ " : "+%N:%i> "), PM_SCALAR);
   // $IFS isn't taken from the environment: zsh's has a NUL too, sh's and
   // ksh's not (setupvals).
   params.assign("IFS", sh_like ? str(" \t\n") : str(" \t\n\0", 4), PM_SCALAR);

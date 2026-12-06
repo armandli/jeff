@@ -95,8 +95,9 @@ struct Startup {
     if (not rcs() or not ctx().opts.get(OPT_GLOBALRCS)) return true;
     return source_if_exists(ex, cfg.sysconfdir + "/" + str(name));
   }
+  // The user's own files: not under PRIVILEGED (zsh's run_init_scripts).
   bool user(strv name, strv zsh_name) {
-    if (not rcs()) return true;
+    if (not rcs() or ctx().opts.get(OPT_PRIVILEGED)) return true;
     if (auto dir = zdotdir(ctx()); dir and not source_if_exists(ex, *dir + "/" + str(name)))
       return false;
     if (cfg.zsh_compat and rcs())
@@ -336,7 +337,8 @@ bool run_startup_files(Executor& ex, const StartupConfig& cfg) {
     return failed;
   }
   [&] {
-    // jfshenv is read even with NO_RCS, as zsh reads /etc/zshenv.
+    // jfshenv is read even with NO_RCS (or PRIVILEGED), as zsh reads
+    // /etc/zshenv.
     if (not source_if_exists(ex, cfg.sysconfdir + "/jfshenv")) return;
     if (not st.user(".jfshenv", ".zshenv")) return;
     if (o.login()) {
@@ -475,6 +477,9 @@ HistOptions history_options(const ExecContext& ctx) {
   h.verify        = o.get(OPT_HISTVERIFY);
   h.bang          = o.get(OPT_BANGHIST);
   h.csh_junkie    = o.get(OPT_CSHJUNKIEHISTORY);
+  h.expire_dups_first = o.get(OPT_HISTEXPIREDUPSFIRST);
+  h.lex_words     = o.get(OPT_HISTLEXWORDS);
+  h.save_by_copy  = o.get(OPT_HISTSAVEBYCOPY);
   h.comments      = o.get(OPT_INTERACTIVECOMMENTS);
   h.fcntl_lock    = true;
   // zsh's histcharssetfn: set (even empty) they are the characters, at

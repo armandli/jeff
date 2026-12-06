@@ -41,6 +41,9 @@ struct TypesetAttrs {
   // `export -p` / `readonly -p` under POSIX_BUILTINS (but in ksh
   // emulation): zsh's PRINT_POSIX_EXPORT / PRINT_POSIX_READONLY.
   char        posix_list = 0;      // 'x' or 'r'
+  // A name before this one failed (zsh's errflag): a number value is 0,
+  // as zsh's matheval gives under errflag.
+  bool        errflag = false;
 };
 
 str fold_case(str value, s::uint32_t flags) {
@@ -239,9 +242,30 @@ static int typeset_one_param(strv cmd, strv arg, const TypesetAttrs& attrs,
   }
   // Another type for one side of a user's tie (typeset -T) ends the tie,
   // the other side gone, as an unset does; this side is made anew.
-  if (type_change and (ep->flags & PM_TIED) and not (ep->flags & PM_SPECIAL)
-      and not ep->is_readonly()) {
-    if (auto r = ctx.params.unset(name); r) return typeset_one_param(cmd, arg, attrs, ctx);
+  // A read-only side stays read-only (and exported), its value carried
+  // to a number type; a read-only other side can't go (zsh's error from
+  // its unset, which leaves typeset's status 0 and the tie as it was).
+  if (type_change and (ep->flags & PM_TIED) and not (ep->flags & PM_SPECIAL)) {
+    auto partner = ctx.params.tied_partner(name);
+    auto other = partner ? ctx.params.lookup_raw(*partner) : s::nullopt;
+    if (other and other->get().is_readonly()) {
+      zwarnf("read-only variable: %s", partner->c_str());
+      ctx.aborting = true;
+      return 0;
+    }
+    if (not ep->is_readonly()) {
+      if (auto r = ctx.params.unset(name); r) return typeset_one_param(cmd, arg, attrs, ctx);
+    } else if (partner) {
+      TypesetAttrs made = attrs;
+      made.on |= ep->flags & (PM_READONLY | PM_EXPORTED) & ~attrs.off;
+      str made_arg(arg);
+      if (not has_value and not array_value and ep->is_scalar() and attrs.type != 'a'
+          and attrs.type != 'A')
+        made_arg = name + "=" + (ep->handlers and ep->handlers->get_scalar
+                                     ? ep->handlers->get_scalar() : ep->scalar());
+      existing->get().flags &= ~PM_READONLY;
+      if (auto r = ctx.params.unset(name); r) return typeset_one_param(cmd, made_arg, made, ctx);
+    }
   }
   Param* p = existing ? &existing->get() : nullptr;
   bool created = not p;   // made below: a new local (or global)
@@ -258,8 +282,11 @@ static int typeset_one_param(strv cmd, strv arg, const TypesetAttrs& attrs,
     // A private parameter is a special one in zsh (makeprivate).
     bool special = sp and (sp->get().scalar_special() or (sp->get().flags & PM_PRIVATE));
     bool integer = sp and sp->get().is_integer() and name != "SECONDS";
-    if (special and (attrs.type == 'a' or attrs.type == 'A' or string
-                     or (integer and attrs.type == 'F')))
+    // A special array ($path, $argv, $pipestatus) stays an array.
+    bool array = sp and (sp->get().flags & PM_SPECIAL) and sp->get().is_array();
+    if ((special and (attrs.type == 'a' or attrs.type == 'A' or string
+                      or (integer and attrs.type == 'F')))
+        or (array and attrs.type != 'a'))
       return builtin_error(cmd, name + ": can't change type of a special parameter");
   }
   if (not p) {
@@ -371,13 +398,17 @@ static int typeset_one_param(strv cmd, strv arg, const TypesetAttrs& attrs,
   value = fold_case(s::move(value), flags);
   auto value_size = static_cast<int>(value.size());
   int last_base = -1;
-  auto math = [&](strv text) -> opt<MathNum> {
+  auto math = [&](strv text) {
+    if (attrs.errflag) return MathNum::of(s::int64_t{0});
     MathOptions mo = math_options(ctx);
     mo.last_base = &last_base;
     auto v = math_eval(text, ctx.params, mo, &ctx.modules.math_funcs());
+    // A bad expression is zsh's zerr: the line ends, the parameter is 0
+    // and typeset doesn't fail for it.
     if (not v) {
       zwarn(v.error().message);
-      return s::nullopt;
+      ctx.aborting = true;
+      return MathNum::of(s::int64_t{0});
     }
     return *v;
   };
@@ -405,10 +436,9 @@ static int typeset_one_param(strv cmd, strv arg, const TypesetAttrs& attrs,
     case 'i':
     case 'F':
       if (has_value or (attrs.type == 'i' ? not p->is_integer() : not p->is_float())) {
-        auto v = math(has_value ? value : p->scalar());
-        if (not v) return 1;
-        if (attrs.type == 'i') p->set(v->as_int());
-        else                   p->set(v->as_float());
+        MathNum v = math(has_value ? value : p->scalar());
+        if (attrs.type == 'i') p->set(v.as_int());
+        else                   p->set(v.as_float());
         // A special one ($OPTIND) takes it through its setter too.
         if (has_value and p->handlers and p->handlers->set_scalar)
           p->handlers->set_scalar(p->scalar());
@@ -420,14 +450,13 @@ static int typeset_one_param(strv cmd, strv arg, const TypesetAttrs& attrs,
         p->set(str{});
       if (has_value) {
         if (p->is_integer() or p->is_float()) {
-          auto v = math(value);
-          if (not v) return 1;
+          MathNum v = math(value);
           // A special one (a local $TRY_BLOCK_ERROR) takes it through its
           // setter, which its getter reads back.
           if (p->handlers and p->handlers->set_scalar)
-            p->handlers->set_scalar(p->is_integer() ? s::to_string(v->as_int()) : p->scalar());
-          if (p->is_integer()) p->set(v->as_int());
-          else                 p->set(v->as_float());
+            p->handlers->set_scalar(p->is_integer() ? s::to_string(v.as_int()) : p->scalar());
+          if (p->is_integer()) p->set(v.as_int());
+          else                 p->set(v.as_float());
         } else if (created and p->is_array() and (p->flags & PM_SPECIAL)) {
           // A new local of a special array ($argv, $pipestatus) keeps its
           // type: the value is its one element.
@@ -652,7 +681,7 @@ int typeset_list(const TypesetAttrs& attrs, const vec<str>& patterns, ExecContex
 }
 
 // typeset -T SCALAR[=text] array [sep]: declares both and ties them; an
-// `array=(…)` value is given by the executor once this returns.
+// `array=(…)` value is assigned once they are tied.
 int typeset_tie(strv cmd, const vec<str>& names, const TypesetAttrs& attrs, ExecContext& ctx) {
   auto fail = [&](strv msg) {
     zwarnnam(cmd, msg);
@@ -664,6 +693,10 @@ int typeset_tie(strv cmd, const vec<str>& names, const TypesetAttrs& attrs, Exec
   str scalar = names[0].substr(0, eq);
   str array  = names[1].substr(0, names[1].find('='));
   if (scalar == array) return fail("can't tie a variable to itself: " + scalar);
+  if (eq != str::npos and not ctx.typeset_arrays.empty()) {
+    ctx.aborting = true;
+    return fail("only one tied parameter can have value: " + scalar);
+  }
   // zsh's zerrnam: the command line ends too.
   if (scalar.find('[') != str::npos or array.find('[') != str::npos) {
     ctx.aborting = true;
@@ -704,18 +737,46 @@ int typeset_tie(strv cmd, const vec<str>& names, const TypesetAttrs& attrs, Exec
     if (ctx.params.tied_partner(scalar) != array)
       return fail("can't tie already tied scalar: " + scalar);
   }
+  // -r goes on both sides once the scalar's value is in.
   TypesetAttrs plain = attrs;
   plain.tie = false;
   plain.type = 'a';
   plain.on &= PM_UNIQUE;
   if (typeset_one(cmd, array, plain, ctx) != 0) return 1;
   plain.type = 0;
-  plain.on = attrs.on;   // -U shows on the scalar too, as zsh's
+  plain.on = attrs.on & ~PM_READONLY;   // -U shows on the scalar too, as zsh's
   if (typeset_one(cmd, scalar, plain, ctx) != 0) return 1;
   auto p = ctx.params.lookup_raw(scalar);
   if (not p) return 1;
   ctx.params.tie(p->get(), array, sep);
   if (eq != str::npos) p->get().handlers->set_scalar(names[0].substr(eq + 1));
+  if (attrs.on & PM_READONLY) {
+    p->get().flags |= PM_READONLY;
+    if (auto a = ctx.params.lookup_raw(array)) a->get().flags |= PM_READONLY;
+  }
+  return 0;
+}
+
+// typeset_tie, then the array's value, `aa=(…)` (only one side can have
+// one), after the -r: zsh's assignaparam refuses it.
+int typeset_tie_assign(strv cmd, const vec<str>& names, const TypesetAttrs& attrs,
+                       ExecContext& ctx) {
+  if (int rc = typeset_tie(cmd, names, attrs, ctx); rc != 0) return rc;
+  for (const auto& t : ctx.typeset_arrays) {
+    const Assignment& a = *t.value;
+    auto p = ctx.params.lookup(a.name);
+    // (zsh's zerr from the assignment: the line ends, typeset's status 0.)
+    if (p and p->get().is_readonly()) {
+      zwarnf("read-only variable: %s", a.name.c_str());
+      ctx.aborting = true;
+      return 0;
+    }
+    if (auto r = ctx.params.set_array(a.name, a.elements, a.append); not r) {
+      zwarn(r.error().message);
+      ctx.aborting = true;
+      return 1;
+    }
+  }
   return 0;
 }
 
@@ -926,7 +987,7 @@ int typeset_common(vec<str>& args, ExecContext& ctx, strv implied) {
     // `export` lists them as `X=…`.
     return typeset_list(attrs, names, ctx);
   }
-  if (attrs.tie) return typeset_tie(cmd, names, attrs, ctx);
+  if (attrs.tie) return typeset_tie_assign(cmd, names, attrs, ctx);
   if (attrs.off & PM_TIED) {
     ctx.aborting = true;
     return builtin_error(cmd, "use unset to remove tied variables");
@@ -964,8 +1025,21 @@ int typeset_common(vec<str>& args, ExecContext& ctx, strv implied) {
   bool show = implied.empty() and not attrs.on and not attrs.off and not attrs.type
               and not attrs.off_array and not attrs.global and plus.empty()
               and not ctx.opts.get(OPT_TYPESETSILENT);
+  // After a name fails (zsh's errflag: each of typeset_single's errors
+  // is a zerr) the rest are still declared and assigned, silently, a
+  // number value as 0.
+  TypesetAttrs quiet = attrs;
+  quiet.errflag = true;
   for (s::size_t k = 0; k < names.size(); ++k) {
     const str& name = names[k];
+    bool errflag = rc != 0 or ctx.aborting;
+    const TypesetAttrs& one_attrs = errflag ? quiet : attrs;
+    bool was_silent = set_warn_silent(true);
+    set_warn_silent(was_silent or errflag);
+    struct Restore {
+      bool silent;
+      ~Restore() { set_warn_silent(silent); }
+    } restore{was_silent};
     // A name given an array value, `name=(…)`, isn't shown: the value is
     // assigned as the name is declared (zsh's typeset_single).
     ExecContext::TypesetArray* array = nullptr;
@@ -978,6 +1052,8 @@ int typeset_common(vec<str>& args, ExecContext& ctx, strv implied) {
         s::printf("%s\n", shell_quote(name).c_str());
         continue;
       }
+      // (Read through its getter: a tie's scalar, $PATH.)
+      if (p) (void)ctx.params.lookup(name);
       if (p and p->get().is_set()
           and (p->get().scope == ctx.params.local_scope() or ctx.params.local_scope() == 0)) {
         s::printf("%s=%s\n", shell_quote(name).c_str(), param_value_text(p->get()).c_str());
@@ -985,7 +1061,7 @@ int typeset_common(vec<str>& args, ExecContext& ctx, strv implied) {
       }
     }
     if (not array) {
-      if (typeset_one(cmd, name, attrs, ctx) != 0) rc = 1;
+      if (typeset_one(cmd, name, one_attrs, ctx) != 0) rc = 1;
       continue;
     }
     // An association that stays (in the scope it had) and refuses the
@@ -994,12 +1070,12 @@ int typeset_common(vec<str>& args, ExecContext& ctx, strv implied) {
     int hash_scope = before and before->get().is_set() and before->get().is_hash()
                    ? before->get().scope : -1;
     ctx.typeset_array = array;
-    int one = typeset_one(cmd, name, attrs, ctx);
+    int one = typeset_one(cmd, name, one_attrs, ctx);
     ctx.typeset_array = nullptr;
-    array->done = true;
-    if (one != 0) rc = 1;
-    // (Not after an error: the line ends.)
-    if (rc != 0 or ctx.aborting) continue;
+    if (one != 0) {
+      rc = 1;
+      continue;
+    }
     // Declared, and maybe -r: the value goes in all the same.
     const Assignment& a = *array->value;
     auto p = ctx.params.lookup(a.name);
@@ -1013,7 +1089,6 @@ int typeset_common(vec<str>& args, ExecContext& ctx, strv implied) {
       ctx.aborting = true;
       auto q = ctx.params.lookup(a.name);
       if (hash_scope >= 0 and q and q->get().scope == hash_scope) rc = 1;
-      return rc;
     }
   }
   // As in zsh, a name that can't be declared or assigned ends the command

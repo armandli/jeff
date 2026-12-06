@@ -771,6 +771,13 @@ struct LockFds {
   vec<int> fds;
 };
 
+// Takes `fd` out of `locks` and ExecContext::flock_fds, and closes it.
+void drop_lock(LockFds& locks, int fd, ExecContext& ctx) {
+  s::erase(locks.fds, fd);
+  s::erase(ctx.flock_fds, fd);
+  ::close(fd);
+}
+
 int zsystem_flock(strv nam, vec<str> args, ExecContext& ctx, LockFds& locks) {
   bool cloexec = true, unlock = false, readlock = false;
   double timeout = -1;
@@ -851,8 +858,7 @@ int zsystem_flock(strv nam, vec<str> args, ExecContext& ctx, LockFds& locks) {
     if (it == locks.fds.end())
       return mod_error(nam, "flock: file descriptor " + s::to_string(fd)
                                 + " not in use for locking");
-    locks.fds.erase(it);
-    ::close(fd);
+    drop_lock(locks, fd, ctx);
     return 0;
   }
   int flags = (readlock ? O_RDONLY : O_RDWR) | O_NOCTTY;
@@ -863,10 +869,7 @@ int zsystem_flock(strv nam, vec<str> args, ExecContext& ctx, LockFds& locks) {
   if (fd == -1) return 1;
   if (cloexec) ::fcntl(fd, F_SETFD, ::fcntl(fd, F_GETFD, 0) | FD_CLOEXEC);
   locks.fds.push_back(fd);
-  auto drop = [&] {
-    locks.fds.erase(s::find(locks.fds.begin(), locks.fds.end(), fd));
-    ::close(fd);
-  };
+  auto drop = [&] { drop_lock(locks, fd, ctx); };
   struct flock lck{};
   lck.l_type   = readlock ? F_RDLCK : F_WRLCK;
   lck.l_whence = SEEK_SET;
@@ -912,6 +915,8 @@ int zsystem_flock(strv nam, vec<str> args, ExecContext& ctx, LockFds& locks) {
       return mod_error(nam, "failed to lock file " + file + ": " + errno_text(err));
     }
   }
+  // (zsh's addlockfd, once locked.)
+  if (cloexec) ctx.flock_fds.push_back(fd);
   if (fdvar) (void)set_iparam(ctx, *fdvar, fd);
   return 0;
 }
@@ -980,9 +985,8 @@ void register_system_module(ModuleManager& mm) {
     };
     sp.handlers->get_elem = value;
     out.params = {"errnos", "sysparams"};
-    out.on_unload = [locks] {
-      for (int fd : locks->fds) ::close(fd);
-      locks->fds.clear();
+    out.on_unload = [locks, &ctx] {
+      while (not locks->fds.empty()) drop_lock(*locks, locks->fds.back(), ctx);
     };
   });
 }

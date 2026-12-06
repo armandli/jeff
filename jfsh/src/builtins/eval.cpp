@@ -34,6 +34,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -337,6 +338,17 @@ int builtin_autoload(vec<str>& args, ExecContext& ctx) {
   int rc = 0;
   for (s::size_t i = o.next; i < args.size(); ++i) {
     str name = args[i];
+    if (o.has('w') or o.has_plus('w')) {
+      // -w names a `.zwc` file (zsh's dump_autoload).  jfsh has no
+      // zcompile and can't read zsh's wordcode, so any file it opens is
+      // invalid to it; the status is the last file's, as zsh's.
+      str file = name.ends_with(".zwc") ? name : name + ".zwc";
+      int fd = ::open(file.c_str(), O_RDONLY | O_CLOEXEC);
+      if (fd >= 0) ::close(fd);
+      zwarnnam(args[0], (fd < 0 ? "can't open zwc file: " : "invalid zwc file: ") + file);
+      rc = 1;
+      continue;
+    }
     str path;
     if (auto slash = name.rfind('/'); slash != str::npos) {
       path = name;

@@ -200,6 +200,9 @@ struct ExecContext {
   s::int64_t try_error     = -1;
   s::int64_t try_interrupt = -1;
   bool hangup      = false; // SIGHUP reached an interactive shell
+  // The shell exits for a signal (SIGHUP, $TMOUT): zsh's ZEXIT_SIGNAL,
+  // whose history write appends without rewriting the file.
+  bool signal_exit = false;
   // Ctrl-C ended the command line: the terminal echoed ^C without a
   // newline, which the REPL then prints before the prompt.
   bool intr_echoed = false;
@@ -306,14 +309,18 @@ struct ExecContext {
   // While typeset and its variants run: the array values (`name=(…)`) of
   // their words, each with its word's place counted from the end (1 for
   // the last).  Typeset assigns one as it declares its word's name (it is
-  // `typeset_array` meanwhile) and marks it done; the rest are assigned
-  // once it returns.
+  // `typeset_array` meanwhile), or as `typeset -T` ties it; none is
+  // assigned otherwise (after a bad option, with -p, -f or -m).
   struct TypesetArray {
     const Assignment* value = nullptr;
     s::size_t         tail  = 0;
-    bool              done  = false;
   };
   vec<TypesetArray> typeset_arrays{};
+  // The descriptors `zsystem flock` holds locks on that are closed on exec
+  // (zsh's FDT_FLOCK, counted in fdtable_flocks): while there are any the
+  // last command doesn't run in place of the shell, which would let them
+  // go.  A redirection that closes one takes it out (zsh's zclose).
+  vec<int> flock_fds{};
   TypesetArray*     typeset_array = nullptr;
 
   vec<str> positional{};    // $1 … $N, also $@ $* $argv
@@ -685,8 +692,11 @@ protected:
   int exec_repeat  (ExecState& es, WordCode head);
   int exec_subsh   (ExecState& es, WordCode head, ExecFlags);
   // Whether the shell's last command (EF_EXITING) may run in its place:
-  // no trap is set that would still have to run (zsh's nsigtrapped).
-  bool runs_in_place() const noexcept { return not mCtx.signals.traps().any_trapped(); }
+  // no trap is set that would still have to run (zsh's nsigtrapped),
+  // nor a lock held (fdtable_flocks).
+  bool runs_in_place() const noexcept {
+    return not mCtx.signals.traps().any_trapped() and mCtx.flock_fds.empty();
+  }
   int exec_funcdef (ExecState& es, WordCode head);
   int exec_cond    (ExecState& es, WordCode head);
   int exec_cond_node(ExecState& es, WordCode head);

@@ -11,6 +11,7 @@
 #include <string_view>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include <jfsh/core/aliases.h>
 
@@ -52,6 +53,13 @@ struct NamedDirs {
   opt<Prefix> find_prefix(strv path, strv home) const;
   // `path` with that prefix as `~name`; `path` itself when none fits.
   str abbreviate(strv path, strv home) const;
+
+  // Dynamic named directories (zsh's subst_string_by_hook with
+  // zsh_directory_name and $zsh_directory_name_functions): called with
+  // `n` and a name for `~[name]`, `d` and a path for find_prefix; the
+  // $reply of the first function that succeeds, nullopt when none does.
+  // Set by the shell; empty, none is tried.
+  func<opt<vec<str>>(strv how, strv arg)> dynamic{};
 
 private:
   umap<str, Entry> mDirs;

@@ -19,6 +19,7 @@ add_executable(jfsh_tests
   exec_test.cpp
   glob_test.cpp
   history_test.cpp
+  privileged_test.cpp
   interactive_test.cpp
   jobs_test.cpp
   lexer_test.cpp
