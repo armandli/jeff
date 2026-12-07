@@ -53,8 +53,7 @@ bool set_scalar(ExecContext& ctx, const str& name, str value) {
 
 bool set_array(ExecContext& ctx, const str& name, vec<str> value) {
   if (auto r = ctx.params.set_array(name, s::move(value)); not r) {
-    zwarn(r.error().message);
-    ctx.aborting = ctx.abort_line = true;
+    ctx.assign_failed(r.error(), true);
     return false;
   }
   return true;

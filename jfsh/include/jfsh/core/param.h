@@ -6,12 +6,14 @@
 // integers, floats, arrays, associative arrays — is a Param.  Special params
 // ($?, $$, $!, $-, etc.) attach custom get/set/unset handlers.
 
+#include <cctype>
 #include <cstdint>
 
 #include <functional>
 #include <memory>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <variant>
@@ -64,6 +66,11 @@ enum ParamFlags : s::uint32_t {
   // A scalar `~name` found as a named directory (or any one under
   // AUTO_NAME_DIRS): its assignments keep the named directory in step.
   PM_NAMEDDIR  = 0x0200'0000,
+  // A named reference (zsh 5.10's typeset -n): its value is the name of
+  // the parameter it stands for (empty for a placeholder), `base` the scope
+  // that name was found in when it was set, and PM_UPPER (-u) has it look
+  // past its own scope.
+  PM_NAMEREF   = 0x0400'0000,
 };
 
 using ParamValue = s::variant<
@@ -118,7 +125,8 @@ struct Param {
   s::uint32_t flags    = PM_SCALAR | PM_UNSET;
   int         scope    = 0;
   // typeset -i N: the base the value is shown in; -F/-E N: the digits
-  // shown.  0 is the default (10, and 10 digits).
+  // shown.  0 is the default (10, and 10 digits).  A named reference's:
+  // the scope its name was found in (zsh's base).
   int         base     = 0;
   // typeset -L/-R/-Z N: the width padded to; 0 until a value sets it to
   // that value's length.
@@ -143,6 +151,14 @@ struct Param {
   bool is_integer()  const noexcept { return flags & PM_INTEGER; }
   bool is_float()    const noexcept { return flags & PM_FLOAT; }
   bool is_scalar()   const noexcept { return flags & PM_SCALAR; }
+  bool is_nameref()  const noexcept { return flags & PM_NAMEREF; }
+  // A named reference's name for the parameter it stands for; empty for a
+  // placeholder (or another parameter).
+  const str& refname() const noexcept {
+    static const str NONE;
+    auto* s = s::get_if<str>(&value);
+    return (flags & PM_NAMEREF) and s ? *s : NONE;
+  }
 
   // An integer or float renders as text: an integer in `base` (`16#FF`),
   // floats as `typeset -F` (`base` or 10 decimals) or, with PM_EFLOAT,
@@ -197,6 +213,34 @@ struct Param {
 };
 
 struct ParamTable {
+  // What an assignment to a name acts on: its parameter, or the one its
+  // named references stand for (a placeholder reference itself: the
+  // assignment makes it refer); with no parameter, the name to create
+  // (the last reference's, when they lead to a name not defined).  `lost`:
+  // a reference made with -u that finds nothing below its scope, which
+  // assignments fail on silently (zsh).
+  struct Target {
+    // A positional parameter's number (`0`, `2`, `02`): no parameter of
+    // the table.
+    bool positional() const noexcept {
+      return not param and not name.empty()
+         and s::isdigit(static_cast<unsigned char>(name[0]));
+    }
+
+    Param* param = nullptr;
+    str    name;
+    bool   lost  = false;
+  };
+  // While a NoRefs lives, the lookups don't follow named references
+  // (zsh's SCANPM_NONAMEREF): `${(!)ref}`.
+  struct NoRefs {
+    explicit NoRefs(ParamTable& t) noexcept : table{t} { ++table.mNoRefs; }
+    ~NoRefs() { --table.mNoRefs; }
+    NoRefs(const NoRefs&) = delete;
+    NoRefs& operator=(const NoRefs&) = delete;
+    ParamTable& table;
+  };
+
   // Look up by name, searching inner → outer scopes.
   optref<Param> lookup(strv name) noexcept;
 
@@ -205,12 +249,49 @@ struct ParamTable {
   // As lookup(), without running a special parameter's getter: for a
   // reader that wants the handlers, not the value.  lookup_raw also leaves
   // a module's PM_AUTOLOAD mark as it is; lookup_noget loads its module.
-  optref<Param> lookup_raw(strv name) noexcept;
+  optref<Param> lookup_raw(strv name) noexcept {
+    auto p = lookup_ref(name);
+    if (not p or not (p->get().flags & PM_NAMEREF) or mNoRefs > 0) return p;
+    return resolve_ref(p->get());
+  }
   optref<Param> lookup_noget(strv name) noexcept;
 
   // The parameter in the innermost scope only (for `local`), or in a
   // command's prefix scope above it.
   optref<Param> lookup_local(strv name) noexcept;
+
+  // lookup, lookup_raw and lookup_noget follow named references to what
+  // they stand for (zsh's getnode); lookup_local doesn't, nor lookup_ref:
+  // the innermost parameter called `name` itself (zsh's getnode2).
+  optref<Param> lookup_ref(strv name) noexcept;
+
+  // Follows named reference `ref` (zsh's resolve_nameref_rec): each name
+  // is found among the parameters of that name in the scope the reference
+  // was bound to (its `base`), or with PM_UPPER below the reference's own
+  // scope, and followed on while it is a set named reference.  `ref`
+  // itself when it is no named reference, is unset or a placeholder;
+  // `stop` when the chain comes back to it; null when the name isn't
+  // defined there, or with `keep_last` the last reference of the chain
+  // (but for PM_UPPER with nothing below).
+  optref<Param> resolve_ref(Param& ref, const Param* stop = nullptr,
+                            bool keep_last = false) noexcept;
+
+  // What an assignment to `name` acts on (see Target).
+  Target assign_target(strv name) noexcept;
+
+  // Makes named reference `ref` refer to `name` (zsh's assignstrvalue on
+  // one, then setscope): refused for a read-only reference or a name that
+  // can't be referred to, and for one that would refer back to `ref`
+  // (which then is unset).  WARN_NESTED_VAR warns of a reference to a
+  // local of a scope inside its own.
+  Result<void> set_ref(Param& ref, str name);
+  // Binds `ref` again to the parameter its name finds now (zsh's
+  // setscope), checking it doesn't refer back to itself.
+  Result<void> bind_ref(Param& ref);
+  // Whether `name` may be referred to (zsh's valid_refname): an
+  // identifier, a positional parameter's number, or one of `! ? $ -`; for
+  // `upper` (-u) not a positional parameter, $argv or $ARGC.
+  static bool valid_ref_name(strv name, bool upper) noexcept;
 
   // Create or overwrite in the current scope.
   Param& assign(
@@ -266,8 +347,12 @@ struct ParamTable {
 
   // `unset name`: removes the innermost parameter of that name; a local
   // one stays, unset, so the outer one doesn't show through.  Fails on a
-  // readonly parameter; a name that isn't set is fine.
-  Result<void> unset(strv name);
+  // readonly parameter; a name that isn't set is fine.  A named reference
+  // unsets what it stands for (nothing for a placeholder or a name not
+  // defined); `unset -n` (`ref`) the reference itself.
+  Result<void> unset(strv name, bool ref = false);
+  // Unsets parameter `p` itself, wherever it is (zsh's unsetparam_pm).
+  Result<void> unset_param(Param& p);
 
   // typeset -T: ties scalar `scalar` (in the scope it lives in) to the
   // array `array`, which holds the value: reading the scalar joins the
@@ -336,6 +421,9 @@ struct ParamTable {
   // How many lookups brought a module in that didn't define the parameter
   // (the hook reports each): arithmetic stops at one, as at zsh's errflag.
   s::uint64_t lookup_failures = 0;
+  // Errors of the references bound again as a scope ended (pop_scope): a
+  // reference that came to refer to itself.  The caller ends the line.
+  s::uint64_t ref_errors = 0;
 
   // The named directories (`hash -d`, `~name`), kept here so that whatever
   // shows a path (prompts, `dirs`) can abbreviate it.
@@ -351,10 +439,48 @@ struct ParamTable {
   // stands for, or any under AUTO_NAME_DIRS in an interactive shell.
   bool tracks_named_dir(const Param& p) const noexcept;
 
-private:
+protected:
+  // What a reference finds of a name (upscope): `param`, and whether
+  // there is any parameter of that name (`any`).
+  struct Found {
+    optref<Param> param;
+    bool          any = false;
+  };
+  // What an assignment acts on (assign_lookup): the parameter, if there
+  // is one, and its name (or the name to create).
+  struct Assigned {
+    optref<Param> param;
+    str           name;
+  };
+
   // The array a tie's scalar reads and sets (see tie()).
   Param* tied_array(const str& array, bool special, int scope) noexcept;
+  // unset() of the parameter `it` of scope `i`.
+  Result<void> unset_at(int i, HashTable<Param>::iterator it);
+  // The parameter named `name` a reference `ref` finds (zsh's upscope).
+  Found upscope(const str& name, const Param& ref) noexcept;
+  // The scope index `p` is stored in; -1 if it isn't.
+  int scope_of(const Param& p) const noexcept;
+  // The reference `ref` is bound to `base` (zsh's setscope_base); one
+  // bound to a scope inside its own is bound again when that scope ends.
+  void set_ref_base(Param& ref, int base) {
+    ref.base = base;
+    if (int at = base > ref.scope ? scope_of(ref) : -1; at >= 0)
+      mScopeRefs.emplace_back(base, at, ref.name);
+  }
+  // lookup() for an assignment to `name`: through its named references
+  // to the parameter they stand for.  A reference that finds nothing (-u)
+  // fails quietly.
+  Result<Assigned> assign_lookup(strv name);
+  // Whether a local of the same name hides `p`.
+  bool hidden(const Param& p) noexcept {
+    auto r = lookup_ref(p.name);
+    return not r or &r->get() != &p;
+  }
+  // pop_scope(): the references bound to the scope that ended.
+  void rebind_refs();
 
+private:
   // mScopes[0] = global; mScopes.back() = innermost local
   vec<HashTable<Param>> mScopes;
   vec<int>              mPrefixScopes;   // indexes of prefix scopes, ascending
@@ -364,7 +490,11 @@ private:
   HashTable<Param>*     mCapture = nullptr;
   s::uint64_t           mPathGen = 0;
   s::uint64_t           mPrivates = 0;   // live PM_PRIVATE parameters
+  // References bound to a scope inside their own (zsh's scoperefs): bound
+  // again when that scope ends.  Each is (base, scope index, name).
+  vec<s::tuple<int, int, str>> mScopeRefs;
   NamedDirs             mNamedDirs;
+  int                   mNoRefs = 0;     // NoRefs alive
 };
 
 // The type text ${(t)name} and $parameters give: "scalar", "array-local",

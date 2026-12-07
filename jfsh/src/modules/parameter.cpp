@@ -134,11 +134,16 @@ constexpr s::pair<const char*, const char*> EXPANDER_SPECIALS[] = {
   {"*", "array-readonly-special"}, {"-", "scalar-readonly-special"}, {"0", "scalar-special"},
 };
 
-// zsh's paramtypestr.
-str type_text(const Param& p) {
+// zsh's paramtypestr: a named reference's type, then that of the set
+// parameter it stands for (`nameref-local-scalar`).
+str type_text(const Param& p, ParamTable& params) {
   if (not p.is_set()) return {};
   if (p.flags & PM_AUTOLOAD) return "undefined";
-  return param_type_text(p);
+  str t = param_type_text(p);
+  if (p.is_nameref() and not p.refname().empty())
+    if (auto r = params.lookup_noget(p.name); r and r->get().is_set() and not r->get().is_nameref())
+      t += "-" + type_text(r->get(), params);
+  return t;
 }
 
 // The jobs these parameters show: in a subshell of a shell with job
@@ -563,20 +568,22 @@ void register_parameter_module(ModuleManager& mm) {
       [c] {
         Hash h;
         c->params.for_each({}, [&](const Param& p) {
-          if (p.is_set()) h[p.name] = type_text(p);
+          if (p.is_set()) h[p.name] = type_text(p, c->params);
           return false;
         });
         for (auto [name, type] : EXPANDER_SPECIALS) h.try_emplace(name, type);
         return h;
       },
       [c](const str& k) -> opt<str> {
-        auto p = c->params.lookup_noget(k);
+        // (A named reference is its own entry.)
+        auto p = c->params.lookup_ref(k);
+        if (not p or not p->get().is_nameref()) p = c->params.lookup_noget(k);
         if (not p or not p->get().is_set()) {
           for (auto [name, type] : EXPANDER_SPECIALS)
             if (k == name) return str(type);
           return s::nullopt;
         }
-        return type_text(p->get());
+        return type_text(p->get(), c->params);
       },
       {}, {}, {},
     });

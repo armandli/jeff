@@ -545,7 +545,7 @@ TEST(CompatRc, CorpusParsesAndPassesTheCheck) {
 // which writes jfsh's over them), options with no effect yet, unknown
 // options and modules, and what doesn't parse.  Comments are skipped;
 // coproc and its I/O are no longer findings (M19a), nor TRAPS_ASYNC,
-// POSIX_JOBS and AUTO_RESUME (M19b).
+// POSIX_JOBS and AUTO_RESUME (M19b), nor `typeset -n` (M19c).
 TEST(CompatRc, CompatCheckFindings) {
   TempDir dir;
   auto file = dir.file("rc", "# coproc in a comment\n"
@@ -562,7 +562,8 @@ TEST(CompatRc, CompatCheckFindings) {
                              // A `#` in quotes is no comment; each command
                              // counts; turning an option off is fine.
                              "echo \"a # b\"; unsetopt correct; setopt posixjobs\n"
-                             "setopt no_auto_resume; set +o correct; unsetopt noautoresume\n"
+                             "setopt no_auto_resume; set +o correct; unsetopt noautoresume;"
+                             " setopt typeset_to_unset\n"
                              "echo )\n",
                        sf::perms::owner_read | sf::perms::owner_write);
   str f = file.string();
@@ -571,17 +572,17 @@ TEST(CompatRc, CompatCheckFindings) {
             f + ":2: no effect: CORRECT: commands are not spelling-corrected yet\n"
           + f + ":2: unsupported: setopt no_such_thing: no such option\n"
           + f + ":3: no effect: CORRECT_ALL: arguments are not spelling-corrected yet\n"
-          + f + ":8: unsupported: typeset -n: named references are not supported yet\n"
           + f + ":9: no effect: zcompile: jfsh writes its own .zwc format, replacing zsh's file "
                 "of that name (zsh reads the source until it compiles again)\n"
           + f + ":10: no effect: .zwc: only jfsh's own zcompile's files are read, zsh's are "
                 "passed over\n"
           + f + ":11: unsupported: zmodload zsh/nosuchmod: no such module\n"
+          + f + ":13: no effect: TYPESET_TO_UNSET: typeset leaves new parameters set (empty)\n"
           + f + ":14: unsupported: parse error near `)'\n"
-            "zsh-compat-check: 1 file(s): 8 finding(s), 4 unsupported, 4 with no effect\n");
+            "zsh-compat-check: 1 file(s): 8 finding(s), 3 unsupported, 5 with no effect\n");
   EXPECT_EQ(p.rc, 1);
   p = compat_check({"-q", f});
-  EXPECT_EQ(p.out, "zsh-compat-check: 1 file(s): 8 finding(s), 4 unsupported, 4 with no effect\n");
+  EXPECT_EQ(p.out, "zsh-compat-check: 1 file(s): 8 finding(s), 3 unsupported, 5 with no effect\n");
 }
 
 // With no file, the zsh startup files in $ZDOTDIR; a file that can't be
@@ -592,7 +593,7 @@ TEST(CompatRc, CompatCheckUsage) {
   dir.file(".zshenv", "export X=1\n", sf::perms::owner_read | sf::perms::owner_write);
   str d = dir.path.string();
   auto p = compat_check({"-q"}, {"ZDOTDIR=" + d});
-  EXPECT_EQ(p.out, "zsh-compat-check: 2 file(s): 2 finding(s), 2 unsupported, 0 with no effect\n");
+  EXPECT_EQ(p.out, "zsh-compat-check: 2 file(s): 1 finding(s), 1 unsupported, 0 with no effect\n");
   EXPECT_EQ(p.rc, 1);
   p = compat_check({"-q", d + "/.zshenv", d + "/none"});
   EXPECT_EQ(p.out, "zsh-compat-check: can't read " + d + "/none\n"

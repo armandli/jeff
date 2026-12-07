@@ -43,6 +43,9 @@ enum class ErrorKind : s::uint8_t {
   // A process substitution where nothing can wait for it (zsh's "cannot be
   // used here", in a `[[ ]]` run as a simple sublist).
   ProcSubstNoJob,
+  // A failure zsh reports with zwarn (or says nothing of): the command
+  // fails, but the line goes on (a named reference's assignment).
+  Warning,
   ModuleError,
   RouterError,
   AgentError,

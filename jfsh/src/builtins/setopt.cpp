@@ -395,10 +395,8 @@ int builtin_set(vec<str>& args, ExecContext& ctx) {
     }
     // zsh's setaparam fails as an assignment does: no builtin's name, and
     // the command line ends, but bin_set still returns 0.
-    if (auto r = ctx.params.set_array(*array_name, s::move(rest)); not r) {
-      zwarn(r.error().message);
-      ctx.aborting = true;
-    }
+    if (auto r = ctx.params.set_array(*array_name, s::move(rest)); not r)
+      ctx.assign_failed(r.error());
     return 0;
   }
   ctx.positional = s::move(rest);
@@ -647,8 +645,7 @@ int builtin_getopts(vec<str>& args, ExecContext& ctx) {
   bool set_failed = false;
   auto set = [&](str v) {
     if (auto r = ctx.params.set_scalar(var, s::move(v)); not r) {
-      zwarn(r.error().message);
-      ctx.aborting = ctx.abort_line = true;
+      ctx.assign_failed(r.error(), true);
       set_failed = true;
     }
   };

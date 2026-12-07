@@ -7623,8 +7623,8 @@ interactive parts).
 
 **Builtins** (left after 17a)
 - (`read -p`, `print -p`, `read -u p`, `print -u p` with a coprocess: M19a.)
-- `typeset -n ref=name`: zsh 5.9 has no `-n` (`bad option: -n`, jfsh the
-  same); namerefs come with zsh 5.10's semantics in M19.
+- (`typeset -n ref=name`: zsh 5.9 has no `-n` (`bad option: -n`); jfsh
+  has zsh 5.10's named references since M19c.)
 
 **Phase 17b — done** (branch `jfsh-m17b-specials`): 17a's leftovers and
 its approving review's minors, then the Specials list, checked against
@@ -7889,8 +7889,7 @@ PRIVILEGED, checked against zsh 5.9 (`zsh -f -c`, script files, `zsh -f
   and a timed job's doubled `suspended` line and `done time /bin/sleep N`
   after ^Z and `bg`: M19b.)
 - (`time coproc …`, and `read -p`, `print -p`, `read -u p`, `print -u p`
-  with a coprocess: M19a.)  `typeset -n` namerefs: M19 (see "Builtins (left
-  after 17a)").
+  with a coprocess: M19a.  `typeset -n` namerefs: M19c.)
 - zsh_directory_name's `c` direction (completing `~[`) is left to the
   completion work.
 - `$REPORTTIME`/`$REPORTMEMORY` are looked up (two hash lookups) for each
@@ -8016,11 +8015,12 @@ the same corpus files run by both shells).
   jfsh (or zsh) script that scans `.zshrc` and the like (by default the
   zsh startup files in `${ZDOTDIR:-$HOME}`) and prints `FILE:LINE: KIND:
   what` and a summary: unsupported (coproc and `print -p`/`read -p`
-  until M19a, `typeset -n`, `setopt` of an unknown option, `zmodload` of a module
+  until M19a, `typeset -n` until M19c, `setopt` of an unknown option, `zmodload` of a module
   jfsh doesn't have, what `jfsh -n` can't parse; `zcompile` and `.zwc`
   files until M10z) and no effect (`.zwc` files since M10z: zsh's are
-  passed over; CORRECT and CORRECT_ALL (TRAPS_ASYNC, POSIX_TRAPS,
-  POSIX_JOBS, AUTO_CONTINUE and AUTO_RESUME until M19b), only when turned
+  passed over; CORRECT, CORRECT_ALL, TYPESET_TO_UNSET since M19c
+  (TRAPS_ASYNC, POSIX_TRAPS, POSIX_JOBS, AUTO_CONTINUE and AUTO_RESUME
+  until M19b), only when turned
   on: `unsetopt correct` and `setopt no_correct_all` are fine); each command of a line
   (its words as `${(Z+C+)}` reads them, so a `#` in quotes is no
   comment); `-q` the summary only, `-s shell`; status 0, 1 when it found
@@ -8498,8 +8498,7 @@ times and the differences below).
   and `CompatRc.CompatCheckFindings` updated.
 
 **Left after 19b** (the rest of M19's plan below, for later phases)
-- `typeset -n` namerefs (zsh 5.9 has none and jfsh gives its `bad option:
-  -n`; zsh 5.10's semantics), `tests/nameref_test.cpp`: 19c.
+- (`typeset -n` namerefs: done in 19c, below.)
 - At the prompt zsh draws the prompt again after a NOTIFY done line and
   then writes the CHLD trap's output at the cursor (`P> CHLD`); jfsh
   writes the trap's output before drawing the prompt.
@@ -8532,12 +8531,182 @@ times and the differences below).
   `kill -9 %1`): zsh reports `[1]  + killed`, jfsh `-` (zsh's curjob is
   set again somewhere this model doesn't follow).
 
+**Phase 19c — done** (branch `jfsh-m19c-namerefs`): named references
+(`typeset -n`), with zsh 5.10's semantics (zsh 5.9 has none: `bad option:
+-n`).  The reference is zsh's master sources (Src/params.c, builtin.c,
+subst.c, Modules/parameter.c, Doc/Zsh/params.yo, expn.yo, builtins.yo;
+read only, not built or run) and its Test/K01nameref.ztst: about 120 of
+its cases, run in a function as ztst runs them, give K01's output but for
+what is listed under "Left after 19c".
+- Model, as zsh's: PM_NAMEREF, the value is the name referred to (empty
+  for a placeholder), `base` the scope that name was found in when it was
+  set, PM_UPPER for -u.  `ParamTable::lookup`, `lookup_raw` and
+  `lookup_noget` follow references (zsh's getnode), the new `lookup_ref`
+  doesn't (getnode2); `resolve_ref` is resolve_nameref_rec (each name
+  found among the parameters of that name: the outermost still in the
+  bound scope, or with -u the first below the reference's own scope;
+  zsh's upscope); `assign_target` says what an assignment acts on (the
+  parameter, a placeholder, or the name to create); `bind_ref` is
+  setscope (the base, `NAME: invalid self reference` which unsets the
+  reference, WARN_NESTED_VAR's `reference R in enclosing scope set to
+  local variable V`, ksh's `global reference cannot refer to local
+  variable`); a reference bound to a local of a scope inside its own is
+  bound again when that scope ends (zsh's scoperefs: `mScopeRefs`,
+  `rebind_refs`; an error there ends the line with status 1).
+- Assignment through references (set_scalar, set_array, set_slice, the
+  executor's elements and numbers, arithmetic, read, print -v, `+=`,
+  ${ref::=x}): the parameter referred to, wherever it is; one a local
+  hides keeps its type (`can't change type of hidden variable: V`); a
+  name not defined is made global; a placeholder takes the name assigned;
+  an array for a placeholder is `R: can't change type of a named
+  reference`, zsh's zwarn (status 1, the line goes on:
+  `ErrorKind::Warning`, `Executor::AssignResult`,
+  `ExecContext::assign_failed`); a -u reference with nothing
+  below fails without a message.  References to `! ? $ - _ argv ARGC`
+  read those; to positional parameters (`0`, `00`, `2`, `02`) read, set
+  and unset them (taken out of `$@`; `$0` stays); an array value is
+  refused (`2: attempt to assign array value to non-array`).  A prefix
+  assignment (`ref=x cmd`) sets what it refers to for the command, put
+  back afterwards.
+- typeset/local/declare -n: makes or updates a reference (local in a
+  function unless -g); takes -r, -u, -h and -H only (`-a not allowed with
+  -n`, … in zsh's TYPESET_OPTSTR order, status 1), not -m (`-m not allowed
+  with -n`); `R[1]: reference variable cannot be an array`; an array value
+  is an inconsistent type; a scalar of the scope becomes a reference, its
+  value the name, read-only and export kept; `R: read-only reference`;
+  `invalid variable name: N` (no subscripts, no `@ * #`; with -u no
+  positional parameter, $argv or $ARGC: zsh's valid_refname); +n makes it
+  a scalar again, its value the name.  Without -n a reference of the
+  scope typeset declares in (any with -g or outside functions) stands
+  for what it refers to: typeset acts on that name (in a function making
+  a local of it, as zsh), a placeholder takes only -r and a name
+  (`can't change type of a named reference`, zsh's zwarnnam).
+  `typeset -p` and listings show the reference itself (`typeset -n
+  r=x`, `typeset -g -n`, `-rn`, `-un`, attribute `n` last as zsh's
+  pmtypes; `nameref` among the type words); `typeset -n` lists them.
+- unset: through a reference the parameter it stands for, where it is (a
+  hidden one too), nothing for a placeholder or a name not defined;
+  `unset -n` the reference; elements through it; -m; `read-only
+  reference: R`.
+- `for ref in …` with a reference: each value is the name it refers to
+  (zsh's setloopvar: `read-only reference: R`, `invalid variable name`).
+- Expansion: `${(!)ref}` reads and assigns the reference itself (zsh's
+  SCANPM_NONAMEREF: `ParamTable::NoRefs`), `${(t)ref}` is `nameref` for a
+  placeholder, `$parameters[ref]` `nameref-local-scalar-local` (zsh's
+  paramtypestr), (P) of and on a reference.
+- `zsh-compat-check` no longer reports `typeset -n`; it reports
+  TYPESET_TO_UNSET turned on as having no effect.
+- zsh 5.9 behaviour of plain parameters K01's cases needed, fixed and
+  checked with `zsh -f -c`: `typeset +r x=v` on a read-only `x` sets it;
+  `typeset a[2,4]=(…)` is a slice (`can't create local array elements` in
+  a function, `inconsistent type for assignment` with -i); `unset 'x[3]'`
+  and `'x[2,3]'` take a scalar's characters out, `unset 'a[2,4]'` leaves
+  one empty element, and a read-only scalar's or array's element unset
+  leaves the line going on (status 1); `$00` is `$0`.  A mark's module
+  loaded by `lookup_noget` is named from a copy (the name was read after
+  the mark was replaced).
+- Review round 1: a special parameter can't become a reference, nor a
+  new local reference hide one but with -h (`PATH: can't change type of
+  a special parameter`, also for zsh's specials jfsh keeps as plain
+  parameters, $IFS, and their locals: `zsh_special` in subst.h); a failure zsh only warns of
+  (an array for a placeholder, a -u reference that finds nothing) goes
+  on in builtins and expansions too (`ExecContext::assign_failed`: read,
+  read -A, set -A, print -v, getopts, `${(A)r::=…}`, `${r::=…}`; typeset
+  of a lost reference fails silently but with a number or width
+  attribute), and a later error in the same command still ends the line
+  (apply_assigns keeps the warning in a local); `~ref` is no named
+  directory and doesn't make one (K01's interactive case, run under
+  `-fis`, with its two $PS3 cases); `ParamTable::assign_lookup` walks the
+  scopes once for a plain name and returns `Assigned`, `resolve_ref` and
+  `upscope` return `optref`, `Target::positional()`, the helpers
+  protected, the short ones inline; zsh-compat-check reports
+  TYPESET_TO_UNSET as having no effect; `unset 'a[0]'` says `a:
+  assignment to invalid subscript range` (status 1, the line goes on)
+  and a read-only association's key is unset, status 0, as zsh 5.9.
+- Review round 2: `${(AA)ref::=…}` goes through references (a -u one
+  that finds nothing fails quietly: it crashed; a placeholder becomes an
+  association anew, as zsh's resetparam, not a hash keeping PM_NAMEREF);
+  a failure zsh only warns of in front of a command lets the command run
+  (builtin, function, external, exec: `Executor::AssignResult` from
+  apply_assigns, no member), and in zutil's builtins and the other
+  modules' setters (zparseopts, zstyle -a, `set_aparam`), `[[ =~ ]]`'s
+  and typeset -T's (`ExecContext::assign_failed`, inline, void); the
+  special-parameter check covers a local of one of zsh's specials jfsh
+  keeps plain (`local IFS; local -n IFS`), not a module's a local may
+  hide ($dirstack, $funcstack), and zsh's specials ${(t)…} didn't list
+  ($LANG, $LC_*, $TERMINFO, $ERRNO, $POSTEDIT, …); set_array walks the
+  scopes as often as before 19c; lookup_raw inline.
+- Review round 3: `${(AA)…::=…}` makes another parameter an
+  association only where zsh's sethparam does: not one a local hides
+  (`can't change type of hidden variable`, also reached through a
+  reference), not a special (`IFS: can't change type of a special
+  parameter`, also `$path`: on main it was replaced), and anew (its
+  attributes go); `${(A)…::=…}` of an association takes the words as
+  key/value pairs (zsh 5.9; on main it became an array) and goes through
+  references without unsetting through them.  For assignments alone
+  after a failure zsh only warns of, the status is 1 unless a later
+  command substitution gives another (zsh's cmdoutval: `x=$(exit 3)
+  r=(a)` is 3, `r=(a) x=$(true)` 0).  `ExecContext::assign_failed`
+  out of line again (in context.cpp).
+- Tests: `NamerefM19c.*` in the new `tests/nameref_test.cpp`
+  (DeclareListAndConvert, Expansion, AssignAndTypesetThroughAReference,
+  ChainsAndSelfReferences, ReferentNames, PositionalParameters, Scopes,
+  LocalAndGlobalReferences, AssignmentAtADifferentScope,
+  BoundAgainWhenAScopeEnds, ForLoops, Unset, TypeChanges,
+  SettingNotFullyDefinedReferences, Options, BangFlag, PrefixAssignment,
+  SpecialParameters, FailuresThatGoOn, InteractiveCases,
+  PlainParametersTheCasesNeeded); `BuiltinsM17a.PrintReadAndPrintf`
+  (its bad-option case is `export -n` now) and
+  `CompatRc.CompatCheckFindings`, `CompatRc.CompatCheckUsage` updated.
+
+**Left after 19c**
+- TYPESET_TO_UNSET (jfsh has none, for any parameter): K01 sets it, so
+  its placeholders are declared but unset (`typeset -n ptr` shows `ptr`,
+  `${+ref}` is 0, `${(!)r1-unset}` is `unset`, `typeset -t var` through a
+  reference leaves `var` unset); jfsh's are set, the name empty
+  (`ptr=''`).
+- Namespaces (`.K01.scalar`, `foo.bar`, zsh 5.10): K01's "references to
+  invalid variable names" and "unset various types" cases with dots.
+- `functions -c` (zsh 5.9 has it, jfsh: bad option), which K01 uses for
+  `k`.
+- `typeset -A h=([k]=v …)` and `h=([k]=v)` (zsh 5.5's key/value
+  assignment; jfsh: `no matches found`): K01's ksh-emulation test, whose
+  `${!arr[1,2]}` is `invalid subscript` in zsh too (jfsh gives the
+  slice).
+- Type changes by typeset that zsh 5.9 makes anew: `typeset +i var=x`,
+  `+a`/`+A` with a value, `-i` over an array or association, `-a`/`-A`
+  over a number (jfsh keeps the type or says `inconsistent type for
+  assignment`): K01's "type changes via typed typeset to references".
+- `typeset -p 0` (zsh: `typeset -g 0=…`; jfsh has no `0` parameter, and
+  without `--` takes `0` for -p's number) and `unset ARGC` (zsh:
+  `read-only variable: ARGC`, also through a reference).
+- zsh/random's `$SRANDOM` (jfsh has no zsh/random): K01's autoload cases.
+  A reference to a module's parameter not loaded yet loads it when bound
+  (bind_ref), as zsh's setscope; untested.
+- Private references (zsh/param/private, zsh master's V10private.ztst
+  nameref cases): `private -n p=val` is accepted and refers, but isn't
+  checked as zsh's: a caller's reference reaching a private one out of
+  its scope gives `ptr2: can't change parameter attribute` where zsh says
+  `ptr1: can't modify read-only parameter` or `read-only variable: ptr2`
+  (createparam's PM_RO_BY_DESIGN path); and `typeset -p` of a private
+  parameter prints nothing (zsh: `typeset -hn p=val`), as for any private
+  one before 19c.
+- `typeset -p` shows no `-h` (zsh 5.9's pmtypes has no letter for it;
+  zsh 5.10's prints `typeset -hn ref`, `typeset -h var`).
+- `typeset -g` through a reference to a parameter a local hides acts on
+  the innermost of that name (K01's "part 14" is an expected failure in
+  zsh too); `typeset ref` with no attribute shows what `ref` refers to,
+  from the sources, not checked.  (`typeset +n` in a function of a
+  caller's reference makes a local scalar and leaves the reference, as
+  zsh's typeset_single and createparam do, by reading the source.)
+
 - (Done in 19a, above: `coproc cmd` as zsh's single coprocess rather than
   the `$COPROC` pairs planned here; `print -p`, `read -p`; `cmd |& cmd`
   unchanged; `{var}` fd allocation, which keeps the fd until it is closed,
   as zsh, not until its last use.)
-- `typeset -n ref=name`: nameref semantics; assignment to `$ref` writes
-  through to `name`; scope-aware lookup for `$name` resolution.
+- (Done in 19c, above: `typeset -n ref=name` with zsh 5.10's semantics:
+  assignment writes through to `name`, found in the scope the reference
+  was bound to; `unset -n`, `${(!)ref}`, -u.)
 - (Done in 19b, above: anonymous functions; `( )` and EF_NOFORK; `jobs -l`
   with each stage's pid; the suspended command's rest as its own job;
   TRAPS_ASYNC, POSIX_TRAPS, POSIX_JOBS, AUTO_CONTINUE, AUTO_RESUME; `time`
@@ -8545,7 +8714,7 @@ times and the differences below).
 
 **Tests**
 - `tests/coproc_test.cpp`, `tests/fdalloc_test.cpp` (19a), `tests/async_trap_test.cpp`
-  (19b), `tests/nameref_test.cpp`.
+  (19b), `tests/nameref_test.cpp` (19c).
 
 ### M20. zsh compatibility corpus, CI, packaging
 

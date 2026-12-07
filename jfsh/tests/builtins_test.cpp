@@ -1974,9 +1974,10 @@ TEST(BuiltinsM17a, PrintReadAndPrintf) {
     {"setopt posixbuiltins; command set -o nosuch; echo after $?",
      "after 1\n",
      "jfsh:set:1: no such option: nosuch\n"},
-    {"typeset -n r=x; echo $?",
+    // (typeset -n makes a named reference since M19c; export has no -n.)
+    {"export -n r=x; echo $?",
      "1\n",
-     "jfsh:typeset:1: bad option: -n\n"},
+     "jfsh:export:1: bad option: -n\n"},
   });
 }
 

@@ -769,8 +769,10 @@ int Executor::exec_simple_command(vec<str>&         args,
           mCtx.aborting = true;
           return false;
         }
-        // `typeset a+=(…)` is refused by typeset (`a+` is no name), as in zsh.
-        at = args.insert(at, a.append ? a.name + "+" : a.name);
+        // `typeset a+=(…)` is refused by typeset (`a+` is no name), as in
+        // zsh; `typeset a[2,3]=(…)` is a slice.
+        str name = a.subscript ? a.name + "[" + *a.subscript + "]" : a.name;
+        at = args.insert(at, a.append ? name + "+" : name);
         typeset_array_tail.push_back(static_cast<s::size_t>(at - args.begin()));
         typeset_arrays.push_back(s::move(a));
       } else {
@@ -882,8 +884,9 @@ int Executor::exec_simple_command(vec<str>&         args,
     bool temporary = replace and not redirs.empty() and not assigns.empty();
     if (temporary) mCtx.params.push_scope(/*prefix=*/true);
     opt<int> assign_status;
-    int rc = apply_assigns(assigns, temporary ? AssignTo::Prefix : AssignTo::Shell,
-                           assign_status);
+    auto assigned = apply_assigns(assigns, temporary ? AssignTo::Prefix : AssignTo::Shell,
+                                  assign_status);
+    int rc = assigned.rc;
     if (temporary) mCtx.params.pop_scope();
     // Assignments alone clear $_ (also `_=x`) when run by zsh's execsimple
     // (a simple sublist) or with redirections (execcmd_exec); otherwise
@@ -898,8 +901,11 @@ int Executor::exec_simple_command(vec<str>&         args,
       write_trace(ps4 + trace_assigns(assigns), trace_fd(saved));
     if (replace) saved.commit();
     s::fflush(nullptr);
-    // A failed expansion or a readonly name ends the command line.
-    if (rc != 0) mCtx.aborting = true;
+    // A failed expansion or a readonly name ends the command line (not a
+    // failure zsh only warns of).
+    if (rc != 0 and not assigned.warned) mCtx.aborting = true;
+    // (After failures zsh only warns of, the status is in subst_status.)
+    if (assigned.warned) rc = 0;
     // An error that ended the line while the values were expanded (zsh's
     // `lastval = errflag ? errflag : cmdoutval`: an autoloaded parameter
     // its module didn't define) is 1, before `x=$(cmd)`'s status.
@@ -1020,9 +1026,11 @@ int Executor::exec_simple_command(vec<str>&         args,
   if (not assigns.empty()) {
     str ps4 = tracing ? trace_prompt() : str{};
     opt<int> assign_status;
-    rc = apply_assigns(assigns,
+    auto assigned = apply_assigns(assigns,
         is_fn ? AssignTo::Exported : global ? AssignTo::Shell : AssignTo::Prefix,
         assign_status);
+    // (A failure zsh only warns of: the command runs.)
+    rc = assigned.warned ? 0 : assigned.rc;
     // A failed autoload in them: the builtin or function doesn't run, 1.
     if (rc == 0 and mCtx.lookup_failing()) rc = 1;
     // A readonly name in front of a builtin or function ends the command
@@ -2288,7 +2296,7 @@ int Executor::exec_for(ExecState& es, WordCode head, bool exiting) {
   for (s::size_t i = 0; i < values.size(); i += names.size()) {
     bool ok = true;
     for (s::size_t k = 0; k < names.size() and ok; ++k)
-      ok = assign_var(names[k], i + k < values.size() ? values[i + k] : str{});
+      ok = loop_var(names[k], i + k < values.size() ? values[i + k] : str{});
     if (not ok) {
       rc = 1;
       break;
@@ -4814,6 +4822,14 @@ static Result<void> assign_element(ExecContext& ctx, const Assignment& a) {
 // One assignment, expanded: `name=value` on an integer or float is
 // arithmetic, `name+=value` on an array appends an element, as in zsh.
 static Result<void> assign_one(ExecContext& ctx, const Assignment& a) {
+  // A named reference to a positional parameter sets that one.
+  if (auto r = ctx.params.lookup_ref(a.name); r and r->get().is_nameref()) {
+    if (auto t = ctx.params.assign_target(a.name); t.positional()) {
+      Assignment to = a;
+      to.name = t.name;
+      return assign_one(ctx, to);
+    }
+  }
   // `2=x` sets a positional parameter (`0=x` sets $0).
   if (not a.name.empty() and s::isdigit(static_cast<unsigned char>(a.name[0]))) {
     if (a.array or a.subscript)
@@ -4922,19 +4938,55 @@ bool Executor::assign_var(str name, str value) {
   a.name  = s::move(name);
   a.value = s::move(value);
   if (auto r = assign_one(mCtx, a); not r) {
-    zwarn(r.error().message);
-    mCtx.aborting = true;
+    mCtx.assign_failed(r.error());
     return false;
   }
   return true;
 }
 
-int Executor::apply_assigns(vec<Assignment>& assigns, AssignTo to,
-                            opt<int>& subst_status) {
+bool Executor::loop_var(const str& name, str value) {
+  auto raw = mCtx.params.lookup_ref(name);
+  if (not raw or not raw->get().is_nameref()) return assign_var(name, s::move(value));
+  Param& ref = raw->get();
+  str msg;
+  if (ref.is_readonly()) {
+    msg = "read-only reference: " + name;
+  } else if (not ParamTable::valid_ref_name(value, ref.flags & PM_UPPER)) {
+    msg = "invalid variable name: " + value;
+  } else {
+    ref.base = 0;
+    if (auto r = mCtx.params.set_ref(ref, s::move(value)); not r) msg = r.error().message;
+  }
+  if (msg.empty()) return true;
+  zwarn(msg);
+  mCtx.aborting = true;
+  return false;
+}
+
+Executor::AssignResult Executor::apply_assigns(vec<Assignment>& assigns, AssignTo to,
+                                               opt<int>& subst_status) {
   Expander ex{*this, mCtx};
   int rc = 0;
+  bool warned = false;   // only failures zsh warns of
+  // The status as the assignments go (zsh's cmdoutval): the last command
+  // substitution's, 1 after a warned failure if it was 0.
+  opt<int> status;
   for (auto& a : assigns) {
+    ex.clear_subst_status();
     auto r = expand_assignment(ex, a, true);
+    if (auto st = ex.subst_status()) status = st;
+    // In front of a command a named reference's parameter is the one
+    // copied and assigned, put back afterwards (zsh's save_params finds
+    // it through the reference): when no local hides it.
+    if (r and to != AssignTo::Shell and not a.subscript)
+      if (auto ref = mCtx.params.lookup_ref(a.name); ref and ref->get().is_nameref()) {
+        auto t = mCtx.params.assign_target(a.name);
+        auto seen = t.name.empty() ? s::nullopt : mCtx.params.lookup_ref(t.name);
+        bool innermost = t.param ? seen and &seen->get() == t.param : not seen;
+        if (not t.lost and innermost and not (t.param and t.param->is_nameref())
+            and not t.positional())
+          a.name = t.name;
+      }
     // `a[i]=x` in front of a command changes the parameter itself, as in
     // zsh (before an external command that is in the child).
     if (r and to != AssignTo::Shell and not a.subscript)
@@ -4944,16 +4996,24 @@ int Executor::apply_assigns(vec<Assignment>& assigns, AssignTo to,
     if (not r) {
       zwarn(r.error().message);
       rc = 1;
+      // zsh's zwarn, or no message: the line goes on, the status 1.
+      if (r.error().kind == ErrorKind::Warning) {
+        warned = true;
+        if (not status or *status == 0) status = 1;
+        continue;
+      }
+      warned = false;
       break;
     }
     // A special's setter that failed ($UID's setuid) ended the line.
     if (mCtx.aborting and not was_aborting) {
       rc = 1;
+      warned = false;
       break;
     }
   }
-  subst_status = ex.subst_status();
-  return rc;
+  subst_status = status;
+  return {rc, warned};
 }
 
 // Quotes a word for xtrace output only when it needs it, as zsh does: in
@@ -5236,7 +5296,14 @@ int Executor::call_function(const ProgRef& body,
   while (mCtx.history and mCtx.history->stack_depth() > 0
          and mCtx.history->stack_level() >= mCtx.func_depth)
     if (not hist_stack_pop(mCtx)) break;
+  auto ref_errors = mCtx.params.ref_errors;
   mCtx.params.pop_scope();
+  // A reference bound again as the scope ended came to refer to itself
+  // (zsh's zerr from setscope): the line ends.
+  if (mCtx.params.ref_errors != ref_errors) {
+    mCtx.aborting = true;
+    rc = mCtx.last_exit = 1;
+  }
   --mCtx.func_depth;
   // An `exit` that has unwound the functions leaves at once from here, as
   // zsh's does: always blocks outside them don't run.
@@ -5576,7 +5643,8 @@ void Executor::exec_external_child(const vec<str>&         args,
     mCtx.params.push_scope(/*prefix=*/true);
     str ps4 = traced ? trace_prompt() : str{};
     opt<int> subst_status;
-    int rc = apply_assigns(assigns, AssignTo::Exported, subst_status);
+    auto assigned = apply_assigns(assigns, AssignTo::Exported, subst_status);
+    int rc = assigned.warned ? 0 : assigned.rc;
     // A failed autoload in them: zsh's child exits 1 without running it,
     // before any trace.
     if (mCtx.lookup_failing()) _exit(1);
@@ -5613,7 +5681,8 @@ int Executor::exec_replace(const vec<str>& args, vec<Assignment> assigns,
     mCtx.params.push_scope(/*prefix=*/true);
     str ps4 = traced ? trace_prompt() : str{};
     opt<int> subst_status;
-    int rc = apply_assigns(assigns, AssignTo::Exported, subst_status);
+    auto assigned = apply_assigns(assigns, AssignTo::Exported, subst_status);
+    int rc = assigned.warned ? 0 : assigned.rc;
     if (traced) write_trace(ps4 + trace_assigns(assigns) + *traced, trace_to);
     if (rc != 0) return fail(rc);
   }
