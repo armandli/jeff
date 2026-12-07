@@ -285,10 +285,20 @@ int builtin_unsetopt(vec<str>& args, ExecContext& ctx) { return setopt_common(ar
 // `--`) follow, the positional parameters (or with -A an array).
 int builtin_set(vec<str>& args, ExecContext& ctx) {
   strv cmd = args[0];
+  // (What a listing shows: the set ones, and those TYPESET_TO_UNSET left
+  // unset.)
+  auto shown = [](const Param& p) { return p.is_set() or p.is_defaulted(); };
+  // `set +` alone lists the names (zsh's hadplus with no option), then
+  // empties the positional parameters as `set --` (below).
+  if (args.size() == 2 and args[1] == "+")
+    for (const Param* p : sorted_params(ctx.params, shown))
+      s::printf("%s\n", shell_quote(p->name).c_str());
   if (args.size() == 1) {
-    for (const Param* p : sorted_params(ctx.params, [](const Param& p) { return p.is_set(); })) {
-      // As printparamnode: the name alone for a hidden value or a mark.
-      if (p->flags & (PM_HIDEVAL | PM_AUTOLOAD)) s::printf("%s\n", shell_quote(p->name).c_str());
+    for (const Param* p : sorted_params(ctx.params, shown)) {
+      // As printparamnode: the name alone for a hidden value, a mark or
+      // one TYPESET_TO_UNSET left unset.
+      if ((p->flags & (PM_HIDEVAL | PM_AUTOLOAD)) or p->is_defaulted())
+        s::printf("%s\n", shell_quote(p->name).c_str());
       else s::printf("%s=%s\n", shell_quote(p->name).c_str(), param_value_text(*p).c_str());
     }
     return 0;

@@ -1327,6 +1327,9 @@ struct Scan {
   // Scanning a word as written (not the inside of ${…}): an unquoted
   // `<(…)` / `>(…)`, or `=(…)` at its start, is a process substitution.
   bool top : 1 = false;
+  // The (e) re-scan of a top-level word's expansion: with a `[key]=value`
+  // pair its (s) keeps its empty words as the word's own (keep_empty).
+  bool reeval_top : 1 = false;
   // The text is the operand of a ${…} in double quotes: there `\}` is an
   // escape too, and a `"` opens a nested double-quoted region instead of
   // ending the quotes, as in zsh.
@@ -1953,7 +1956,12 @@ struct Scan {
       return v;
     }
     if (name == "-") { scalar(option_letters()); return v; }
-    if (name == "0") { scalar(c.arg0); return v; }
+    // ($0 through its parameter: a local that hides it, typeset -h.)
+    if (name == "0") {
+      auto p = c.params.lookup(name);
+      scalar(p ? p->get().scalar() : c.arg0);
+      return v;
+    }
     if (name == "@" or name == "*" or (name == "argv" and zsh_params)) {
       // (`unset argv` leaves $argv unset, and empty, until it is
       // assigned; $@ goes on.)
@@ -2003,7 +2011,8 @@ struct Scan {
 
   str type_of(strv name) {
     auto p = ctx().params.lookup(name);
-    bool set = p and p->get().is_set();
+    // (One TYPESET_TO_UNSET left unset has its type.)
+    bool set = p and (p->get().is_set() or p->get().is_defaulted());
     const SpecialType* sp = nullptr;
     for (const auto& e : SPECIAL_TYPES) if (e.name == name) { sp = &e; break; }
     // An `sh` or `ksh` doesn't have zsh's own (see ExecContext::zsh_params).
@@ -2540,6 +2549,12 @@ struct Scan {
     return i < 0 ? n + i + 1 : i;
   }
 
+  // (k) without (v) on an array's index `i` (zsh's getindex, an inverse
+  // subscript): the index itself, a negative one counted from the end.
+  static s::int64_t key_index(s::int64_t i, s::int64_t n) noexcept {
+    return i < 0 ? n + i + 1 : i;
+  }
+
   // ${a[i]} or ${h[key]} on an ordinary array or association: the one
   // element, read in place rather than from a copy of the whole value.
   // Null when the subscript is not a single index or key.
@@ -2582,10 +2597,15 @@ struct Scan {
     if (not q or not q->get().is_array()) return Result<Value>(s::move(v));
     const auto& arr = q->get().array_ref();
     s::int64_t n = static_cast<s::int64_t>(arr.size());
+    if (key_only) {
+      v.set = true;
+      v.make_scalar(s::to_string(key_index(*idx, n)));
+      return Result<Value>(s::move(v));
+    }
     s::int64_t a = norm_index(*idx, n);
     if (a >= 1 and a <= n) {
       v.set = true;
-      v.make_scalar(key_only ? s::to_string(*idx) : arr[static_cast<s::size_t>(a - 1)]);
+      v.make_scalar(arr[static_cast<s::size_t>(a - 1)]);
     }
     return Result<Value>(s::move(v));
   }
@@ -2764,6 +2784,14 @@ struct Scan {
     auto norm = [&](s::int64_t i, s::int64_t n) { return norm_index(i, n); };
     if (v.array) {
       s::int64_t n = static_cast<s::int64_t>(v.arr.size());
+      // (k) alone on an array parameter: the index, which a range can't
+      // be (zsh's getindex).
+      if (keys and not values and not name.empty()) {
+        if (hi) return s::unexpected(subst_error("invalid subscript"));
+        v.set = true;
+        v.make_scalar(s::to_string(key_index(*lo, n)));
+        return {};
+      }
       s::int64_t a = norm(*lo, n);
       if (not hi) {
         if (a >= 1 and a <= n) v.make_scalar(v.arr[static_cast<s::size_t>(a - 1)]);
@@ -3771,15 +3799,17 @@ struct Scan {
     auto& params = ctx().params;
     // (A): as an assignment `name=(…)`, through a named reference; an
     // association takes the words as key/value pairs (zsh's setaparam).
-    if (not hash) return warned(params.set_array(name, s::move(words)));
-    if (words.size() % 2)
-      return s::unexpected(subst_error("bad set of key/value pairs for associative array"));
-    umap<str, str> h;
-    for (s::size_t k = 0; k + 1 < words.size(); k += 2) h[words[k]] = words[k + 1];
+    if (not hash) {
+      if (refuses_array(ctx(), name))
+        return s::unexpected(subst_error(name + ": attempt to assign array value to non-array"));
+      return warned(params.set_array(name, s::move(words)));
+    }
     // (AA): what a named reference stands for (a -u one that finds nothing
     // fails quietly).  A parameter of another type is made an association
-    // anew (zsh's sethparam and resetparam): not a special one, nor one a
-    // local hides; a placeholder reference too.
+    // anew (zsh's sethparam and resetparam), before the words are counted:
+    // not a special one (that first), nor a read-only one, nor one a local
+    // hides; a placeholder reference too; one side of a tie (typeset -T)
+    // unties, the other side going.
     optref<Param> p;
     str target = name;
     if (auto ref = params.lookup_ref(name); ref and ref->get().is_nameref()) {
@@ -3790,25 +3820,48 @@ struct Scan {
     } else {
       p = params.lookup(name);
     }
+    if (p and not p->get().is_hash()) {
+      const Param& q = p->get();
+      // An unset one: a scalar (RPS1 at the start) is zsh's setaparam on a
+      // scalar special; an array ($path after `unset path`) takes the words.
+      if (zsh_special_param(&q, q.name)) {
+        if (q.is_set())
+          return s::unexpected(subst_error(q.name + ": can't change type of a special parameter"));
+        if (q.is_array() or (q.handlers and q.handlers->set_array))
+          return warned(params.set_array(target, s::move(words)));
+        return s::unexpected(subst_error(q.name + ": attempt to assign array value to non-array"));
+      }
+    } else if (not p and zsh_special(target)) {
+      // One jfsh doesn't keep that zsh always has set; or one unset.
+      return s::unexpected(subst_error(
+          target + (zsh_special_not_kept(target) ? ": can't change type of a special parameter"
+                        : ": attempt to assign array value to non-array")));
+    }
     if (p and p->get().is_readonly())
       return s::unexpected(subst_error("read-only variable: " + p->get().name));
     if (p and not p->get().is_hash() and p->get().is_set()) {
       Param& q = p->get();
-      if ((q.flags & PM_SPECIAL) or (not (q.flags & PM_HIDE) and zsh_special(q.name)))
-        return s::unexpected(subst_error(q.name + ": can't change type of a special parameter"));
       auto seen = params.lookup_ref(q.name);
       if (not seen or &seen->get() != &q)
         return s::unexpected(subst_error("can't change type of hidden variable: " + q.name));
+      if (q.flags & PM_TIED)
+        if (auto r = params.untie(q); not r) return s::unexpected(subst_error(r.error().message));
       q.flags = PM_HASH | (q.flags & PM_LOCAL);
       q.base  = 0;
       q.width = 0;
       q.handlers.reset();
+      q.set(umap<str, str>{});
     }
     if (not p) {
       if (auto r = warned(params.set_array(target, {})); not r) return r;
       p = params.lookup(target);
       if (not p) return {};
+      p->get().set(umap<str, str>{});
     }
+    if (words.size() % 2)
+      return s::unexpected(subst_error("bad set of key/value pairs for associative array"));
+    umap<str, str> h;
+    for (s::size_t k = 0; k + 1 < words.size(); k += 2) h[words[k]] = words[k + 1];
     p->get().set(s::move(h));
     return {};
   }
@@ -4964,8 +5017,15 @@ struct Scan {
                   auto assign = [&]() __attribute__((noinline)) -> Result<void> {
                     if (not nested and name.empty())
                       return s::unexpected(subst_error("not an identifier: "));
-                    if (nested or special)
-                      return s::unexpected(subst_error("can't set " + str(name)));
+                    // $0 and the positional parameters are set (as by `0=x`,
+                    // `1=x`); the shell's other specials can't be.
+                    bool digits = not name.empty()
+                                  and s::all_of(name.begin(), name.end(), [](char c) {
+                                        return s::isdigit(static_cast<unsigned char>(c)) != 0;
+                                      });
+                    if (nested or (special and not digits))
+                      return s::unexpected(subst_error("not an identifier: "
+                                                       + (nested ? str{} : str(name))));
                     // When the result will be split (${=…}, or SH_WORD_SPLIT where
                     // words are made), zsh assigns the operand with no ${=…},
                     // SH_WORD_SPLIT, (s) or (f) splitting at its own top level
@@ -4995,7 +5055,22 @@ struct Scan {
                             if (not part.empty()) parts.push_back(s::move(part));
                         words = s::move(parts);
                       }
-                      r = assign_array(name, words, fl.array_assign >= 2);
+                      if (digits and fl.array_assign >= 2) {
+                        return s::unexpected(subst_error(
+                            str(name) + ": can't change type of a special parameter"));
+                      } else if (digits) {
+                        // $0 takes no array; a positional parameter the words
+                        // joined (zsh's setaparam on argn).
+                        Assignment as;
+                        bool zero = s::strtoul(str(name).c_str(), nullptr, 10) == 0;
+                        as.name = zero ? str("0") : str(name);
+                        as.array = zero;
+                        if (zero) as.elements = words;
+                        else      as.value = join_words(words, ifs_first());
+                        r = ex.exec().assign_expanded(as);
+                      } else {
+                        r = assign_array(name, words, fl.array_assign >= 2);
+                      }
                       if (fl.array_assign >= 2) {
                         vec<str> values;
                         for (s::size_t k = 1; k < words.size(); k += 2) values.push_back(words[k]);
@@ -5019,7 +5094,12 @@ struct Scan {
                         as.subscript = *key;
                         r = ex.exec().assign_expanded(as);
                       } else {
-                        r = ctx().params.set_scalar(name, w->scalar);
+                        // As `name=word`: a number takes it as arithmetic
+                        // ($0 and the positional parameters too).
+                        Assignment as;
+                        as.name = name;
+                        as.value = w->scalar;
+                        r = ex.exec().assign_expanded(as);
                       }
                     }
                     r = warned(s::move(r));
@@ -5609,9 +5689,12 @@ struct Scan {
           b = e + fl.split_sep.size();
         }
       }
-      if (not dq and not early_eq_split) {
+      // (With a `[key]=value` pair in an array value the top level's stay:
+      // zsh's prefork removes them, but not then.)
+      if (not dq and not early_eq_split and not (ex.keep_empty() and (top or reeval_top))) {
         s::erase_if(out, [](const str& p) { return p.empty(); });
-      } else if (dq and fl.split and not fl.at and out.size() > 2) {
+      } else if (dq and fl.split and not fl.at and out.size() > 2
+                 and not (ex.keep_empty() and (top or reeval_top))) {
         // Those still empty once quoted and padded (zsh's paramsubst
         // drops them last), here when the words keep their order.
         if (reorders) erase_middle_empties(out);
@@ -5882,6 +5965,7 @@ struct Scan {
       auto rescan = [&]() __attribute__((noinline)) -> Result<void> {
         for (const auto& e : reeval_list) {
           Scan sub{ex, Mode::Word};
+          sub.reeval_top = top or reeval_top;
           auto word = reeval_word(e, opts().get(OPT_KSH_ARRAYS), opts().get(OPT_POSIXIDENTIFIERS));
           if (not word) return s::unexpected(subst_error("bad substitution"));
           if (auto r = sub.scan(*word); not r) return s::unexpected(r.error());
@@ -6887,9 +6971,46 @@ bool zsh_special(strv name) noexcept {
     "ERRNO", "FUNCNEST", "KEYBOARD_HACK", "LANG", "LC_ALL", "LC_COLLATE", "LC_CTYPE",
     "LC_MESSAGES", "LC_NUMERIC", "LC_TIME", "TERMINFO", "TERMINFO_DIRS", "TRY_BLOCK_ERROR",
     "TRY_BLOCK_INTERRUPT", "SPROMPT", "prompt", "PROMPT2", "PROMPT3", "PROMPT4", "FIGNORE",
-    "fignore", "MAILPATH", "mailpath", "POSTEDIT", "ZLE_RPROMPT_INDENT",
+    "fignore", "MAILPATH", "mailpath", "POSTEDIT", "ZLE_RPROMPT_INDENT", "RPS1", "RPS2",
   };
   return s::find(s::begin(MORE), s::end(MORE), name) != s::end(MORE);
+}
+
+strv zsh_special_type(strv name) noexcept {
+  if (not zsh_special(name)) return {};
+  for (const auto& e : SPECIAL_TYPES)
+    if (e.name == name) return e.type;
+  for (strv n : {"ERRNO", "FUNCNEST", "ZLE_RPROMPT_INDENT", "TRY_BLOCK_ERROR",
+                 "TRY_BLOCK_INTERRUPT"})
+    if (name == n) return "integer";
+  return name == "fignore" or name == "mailpath" ? "array" : "scalar";
+}
+
+bool zsh_special_not_kept(strv name) noexcept {
+  static constexpr strv NAMES[] = {
+    "COLUMNS", "LINES", "WORDCHARS", "WATCH", "watch", "KEYBOARD_HACK", "FUNCNEST",
+  };
+  return s::find(s::begin(NAMES), s::end(NAMES), name) != s::end(NAMES);
+}
+
+bool zsh_special_param(const Param* p, strv name) noexcept {
+  if (p and (p->flags & PM_SPECIAL)) return true;
+  if (p and p->scope > 0) return p->flags & PM_ZSH_SPECIAL;
+  return zsh_special(name);
+}
+
+bool zsh_special_local(const Param* outer, strv name, s::uint32_t on, s::uint32_t off) noexcept {
+  return zsh_special_param(outer, name) and not (on & PM_HIDE)
+     and not (outer and (outer->flags & PM_HIDE & ~off));
+}
+
+bool zsh_special_unset_at_start(strv name) noexcept {
+  static constexpr strv NAMES[] = {
+    "LANG", "LC_ALL", "LC_COLLATE", "LC_CTYPE", "LC_MESSAGES", "LC_NUMERIC", "LC_TIME", "TERM",
+    "TERMINFO", "TERMINFO_DIRS", "POSTEDIT", "ERRNO", "ZLE_RPROMPT_INDENT", "RPS1", "RPS2",
+    "RPROMPT", "RPROMPT2",
+  };
+  return s::find(s::begin(NAMES), s::end(NAMES), name) != s::end(NAMES);
 }
 
 opt<str> named_dir(const str& name, ExecContext& ctx) {
@@ -7142,7 +7263,7 @@ Result<void> Expander::words_into(s::span<const str> words, vec<str>& out, bool 
     bool kept_token = false;
     for (auto& f : fields) {
       if (f.text.empty()) {
-        if (f.quoted and not f.empty_at) out.emplace_back();
+        if ((f.quoted and not f.empty_at) or mKeepEmpty) out.emplace_back();
         continue;
       }
       // After a failed autoload the word is left as it is: zsh's prefork
@@ -7182,6 +7303,7 @@ Result<void> Expander::words_into(s::span<const str> words, vec<str>& out, bool 
         gp.text = f.text;
         auto matches = glob_expand(gp, opts, &glob_hooks());
         if (not matches) return s::unexpected(matches.error());
+        if (matches->empty()) mGlobRemoved = true;
         for (auto& m : *matches) out.push_back(s::move(m));
         continue;
       }
@@ -7441,7 +7563,7 @@ Result<str> Expander::scalar(strv word, bool assignment, bool glob_assign) {
   return s::move(done->text);
 }
 
-Result<vec<str>> Expander::array_elements(strv src) {
+Result<vec<str>> Expander::array_elements(strv src, vec<KeyedWord>* keyed) {
   StringInputSource in{str(src)};
   Lexer lex{in};
   // Elements are arguments: `(` starts a glob group word, a=( (a|b)1 ).
@@ -7459,7 +7581,63 @@ Result<vec<str>> Expander::array_elements(strv src) {
           "parse error near `" + tok.text + "'"});
     raw.push_back(s::move(tok.text));
   }
-  return words(raw, true);
+  // `[key]=value`: an unquoted `[` first, and `=` or `+=` after the first
+  // unquoted `]` (the key's end and the value's start, or npos).
+  auto key_end = [](strv w) -> s::size_t {
+    if (w.empty() or w[0] != '[') return strv::npos;
+    for (s::size_t i = 1; i < w.size(); ++i) {
+      char c = w[i];
+      if (c == '\\') {
+        ++i;
+      } else if (c == '\'' or c == '"') {
+        bool dollar = c == '\'' and i > 0 and w[i - 1] == '$';
+        while (++i < w.size() and w[i] != c)
+          if (w[i] == '\\' and (c == '"' or dollar)) ++i;
+      } else if (c == ']') {
+        return w.substr(i + 1).starts_with('=') or w.substr(i + 1).starts_with("+=") ? i
+                                                                                   : strv::npos;
+      }
+    }
+    return strv::npos;
+  };
+  if (not keyed or s::none_of(raw.begin(), raw.end(),
+                              [&](const str& w) { return key_end(w) != strv::npos; }))
+    return words(raw, true);
+  vec<str> out;
+  // CSH_NULL_GLOB's "no match" is for the whole list (zsh's globlist).
+  auto outer_csh = mCshList;
+  csh_list_begin();
+  struct Restore {
+    ~Restore() { ex.mCshList = outer; }
+    Expander& ex;
+    opt<int>  outer;
+  } restore{*this, outer_csh};
+  for (const auto& w : raw) {
+    s::size_t end = key_end(w);
+    if (end == strv::npos) {
+      // (No empty element dropped, an array's either.)
+      // A word that gave none is an empty one, but a glob that matched
+      // nothing goes.
+      bool keep = s::exchange(mKeepEmpty, true);
+      mGlobRemoved = false;
+      s::size_t before = out.size();
+      auto e = words_into(s::span<const str>(&w, 1), out, true);
+      mKeepEmpty = keep;
+      if (not e) return s::unexpected(e.error());
+      if (out.size() == before and not mGlobRemoved) out.emplace_back();
+      continue;
+    }
+    bool plus = w[end + 1] == '+';
+    auto key = scalar(strv(w).substr(1, end - 1));
+    if (not key) return s::unexpected(key.error());
+    auto value = scalar(strv(w).substr(end + (plus ? 3 : 2)));
+    if (not value) return s::unexpected(value.error());
+    keyed->push_back({static_cast<s::uint32_t>(out.size()), plus});
+    out.push_back(s::move(*key));
+    out.push_back(s::move(*value));
+  }
+  if (auto r = csh_list_end(); not r) return s::unexpected(r.error());
+  return out;
 }
 
 Result<str> Expander::heredoc(strv body) {

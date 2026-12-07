@@ -93,8 +93,11 @@ struct Expander {
   void pattern_process_substitution() noexcept { mPatternProcSubst = true; }
 
   // The elements of `name=(…)`: `src` is the text between the parentheses,
-  // split into shell words that are then expanded like arguments.
-  Result<vec<str>> array_elements(strv src);
+  // split into shell words that are then expanded like arguments.  With
+  // `keyed`, a word `[key]=value` (or `[key]+=value`) is a key and a value,
+  // each expanded as one word (zsh's keyvalpairelement), noted there; with
+  // any, no empty element is dropped.
+  Result<vec<str>> array_elements(strv src, vec<KeyedWord>* keyed = nullptr);
 
   // After scalar() of an assignment's value under GLOB_ASSIGN: the
   // matches, when the value had wildcards (the parameter is then made
@@ -125,6 +128,8 @@ struct Expander {
   // Status of the last command substitution run, if any.
   opt<int> subst_status() const noexcept { return mSubstStatus; }
 
+  // Empty words are kept (see mKeepEmpty).
+  bool keep_empty() const noexcept { return mKeepEmpty; }
   // Internal: used by the scanner in subst.cpp.
   Executor&    exec() noexcept { return mExec; }
   ExecContext& ctx()  noexcept { return mCtx; }
@@ -151,6 +156,11 @@ private:
   bool         mProcSubst = true;
   bool         mProcSubstNoJob = false;
   bool         mPatternProcSubst = false;
+  // words_into keeps empty words, and the words (s) splits, at the top
+  // level (zsh's prefork with PREFORK_KEY_VALUE).
+  bool         mKeepEmpty = false;
+  // A glob in words_into matched nothing and was removed (NULL_GLOB, (N)).
+  bool         mGlobRemoved = false;
   opt<bool>    mTypesetWords;   // see typeset_words
   opt<int>     mCshList;   // see csh_list_begin
   opt<vec<str>> mGlobAssign;   // see glob_assign
@@ -165,6 +175,28 @@ opt<str> named_dir(const str& name, ExecContext& ctx);
 // Whether `name` is one of zsh's special parameters (some of which jfsh
 // keeps as plain ones, or answers in the expander: $IFS, $status, $argv).
 bool zsh_special(strv name) noexcept;
+// Whether `name` is one of zsh's specials that are unset when it starts
+// with no environment (LANG, LC_*, TERM, RPS1, …), of those jfsh keeps as
+// plain parameters: zsh keeps their nodes, unset.
+bool zsh_special_unset_at_start(strv name) noexcept;
+// Whether `name` is one of zsh's specials, always set in zsh, that jfsh
+// doesn't keep ($COLUMNS, $LINES, $WORDCHARS, $watch, …): its absence
+// says nothing of zsh's.
+bool zsh_special_not_kept(strv name) noexcept;
+// Whether parameter `p` named `name` counts as one of zsh's specials for
+// what is assigned to it or typeset gives it: a special jfsh has
+// (PM_SPECIAL), a global one of zsh's (or none, zsh's global node, hidden
+// or not), or a local made special (PM_ZSH_SPECIAL).  The one helper of
+// the refusals (types, arrays, ties, references).
+bool zsh_special_param(const Param* p, strv name) noexcept;
+// Whether a new function local of `name` that typeset makes with `on` and
+// `off` over `outer` (the parameter it hides, null for none) is special:
+// zsh's typeset_single's newspecial (`outer` special, neither -h nor
+// outer's PM_HIDE but with +h).
+bool zsh_special_local(const Param* outer, strv name, s::uint32_t on, s::uint32_t off) noexcept;
+// The type of zsh's special `name` (zsh_special): "scalar", "integer" or
+// "array"; empty for another name.
+strv zsh_special_type(strv name) noexcept;
 
 // Removes one level of shell quoting ('…', "…", $'…', backslash) from `w`
 // without expanding anything; used by ${(Q)x}.

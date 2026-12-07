@@ -416,7 +416,40 @@ int builtin_functions(vec<str>& args, ExecContext& ctx) {
   // listusermathfunc): there are none, since jfsh can't define them yet;
   // _user_math_func asks when completing in $(( )).
   if (a2.size() == 2 and (a2[1] == "-M" or a2[1] == "+M")) return 0;
-  if (not parse_options(a2, "mukzUtT", "x", o, true)) return 1;
+  if (not parse_options(a2, "cmukzUtT", "x", o, true)) return 1;
+  // -c old new: a copy of function `old` (loaded first if it is marked
+  // for autoloading) named `new` (zsh 5.9's bin_functions); +c too (its
+  // OPT_ISSET).
+  if (o.has('c') or o.has_plus('c')) {
+    if (o.has('m') or o.arg('x')) return builtin_error(a2[0], "invalid option(s)");
+    if (a2.size() - o.next != 2) return builtin_error(a2[0], "-c: requires two arguments");
+    const str& from = a2[o.next];
+    if (not ctx.functions.contains(from)) {
+      if (not ctx.autoloads.contains(from))
+        return builtin_error(a2[0], "no such function: " + from);
+      if (not ctx.executor->load_autoload(from)) return 1;
+    }
+    auto fn = ctx.functions.find(from);
+    if (fn == ctx.functions.end()) return 1;
+    const str& to = a2[o.next + 1];
+    // A file that is just the function's definition gives its body (zsh's
+    // loadautofn with stripkshdef); the copy isn't freshly loaded.
+    const CompiledProgram& from_prog = *fn->second;
+    ProgRef copy = from_prog.run_after ? ctx.executor->definition_body(from_prog, from) : nullptr;
+    if (copy) {
+      copy->sticky = from_prog.sticky;
+      copy->keeps_patterns = true;
+      copy->trace = from_prog.trace;
+    } else {
+      copy = s::make_shared<CompiledProgram>(from_prog);
+    }
+    copy->fresh_autoload = false;
+    ctx.functions[to] = s::move(copy);
+    if (auto f = ctx.function_files.find(from); f != ctx.function_files.end())
+      ctx.function_files[to] = f->second;
+    ctx.autoloads.erase(to);
+    return 0;
+  }
   // -x N: N spaces for each level of indentation (0: none), as zsh's
   // printshfuncexpand.
   opt<s::size_t> indent;

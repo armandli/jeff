@@ -92,7 +92,6 @@ local -A no_effect_opts
 no_effect_opts=(
   correct      'CORRECT: commands are not spelling-corrected yet'
   correctall   'CORRECT_ALL: arguments are not spelling-corrected yet'
-  typesettounset 'TYPESET_TO_UNSET: typeset leaves new parameters set (empty)'
 )
 
 local -i n_unsupported=0 n_no_effect=0 n_files=0 bad_file=0

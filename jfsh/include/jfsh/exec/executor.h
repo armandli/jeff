@@ -475,6 +475,8 @@ struct Assignment {
   str      name;
   str      value;
   vec<str> elements;
+  // The `[key]=value` elements among them (Expander::array_elements).
+  vec<KeyedWord> keyed;
   // `name[sub]=value`: the subscript, expanded, once `name` has been split
   // off it.
   opt<str> subscript;
@@ -496,6 +498,19 @@ struct Assignment {
   // GLOB_ASSIGN globbed the value: the parameter is made anew.
   bool     glob_assigned = false;
 };
+
+// `name=(…)` with assignment `a`'s elements (`+=` with `a.append`), as
+// ParamTable::set_array; with `[key]=value` elements (zsh's
+// ASSPM_KEY_VALUE) an association takes each pair, `[key]+=value` adding
+// to the key's value, and any other parameter becomes an array with each
+// value at its index (counted from there on by the other words), the
+// elements left out empty.
+Result<void> set_array_value(ExecContext& ctx, strv name, const Assignment& a);
+// Whether `name` is one of zsh's scalar (or integer) specials that jfsh
+// keeps as a plain parameter, as the parameter it finds counts
+// (zsh_special_param: not a local made plain): zsh refuses an array for
+// it, which jfsh's table doesn't know.
+bool refuses_array(ExecContext& ctx, strv name);
 
 // A single redirection decoded from the bytecode.  `fd == -1` means the
 // user did not write an explicit fd prefix; the executor picks the default
@@ -631,6 +646,9 @@ struct Executor {
   // file becomes a body that, once run, calls what it defined
   // (CompiledProgram::run_after, zsh's EF_RUN).
   bool load_autoload(const str& name);
+  // The body of `name() { … }` when program `prog` is just that definition
+  // (an autoloaded function's file, zsh's stripkshdef); null for any other.
+  ProgRef definition_body(const CompiledProgram& prog, const str& name) const;
   // What load_autoload finds for `name` (zsh's getfpfunc), with `aliases`
   // expanded in a file it parses.  Nullopt when there is none, or
   // (`failed` set) when the file has a parse error, which is reported.

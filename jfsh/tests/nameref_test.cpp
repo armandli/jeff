@@ -1,10 +1,9 @@
 // M19 phase 19c: named references (`typeset -n`), as zsh 5.10 has them
 // (zsh 5.9 has none: `bad option: -n`).  The cases and the expected output
 // are those of zsh's Test/K01nameref.ztst, which runs each test in a
-// function (ztst() here), so `typeset` makes locals that go with it.  jfsh
-// has no TYPESET_TO_UNSET, which K01 sets: a placeholder (`typeset -n
-// ref`) is set, its name empty, so it shows as `ref=''` where K01 shows
-// `ref`, and `${+ref}` is 1.
+// function (ztst() here), so `typeset` makes locals that go with it, under
+// TYPESET_TO_UNSET as K01 sets it (since 19d): a placeholder (`typeset -n
+// ref`) is unset, shown as `ref`.
 
 #include <cstdio>
 
@@ -25,10 +24,10 @@ using test::Shell;
 using test::TempDir;
 
 // Runs `body` in a function of its own, in a new shell, as K01's
-// ZTST_execchunk does.
+// ZTST_execchunk does, after its %prep's `setopt TYPESET_TO_UNSET`.
 test::Run ztst(strv body) {
   Shell sh;
-  return sh.run("ztst() {\n" + str(body) + "\n}\nztst");
+  return sh.run("setopt TYPESET_TO_UNSET\nztst() {\n" + str(body) + "\n}\nztst");
 }
 
 // `src` fed to `PS1= PS2= jfsh -fis`, as K01 runs its interactive cases:
@@ -54,25 +53,44 @@ void expect(strv body, strv out, strv err = "", int rc = 0) {
   EXPECT_EQ(r.rc, rc) << body;
 }
 
+// Without TYPESET_TO_UNSET (K01 sets it) a placeholder is set, its name
+// empty: `ref=''`, ${+ref} 1.
+TEST(NamerefM19c, PlaceholdersWithoutTypesetToUnset) {
+  auto plain = [](strv body) {
+    Shell sh;
+    return sh.run("ztst() {\n" + str(body) + "\n}\nztst");
+  };
+  auto r = plain("typeset -n ptr\ntypeset -n\ntypeset -p ptr\nprint ${+ptr} \"[${(!)ptr-unset}]\"\n"
+                 "typeset -n ptr1\ntypeset -n ptr2=ptr1\ntypeset -n");
+  EXPECT_EQ(r.out, "ptr=''\ntypeset -n ptr=''\n1 []\nptr=''\nptr1=''\nptr2=ptr1\n");
+  EXPECT_EQ(r.err, "");
+  r = plain("typeset -n ptr=var\ntypeset -t ptr\ntypeset -p ptr var\n"
+            "test-unset() { typeset -n ref1 ref2=ref1; unset ref1; typeset -p ref1 ref2 }\n"
+            "test-unset");
+  EXPECT_EQ(r.out, "typeset -n ptr=var\ntypeset -t var=''\ntypeset -n ref1=''\n"
+                   "typeset -n ref2=ref1\n");
+  EXPECT_EQ(r.err, "");
+}
+
 // K01's first tests: declaring, listing (`typeset -n` lists the
 // references), placeholders, -p, converting with -n and +n, a local that
 // hides a reference, -t on a placeholder and through a reference.
 TEST(NamerefM19c, DeclareListAndConvert) {
-  expect("typeset -n ptr\ntypeset -n", "ptr=''\n");
+  expect("typeset -n ptr\ntypeset -n", "ptr\n");
   expect("typeset -n ptr=\ntypeset -n", "ptr=''\n");
   expect("typeset -n ptr\nptr=var\ntypeset -n", "ptr=var\n");
   expect("unset ptr\ntypeset -n ptr\ntypeset -n ptr=var\ntypeset -n", "ptr=var\n");
-  expect("typeset -n ptr1\ntypeset -n ptr2=ptr1\ntypeset -n", "ptr1=''\nptr2=ptr1\n");
+  expect("typeset -n ptr1\ntypeset -n ptr2=ptr1\ntypeset -n", "ptr1\nptr2=ptr1\n");
   expect("typeset ptr=var\ntypeset -n ptr\ntypeset -n", "ptr=var\n");
   expect("typeset -n ptr=var\ntypeset +n ptr\ntypeset -p ptr", "typeset ptr=var\n");
   expect("typeset -n ptr=gvar\n() {\n  local ptr\n  typeset -p ptr\n}\ntypeset -p ptr",
-         "typeset ptr=''\ntypeset -n ptr=gvar\n");
+         "typeset ptr\ntypeset -n ptr=gvar\n");
   expect("typeset -n ptr\ntypeset -p ptr\ntypeset -t ptr\ntypeset -p ptr",
-         "typeset -n ptr=''\ntypeset -n ptr=''\n",
+         "typeset -n ptr\ntypeset -n ptr\n",
          "ztst:typeset:3: ptr: can't change type of a named reference\n");
-  // (K01 shows `typeset -t var`: TYPESET_TO_UNSET leaves it unset.)
+  // (TYPESET_TO_UNSET leaves it unset.)
   expect("typeset -n ptr=var\ntypeset -t ptr\ntypeset -p ptr var",
-         "typeset -n ptr=var\ntypeset -t var=''\n");
+         "typeset -n ptr=var\ntypeset -t var\n");
   expect("typeset -n ptr[1]=var", "",
          "ztst:typeset:1: ptr[1]: reference variable cannot be an array\n", 1);
   // A bare `typeset` names them (zsh's pmtypes), -u and -r included.
@@ -109,7 +127,7 @@ TEST(NamerefM19c, Expansion) {
   // $parameters names the reference, then what it refers to.
   expect("zmodload zsh/parameter\ntypeset x=1\ntypeset -n r=x p\n"
          "print $parameters[r] $parameters[p]",
-         "nameref-local-scalar-local nameref-local\n");
+         "nameref-local-scalar-local\n");
   // A reference made before a local hides the special it refers to.
   expect("zmodload zsh/parameter\n() {\n  typeset -n myself=parameters\n"
          "  local -h parameters\n  print -r -- $myself[myself]\n}",
@@ -180,7 +198,7 @@ TEST(NamerefM19c, ChainsAndSelfReferences) {
   expect("typeset -n ptr1=ptr2\ntypeset -n ptr2=ptr1", "",
          "ztst:2: ptr1: invalid self reference\n", 1);
   expect("unset -n ptr1\ntypeset -gn ptr1\ntypeset -p ptr1\nptr1=ptr1",
-         "typeset -g -n ptr1=''\n", "ztst:4: ptr1: invalid self reference\n", 1);
+         "typeset -g -n ptr1\n", "ztst:4: ptr1: invalid self reference\n", 1);
   expect("typeset -n ptr1=ptr2\ntypeset -n ptr2=ptr3\ntypeset -n ptr3=ptr1", "",
          "ztst:3: ptr1: invalid self reference\n", 1);
   expect("typeset -n ptr1 ptr2\nptr1=ptr2\nptr2=ptr1", "",
@@ -306,7 +324,7 @@ TEST(NamerefM19c, Scopes) {
          "  typeset val=LOCAL\n  () {\n    ptr1=val\n    typeset -n\n"
          "    printf \"%s=%s\\n\" ptr1 \"$ptr1\" ptr2 \"$ptr2\"\n  }\n  typeset -p ptr1 ptr2\n}\n"
          "typeset -p ptr2",
-         "typeset -n ptr1=ptr2\ntypeset -n ptr2=''\nptr1=ptr2\nptr2=val\nptr1=LOCAL\nptr2=LOCAL\n"
+         "typeset -n ptr1=ptr2\ntypeset -n ptr2\nptr1=ptr2\nptr2=val\nptr1=LOCAL\nptr2=LOCAL\n"
          "typeset -n ptr1=ptr2\ntypeset -n ptr2=val\n",
          "ztst:typeset:13: no such variable: ptr2\n", 1);
   // -u: the caller's parameter; with none there the assignment fails
@@ -428,11 +446,9 @@ TEST(NamerefM19c, AssignmentAtADifferentScope) {
       "  echo \"$0:3: rs=$rs - ra=$ra\";\n"
       "  k \"$@\";\n"
       "}\n"
-      // (K01 makes k with `functions -c j k`.)
       "function j() { echo \"$0:1: rs=$rs - ra=$ra\"; local s=$0 a=($0); "
       "echo \"$0:2: rs=$rs - ra=$ra\"; }\n"
-      "function k() { echo \"$0:1: rs=$rs - ra=$ra\"; local s=$0 a=($0); "
-      "echo \"$0:2: rs=$rs - ra=$ra\"; }\n"
+      "functions -c j k\n"
       "local s=T a=(T);\n";
   // The lines g:1 … g:3, each line's value given: the first `none` empty,
   // then `v` (and from line `inner` on `v2`, from `outer` on `v3`).
@@ -633,8 +649,8 @@ TEST(NamerefM19c, Unset) {
   expect("test-unset() {\n  typeset -n ref1 ref2=ref1\n"
          "  typeset cmd=(unset $@); echo \"#\" $cmd; $cmd\n  typeset -p ref1 ref2\n}\n"
          "test-unset ref1\ntest-unset -m ref2",
-         "# unset ref1\ntypeset -n ref1=''\ntypeset -n ref2=ref1\n"
-         "# unset -m ref2\ntypeset -n ref1=''\ntypeset -n ref2=ref1\n");
+         "# unset ref1\ntypeset -n ref1\ntypeset -n ref2=ref1\n"
+         "# unset -m ref2\ntypeset -n ref1\ntypeset -n ref2=ref1\n");
   expect("test-unset() {\n  typeset -n ref1=undefined ref2=ref1\n"
          "  typeset cmd=(unset $@); echo \"#\" $cmd; $cmd\n  typeset -p ref1 ref2\n}\n"
          "test-unset ref1\ntest-unset -m ref2",
@@ -705,15 +721,32 @@ TEST(NamerefM19c, TypeChanges) {
          "typeset -a int=( aa AA )\ntypeset -a str=( aa AA )\n",
          "ztst:typeset:6: ass: inconsistent type for assignment\n"
          "ztst:typeset:7: arr: inconsistent type for assignment\n");
-  // (K01's typed typeset: those zsh 5.9 jfsh does too.)
+  // K01's "type changes via typed typeset to references" (all of it
+  // since 19d: +i, +a and +A make a scalar anew).
   expect("typeset var\ntypeset -n ref=var\n"
          "unset var; typeset    var=fubar; typeset    ref=barfu; typeset -p var\n"
+         "unset var; typeset -i var=12345; typeset +i ref=barfu; typeset -p var\n"
+         "unset var; typeset -a var=(a A); typeset +a ref=barfu; typeset -p var\n"
+         "unset var; typeset -A var=(a A); typeset +A ref=barfu; typeset -p var\n"
          "unset var; typeset    var=fubar; typeset -i ref=56789; typeset -p var\n"
          "unset var; typeset -i var=12345; typeset -i ref=56789; typeset -p var\n"
+         "unset var; typeset -a var=(a A); typeset -i ref=56789; typeset -p var\n"
+         "unset var; typeset -A var=(a A); typeset -i ref=56789; typeset -p var\n"
+         "unset var; typeset    var=fubar; typeset -a ref=(z Z); typeset -p var\n"
+         "unset var; typeset -i var=12345; typeset -a ref=(z Z); typeset -p var\n"
          "unset var; typeset -a var=(a A); typeset -a ref=(z Z); typeset -p var\n"
+         "unset var; typeset -A var=(a A); typeset -a ref=(z Z); typeset -p var\n"
+         "unset var; typeset    var=fubar; typeset -A ref=(z Z); typeset -p var\n"
+         "unset var; typeset -i var=12345; typeset -A ref=(z Z); typeset -p var\n"
+         "unset var; typeset -a var=(a A); typeset -A ref=(z Z); typeset -p var\n"
          "unset var; typeset -A var=(a A); typeset -A ref=(z Z); typeset -p var",
-         "typeset var=barfu\ntypeset -i var=56789\ntypeset -i var=56789\n"
-         "typeset -a var=( z Z )\ntypeset -A var=( [z]=Z )\n");
+         "typeset var=barfu\ntypeset var=barfu\ntypeset var=barfu\ntypeset var=barfu\n"
+         "typeset -i var=56789\ntypeset -i var=56789\ntypeset -i var=56789\n"
+         "typeset -i var=56789\n"
+         "typeset -a var=( z Z )\ntypeset -a var=( z Z )\ntypeset -a var=( z Z )\n"
+         "typeset -a var=( z Z )\n"
+         "typeset -A var=( [z]=Z )\ntypeset -A var=( [z]=Z )\ntypeset -A var=( [z]=Z )\n"
+         "typeset -A var=( [z]=Z )\n");
 }
 
 // K01's test-setting-ref: assignment and typeset of a placeholder, an
@@ -765,10 +798,10 @@ TEST(NamerefM19c, SettingNotFullyDefinedReferences) {
                  "typeset -g var=str\n", "typeset -g var=str\n"));
   EXPECT_EQ(run("ref$N=( foo bar )"),
             four("i", I,
-                 "(eval):1: ref0: can't change type of a named reference\ntypeset -g -n ref0=''\n",
-                 "(eval):1: ref1: can't change type of a named reference\ntypeset -g -n ref0=''\n",
-                 "(eval):1: ref0: can't change type of a named reference\ntypeset -n ref0=''\n",
-                 "(eval):1: ref1: can't change type of a named reference\ntypeset -n ref0=''\n")
+                 "(eval):1: ref0: can't change type of a named reference\ntypeset -g -n ref0\n",
+                 "(eval):1: ref1: can't change type of a named reference\ntypeset -g -n ref0\n",
+                 "(eval):1: ref0: can't change type of a named reference\ntypeset -n ref0\n",
+                 "(eval):1: ref1: can't change type of a named reference\ntypeset -n ref0\n")
           + four("s", S, "typeset -g -a ref0=( foo bar )\n", "typeset -g -a ref0=( foo bar )\n",
                  "typeset -a ref0=( foo bar )\n", "typeset -a ref0=( foo bar )\n")
           + four("d", D, "typeset -g -a var=( foo bar )\n", "typeset -g -a var=( foo bar )\n",
@@ -782,15 +815,15 @@ TEST(NamerefM19c, SettingNotFullyDefinedReferences) {
                  "typeset var=str\n", "typeset var=str\n"));
   str no_type = "(eval):typeset:1: ref0: can't change type of a named reference\n";
   EXPECT_EQ(run("typeset $G -a ref$N=( foo bar )"),
-            four("i", I, no_type + "typeset -g -n ref0=''\n", no_type + "typeset -g -n ref0=''\n",
-                 no_type + "typeset -n ref0=''\n", no_type + "typeset -n ref0=''\n")
+            four("i", I, no_type + "typeset -g -n ref0\n", no_type + "typeset -g -n ref0\n",
+                 no_type + "typeset -n ref0\n", no_type + "typeset -n ref0\n")
           + four("s", S, "typeset -g -a ref0=( foo bar )\n", "typeset -g -a ref0=( foo bar )\n",
                  "typeset -a ref0=( foo bar )\n", "typeset -a ref0=( foo bar )\n")
           + four("d", D, "typeset -g -a var=( foo bar )\n", "typeset -g -a var=( foo bar )\n",
                  "typeset -a var=( foo bar )\n", "typeset -a var=( foo bar )\n"));
   EXPECT_EQ(ztst(prep + "typeset i42=42\ntest-setting-ref 'typeset $G -i ref$N=i42'").out,
-            four("i", I, no_type + "typeset -g -n ref0=''\n", no_type + "typeset -g -n ref0=''\n",
-                 no_type + "typeset -n ref0=''\n", no_type + "typeset -n ref0=''\n")
+            four("i", I, no_type + "typeset -g -n ref0\n", no_type + "typeset -g -n ref0\n",
+                 no_type + "typeset -n ref0\n", no_type + "typeset -n ref0\n")
           + four("s", S, "typeset -g -i ref0=42\n", "typeset -g -i ref0=42\n",
                  "typeset -i ref0=42\n", "typeset -i ref0=42\n")
           + four("d", D, "typeset -g -i var=42\n", "typeset -g -i var=42\n",
@@ -805,7 +838,7 @@ TEST(NamerefM19c, Options) {
   expect("typeset -nariu ref=var", "",
          "ztst:typeset:1: -a not allowed with -n\nztst:typeset:1: -i not allowed with -n\n", 1);
   expect("typeset -hn ref_h\ntypeset -Hn ref_H\ntypeset -p ref_h ref_H",
-         "typeset -n ref_h=''\ntypeset -n ref_H\n");
+         "typeset -n ref_h\ntypeset -n ref_H\n");
   expect("unset -n ref\ntypeset -rn ref=RO\ntypeset -p ref\n"
          "(typeset -n ref=RW 2>&1 && typeset -p ref)\nprint status: $? expected: 1\n"
          "typeset +r -n ref\ntypeset -p ref\ntypeset -r +n ref\ntypeset -p ref\n"
@@ -817,7 +850,7 @@ TEST(NamerefM19c, Options) {
          "status: 0 expected: 0\ntypeset -n ref=RW\ntypeset -rn ref=RX\ntypeset ref=RW\n");
   expect("typeset -n ref1\nsetopt allexport\nref1=var\ntypeset -n ref2\nunsetopt allexport\n"
          "typeset -p ref1 ref2",
-         "typeset -n ref1=var\ntypeset -n ref2=''\n");
+         "typeset -n ref1=var\ntypeset -n ref2\n");
   // `local -n`, `declare -n`; export, readonly, integer and float have no -n.
   expect("local -n a=x\ndeclare -n b=y\ntypeset -p a b", "typeset -n a=x\ntypeset -n b=y\n");
   for (strv cmd : {"export", "readonly", "integer", "float"})
@@ -828,7 +861,7 @@ TEST(NamerefM19c, Options) {
 TEST(NamerefM19c, BangFlag) {
   expect("typeset -n r1 r2=\ntypeset var=aaa\ntypeset -n r3=var\n"
          "print -- \"[${(!)r1}] [${(!)r3}] [$r3] ${(!)+r1} ${(!)+nosuch}\"",
-         "[] [var] [aaa] 1 0\n");
+         "[] [var] [aaa] 0 0\n");
   auto r = ztst("show() { printf \"%-13s: %-3s - %-3s\\n\" \"$@\" }\n"
                 "typeset var=aaa\ntypeset -n refN=\"\" refS=var\n"
                 "show '${refX}'       ${(q!)refN}       ${(q!)refS}\n"

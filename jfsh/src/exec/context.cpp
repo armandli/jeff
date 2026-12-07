@@ -245,6 +245,14 @@ void install_special_params(ExecContext& ctx) {
     .set_scalar = [](str v) { ::srand(static_cast<unsigned>(to_int(v))); },
   });
 
+  // $0, a special scalar as zsh's argzero: typeset shows and sets it, a
+  // local hides it for the function, unset leaves it.
+  special(params, "0", str{}, PM_SCALAR, {
+    .get_scalar = [&ctx] { return ctx.arg0; },
+    .set_scalar = [&ctx](str v) { ctx.arg0 = s::move(v); },
+    .unset_fn   = [] {},
+  }, /*import=*/false);
+
   // Read-only, as in zsh (also for `local LINENO`).
   special(params, "LINENO", s::int64_t{0}, PM_INTEGER | PM_READONLY, {
     .get_scalar = [&ctx] { return s::to_string(ctx.lineno); },
