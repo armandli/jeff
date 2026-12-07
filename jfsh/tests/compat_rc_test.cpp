@@ -544,7 +544,8 @@ TEST(CompatRc, CorpusParsesAndPassesTheCheck) {
 // What jfsh lacks: named references, zsh's .zwc files (and zcompile,
 // which writes jfsh's over them), options with no effect yet, unknown
 // options and modules, and what doesn't parse.  Comments are skipped;
-// coproc and its I/O are no longer findings (M19a).
+// coproc and its I/O are no longer findings (M19a), nor TRAPS_ASYNC,
+// POSIX_JOBS and AUTO_RESUME (M19b).
 TEST(CompatRc, CompatCheckFindings) {
   TempDir dir;
   auto file = dir.file("rc", "# coproc in a comment\n"
@@ -570,20 +571,17 @@ TEST(CompatRc, CompatCheckFindings) {
             f + ":2: no effect: CORRECT: commands are not spelling-corrected yet\n"
           + f + ":2: unsupported: setopt no_such_thing: no such option\n"
           + f + ":3: no effect: CORRECT_ALL: arguments are not spelling-corrected yet\n"
-          + f + ":4: no effect: TRAPS_ASYNC: traps still run after the foreground command\n"
           + f + ":8: unsupported: typeset -n: named references are not supported yet\n"
           + f + ":9: no effect: zcompile: jfsh writes its own .zwc format, replacing zsh's file "
                 "of that name (zsh reads the source until it compiles again)\n"
           + f + ":10: no effect: .zwc: only jfsh's own zcompile's files are read, zsh's are "
                 "passed over\n"
           + f + ":11: unsupported: zmodload zsh/nosuchmod: no such module\n"
-          + f + ":12: no effect: POSIX_JOBS: not done yet\n"
-          + f + ":13: no effect: AUTO_RESUME: not done yet\n"
           + f + ":14: unsupported: parse error near `)'\n"
-            "zsh-compat-check: 1 file(s): 11 finding(s), 4 unsupported, 7 with no effect\n");
+            "zsh-compat-check: 1 file(s): 8 finding(s), 4 unsupported, 4 with no effect\n");
   EXPECT_EQ(p.rc, 1);
   p = compat_check({"-q", f});
-  EXPECT_EQ(p.out, "zsh-compat-check: 1 file(s): 11 finding(s), 4 unsupported, 7 with no effect\n");
+  EXPECT_EQ(p.out, "zsh-compat-check: 1 file(s): 8 finding(s), 4 unsupported, 4 with no effect\n");
 }
 
 // With no file, the zsh startup files in $ZDOTDIR; a file that can't be

@@ -1412,7 +1412,8 @@ bool Parser::par_anon_function(bool keyword) {
   vec<WordCode>    redirs;
   vec<s::uint32_t> redir_lines;
   for (;;) {
-    if (at_list_word()) {
+    // (A `{` is a word there, as in zsh: `() { … } a { b`; a `}` isn't.)
+    if (at_list_word() or at(TokType::TK_LBRACE)) {
       args.push_back(mLex.peek().text);
       mLex.consume();
       continue;

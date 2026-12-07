@@ -94,14 +94,27 @@ using Clock = s::chrono::steady_clock;
 // (Executor::wait_for_input), with no window before the read: its trap
 // runs (CHLD too), and a stage stopped by Ctrl-Z is continued.  Without a
 // self-pipe (a subshell) a trapped signal's EINTR does the same.  A trap
-// ends a `-t` read as a timeout, as in zsh.  `deadline` is when the
-// timeout ends.  `ready` counts the bytes found waiting (FIONREAD), which
-// are read without polling, as they can't block.
+// other than CHLD's ends a `-t` read as a timeout, as in zsh.  `deadline`
+// is when the timeout ends.  `ready` counts the bytes found waiting
+// (FIONREAD), which are read without polling, as they can't block.
 Got read_byte(ExecContext& ctx, int fd, double timeout, Clock::time_point deadline,
               bool watch, int& ready, char& c) {
   auto handle = [&] {
-    bool trapped = ctx.signals.pending_trapped() != 0;
-    if (ctx.executor) ctx.executor->wait_for_input();
+    // A `-t` read holds a job's end, its report and the CHLD trap, until
+    // it is done (zsh's read_poll queues SIGCHLD; builtin_read handles it
+    // then), also when another trap runs meanwhile (that one first).  The
+    // wake is taken before looking, so a signal coming between isn't lost.
+    bool held = timeout >= 0 and ctx.signals.pending(SIGCHLD);
+    if (held) {
+      ctx.signals.drain_wake();
+      if (not ctx.signals.pending_besides(SIGCHLD)) return Got::Char;
+      ctx.signals.clear_pending(SIGCHLD);
+    }
+    // (Not the CHLD trap: zsh's read goes on after it.)
+    bool trapped = ctx.signals.pending_trapped(SIGCHLD) != 0;
+    if (ctx.executor and held) ctx.executor->handle_signals();
+    else if (ctx.executor)     ctx.executor->wait_for_input();
+    if (held) ctx.signals.note(SIGCHLD);
     // (A trap's `return` ends the read too, as in zsh.)
     if (ctx.exiting or ctx.aborting or ctx.returning) return Got::Interrupted;
     return trapped and timeout >= 0 ? Got::Timeout : Got::Char;
@@ -339,6 +352,15 @@ int builtin_read(vec<str>& args, ExecContext& ctx) {
       if (names[0].empty()) names[0] = "REPLY";
     }
 
+  // What a `-t` read held (read_byte) comes once it is done: a job's
+  // report under NOTIFY, then the CHLD trap.
+  struct HeldChld {
+    ExecContext& ctx;
+    bool         on;
+    ~HeldChld() {
+      if (on and ctx.executor and ctx.signals.pending(SIGCHLD)) ctx.executor->wait_for_input();
+    }
+  } held{ctx, timeout >= 0};
   TtyModes modes;
   modes.set(fd, silent, nchars.has_value() or query);
   s::fflush(nullptr);
@@ -349,7 +371,11 @@ int builtin_read(vec<str>& args, ExecContext& ctx) {
   for (int sig = 1; sig <= MAX_SIG and not trap_set; ++sig)
     trap_set = ctx.signals.traps().trapped(sig);
   struct stat st{};
-  bool watch = (trap_set or ctx.pipeline_jid) and ctx.executor
+  // Under NOTIFY with job control a background job that ends is reported
+  // while read waits, as zsh's handler does.
+  bool notify = ctx.executor and ctx.executor->job_control() and ctx.opts.get(OPT_NOTIFY)
+            and ctx.jobs.running_count() > 0;
+  bool watch = (trap_set or ctx.pipeline_jid or notify) and ctx.executor
            and not (::fstat(fd, &st) == 0 and S_ISREG(st.st_mode));
   int ready = 0;   // bytes known to be waiting on fd (read_byte)
 

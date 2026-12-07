@@ -1268,21 +1268,18 @@ zsh's matheval gives 0 for every operand while errflag is set (math.c): `-eq` 0,
 **Left**
 - Done elsewhere: POSIX_TRAPS and TRAPS_ASYNC (M12's review); the editor re-laying out on
   SIGWINCH (M9, B27).
-  Planned elsewhere: `suspend`, `time`/JOB_TIMED and `$ZSH_SUBSHELL` (M17);
-  POSIX_JOBS, AUTO_CONTINUE, AUTO_RESUME and the rest of a suspended loop becoming a job
-  of its own (M19; jfsh ends the command line instead).
-- A CHLD trap runs for the stages of a foreground pipeline (`trap … CHLD; (sleep
-  0.3; echo a) | cat`); zsh's doesn't. Reason: zsh reaps those stages in its own wait
-  loop without running traps; jfsh's reaping is shared by every wait, a wider change.
+  Planned elsewhere: `suspend`, `time`/JOB_TIMED and `$ZSH_SUBSHELL` (M17).
+  (POSIX_JOBS, AUTO_CONTINUE, AUTO_RESUME and the rest of a suspended loop becoming a
+  job of its own: M19b.  The CHLD trap no longer runs for the stages of a foreground
+  pipeline, `trap … CHLD; (sleep 0.3; echo a) | cat`, as zsh's: checked in M19b.)
 - zsh/parameter's `$jobstates`, `$jobtexts`, `$jobdirs` are missing (zsh autoloads them).
   Reason: module work (M10/M11), and jobs don't record their directory yet.
 - `jobs -Z name` (rename the shell process) is a bad option. Reason: needs rewriting
   argv in place, which is platform-specific and unrelated to jobs.
 - Without MONITOR, `! a | b &` (a sublist run in a subshell) is listed on one line; zsh
   lists its pipeline's processes. Reason: that job has a single process (the subshell).
-- In a subshell zsh still finds the parent's jobs for `kill %1`; jfsh has none.
-  Reason: needs a read-only copy of the job table in every child (zsh's oldjobtab) and
-  rules for which builtins see it.
+- (In a subshell zsh finds the parent's jobs, `jobs` lists them and `kill %1` signals
+  nothing: M19b's copy of the table, zsh's oldjobtab.)
 - Several jobs reaped together are reported in job order; zsh reports them as it reaps
   them. Reason: deliberate; zsh's order depends on timing.
 - A trap's commands overwrite `$pipestatus` in zsh (`trap 'echo int' INT; sleep 5 |
@@ -4150,8 +4147,7 @@ special (`local -h status=4` gives `integer-local-readonly-special`; zsh
 - RESTRICTED is only a flag (see M8's Left).
 - Non-ASCII identifiers (`é=1`), which zsh allows unless POSIX_IDENTIFIERS, aren't
   recognised anywhere (lexer, expansion, typeset).
-- POSIX_JOBS: fg and bg print just the job text in an interactive shell with job
-  control (not probed; `jobs` in subshells and `$(jobs)` match zsh).
+- (POSIX_JOBS: fg and bg print just the job text, subshells and `$(jobs)`: M19b.)
 - CSH_JUNKIE_HISTORY (`!` alone is the previous command): the history expansion's.
 - A hash of several elements under KSH_ARRAYS named without `[@]` gives the first value
   in zsh's hash table order, jfsh's first by key.
@@ -6080,15 +6076,14 @@ sleep .2' CHLD; sleep .1 & sleep .15 & sleep .4 & wait %3` is `c c`),
 - A `( … )`'s redirections are expanded in the parent, so their side
   effects (`> ${x::=f}`, `> $((y=3))f`) stay; zsh makes them in the child
   (also on main).
-- The CHLD trap: it waits for the end of a foreground command (zsh runs
-  it at once); `wait` with no arguments doesn't wait for jobs the trap
-  started; a signal sent from inside it during `wait`.
+- The CHLD trap: `wait` with no arguments doesn't wait for jobs the trap
+  started; a signal sent from inside it during `wait`.  (It runs at once
+  while a foreground command is waited for: M19b.)
 - `trap 'trap - CHLD; (exit 9) &' CHLD; (sleep .1; exit 3) & wait %1`:
   zsh waits on the job slot, which the trap's job takes, and gives 9; jfsh
   stays with the job it named and gives 3 (as main).
-- Under NOTIFY zsh reports each job as it ends, also during a foreground
-  command; jfsh after that command, or at the prompt (while `wait` waits
-  it reports each job as it ends, as zsh).
+- (Under NOTIFY each job is reported as it ends, also during a foreground
+  command and while `read` waits: M19b.)
 - `wait` with no arguments ends at a trapped signal (158); zsh's goes on
   waiting.  Under load a CHLD trap for a job that ended with a signal sent
   to the shell may run before that signal's trap (jfsh handles pending
@@ -7890,19 +7885,9 @@ PRIVILEGED, checked against zsh 5.9 (`zsh -f -c`, script files, `zsh -f
   itself (the exit rewrite writes as that option says).
 
 **Left after 17c** (M17's open items, all bound elsewhere)
-- NOTIFY while the shell waits for a foreground job: zsh prints a
-  background job's done line (and its $REPORTTIME line) at once, from its
-  SIGCHLD handler (`/bin/sleep 0.3 & /bin/sleep 1; echo fg` on a pty);
-  jfsh waits for the foreground job's group alone (`wait4(-pgid)`) and
-  reports at the next prompt.  It needs zsh's model, a wait on all
-  children driven by SIGCHLD (sigsuspend) that reaps background jobs and
-  runs their notices and the CHLD trap in the middle of the foreground
-  wait, which changes how traps and SIGHUP are handled while waiting:
-  left for M19 (async traps), with M14's open "Under NOTIFY zsh reports
-  each job as it ends, also during a foreground command".  Also there:
-  after ^Z and `bg` of a timed job zsh's done line says `done time
-  /bin/sleep N` (and it prints the `suspended` line twice); jfsh says
-  `done /bin/sleep N` once.
+- (NOTIFY and the CHLD trap while the shell waits for a foreground job,
+  and a timed job's doubled `suspended` line and `done time /bin/sleep N`
+  after ^Z and `bg`: M19b.)
 - (`time coproc …`, and `read -p`, `print -p`, `read -u p`, `print -u p`
   with a coprocess: M19a.)  `typeset -n` namerefs: M19 (see "Builtins (left
   after 17a)").
@@ -8034,9 +8019,9 @@ the same corpus files run by both shells).
   until M19a, `typeset -n`, `setopt` of an unknown option, `zmodload` of a module
   jfsh doesn't have, what `jfsh -n` can't parse; `zcompile` and `.zwc`
   files until M10z) and no effect (`.zwc` files since M10z: zsh's are
-  passed over; CORRECT, CORRECT_ALL, TRAPS_ASYNC, POSIX_TRAPS,
-  POSIX_JOBS, AUTO_CONTINUE, AUTO_RESUME, only when turned on: `unsetopt
-  correct` and `setopt no_auto_resume` are fine); each command of a line
+  passed over; CORRECT and CORRECT_ALL (TRAPS_ASYNC, POSIX_TRAPS,
+  POSIX_JOBS, AUTO_CONTINUE and AUTO_RESUME until M19b), only when turned
+  on: `unsetopt correct` and `setopt no_correct_all` are fine); each command of a line
   (its words as `${(Z+C+)}` reads them, so a `#` in quotes is no
   comment); `-q` the summary only, `-s shell`; status 0, 1 when it found
   something, 2 for a usage error or an unreadable file.  Run by jfsh, it
@@ -8304,16 +8289,248 @@ for pids, times and the differences below).
   `CompatRc.CompatCheckFindings`/`CompatCheckUsage` and
   `Zcompile.LoopsNeedNames`/`SerializedFormIsStable` updated.
 
-**Left after 19a** (the rest of M19's plan below, for later phases)
+**Phase 19b — done** (branch `jfsh-m19b-jobs-traps`): job control and
+the job and trap options, checked against zsh 5.9 (`zsh -f -c`, script
+files, and `zsh -f -i` on a pty driven with keystrokes: about 60 pty
+sessions and 80 non-interactive probes, the same output but for pids,
+times and the differences below).
+- A job stopped inside a command the shell runs itself (a loop, `{ }`,
+  `if`, a function, a timed pipeline, the shell's last stage of a
+  pipeline) makes the rest of that command a job of its own, as zsh's
+  superjob (execpline's list_pipe fork): `Executor::fork_rest` forks a
+  shell that stops itself in a group of its own; the parent ends the line
+  ($? 128 + the stop signal) and keeps it on the stopped job
+  (`Job::super_pid`, `super_text`, `super_procs` for the stages of a
+  pipeline whose last stage it was).  The job shows as itself until its
+  processes are done; then (`JobTable::sub_done`, zsh's handle_sub) it
+  turns into that shell's job, text the top pipeline's last stage (with
+  `time`), the shell continued with the terminal when in the foreground,
+  or killed with the signal that killed one of them.  The forked shell is
+  a subshell without MONITOR or INTERACTIVE, $? the stop's (146), and
+  leaves with 0 once the top pipeline is done (zsh's `_exit(0)`) unless
+  it runs `exit`.  Reported as zsh: no newline and one line for the
+  stop, but a timed job's own line first; `fg` of it and another ^Z twice;
+  `kill %1` reaches both (`signal_job`); `bg` leaves it to be reported
+  running by `wait` (`JOB_BGSUPER`); `disown` keeps it until the shell is
+  continued (zsh's STAT_DISOWN, `JOB_DISOWNLATER`).  A fork that fails is
+  zsh's `job can't be suspended`, and the job goes on.  A command forked
+  in a function has no job text (zsh's `!sfcontext`: `jfsh: suspended  `,
+  `sleep 1 | `).  The stop ends the line as a stop, not an error
+  (`ExecContext::line_suspended`), so a loop around keeps its status
+  (`loop_status`: `for …; do sleep 5; done` and ^Z leave $? 146; a stop
+  in a while's condition the body's 0, as zsh's execwhile).  The job's
+  own slot stays taken until it is done (zsh's subjob, `JOB_SUBSLOT`), so
+  the next one is job 3.
+- NOTIFY and traps while the shell waits for a foreground command: the
+  waits are woken by any signal (`SignalManager::wait_or_signal`,
+  sigsuspend with every signal held from the look at the child on, and a
+  signal that came since the last wait, before the caller's checks,
+  ending the next at once; as zsh's signal_suspend), and
+  a SIGCHLD reaps the other jobs' own processes
+  (`Executor::background_changed`, not a process or command
+  substitution's): under NOTIFY each change is reported at once and the
+  CHLD trap runs then, also without job control; `read` reports them as
+  it waits.  The 17c and M14 items.  TRAPS_ASYNC was already done (M12).
+  The CHLD trap no longer ends a `read -t` (as a timeout, status 1, with
+  what was typed then run as a command): zsh exempts SIGCHLD and the read
+  goes on, holding the job's report and the CHLD trap until it is done
+  (zsh's read_poll; `SignalManager::drain_wake`, builtin_read's
+  HeldChld); a read without -t has them as the job ends; other trapped
+  signals still end a `-t` read (on main too).
+- Job slots as zsh's execpline takes them: each pipeline being run holds
+  one (`JobTable::reserve`, a number in `mHeld`, no job in the table
+  until alloc takes it; `Executor::mSlots`), which its job, if it makes
+  one, is; so a job started inside a loop, `{ }`, `if`, a function or a
+  subshell is numbered after the pipelines around it (`f() { sleep 1 & };
+  f` is job 2, `(for …; do sleep 1 & done)` job 3), and a superjob takes
+  the top pipeline's slot (`JobTable::move_to_super`).
+- The current and previous jobs (`%+`, `%-`) move as zsh's spawnjob,
+  update_job, printjob and bin_fg move them: a background job doesn't
+  take a stopped job's place; `fg`/`bg` shuffle the marks before the job
+  line (`JobTable::resuming`); a deleted current job gives way to the
+  previous one (not after `disown`, zsh's deletejob); the previous mark
+  may rest on a running pipeline's slot, never on the one being run
+  (zsh's thisjob); the job builtins first run zsh's setcurjob
+  (`check_current`); `%1 &` leaves the mark on the slot it would have
+  had (`spawned_nothing`).  `fg` in a loop no longer ends the loop when
+  the job stops again: what comes next goes on, as after zsh's bin_fg.
+- `wait` reaps every child that ended with the SIGCHLD it takes (a
+  stopped job `kill`ed with it was left unreaped, `you have suspended
+  jobs`), and a job that was stopped and ends meanwhile is reported then.
+- AUTO_RESUME: a lone word with no redirection, not in a pipeline or a
+  forked job, that begins a job's first command runs `fg` with it (zsh's
+  findjobnam, `JobTable::named`).  AUTO_CONTINUE: `disown` of a stopped
+  job continues it first, as `bg` does.  A first word starting with `%`
+  is `fg` (`%1`), `bg` before `&`, `disown` before `&|` (AUTO_CONTINUE on
+  for it), run in the shell, $? 0 for the background ones.
+- POSIX_JOBS: `fg` and `bg` show just the job text; a foreground `( … )`
+  keeps job control (its jobs in groups of their own, the terminal handed
+  on: `child_reset`'s keep_job_control) and MONITOR.  Every other subshell
+  has MONITOR off (zsh's entersubsh), and a table of its own as zsh's
+  clearjobtab leaves it: job 1 its own, its jobs counted from 2 and not
+  made current, the current and previous numbers the parent's
+  (`JobTable::enter_subshell`); `[N] pid` isn't shown there.  Without
+  POSIX_JOBS a subshell of a shell with MONITOR keeps a copy of its jobs
+  (`ExecContext::parent_jobs`, zsh's oldjobtab, superjobs in it shown as
+  the forked shell's with the whole command, `as_superjobs`) that `jobs`
+  lists and job specs name until it starts a job of its own; `kill %1`
+  finds them and signals nothing, as zsh's killjb on its own table;
+  `wait %N` and `disown` say `can't manipulate jobs in subshell`
+  (`jobs_copied`, set also when there were none).  In a subshell `wait
+  %1`, and under job control (POSIX_JOBS) `jobs %1` and `kill %1`, name
+  its own job 1 and find nothing there (`own_slot`).
+- PROMPT_SP comes before the job notices and precmd (zsh's preprompt,
+  `Editor::prompt_sp`), not after them.
+- Anonymous functions: `{` is a word among the arguments (`() { … } a {
+  b`, a parse error before); the rest (`$0`, scoping, `always` after
+  `return`, `function { }`) already matched.
+- Found already matching (tests added or kept): `jobs -l` with each
+  stage's pid; `cmd | ( body )` doesn't fork twice (M17's EF_NOFORK), also
+  with a trap set; `time` and $REPORTTIME per pipeline ($REPORTTIME and
+  $REPORTMEMORY are looked up per pipeline, as zsh per job); POSIX_TRAPS;
+  the CHLD trap doesn't run for a foreground pipeline's stages; a USR1 trap
+  during a foreground command with and without TRAPS_ASYNC.
+- zsh-compat-check no longer reports TRAPS_ASYNC, POSIX_TRAPS,
+  POSIX_JOBS, AUTO_CONTINUE and AUTO_RESUME.
+- Not copied: zsh's `jobs` in `true | { sleep 1 & jobs }` lists the
+  pipeline's finished `true` (`[1]  - done  true`); the `-` mark after
+  some sequences (`fg` of a superjob stopped in an `if` after a job was
+  killed shows `-` in zsh) follows zsh's slots for commands that fork
+  nothing, which jfsh doesn't keep.  In a forked child zsh's numbers
+  depend on whether the child's command went through an execpline of its
+  own: `{ … } &`, `for …; done &` and `$(true; { sleep 1 & jobs })` give
+  zsh's job 2 where jfsh's every pipeline takes a slot (3, or 4 for `{
+  true; { sleep 1 & jobs } } &`); with MONITOR, a pipeline stage's `{
+  sleep 5 & jobs } | cat` lists `[1]  + running` in zsh, `[2]    running`
+  in jfsh (as it is without MONITOR in both).  Under POSIX_JOBS `kill %1`
+  in a `( … )` kills the subshell itself in zsh (its job 1's group is its
+  own); jfsh's finds nothing to signal.  `kill` of a stopped superjob:
+  zsh reports it `running` with the stopped command's text and leaves
+  the forked shell stopped; jfsh's ends.  `fg` of a superjob whose
+  stopped job is a pipeline (`for …; do sleep 5 | cat; done`), then ^Z:
+  zsh doesn't stop it (no prompt until the pipeline ends, its job
+  numbers and marks then askew); jfsh reports it suspended (twice, as
+  any superjob's job stopped again) and gives the prompt.
+- Deliberately different: ^Z in a POSIX_JOBS `( … )` hangs zsh (the
+  subshell waits for the stopped job for ever); jfsh reports it there and
+  goes on.  `kill %1` of a superjob stopped in a function's pipeline
+  (`f() { sleep 30 | cat }`) leaves zsh's job running and listed; jfsh's
+  ends.  Jobs reaped together are still reported in job order (zsh's
+  order, and so the marks shown, follow the reaping).
+  A superjob stopped inside the last stage of a pipeline nested in another
+  one takes only the innermost pipeline's stages.
+- Review round 1: a stop inside a loop left $? 1 (the loop took the
+  abort for an error; `line_suspended`); the CHLD trap ended `read -t`;
+  wait_or_signal held only SIGCHLD before suspending, so a signal coming
+  just before could wait for the job (all are held now, and one since
+  the last wait ends the next); the held job slots are numbers, not jobs
+  in the table (a loop's commands cost no more than before); the
+  stopped job's slot stays taken (zsh's subjob); a subshell's copy of
+  the jobs shows superjobs whole, `wait %N`/`disown` refuse there and
+  `%1` names its own job as zsh's; the tests that wait on fifos are
+  bounded; ExecContext's new members moved to keep its padding.
+- Review round 2: a superjob stopped in the shell's last stage of a
+  pipeline whose earlier stages are gone now gets the shell as its group
+  leader, with the terminal (zsh's handle_sub `cp`: ^C and ^Z after `fg`
+  hung); its text is the whole pipeline's (`true | for …`), a stop shows
+  each stage's state (`done  true |` / `suspended  while …`, the stop
+  line as format_foreground); `wait %1` waits for its shell (each running
+  process looked up afresh); `fg`/`bg` mark its stages running again
+  (`Job::continued`); $pipestatus keeps the stopped pipeline's when the
+  commands around it end (`line_suspended`); with stages still running
+  zsh's previous mark rests on the stopped job's own slot, so `fg`/`bg`
+  show it with `-` (`previous_is_subjob`); `read -t` holds SIGCHLD;
+  $jobstates, $jobtexts and $jobdirs in a subshell read the copy of the
+  jobs; the -c tests run in a process group killed at their deadline;
+  `Job`'s members regrouped (240 to 232 bytes).
+- Review round 3: a CHLD trap run inside a foreground wait let another
+  trapped signal's trap run at its commands' boundaries (without
+  TRAPS_ASYNC; its `return` was lost): those wait for the job now
+  (`Executor::mHoldTraps`, handle_signals sees only SIGCHLD then);
+  `wait %1` of a superjob reported done meanwhile gives its shell's status
+  (`exit 7`); the superjob is current once its shell goes on (zsh's
+  handle_sub); a `-t` read ended by another trap runs that trap before the
+  held CHLD one, and takes its wake before looking (no lost wakeup);
+  $jobstates shows a superjob's stages and shell.  Fixed too, though
+  main had them: a trap that runs while a `return` is on its way out (a
+  trap's `return` ended a `read`) runs its commands, the return kept aside
+  (zsh's dotrapargs), so the CHLD trap isn't lost there; a stopped
+  command's process has its text ($jobtexts); at the prompt NOTIFY's done
+  line comes before the CHLD trap.
+- Review round 4: the CHLD trap's hold on the other traps follows zsh's
+  trap queueing further: a child forked meanwhile takes it along only
+  until its first wait for a command ends (a `{ trap … TERM; while :; do
+  /bin/sleep 0.1; done } &` the CHLD trap started never ran its TERM trap
+  and couldn't be stopped); a wait the CHLD trap itself makes lets the
+  held traps in as it ends, and the rest of the outer wait runs traps as
+  they come (`begin/end_foreground_wait`, `mHoldReleased`, as zsh's
+  unqueue_traps); traps that run while waiting (that, or TRAPS_ASYNC) come
+  before the CHLD trap for jobs that ended with them (`while_waiting`: a
+  USR1 trap's `return` gave 0, 3 or was lost); a trap keeps a function's
+  `return` from a trap before it aside too (`mTrapReturned`); an `exit` in
+  a trap run while waiting leaves at once, the job left be (zsh's zexit;
+  on main under TRAPS_ASYNC too).
+- Review round 5: an `exit` in a trap run while waiting leaves at once
+  only outside a function (in one zsh's exit_pending waits for the job
+  and the function to end: `jfsh` left at 0.2 s); a trap run inside
+  another after that one's `return` puts `return_forced` back too (the
+  outer `return` was dropped: the e2.sh race, rv19be/r8.sh, r9.sh, also on
+  main); the shell fork_rest forks keeps its count of the waits it goes
+  on through; a command waited for without a job keeps its status when a
+  trap's reaping takes it first (`JobTable::expect`; `waitpid: No child
+  processes` under TRAPS_ASYNC, rv19be/e4.sh).
+- Tests: `AsyncTrapM19b.*` in the new `tests/async_trap_test.cpp`
+  (ChldTrapRunsWhileTheForegroundCommandRuns,
+  NotifyReportsDuringAForegroundCommand, NotifyReportsWhileReadWaits,
+  TrapsAsyncDuringAForegroundCommand, ReadTimeoutGoesOnAfterTheChldTrap,
+  OtherTrapsWaitWhileTheChldTrapRuns, ChldTrapRunsWhileATrapsReturnIsPending,
+  TheChldTrapsHoldEndsWithItsWaits, ExitInATrapWhileWaiting,
+  ATrapInsideAnotherAfterItsReturn),
+  `InteractiveM19b.*` (TheRestOfAStoppedCommandIsAJob, PipedSuperjobs,
+  StatusAfterAStopInALoop, FunctionsTimeAndKill,
+  TheRestInTheBackground, AutoResume, AutoContinueAndJobWords,
+  CurrentAndPreviousJobs, JobsInSubshells, FgInALoop), `JobsM19b.*`
+  (SubshellJobTables, JobWordsAsCommands,
+  JobsStartedInsideCommandsAreNumberedAfterThem); the pty driver moved
+  to `tests/pty_rig.h`; `Interactive.JfshrcHooksAndPromptReload`
+  (PROMPT_SP before precmd), `InteractiveM14Review.
+  JobBuiltinsScanJobsUnderNoNotify` (`{ sleep .1 & }` is job 2, as zsh's)
+  and `CompatRc.CompatCheckFindings` updated.
+
+**Left after 19b** (the rest of M19's plan below, for later phases)
 - `typeset -n` namerefs (zsh 5.9 has none and jfsh gives its `bad option:
-  -n`; zsh 5.10's semantics); anonymous functions' details.
-- `( )` honouring EF_NOFORK in a forked stage; `jobs -l` with each
-  stage's pid; a suspended command's remaining pipeline as its own job.
-- The job and trap options (POSIX_JOBS, AUTO_CONTINUE, AUTO_RESUME; what
-  is left of TRAPS_ASYNC and POSIX_TRAPS after M12's review), with NOTIFY
-  and traps while the shell waits for a foreground job (17c's left item).
-- `time` / `$REPORTTIME` per pipeline as planned below.
-- `tests/nameref_test.cpp`, `tests/async_trap_test.cpp`.
+  -n`; zsh 5.10's semantics), `tests/nameref_test.cpp`: 19c.
+- At the prompt zsh draws the prompt again after a NOTIFY done line and
+  then writes the CHLD trap's output at the cursor (`P> CHLD`); jfsh
+  writes the trap's output before drawing the prompt.
+- `exit` in a trap during a foreground wait with no other job (on a
+  terminal: `trap 'echo chld-trap; exit 4' CHLD; (/bin/sleep 0.2) &
+  /bin/sleep 2; echo after`, rv19be/i2): zsh's CHECK_JOBS counts the job
+  waited for (no longer thisjob while the trap runs), says `you have
+  running jobs.`, waits and prints `after`; jfsh leaves at 0.2 s without
+  the warning (main left without it once the job had ended).
+- A signal that comes while a trap (not TRAPS_ASYNC) runs builtins may
+  wait past that trap's end, through the next commands and the next
+  foreground job, where zsh's dotrapargs runs it as the trap ends
+  (unqueue_signals): rv19be/r7.sh (USR2 during a busy USR1 trap in a
+  function: zsh `usr2` before `t-end`, jfsh often after the `/bin/sleep
+  0.5` that follows, as main) and r4.sh (the USR2 that comes during the
+  trap's `return $(( … ))` never runs; also on main).
+- Under TRAPS_ASYNC, rv19be/e4.sh (a USR1 trap's `return 3` during
+  `/bin/sleep 0.1` in a function, a CHLD trap that waits for a command
+  run after it): zsh's function returns 3, jfsh's 0 (the command's
+  status, as for e2.sh where zsh gives 0 too); main gave 3 with the traps
+  in the wrong order.  In rv19be/e5.sh–e8.sh (the USR1 trap's `return 3`
+  comes while a CHLD trap waits for a command) zsh loses the return
+  (`inner=0`); jfsh keeps it, the function returning.
+- A non-interactive shell dies of an untrapped SIGINT at once; zsh holds
+  it while a trap runs (rv19bd/s.sh: a CHLD trap running during the
+  foreground wait finishes, `chld-end`, before zsh ends with 130; jfsh
+  ends at the SIGINT, as main, which ran the trap only after the wait).
+- The current mark after a backgrounded piped superjob is done and another
+  job is then killed (`sleep 20 &`, `sleep 1 | for …` ^Z, `bg`, `wait %2`,
+  `kill -9 %1`): zsh reports `[1]  + killed`, jfsh `-` (zsh's curjob is
+  set again somewhere this model doesn't follow).
 
 - (Done in 19a, above: `coproc cmd` as zsh's single coprocess rather than
   the `$COPROC` pairs planned here; `print -p`, `read -p`; `cmd |& cmd`
@@ -8321,21 +8538,14 @@ for pids, times and the differences below).
   as zsh, not until its last use.)
 - `typeset -n ref=name`: nameref semantics; assignment to `$ref` writes
   through to `name`; scope-aware lookup for `$name` resolution.
-- `anonymous () { … } args`: `$0 = (anon)`, correct scoping, arguments
-  through full expansion; `always` block after `return`.
-- `( )` subshell honours `EF_NOFORK` when it is already a forked pipeline
-  stage, so `cmd | ( body )` doesn't double-fork (M4 left item).
-- Background pipeline reports each stage's pid in `jobs -l` (M6 left item).
-- Suspended command's remaining pipeline becomes its own suspended job
-  (M6 left item).
-- `TRAPS_ASYNC`, `POSIX_TRAPS`, `POSIX_JOBS`, `AUTO_CONTINUE`, `AUTO_RESUME`.
-- `time pipeline` with `$TIMEFMT`; `$REPORTTIME` threshold emits the time
-  report when a pipeline runs longer than N seconds (M17 adds the builtin;
-  this milestone adds the per-pipeline timing hook in the executor).
+- (Done in 19b, above: anonymous functions; `( )` and EF_NOFORK; `jobs -l`
+  with each stage's pid; the suspended command's rest as its own job;
+  TRAPS_ASYNC, POSIX_TRAPS, POSIX_JOBS, AUTO_CONTINUE, AUTO_RESUME; `time`
+  and $REPORTTIME per pipeline.)
 
 **Tests**
-- `tests/coproc_test.cpp`, `tests/fdalloc_test.cpp` (19a), `tests/nameref_test.cpp`,
-  `tests/async_trap_test.cpp`.
+- `tests/coproc_test.cpp`, `tests/fdalloc_test.cpp` (19a), `tests/async_trap_test.cpp`
+  (19b), `tests/nameref_test.cpp`.
 
 ### M20. zsh compatibility corpus, CI, packaging
 

@@ -32,122 +32,12 @@
 
 #include <gtest/gtest.h>
 
+#include <pty_rig.h>
+
 namespace {
 
 using namespace std::chrono_literals;
-
-// jfsh -i on the slave side of a fresh pty.
-struct Pty {
-  pid_t       pid = -1;
-  int         fd  = -1;
-  std::string out;           // everything read so far
-  std::size_t mark = 0;      // where the next expect() starts looking
-
-  // The startup files come from `zdotdir`: by default one that doesn't
-  // exist, so the user's own files stay out of the tests.
-  // `flag` is one more option for the shell (`-l`, `-f`); `nofile`, when
-  // set, its open-file limit.
-  explicit Pty(const std::string& zdotdir = "/nonexistent/jfsh-test-zdotdir",
-               const char* flag = nullptr, rlim_t nofile = 0) {
-    pid = ::forkpty(&fd, nullptr, nullptr, nullptr);
-    if (pid == 0) {
-      if (nofile) {
-        struct rlimit rl{nofile, nofile};
-        ::setrlimit(RLIMIT_NOFILE, &rl);
-      }
-      ::setenv("PS1", "%% ", 1);
-      ::setenv("TERM", "dumb", 1);
-      ::setenv("ZDOTDIR", zdotdir.c_str(), 1);
-      ::unsetenv("HISTFILE");
-      // vi editing would follow an $EDITOR that mentions vi.
-      ::unsetenv("EDITOR");
-      ::unsetenv("VISUAL");
-      // (Nor the system's zsh files: /etc/zshrc sets a prompt on macOS.)
-      ::execl(JFSH_BINARY, JFSH_BINARY, "--norouter", "--no-zsh-compat-rc", "-i", flag,
-              static_cast<char*>(nullptr));
-      _exit(127);
-    }
-  }
-  // The master is closed before the wait: on macOS a dying process blocks
-  // closing its tty until unread output drains, so it would never be reaped.
-  ~Pty() {
-    if (pid > 0) ::kill(pid, SIGKILL);
-    if (fd >= 0) ::close(fd);
-    if (pid > 0) {
-      int st;
-      ::waitpid(pid, &st, 0);
-    }
-  }
-
-  void send(std::string_view s) const {
-    while (not s.empty()) {
-      ssize_t n = ::write(fd, s.data(), s.size());
-      if (n < 0) {
-        if (errno == EINTR) continue;
-        return;
-      }
-      s.remove_prefix(static_cast<std::size_t>(n));
-    }
-  }
-
-  // Reads whatever arrives within `t`.
-  void pump(std::chrono::milliseconds t) {
-    auto end = std::chrono::steady_clock::now() + t;
-    while (std::chrono::steady_clock::now() < end) {
-      struct pollfd p{fd, POLLIN, 0};
-      if (::poll(&p, 1, 20) <= 0) continue;
-      char buf[4096];
-      ssize_t n = ::read(fd, buf, sizeof buf);
-      if (n <= 0) return;
-      out.append(buf, static_cast<std::size_t>(n));
-    }
-  }
-
-  // Waits until `needle` shows up after the last match.
-  bool expect(std::string_view needle, std::chrono::milliseconds t = 5000ms) {
-    auto end = std::chrono::steady_clock::now() + t;
-    for (;;) {
-      auto at = out.find(needle, mark);
-      if (at != std::string::npos) {
-        mark = at + needle.size();
-        return true;
-      }
-      if (std::chrono::steady_clock::now() >= end) return false;
-      pump(50ms);
-    }
-  }
-
-  // Sends `key` until `needle` appears: a key sent before the command has
-  // started reaches the line editor instead, which ignores it.
-  bool key_until(std::string_view key, std::string_view needle, int tries = 20,
-                 std::chrono::milliseconds wait = 300ms) {
-    for (int i = 0; i < tries; ++i) {
-      send(key);
-      if (expect(needle, wait)) return true;
-    }
-    return false;
-  }
-
-  // Sends a command line and waits for the prompt that follows it.
-  void line(std::string_view cmd) {
-    send(cmd);
-    send("\n");
-  }
-
-  bool exits(int& status, std::chrono::milliseconds t = 5000ms) {
-    auto end = std::chrono::steady_clock::now() + t;
-    while (std::chrono::steady_clock::now() < end) {
-      pump(50ms);
-      if (::waitpid(pid, &status, WNOHANG) == pid) {
-        pid = -1;
-        return true;
-      }
-    }
-    return false;
-  }
-
-  std::string tail() const { return out.substr(mark); }
-};
+using jfsh::test::Pty;
 
 TEST(Interactive, CtrlZSuspendsAndFgResumes) {
   Pty sh;
@@ -425,9 +315,11 @@ TEST(Interactive, JfshrcHooksAndPromptReload) {
   RcDir rc("precmd() { print -n '<pre>' }\n"
            "preexec() { print -r -- \"<exec $1>\" }\n");
   Pty sh(rc.path);
-  // precmd's output doesn't end in a newline, so PROMPT_SP marks it with
-  // an inverse `%` and the prompt starts on the next line, as in zsh.
-  ASSERT_TRUE(sh.expect("<pre>\x1b[1m\x1b[7m%")) << sh.out;
+  // PROMPT_SP comes before precmd (zsh's preprompt), so precmd's output,
+  // which doesn't end in a newline, is where the prompt is drawn, as in
+  // zsh 5.9.
+  ASSERT_TRUE(sh.expect("\x1b[1m\x1b[7m%")) << sh.out;
+  ASSERT_TRUE(sh.expect("\r \r<pre>\r")) << sh.out;
   ASSERT_TRUE(sh.expect("% ")) << sh.out;
   sh.line("echo hi");
   EXPECT_TRUE(sh.expect("<exec echo hi>")) << sh.out;
@@ -1505,8 +1397,9 @@ TEST(InteractiveM14Review, JobBuiltinsScanJobsUnderNoNotify) {
   sh.line("{ sleep .1 & } 2>/dev/null; wait; x=$(sleep .1 & wait); echo \"<$x>\"");
   ASSERT_TRUE(sh.expect("<>\r\n")) << sh.out;
   std::string seen = sh.out.substr(from, sh.mark - from);
-  // (NO_NOTIFY is still set: no done line from `wait`.)
-  EXPECT_TRUE(std::regex_search(seen, std::regex(R"(\n\[1\] \d+\r\n<>)"))) << seen;
+  // (NO_NOTIFY is still set: no done line from `wait`.  The job is 2: the
+  // `{ }` running holds job slot 1, as zsh's execpline; M19b.)
+  EXPECT_TRUE(std::regex_search(seen, std::regex(R"(\n\[2\] \d+\r\n<>)"))) << seen;
   from = sh.out.size();
   sh.line("set +m; sleep .1 & echo a; set -m");
   ASSERT_TRUE(sh.expect("a\r\n")) << sh.out;
@@ -1762,4 +1655,404 @@ TEST(HistoryM18, ZshAddHistoryPushesAHistory) {
             "print -r -- ${HISTFILE:t}; fc -l -1\nexit\n");
   EXPECT_EQ(std::string(std::istreambuf_iterator<char>(l), {}), "echo loc\n");
   sf::remove_all(dir);
+}
+
+namespace {
+
+// A directory with a fifo `f` in it, for a command in the shell to read
+// (`cat f`, its job text short) until the test writes to it.
+struct FifoDir {
+  FifoDir() {
+    char tmpl[] = "/tmp/jfsh_fifo_XXXXXX";
+    path = ::mkdtemp(tmpl);
+    fifo = path + "/f";
+    ::mkfifo(fifo.c_str(), 0600);
+  }
+  ~FifoDir() {
+    ::unlink(fifo.c_str());
+    ::rmdir(path.c_str());
+  }
+  // Writes a line once a reader has the fifo open (up to 5 seconds).
+  bool write_line(Pty& sh, std::string_view s) const {
+    auto end = std::chrono::steady_clock::now() + 5s;
+    while (std::chrono::steady_clock::now() < end) {
+      int fd = ::open(fifo.c_str(), O_WRONLY | O_NONBLOCK);
+      if (fd >= 0) {
+        std::string line = std::string(s) + "\n";
+        bool ok = ::write(fd, line.data(), line.size()) == static_cast<ssize_t>(line.size());
+        ::close(fd);
+        return ok;
+      }
+      sh.pump(50ms);
+    }
+    return false;
+  }
+
+  std::string path;
+  std::string fifo;
+};
+
+std::string stopped_status() { return std::to_string(128 + SIGTSTP); }
+
+}  // namespace
+
+// M19b: a job stopped inside a command the shell runs itself (a group, a
+// loop, a function, `time`): a forked shell goes on with the rest of that
+// command once the job is done, as one suspended job with it (zsh's
+// superjob); the rest of the line is dropped, $? is the stop's (zsh 5.9
+// on a pty).
+TEST(InteractiveM19b, TheRestOfAStoppedCommandIsAJob) {
+  FifoDir d;
+  Pty sh;
+  ASSERT_TRUE(sh.expect("% "));
+  sh.line("cd " + d.path);
+  ASSERT_TRUE(sh.expect("% ")) << sh.out;
+  sh.line("{ cat f; echo a; }; echo b");
+  // Reported once, as the job, without a newline first.
+  ASSERT_TRUE(sh.key_until("\x1a", "Zjfsh: suspended  cat f\r\n")) << sh.out;
+  sh.line("echo st $?");
+  EXPECT_TRUE(sh.expect("st " + stopped_status() + "\r\n")) << sh.out;
+  sh.line("jobs");
+  EXPECT_TRUE(sh.expect("[1]  + suspended  cat f\r\n")) << sh.out;
+  sh.line("fg");
+  EXPECT_TRUE(sh.expect("[1]  + continued  cat f\r\n")) << sh.out;
+  ASSERT_TRUE(d.write_line(sh, "one"));
+  EXPECT_TRUE(sh.expect("one\r\na\r\n")) << sh.out;
+  sh.line("echo st $?");
+  EXPECT_TRUE(sh.expect("st 0\r\n")) << sh.out;
+  EXPECT_EQ(sh.out.find("b\r\n"), std::string::npos) << sh.out;
+
+  // A loop goes on in the forked shell, which then leaves with 0.
+  sh.line("for i in 1 2; do cat f; echo it $i; done; echo after");
+  ASSERT_TRUE(sh.key_until("\x1a", "jfsh: suspended  cat f\r\n")) << sh.out;
+  sh.line("fg");
+  EXPECT_TRUE(sh.expect("[1]  + continued  cat f\r\n")) << sh.out;
+  ASSERT_TRUE(d.write_line(sh, "two"));
+  EXPECT_TRUE(sh.expect("two\r\nit 1\r\n")) << sh.out;
+  ASSERT_TRUE(d.write_line(sh, "three"));
+  EXPECT_TRUE(sh.expect("three\r\nit 2\r\n")) << sh.out;
+  sh.line("echo st $?");
+  EXPECT_TRUE(sh.expect("st 0\r\n")) << sh.out;
+  EXPECT_EQ(sh.out.find("after\r\n"), std::string::npos) << sh.out;
+
+  // An `exit` there is its status.
+  sh.line("{ cat f; exit 7 }");
+  ASSERT_TRUE(sh.key_until("\x1a", "jfsh: suspended  cat f\r\n")) << sh.out;
+  sh.line("fg");
+  EXPECT_TRUE(sh.expect("[1]  + continued  cat f\r\n")) << sh.out;
+  ASSERT_TRUE(d.write_line(sh, "four"));
+  EXPECT_TRUE(sh.expect("four\r\n")) << sh.out;
+  sh.line("echo st $?");
+  EXPECT_TRUE(sh.expect("st 7\r\n")) << sh.out;
+}
+
+// The stop's status is the line's in a loop too (a stop isn't an error):
+// for, while and repeat give 146, a stop in a while's condition leaves
+// the body's 0, as zsh's execwhile; the stopped job's slot stays taken
+// until it is done, so the next superjob is job 3 (zsh's subjob).
+TEST(InteractiveM19b, StatusAfterAStopInALoop) {
+  Pty sh;
+  ASSERT_TRUE(sh.expect("% "));
+  const std::string st = "st " + stopped_status() + "\r\n";
+  sh.line("for i in 1 2 3; do sleep 30; echo i=$i; done");
+  ASSERT_TRUE(sh.key_until("\x1a", "jfsh: suspended  sleep 30\r\n")) << sh.out;
+  sh.line("echo st $?");
+  EXPECT_TRUE(sh.expect(st)) << sh.out;
+  sh.line("while true; do sleep 31; done");
+  ASSERT_TRUE(sh.key_until("\x1a", "jfsh: suspended  sleep 31\r\n")) << sh.out;
+  sh.line("echo st $?");
+  EXPECT_TRUE(sh.expect(st)) << sh.out;
+  sh.line("repeat 2 sleep 32");
+  ASSERT_TRUE(sh.key_until("\x1a", "jfsh: suspended  sleep 32\r\n")) << sh.out;
+  sh.line("echo st $?");
+  EXPECT_TRUE(sh.expect(st)) << sh.out;
+  sh.line("while sleep 33; do echo x; done");
+  ASSERT_TRUE(sh.key_until("\x1a", "jfsh: suspended  sleep 33\r\n")) << sh.out;
+  sh.line("echo st $?");
+  EXPECT_TRUE(sh.expect("st 0\r\n")) << sh.out;
+  // The superjobs are 1, 3, 5 and 7; in a subshell `jobs` shows them as
+  // zsh's oldjobtab does, the forked shell with the whole command.
+  sh.line("jobs %2; jobs | cat");
+  EXPECT_TRUE(sh.expect("jobs: %2: no such job\r\n")) << sh.out;
+  EXPECT_TRUE(sh.expect("[1]    suspended  for i in 1 2 3; do; sleep 30; echo i=$i; done\r\n"
+                        "[3]    suspended  while true; do; sleep 31; done\r\n"
+                        "[5]  - suspended  repeat 2; do; sleep 32; done\r\n"
+                        "[7]  + suspended  while sleep 33; do; echo x; done\r\n")) << sh.out;
+  sh.line("kill %1 %3 %5 %7; wait");
+  EXPECT_TRUE(sh.expect("terminated  while sleep 33; do; echo x; done\r\n")) << sh.out;
+}
+
+// A superjob stopped in the shell's last stage of a pipeline (review round
+// 2): once the earlier stages are gone the shell leads the job and has the
+// terminal, so ^C and ^Z after `fg` reach it (zsh's handle_sub `cp`); a
+// stop shows each stage's state; the job's text is the whole pipeline;
+// `wait %1` waits for the shell; `jobs` before `fg` leaves the earlier
+// stage running again; $pipestatus is the stopped pipeline's.  With a
+// stage still running, `fg` and `bg` show the job as `-` (zsh's previous
+// mark on the stopped job's own slot).
+TEST(InteractiveM19b, PipedSuperjobs) {
+  Pty sh;
+  ASSERT_TRUE(sh.expect("% "));
+  sh.line("true | while true; do sleep 1; done");
+  ASSERT_TRUE(sh.key_until("\x1a", "jfsh: suspended  sleep 1\r\n")) << sh.out;
+  sh.line("fg");
+  EXPECT_TRUE(sh.expect("[1]  + continued  sleep 1\r\n")) << sh.out;
+  sh.pump(std::chrono::milliseconds{1500});
+  sh.send("\x03");
+  sh.line("echo st=$?");
+  EXPECT_TRUE(sh.expect("st=130\r\n")) << sh.out;
+
+  sh.line("true | while true; do sleep 1; done");
+  ASSERT_TRUE(sh.key_until("\x1a", "jfsh: suspended  sleep 1\r\n")) << sh.out;
+  sh.line("fg");
+  EXPECT_TRUE(sh.expect("[1]  + continued  sleep 1\r\n")) << sh.out;
+  sh.pump(std::chrono::milliseconds{1500});
+  ASSERT_TRUE(sh.key_until("\x1a", "jfsh: done       true | \r\n"
+                                    "jfsh: suspended  while true; do; sleep 1; done\r\n"))
+      << sh.out;
+  sh.line("kill %1");
+  EXPECT_TRUE(sh.expect("terminated  while true; do; sleep 1; done\r\n")) << sh.out;
+
+  sh.line("true | for i in 1 2; do sleep 1; echo k=$i; done");
+  ASSERT_TRUE(sh.key_until("\x1a", "jfsh: suspended  sleep 1\r\n")) << sh.out;
+  sh.line("bg");
+  EXPECT_TRUE(sh.expect("[1]  + continued  sleep 1\r\n")) << sh.out;
+  sh.line("wait %1; echo st=$?");
+  EXPECT_TRUE(sh.expect("[1]  + running    sleep 1\r\nk=1\r\nk=2\r\n"
+                        "[1]  + done       true | for i in 1 2; do; sleep 1; echo k=$i; done\r\n"
+                        "st=0\r\n")) << sh.out;
+
+  sh.line("sleep 2 | for i in 1 2; do sleep 1; echo j=$i; done");
+  ASSERT_TRUE(sh.key_until("\x1a", "jfsh: suspended  sleep 1\r\n")) << sh.out;
+  sh.line("jobs -l >/dev/null");
+  sh.line("fg");
+  EXPECT_TRUE(sh.expect("[1]  - continued  sleep 1\r\n")) << sh.out;
+  EXPECT_TRUE(sh.expect("j=1\r\nj=2\r\n")) << sh.out;
+  sh.line("echo st=$?");
+  EXPECT_TRUE(sh.expect("st=0\r\n")) << sh.out;
+  EXPECT_EQ(sh.out.find("suspended  for"), std::string::npos) << sh.out;
+
+  // `wait %1` gives the status of the shell that went on (review round 3).
+  sh.line("{ sleep 1; exit 7; }");
+  ASSERT_TRUE(sh.key_until("\x1a", "jfsh: suspended  sleep 1\r\n")) << sh.out;
+  sh.line("bg");
+  EXPECT_TRUE(sh.expect("[1]  + continued  sleep 1\r\n")) << sh.out;
+  sh.line("wait %1; echo st=$?");
+  EXPECT_TRUE(sh.expect("[1]  + running    sleep 1\r\n"
+                        "[1]  + exit 7     { sleep 1; exit 7; }\r\nst=7\r\n")) << sh.out;
+  sh.line("true | { sleep 1; exit 7; }");
+  ASSERT_TRUE(sh.key_until("\x1a", "jfsh: suspended  sleep 1\r\n")) << sh.out;
+  sh.line("bg");
+  EXPECT_TRUE(sh.expect("[1]  + continued  sleep 1\r\n")) << sh.out;
+  sh.line("wait %1; echo st=$?");
+  EXPECT_TRUE(sh.expect("[1]  + running    sleep 1\r\n[1]  + done       true | \r\n"
+                        "       exit 7     { sleep 1; exit 7; }\r\nst=7\r\n")) << sh.out;
+
+  // Its shell going on makes it the current job (zsh's handle_sub); while
+  // its stage runs, $jobstates shows the stage and the shell (review
+  // round 3).
+  sh.line("sleep 20 &");
+  sh.line("sleep 1 | for i in 1 2 3 4; do sleep 1; done");
+  ASSERT_TRUE(sh.key_until("\x1a", "jfsh: suspended  sleep 1\r\n")) << sh.out;
+  sh.line("echo $jobstates");
+  EXPECT_TRUE(sh.expect("\nrunning::")) << sh.out;
+  EXPECT_TRUE(std::regex_search(
+      sh.tail(), std::regex(R"(^\d+=running suspended:\+:\d+=suspended:\d+=suspended\r\n)")))
+      << sh.out;
+  sh.line("bg");
+  EXPECT_TRUE(sh.expect("[2]  - continued  sleep 1\r\n")) << sh.out;
+  sh.pump(std::chrono::milliseconds{2000});
+  sh.line("jobs; echo $jobstates");
+  EXPECT_TRUE(sh.expect("[1]    running    sleep 20\r\n[2]  + done       sleep 1 | \r\n"
+                        "       running    for i in 1 2 3 4; do; sleep 1; done\r\n")) << sh.out;
+  EXPECT_TRUE(sh.expect("running::")) << sh.out;
+  EXPECT_TRUE(std::regex_search(
+      sh.tail(), std::regex(R"(^\d+=running running:\+:\d+=done:\d+=running\r\n)")))
+      << sh.out;
+  sh.line("wait %2; echo st=$?");
+  EXPECT_TRUE(sh.expect("[2]  + done       sleep 1 | for i in 1 2 3 4; do; sleep 1; done\r\n"
+                        "st=0\r\n")) << sh.out;
+  sh.line("jobs; kill %1");
+  EXPECT_TRUE(sh.expect("[1]  + running    sleep 20\r\n")) << sh.out;
+
+  sh.line("{ sleep 30 | cat; }");
+  ASSERT_TRUE(sh.key_until("\x1a", "jfsh: suspended  sleep 30 | cat\r\n")) << sh.out;
+  sh.line("echo ps=$pipestatus");
+  EXPECT_TRUE(sh.expect("ps=" + stopped_status() + " " + stopped_status() + "\r\n")) << sh.out;
+  sh.line("kill %1");
+  EXPECT_TRUE(sh.expect("terminated  { sleep 30 | cat; }\r\n")) << sh.out;
+}
+
+// In a function the stopped command has no text (zsh's `!sfcontext`); a
+// timed one is reported twice, its own report and the superjob's, and its
+// time comes as it ends; killed, the job is the forked shell's, with the
+// command's text.
+TEST(InteractiveM19b, FunctionsTimeAndKill) {
+  FifoDir d;
+  Pty sh;
+  ASSERT_TRUE(sh.expect("% "));
+  sh.line("cd " + d.path);
+  ASSERT_TRUE(sh.expect("% ")) << sh.out;
+  sh.line("f() { cat f; echo fa }; f");
+  ASSERT_TRUE(sh.key_until("\x1a", "jfsh: suspended  \r\n")) << sh.out;
+  sh.line("jobs");
+  EXPECT_TRUE(sh.expect("[1]  + suspended  \r\n")) << sh.out;
+  sh.line("fg");
+  EXPECT_TRUE(sh.expect("[1]  + continued  \r\n")) << sh.out;
+  ASSERT_TRUE(d.write_line(sh, "x"));
+  EXPECT_TRUE(sh.expect("x\r\nfa\r\n")) << sh.out;
+
+  sh.line("TIMEFMT='[%J T]'; time cat f");
+  ASSERT_TRUE(sh.key_until("\x1a", "\r\njfsh: suspended  cat f\r\njfsh: suspended  cat f\r\n"))
+      << sh.out;
+  sh.line("fg");
+  EXPECT_TRUE(sh.expect("[1]  + continued  cat f\r\n")) << sh.out;
+  ASSERT_TRUE(d.write_line(sh, "y"));
+  EXPECT_TRUE(sh.expect("y\r\n[cat f T]\r\n")) << sh.out;
+
+  sh.line("for i in 1 2; do sleep 30; done");
+  ASSERT_TRUE(sh.key_until("\x1a", "jfsh: suspended  sleep 30\r\n")) << sh.out;
+  sh.line("kill %1");
+  EXPECT_TRUE(sh.expect("[1]  + terminated  for i in 1 2; do; sleep 30; done\r\n")) << sh.out;
+  sh.line("echo end");
+  EXPECT_TRUE(sh.expect("end\r\n")) << sh.out;
+}
+
+// `bg`: the rest runs once the job is done, in the background; `wait`
+// reports the job running first (zsh's printjob left the superjob
+// changed), then done with its own text.
+TEST(InteractiveM19b, TheRestInTheBackground) {
+  Pty sh;
+  ASSERT_TRUE(sh.expect("% "));
+  sh.line("{ sleep 2; echo one; }");
+  ASSERT_TRUE(sh.key_until("\x1a", "jfsh: suspended  sleep 2\r\n")) << sh.out;
+  sh.line("bg");
+  EXPECT_TRUE(sh.expect("[1]  + continued  sleep 2\r\n")) << sh.out;
+  sh.line("wait");
+  EXPECT_TRUE(sh.expect("[1]  + running    sleep 2\r\n")) << sh.out;
+  EXPECT_TRUE(sh.expect("one\r\n[1]  + done       { sleep 2; echo one; }\r\n")) << sh.out;
+}
+
+// `fg` in a loop: the loop goes on after the job stops again, as after
+// zsh's bin_fg, and the job line shows the mark zsh's leaves (the loop's
+// own job slot takes the current mark for a moment).
+TEST(InteractiveM19b, FgInALoop) {
+  Pty sh;
+  ASSERT_TRUE(sh.expect("% "));
+  sh.line("sleep 30");
+  ASSERT_TRUE(sh.key_until("\x1a", "jfsh: suspended  sleep 30\r\n")) << sh.out;
+  sh.line("for i in 1; do fg; echo inloop; done; echo after");
+  EXPECT_TRUE(sh.expect("[1]  - continued  sleep 30\r\n")) << sh.out;
+  ASSERT_TRUE(sh.key_until("\x1a", "jfsh: suspended  sleep 30\r\n")) << sh.out;
+  EXPECT_TRUE(sh.expect("inloop\r\nafter\r\n")) << sh.out;
+  sh.line("kill %1");
+  EXPECT_TRUE(sh.expect("terminated  sleep 30\r\n")) << sh.out;
+}
+
+// AUTO_RESUME: a lone word that begins a job's command resumes it; not
+// with a redirection.  The `fg` line shows the marks as zsh's bin_fg
+// leaves them.
+TEST(InteractiveM19b, AutoResume) {
+  Pty sh;
+  ASSERT_TRUE(sh.expect("% "));
+  sh.line("setopt autoresume");
+  sh.line("sleep 30");
+  ASSERT_TRUE(sh.key_until("\x1a", "jfsh: suspended  sleep 30\r\n")) << sh.out;
+  sh.line("sleep 31");
+  ASSERT_TRUE(sh.key_until("\x1a", "jfsh: suspended  sleep 31\r\n")) << sh.out;
+  sh.line("sl");
+  EXPECT_TRUE(sh.expect("[2]  - continued  sleep 31\r\n")) << sh.out;
+  ASSERT_TRUE(sh.key_until("\x1a", "jfsh: suspended  sleep 31\r\n")) << sh.out;
+  sh.line("x=1 sleep");
+  EXPECT_TRUE(sh.expect("[2]  - continued  sleep 31\r\n")) << sh.out;
+  ASSERT_TRUE(sh.key_until("\x1a", "jfsh: suspended  sleep 31\r\n")) << sh.out;
+  sh.line("sleep >/dev/null; echo r=$?");
+  EXPECT_TRUE(sh.expect("r=1\r\n")) << sh.out;
+  sh.line("kill %1 %2; wait");
+  EXPECT_TRUE(sh.expect("terminated  sleep 31\r\n")) << sh.out;
+  sh.line("echo end");
+  EXPECT_TRUE(sh.expect("end\r\n")) << sh.out;
+}
+
+// AUTO_CONTINUE: `disown` of a stopped job continues it first, as `bg`
+// does; `%N &|` does so whatever the option, and `%N &` is `bg %N`.
+// POSIX_JOBS: `fg` and `bg` show just the job's text.
+TEST(InteractiveM19b, AutoContinueAndJobWords) {
+  Pty sh;
+  ASSERT_TRUE(sh.expect("% "));
+  sh.line("sleep 30 & p=$!; kill -STOP $p");
+  ASSERT_TRUE(sh.expect("% ")) << sh.out;
+  sh.line("setopt autocontinue; disown; jobs; ps -o stat= -p $p; kill $p");
+  EXPECT_TRUE(sh.expect("[1]  + continued  sleep 30\r\nS")) << sh.out;
+  sh.line("unsetopt autocontinue; sleep 31 & p=$!; kill -STOP $p");
+  ASSERT_TRUE(sh.expect("% ")) << sh.out;
+  sh.line("%1 &| ; jobs; ps -o stat= -p $p; kill $p");
+  EXPECT_TRUE(sh.expect("[1]  + continued  sleep 31\r\nS")) << sh.out;
+  sh.line("sleep 32");
+  ASSERT_TRUE(sh.key_until("\x1a", "jfsh: suspended  sleep 32\r\n")) << sh.out;
+  sh.line("%1 & echo st=$?");
+  EXPECT_TRUE(sh.expect("[1]  + continued  sleep 32\r\nst=0\r\n")) << sh.out;
+  sh.line("setopt posixjobs; fg");
+  EXPECT_TRUE(sh.expect("\nsleep 32\r\n")) << sh.out;
+  ASSERT_TRUE(sh.key_until("\x1a", "jfsh: suspended  sleep 32\r\n")) << sh.out;
+  sh.line("bg");
+  EXPECT_TRUE(sh.expect("\nsleep 32\r\n")) << sh.out;
+  sh.line("kill %1");
+  EXPECT_TRUE(sh.expect("terminated  sleep 32\r\n")) << sh.out;
+}
+
+// The current and previous jobs as zsh's spawnjob, update_job and bin_fg
+// move them: a job started in the background doesn't take the place of a
+// stopped current job.
+TEST(InteractiveM19b, CurrentAndPreviousJobs) {
+  Pty sh;
+  ASSERT_TRUE(sh.expect("% "));
+  sh.line("sleep 30");
+  ASSERT_TRUE(sh.key_until("\x1a", "jfsh: suspended  sleep 30\r\n")) << sh.out;
+  sh.line("sleep 31 &");
+  sh.line("sleep 32 &");
+  sh.line("jobs");
+  EXPECT_TRUE(sh.expect("[1]  + suspended  sleep 30\r\n[2]    running    sleep 31\r\n"
+                        "[3]  - running    sleep 32\r\n")) << sh.out;
+  sh.line("sleep 33");
+  ASSERT_TRUE(sh.key_until("\x1a", "jfsh: suspended  sleep 33\r\n")) << sh.out;
+  sh.line("kill %4");
+  EXPECT_TRUE(sh.expect("[4]  + terminated  sleep 33\r\n")) << sh.out;
+  sh.line("jobs");
+  EXPECT_TRUE(sh.expect("[1]  + suspended  sleep 30\r\n[2]    running    sleep 31\r\n"
+                        "[3]  - running    sleep 32\r\n")) << sh.out;
+  sh.line("kill %1 %2 %3; wait");
+  EXPECT_TRUE(sh.expect("terminated  sleep 30\r\n")) << sh.out;
+}
+
+// Under MONITOR a subshell has none (MONITOR is off there) and lists the
+// shell's jobs (zsh's oldjobtab) until it starts one, whose numbers go on
+// from 2; `kill` finds the shell's jobs but signals none of them.
+// POSIX_JOBS gives a `( … )` job control of its own, and its table starts
+// empty.
+TEST(InteractiveM19b, JobsInSubshells) {
+  Pty sh;
+  ASSERT_TRUE(sh.expect("% "));
+  sh.line("sleep 30 &");
+  sh.line("(jobs; [[ -o monitor ]] && echo mon; echo x)");
+  EXPECT_TRUE(sh.expect("[1]  + running    sleep 30\r\nx\r\n")) << sh.out;
+  sh.line("echo $(jobs) | cat");
+  EXPECT_TRUE(sh.expect("[1] + running sleep 30\r\n")) << sh.out;
+  sh.line("(kill %1; echo k$?)");
+  EXPECT_TRUE(sh.expect("k0\r\n")) << sh.out;
+  sh.line("(sleep 0 & jobs)");
+  EXPECT_TRUE(sh.expect("[2]    running    sleep 0\r\n")) << sh.out;
+  sh.line("setopt posixjobs");
+  sh.line("(jobs; echo z; sleep 0 & wait; [[ -o monitor ]] && echo mon)");
+  EXPECT_TRUE(sh.expect("z\r\n[2]    done       sleep 0\r\nmon\r\n")) << sh.out;
+  // Its own job 1, named under job control, has nothing in it.
+  sh.line("(jobs -p %1; echo st=$?)");
+  EXPECT_TRUE(sh.expect("\nst=0\r\n")) << sh.out;
+  sh.line("unsetopt posixjobs; (wait %1; echo w=$?; disown; echo d=$?)");
+  EXPECT_TRUE(sh.expect("wait: can't manipulate jobs in subshell\r\nw=1\r\n"
+                        "disown: can't manipulate jobs in subshell\r\nd=1\r\n")) << sh.out;
+  sh.line("jobs");
+  EXPECT_TRUE(sh.expect("[1]  + running    sleep 30\r\n")) << sh.out;
+  sh.line("kill %1");
+  EXPECT_TRUE(sh.expect("terminated  sleep 30\r\n")) << sh.out;
 }

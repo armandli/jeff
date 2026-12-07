@@ -205,6 +205,25 @@ void Editor::beep() {
 
 // ---- Reading a line -----------------------------------------------------------
 
+void Editor::prompt_sp() {
+  // PROMPT_SP / PROMPT_CR: when the last output didn't end in a newline,
+  // mark the spot (PROMPT_EOL_MARK) and start the prompt on a new line.
+  mSpDone = true;
+  // (Without a terminal, none: zsh's preprompt writes to shout.)
+  if (not mOpts.get(OPT_PROMPTCR) or not ::isatty(mIn)) return;
+  if (not mOpts.get(OPT_PROMPTSP)) {
+    write_out("\r");
+    return;
+  }
+  auto p = mZle.params ? mZle.params->lookup("PROMPT_EOL_MARK") : s::nullopt;
+  str mark = mPrompt.expand(p and p->get().is_set() ? p->get().scalar() : str("%B%S%#%s%b"));
+  int w = PromptRenderer::visual_width(mark);
+  int cols = terminal_width();
+  write_out(PromptRenderer::strip_markers(mark)
+            + str(static_cast<s::size_t>(s::max(0, cols - w - 1)), ' ')
+            + "\r" + str(static_cast<s::size_t>(w), ' ') + "\r");
+}
+
 opt<str> Editor::read_line(bool continuation) {
   mContinuation = continuation;
   mVared        = false;
@@ -364,21 +383,7 @@ opt<str> Editor::run(str initial) {
   } alarm_guard{s::strtol(mZle.param("TMOUT").c_str(), nullptr, 10)};
   enter_raw_mode();
 
-  // PROMPT_SP / PROMPT_CR: when the last output didn't end in a newline,
-  // mark the spot (PROMPT_EOL_MARK) and start the prompt on a new line.
-  if (not mContinuation and not mVared and mOpts.get(OPT_PROMPTCR)) {
-    if (mOpts.get(OPT_PROMPTSP)) {
-      auto p = mZle.params ? mZle.params->lookup("PROMPT_EOL_MARK") : s::nullopt;
-      str mark = mPrompt.expand(p and p->get().is_set() ? p->get().scalar() : str("%B%S%#%s%b"));
-      int w = PromptRenderer::visual_width(mark);
-      int cols = terminal_width();
-      write_out(PromptRenderer::strip_markers(mark)
-                + str(static_cast<s::size_t>(s::max(0, cols - w - 1)), ' ')
-                + "\r" + str(static_cast<s::size_t>(w), ' ') + "\r");
-    } else {
-      write_out("\r");
-    }
-  }
+  if (not mContinuation and not mVared and not s::exchange(mSpDone, false)) prompt_sp();
   refresh();
   // zleread: zle-line-init once the line is drawn (with $KEYMAP as the
   // read starts), then zle-line-pre-redraw when the line isn't empty.

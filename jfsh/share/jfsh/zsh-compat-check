@@ -92,11 +92,6 @@ local -A no_effect_opts
 no_effect_opts=(
   correct      'CORRECT: commands are not spelling-corrected yet'
   correctall   'CORRECT_ALL: arguments are not spelling-corrected yet'
-  trapsasync   'TRAPS_ASYNC: traps still run after the foreground command'
-  posixtraps   'POSIX_TRAPS: not done yet'
-  posixjobs    'POSIX_JOBS: not done yet'
-  autocontinue 'AUTO_CONTINUE: not done yet'
-  autoresume   'AUTO_RESUME: not done yet'
 )
 
 local -i n_unsupported=0 n_no_effect=0 n_files=0 bad_file=0
@@ -104,7 +99,7 @@ local file line word name err
 local -i lineno
 
 # check_option NAME ON: an option jfsh lacks, or one with no effect yet
-# being turned on (`unsetopt correct` and `setopt no_auto_resume` are
+# being turned on (`unsetopt correct` and `setopt no_correct_all` are
 # fine).  Uses $file and $lineno.
 check_option() {
   local word=$1 name=${${(L)1}//_/}

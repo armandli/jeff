@@ -392,7 +392,17 @@ int main(int argc, char* argv[]) {
     // prompt was; the editor draws it again below.
     ctx.zle->on_wake = [&](jfsh::Editor& ed, bool& quit) {
       // Traps run from zsh's signal handler, their output where the cursor
-      // is; job notices come below the line (trashzle).
+      // is; job notices come below the line (trashzle), before the CHLD
+      // trap, as zsh's update_job prints the job first.
+      bool reported = false;
+      if (opts.monitor() and opts.get(jfsh::OPT_NOTIFY) and jfsh::Signals.pending(SIGCHLD)) {
+        jfsh::Signals.reap(ctx.jobs);
+        if (ctx.jobs.has_changes()) {
+          ed.trash();
+          executor.report_jobs(false, true);
+          reported = true;
+        }
+      }
       bool printed = jfsh::Signals.pending_trapped() != 0;
       if (printed) ed.forget_display();
       auto& scope = ctx.zle->hooks.trap_scope;
@@ -411,10 +421,11 @@ int main(int argc, char* argv[]) {
         ctx.end_trap_abort();
       }
       if (opts.monitor() and opts.get(jfsh::OPT_NOTIFY) and ctx.jobs.has_changes()) {
-        if (not printed) ed.trash();
+        if (not printed and not reported) ed.trash();
         executor.report_jobs(false, true);
         printed = true;
       }
+      printed = printed or reported;
       s::fflush(nullptr);
       quit = ctx.exiting;
       if (quit) ctx.loop.exit_in_editor = true;
@@ -495,8 +506,11 @@ int main(int argc, char* argv[]) {
       jfsh::Signals.restore_shell_modes();
       // 1–2. Run traps, reap jobs and report the ones that changed.
       executor.handle_signals();
+      // (PROMPT_SP first: zsh's preprompt marks an unfinished line before
+      // the notices and precmd; not when a trap is making the shell exit.)
+      if (not ctx.exiting) editor.prompt_sp();
       if (opts.monitor()) executor.report_jobs();
-      ctx.aborting = false;
+      ctx.aborting = ctx.line_suspended = false;
       ctx.end_trap_abort();
       (void)executor.end_prompt_trap();
       if (ctx.exiting) {   // SIGHUP, or an EXIT-ing trap

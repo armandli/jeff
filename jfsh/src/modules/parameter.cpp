@@ -141,14 +141,38 @@ str type_text(const Param& p) {
   return param_type_text(p);
 }
 
+// The jobs these parameters show: in a subshell of a shell with job
+// control the copy of its jobs (zsh's selectjobtab: oldjobtab).
+const JobTable& job_table(const ExecContext& ctx) {
+  return ctx.jobs_copied ? ctx.parent_jobs : ctx.jobs;
+}
+
 // zsh's pmjobstate.
 str job_state(const ExecContext& ctx, const Job& j) {
-  const char* cp = j.job_id == ctx.jobs.current()    ? ":+"
-                 : j.job_id == ctx.jobs.previous() ? ":-"
-                                                   : ":";
+  const JobTable& t = job_table(ctx);
+  const char* cp = j.job_id == t.current()    ? ":+"
+                 : j.job_id == t.previous() ? ":-"
+                                            : ":";
   str ret = j.is_done() ? "done" : j.is_stopped() ? "suspended" : "running";
   ret += cp;
-  for (const auto& pn : j.procs) {
+  // A superjob whose own job still runs shows as zsh's: the stages before
+  // it and the shell that goes on after it, in the job's state.
+  const vec<Process>* procs = &j.procs;
+  vec<Process> super;
+  if (j.super_pid > 0) {
+    super = j.super_procs;
+    Process shell;
+    shell.pid = j.super_pid;
+    if (j.is_stopped()) {
+      shell.status   = ProcStatus::Stopped;
+      shell.stop_sig = SIGTSTP;
+      for (const auto& p : j.procs)
+        if (p.stopped()) { shell.stop_sig = p.stop_sig; break; }
+    }
+    super.push_back(s::move(shell));
+    procs = &super;
+  }
+  for (const auto& pn : *procs) {
     str state;
     if (pn.status == ProcStatus::Running) {
       state = "running";
@@ -182,14 +206,14 @@ opt<int> job_of(const ExecContext& ctx, const str& key) {
   char* end = nullptr;
   int job = static_cast<int>(s::strtod(key.c_str(), &end));
   if (*end) {
-    auto r = ctx.jobs.find(key);
+    auto r = job_table(ctx).find(key);
     if (not r) {
       zwarn(r.error().message);
       return s::nullopt;
     }
     job = *r;
   }
-  auto j = ctx.jobs.get(job);
+  auto j = job_table(ctx).get(job);
   if (job < 1 or not j or j->get().procs.empty()) return s::nullopt;
   return job;
 }
@@ -197,8 +221,9 @@ opt<int> job_of(const ExecContext& ctx, const str& key) {
 // The jobs $jobtexts and the others list: key → value.
 Hash jobs_hash(const ExecContext& ctx, func<str(const Job&)> value) {
   Hash h;
-  for (int id : ctx.jobs.ids())
-    if (auto j = ctx.jobs.get(id); j and not j->get().procs.empty())
+  const JobTable& t = job_table(ctx);
+  for (int id : t.ids())
+    if (auto j = t.get(id); j and not j->get().procs.empty())
       h[s::to_string(id)] = value(j->get());
   return h;
 }
@@ -468,7 +493,7 @@ void register_parameter_module(ModuleManager& mm) {
         [c, value](const str& k) -> opt<str> {
           auto job = job_of(*c, k);
           if (not job) return s::nullopt;
-          return value(c->jobs.get(*job)->get());
+          return value(job_table(*c).get(*job)->get());
         },
         {}, {}, {},
       };

@@ -322,6 +322,7 @@ bool PendingSignals::test(int sig) const noexcept {
 
 void SignalManager::note(int sig) noexcept {
   mPending.mark(sig);
+  mArrivals.fetch_add(1, s::memory_order_relaxed);
   int fd = mSelfPipe[1];
   if (fd >= 0) {
     char byte = 1;
@@ -659,7 +660,8 @@ void SignalManager::write_modes(const struct termios& t) const noexcept {
   if (mTtyFd >= 0) ::tcsetattr(mTtyFd, TCSADRAIN, &t);
 }
 
-sigset_t SignalManager::child_reset(ChildKind kind, bool keep_ignored) noexcept {
+sigset_t SignalManager::child_reset(ChildKind kind, bool keep_ignored,
+                                    bool keep_job_control) noexcept {
   // A child forked while a signal's command trap runs: as in zsh, a
   // subshell starts with that signal blocked (and no trap for it); a
   // pipeline stage, an external command and a TRAPxxx function's children
@@ -684,6 +686,12 @@ sigset_t SignalManager::child_reset(ChildKind kind, bool keep_ignored) noexcept 
     if (mTraps.get(sig).action != TrapAction::Default) redo[static_cast<s::size_t>(sig)] = true;
   if (mJobControl)
     for (int sig : JOB_CONTROL_SIGNALS) redo[static_cast<s::size_t>(sig)] = true;
+  // A subshell that keeps job control keeps the shell's SIGTSTP, SIGTTIN
+  // and SIGTTOU (zsh's job_control_ok); the others go to their defaults.
+  if (keep_job_control and mJobControl)
+    for (int sig : {SIGTSTP, SIGTTIN, SIGTTOU}) redo[static_cast<s::size_t>(sig)] = false;
+  else
+    keep_job_control = false;
   // The interactive shell's own SIGALRM handler ($TMOUT) goes back to the
   // default in a child (zsh's entersubsh: the handler is the parent's).
   if (mInteractive) redo[SIGALRM] = true;
@@ -698,9 +706,14 @@ sigset_t SignalManager::child_reset(ChildKind kind, bool keep_ignored) noexcept 
   mJobControl  = false;
   mOrigPgid    = -1;
   mInteractive = false;
-  if (mTtyFd >= 0) ::close(mTtyFd);
-  mTtyFd = -1;
-  mHaveModes = false;
+  if (keep_job_control) {
+    // Its own group leads its jobs' terminal handovers.
+    mShellPgid = ::getpgrp();
+  } else {
+    if (mTtyFd >= 0) ::close(mTtyFd);
+    mTtyFd = -1;
+    mHaveModes = false;
+  }
   mTraps.reset_for_child(kind, keep_ignored);
   mPending.clear_all();
   // The parent's self-pipe must not see this process's signals; install
@@ -713,6 +726,7 @@ sigset_t SignalManager::child_reset(ChildKind kind, bool keep_ignored) noexcept 
     auto i = static_cast<s::size_t>(sig);
     if (redo[i] or (running[i] and kind != ChildKind::Stage)) install(sig);
   }
+  mJobControl = keep_job_control;
   return keep_blocked;
 }
 
@@ -735,6 +749,18 @@ opt<Trap> SignalManager::pop_trap_frame(bool in_trap,
   return exit_trap;
 }
 
+void SignalManager::drain_wake() noexcept {
+  if (mSelfPipe[0] < 0) return;
+  char buf[64];
+  while (::read(mSelfPipe[0], buf, sizeof buf) > 0) {}
+}
+
+bool SignalManager::pending_besides(int sig) const noexcept {
+  for (int other = 1; other <= MAX_SIG; ++other)
+    if (other != sig and mPending.test(other)) return true;
+  return false;
+}
+
 SignalCounts SignalManager::take_pending() noexcept {
   if (mSelfPipe[0] >= 0) {
     char buf[64];
@@ -747,6 +773,39 @@ int SignalManager::pending_trapped(int except) const noexcept {
   for (int sig = 1; sig <= MAX_SIG; ++sig)
     if (sig != except and mPending.test(sig) and mTraps.trapped(sig)) return sig;
   return 0;
+}
+
+Pid SignalManager::wait_or_signal(Pid pid, int* status, int options) noexcept {
+  // Without the shell's handler (a shell that never ran init) no signal
+  // would end the suspension: a plain wait.
+  struct sigaction now{};
+  if (::sigaction(SIGCHLD, nullptr, &now) != 0 or now.sa_handler != on_signal)
+    return wait_child(pid, status, options);
+  // Every signal is held from the look at the child to the suspension, so
+  // none slips in between; one that came since the last wait (before the
+  // caller's own checks) ends this one at once, as does a SIGCHLD pending.
+  sigset_t all, old;
+  sigfillset(&all);
+  ::sigprocmask(SIG_BLOCK, &all, &old);
+  Pid got = wait_child(pid, status, options | WNOHANG);
+  if (got == 0 and (mArrivals.load() != mSeen or mPending.test(SIGCHLD))) {
+    got   = -1;
+    errno = EINTR;
+  } else if (got == 0) {
+    sigset_t during = old;
+    sigdelset(&during, SIGCHLD);
+    ::sigsuspend(&during);   // returns once a handler ran, with EINTR
+    got = wait_child(pid, status, options | WNOHANG);
+    if (got == 0) {
+      got   = -1;
+      errno = EINTR;
+    }
+  }
+  int err = errno;
+  mSeen = mArrivals.load();
+  ::sigprocmask(SIG_SETMASK, &old, nullptr);
+  errno = err;
+  return got;
 }
 
 void SignalManager::reap(JobTable& jobs) {
