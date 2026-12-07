@@ -215,6 +215,10 @@ struct ExecContext {
   // they run their code: `source`, which ends the file on an error but goes
   // on unwinding on an interrupt, and `always` ($TRY_BLOCK_INTERRUPT).
   bool interrupt   = false;
+  // Set with `aborting` when a job stopped inside a command the shell ran
+  // and a forked shell took the rest (fork_rest): a stop, not an error, so
+  // the loops around keep the job's status.  Cleared at the prompt.
+  bool line_suspended = false;
   // $TRY_BLOCK_ERROR and $TRY_BLOCK_INTERRUPT: whether the `{ … }` of the
   // `always` block being run ended in an error (or an interrupt); -1
   // outside one.
@@ -275,6 +279,7 @@ struct ExecContext {
   // $PATH, $FPATH, $CDPATH, …; an `sh` or `ksh` has those as plain colon
   // lists.  Set by main() before the parameters are made.
   bool zsh_params  = true;
+  int  waiting_jid = 0;    // the job wait_foreground_job waits for
 
   HashTable<ProgRef> functions{};  // shell functions: name → body
   // Where each function was defined: the script or sourced file, or the
@@ -295,6 +300,13 @@ struct ExecContext {
   uset<str>          disabled_functions{};
   AliasTable         aliases = default_aliases();
   vec<str>           dirstack{};   // pushd/popd, without $PWD ($dirstack)
+  // In a subshell of a shell with MONITOR and without POSIX_JOBS, that
+  // shell's jobs as they were at the fork, for `jobs` to list (zsh's
+  // oldjobtab); empty otherwise.
+  JobTable           parent_jobs{};
+  // In such a subshell zsh's oldjobtab is set, also when it is empty (the
+  // pipeline that forked it had a slot): `wait %N` and `disown` refuse.
+  bool               jobs_copied = false;
   int                source_depth = 0;   // `.`/`source` files being read
   // `disable -p`: the pattern characters turned off (glob.h).
   s::uint32_t        pattern_disables = 0;
@@ -686,6 +698,30 @@ struct Executor {
   void report_jobs(bool background = false, bool editing = false);
   // Jobs were reaped while the shell waits: their reports, the CHLD trap.
   void children_ended();
+  // Foreground job `jid` stopped inside a command the shell runs itself
+  // (zsh's pline_level, or `time`): there zsh forks a shell to go on with
+  // the rest of that command once the job is done, as one job with it
+  // (its superjob).
+  bool stops_inside() const noexcept;
+  // Forks that shell (zsh's execpline): true in the shell, which records
+  // it on job `jid`; false in the forked one, which, continued, goes on
+  // as a subshell without job control and leaves once the top pipeline is
+  // done (exec_pline).  nullopt when the fork failed.
+  opt<bool> fork_rest(int jid);
+  // A SIGCHLD came while the shell waits for foreground job `fg_jid` (0
+  // for a command without one): the other jobs' processes are reaped,
+  // and their changes reported (NOTIFY) with the CHLD trap run, at once.
+  void background_changed(int fg_jid);
+  // What the shell does as a signal wakes a wait for foreground job
+  // `fg_jid` (0: a command with no job): the traps that run while it waits
+  // (TRAPS_ASYNC, or once a CHLD trap's own wait let them in), then the
+  // other jobs' changes (background_changed).
+  void while_waiting(int fg_jid);
+  // Around each wait for a foreground command: one that ends inside a
+  // CHLD trap run during an outer wait lets the traps that trap held in,
+  // as zsh's unqueue_traps.
+  void begin_foreground_wait() noexcept;
+  void end_foreground_wait() noexcept;
   // Runs the trap for `sig` (a real or pseudo-signal), keeping $?.
   void run_trap(int sig);
   // After waiting for a command: drops a signal whose trap is running, as
@@ -751,6 +787,7 @@ protected:
   // failure ended has the trap's (zsh's trapreturn breaks out of the
   // loops and leaves lastval).
   int loop_status(int rc) const noexcept {
+    if (mCtx.line_suspended) return rc;
     if (mCtx.aborting and mCtx.trap_status >= 0) return mCtx.last_exit;
     return mCtx.aborting and not mCtx.interrupt ? 1 : rc;
   }
@@ -853,6 +890,8 @@ protected:
     bool                   timed = false;
   };
   // Whether the pipeline running now keeps its processes' times.
+  // The job slot the running pipeline holds, or 0 (see mSlots).
+  int held_slot() const noexcept { return mSlots.empty() ? 0 : mSlots.back(); }
   bool timing_job() const noexcept {
     return not mJobTimings.empty() and mJobTimings.back().depth == mPlineDepth;
   }
@@ -1038,6 +1077,11 @@ private:
   Pid                    mChildPgid = 0;
   s::uint32_t            mProcSubsts = 0;   // `<( )` and `>( )` made so far
   vec<JobTiming>         mJobTimings;   // see timing_job
+  // The job slot each running exec_pline holds (JobTable::reserve).
+  vec<int>               mSlots;
+  // The top pipeline (mPlineDepth 1) being run, for fork_rest's job text.
+  const CompiledProgram* mTopProg = nullptr;
+  s::size_t              mTopPc   = 0;
   int                    mPlineDepth = 0;   // exec_pline calls running
   // A background pipeline's first stage reads mAsyncIn and its last
   // writes mAsyncOut (the coprocess's pipes), taken by exec_pline_stages;
@@ -1045,6 +1089,9 @@ private:
   int                    mAsyncIn    = -1;
   int                    mAsyncOut   = -1;
   bool                   mTimeNext   = false;   // the next exec_pline is timed
+  bool                   mTopTimed   = false;   // the top pipeline is timed
+  // This is the shell fork_rest forked (zsh's list_pipe_child).
+  bool                   mRestChild  = false;
 
   s::array<bool, TRAP_TABLE_SIZE> mInTrap{};
   // Arrivals of a signal while its own trap ran (mQueued), and those that
@@ -1052,6 +1099,8 @@ private:
   s::array<s::uint16_t, MAX_SIG + 1> mQueued{};
   s::array<s::uint16_t, MAX_SIG + 1> mBacklog{};
   int            mTrapDepth  = 0;     // traps being run
+  int            mHoldTraps  = 0;     // see handle_signals
+  int            mFgWaits    = 0;     // foreground waits running
   int            mStringDepth = 0;   // nested exec_string calls
   // A TRAPxxx run by handle_signals aborted with a status: {signal, status}.
   opt<s::pair<int, int>> mTrapAbort;
@@ -1077,12 +1126,16 @@ private:
   bool           mTrapReturned = false;   // a trap handle_signals ran did `return`
   bool           mReturnAfterCommand = false;   // see exec_simple
   bool           mSelfSignal  = false;   // handle_signals after `kill` to the shell
+  bool           mHoldReleased = false;   // see end_foreground_wait
   bool           mParseFailed = false;   // exec_string hit a parse error (source)
   bool           mSimpleSublist = false;   // the sublist being run is WC_SUBLIST_SIMPLE
   bool           mTopReturn   = false;   // see take_top_return
   // In a forked foreground pipeline stage, until its command starts: a
   // `( … )` there is reset as a subshell (exec_subsh).
   bool           mStageChild = false;
+  // The child fork_command makes next is a `( … )` that keeps job control
+  // (POSIX_JOBS); enter_child takes it.
+  bool           mKeepJobControl = false;
   bool           mHashFull  = false;   // fill_command_hash() since cleared
   s::uint8_t     mFuncTrace = 0;   // the running function's trace (zsh's oflags)
   bool           mEditing   = false;   // see report_jobs
@@ -1100,6 +1153,9 @@ private:
   HashTable<CompiledPattern> mPatterns;
   HashTable<str> mCmdHash;     // command name → resolved path
   str            mHashedPath;  // $PATH the hash was built against
+  // `bg` or `disown`: what a `%job` command exec_simple_cmd runs next
+  // does (exec_list's `%1 &`, `%1 &|`); `fg` when empty.
+  str            mJobVerb;
   s::uint64_t    mHashedGen = 0;   // ParamTable::path_generation() then
   uptr<Zle>              mOwnZle;
   uptr<CompletionEngine> mOwnCompletion;
@@ -1124,7 +1180,9 @@ void unbind_completion_params(ExecContext& ctx);
 // back.  A stopped job stays in the table (reported as `jfsh: suspended
 // cmd`) and gives 128 + the signal; a finished one is removed and gives its
 // exit status.  Ctrl-C killing the job sets ctx.aborting.
-int wait_foreground_job(ExecContext& ctx, int jid);
+// `nested`: the job was started inside a command the shell runs itself,
+// which a stop forks (Executor::fork_rest).
+int wait_foreground_job(ExecContext& ctx, int jid, bool nested = false);
 
 // Continues job `jid` (SIGCONT if stopped): in the foreground, `fg`, which
 // then waits for it, or in the background, `bg`.  Prints the job line

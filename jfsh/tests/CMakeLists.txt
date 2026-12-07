@@ -10,6 +10,7 @@ add_executable(jfsh_tests
   compsys_test.cpp
   computil_test.cpp
   compound_test.cpp
+  async_trap_test.cpp
   coproc_test.cpp
   cond_test.cpp
   curses_m11_review_test.cpp

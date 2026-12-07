@@ -101,6 +101,11 @@ struct Editor {
   // Reads one line after PS1, or after PS2 for a `continuation` line of an
   // unfinished command.
   opt<str> read_line(bool continuation = false);
+  // PROMPT_SP and PROMPT_CR, as zsh's preprompt does them before the job
+  // notices and precmd: when the last output didn't end in a newline, the
+  // spot is marked and a new line begun.  read_line does it itself unless
+  // this ran since the last line.
+  void prompt_sp();
 
   // vared: edits `initial` after `prompt` (and `rprompt`), both prompt
   // strings, running widgets `init` and `finish` as zle-line-init and
@@ -831,6 +836,7 @@ private:
   bool                     mSentBreak     = false;  // send-break ended the read
   bool                     mQuit          = false;  // a trap's exit ended the read
   bool                     mTrashed       = false;  // trash() left the line
+  bool                     mSpDone        = false;  // prompt_sp ran for the next line
   WakeFn                   mWake;
   func<int()>              mWakeFd;   // set_wake's descriptor
 };

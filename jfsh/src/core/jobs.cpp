@@ -2,6 +2,7 @@
 
 #include <cassert>
 #include <cctype>
+#include <cerrno>
 #include <cstdio>
 #include <sys/time.h>
 #include <sys/wait.h>
@@ -122,6 +123,9 @@ str Job::status_text() const {
 void Job::continued() noexcept {
   for (auto& p : procs)
     if (p.stopped()) p.status = ProcStatus::Running;
+  // (The stages a superjob's shell goes on after were continued too.)
+  for (auto& p : super_procs)
+    if (p.stopped()) p.status = ProcStatus::Running;
   status = JobStatus::Running;
 }
 
@@ -133,16 +137,25 @@ static str pad9(str s) {
 }
 
 int JobTable::find_free_slot() noexcept {
-  for (int i = 1; i < static_cast<int>(mTable.size()); ++i)
-    if (mTable[static_cast<s::size_t>(i)].job_id == 0) return i;
-  // Slot 0 is permanently reserved so job ids start at 1.
-  int n = static_cast<int>(mTable.size());
-  return n < 1 ? 1 : n;
+  // Slot 0 is permanently reserved so job ids start at 1; in a subshell 1
+  // is the subshell's own.
+  // A slot a running pipeline holds (reserve) is taken too.
+  int first = mSubshell ? 2 : 1;
+  int i = first;
+  for (; i < static_cast<int>(mTable.size()); ++i)
+    if (mTable[static_cast<s::size_t>(i)].job_id == 0 and not holds(i)) return i;
+  while (holds(i)) ++i;
+  return i;
+}
+
+bool JobTable::holds(int slot) const noexcept {
+  return s::find(mHeld.begin(), mHeld.end(), slot) != mHeld.end();
 }
 
 int JobTable::alloc(Pid pgid, s::uint32_t flags, str text,
-                    bool make_current) {
-  int id = find_free_slot();
+                    bool make_current, int slot) {
+  bool held = slot > 0 and holds(slot) and not live(slot);
+  int id = held ? slot : find_free_slot();
   if (id >= static_cast<int>(mTable.size()))
     mTable.resize(static_cast<s::size_t>(id + 1));
   auto& j = mTable[static_cast<s::size_t>(id)];
@@ -151,7 +164,7 @@ int JobTable::alloc(Pid pgid, s::uint32_t flags, str text,
   j.pgid   = pgid;
   j.flags  = flags;
   j.text   = s::move(text);
-  if (make_current) set_current(id);
+  if (make_current) spawned(id);
   return id;
 }
 
@@ -169,70 +182,238 @@ void JobTable::add_process(int job_id, Process proc) {
   if (auto j = get(job_id)) j->get().procs.push_back(s::move(proc));
 }
 
-void JobTable::remove(int job_id) noexcept {
+void JobTable::remove(int job_id, bool shuffle) noexcept {
   if (not live(job_id)) return;
   Job& j = mTable[static_cast<s::size_t>(job_id)];
   if (on_remove and not j.timing.empty()) on_remove(j);
+  int sub = j.super_pid > 0 ? j.sub_slot : 0;
   mTable[static_cast<s::size_t>(job_id)] = Job{};
+  free_sub_slot(sub);
   // Trailing free slots go, so the next job id is the lowest free one.
   while (mTable.size() > 1 and mTable.back().job_id == 0) mTable.pop_back();
-  fix_current();
+  // As zsh's printjob deletes a job: the previous job becomes current, and
+  // a new previous one is picked.
+  if (not shuffle) return;
+  if (job_id == mCurrent) {
+    mCurrent  = mPrevious;
+    mPrevious = job_id;
+  }
+  if (job_id == mPrevious) mPrevious = pick(mCurrent);
 }
 
-int JobTable::pick(int except) const noexcept {
-  // A foreground job being waited for is never current or previous.
+int JobTable::pick(int except, int running) const noexcept {
+  // zsh's setprevjob: the newest stopped job, else the newest one in use,
+  // other than `except` and the slot of the pipeline being run (thisjob).
+  // A foreground job being waited for is never current or previous; the
+  // slot a running pipeline holds may be, and is gone once it is done.
+  // `running` (`fg` or `bg` of it) counts as one in the background.
+  // (A superjob's own job's slot, zsh's subjob, never is.)
+  int self = held();
   auto eligible = [&](const Job& j) {
-    return j.job_id != 0 and j.job_id != except
-       and (j.is_async() or j.is_stopped());
+    return j.job_id != 0 and j.job_id != except and j.job_id != self
+       and not (j.flags & JOB_SUBSLOT)
+       and (j.is_async() or j.is_stopped() or j.job_id == running);
   };
   for (auto it = mTable.rbegin(); it != mTable.rend(); ++it)
-    if (eligible(*it) and it->is_stopped()) return it->job_id;
-  for (auto it = mTable.rbegin(); it != mTable.rend(); ++it)
-    if (eligible(*it)) return it->job_id;
+    if (eligible(*it) and it->is_stopped() and it->job_id != running) return it->job_id;
+  int top = static_cast<int>(mTable.size()) - 1;
+  for (int h : mHeld) top = s::max(top, h);
+  for (int id = top; id > 0; --id) {
+    if (live(id) ? eligible(mTable[static_cast<s::size_t>(id)])
+                 : id != except and id != self and holds(id))
+      return id;
+  }
   return 0;
 }
 
-void JobTable::fix_current() noexcept {
-  if (not live(mCurrent)) {
-    mCurrent  = live(mPrevious) ? mPrevious : 0;
-    mPrevious = 0;
+void JobTable::check_current() noexcept {
+  // zsh's setcurjob: a current job that is gone gives way to the previous
+  // one (twice, if that is gone too).
+  // (In a subshell job 1, the subshell's own, counts as there; the slot
+  // of the pipeline being run doesn't, as zsh's thisjob.)
+  auto gone = [&](int k) {
+    return (not live(k) and not holds(k) and not (mSubshell and k == 1))
+        or (k != 0 and k == held());
+  };
+  for (int i = 0; i < 2 and mCurrent != 0 and gone(mCurrent); ++i) {
+    mCurrent  = mPrevious;
+    mPrevious = pick(mCurrent);
   }
-  if (mCurrent == 0) mCurrent = pick(0);
-  if (not live(mPrevious) or mPrevious == mCurrent) mPrevious = pick(mCurrent);
 }
 
 void JobTable::set_current(int jid) noexcept {
-  if (jid == mCurrent) return;
+  // As zsh's update_job for a job that stops.
   mPrevious = mCurrent;
   mCurrent  = jid;
-  fix_current();
+}
+
+int JobTable::reserve() noexcept {
+  int id = find_free_slot();
+  mHeld.push_back(id);
+  return id;
+}
+
+void JobTable::release(int slot) noexcept {
+  if (not mHeld.empty() and mHeld.back() == slot) mHeld.pop_back();
+}
+
+int JobTable::move_to_super(int from, int to) noexcept {
+  if (from == to or not live(from) or to <= 0 or live(to)) return from;
+  if (to >= static_cast<int>(mTable.size())) mTable.resize(static_cast<s::size_t>(to + 1));
+  auto& dst = mTable[static_cast<s::size_t>(to)];
+  dst = s::move(mTable[static_cast<s::size_t>(from)]);
+  dst.job_id   = to;
+  dst.sub_slot = from;
+  // The job's own slot stays taken (zsh's subjob) until it is done.
+  Job& sub = mTable[static_cast<s::size_t>(from)];
+  sub = Job{};
+  sub.job_id = from;
+  sub.flags  = JOB_SUBSLOT;
+  if (mCurrent == from)  mCurrent  = to;
+  if (mPrevious == from) mPrevious = to;
+  return to;
+}
+
+void JobTable::free_sub_slot(int slot) noexcept {
+  if (not live(slot) or not (mTable[static_cast<s::size_t>(slot)].flags & JOB_SUBSLOT)) return;
+  mTable[static_cast<s::size_t>(slot)] = Job{};
+  while (mTable.size() > 1 and mTable.back().job_id == 0) mTable.pop_back();
+}
+
+void JobTable::spawned(int id) noexcept {
+  // zsh's spawnjob: a background job becomes the current one unless that
+  // is stopped, else the previous one unless that is; not in a subshell.
+  if (mSubshell) return;
+  auto stopped = [&](int k) { return live(k) and mTable[static_cast<s::size_t>(k)].is_stopped(); };
+  if (not stopped(mCurrent)) {
+    mCurrent  = id;
+    mPrevious = pick(mCurrent);
+  } else if (not stopped(mPrevious)) {
+    mPrevious = id;
+  }
+}
+
+void JobTable::spawned_nothing() noexcept { spawned(find_free_slot()); }
+
+void JobTable::resuming(int jid, bool background) noexcept {
+  if (mCurrent == jid) {
+    mCurrent  = mPrevious;
+    mPrevious = background ? 0 : jid;
+  }
+  if (mPrevious == jid or mPrevious == 0) mPrevious = pick(mCurrent, jid);
+  if (mCurrent == 0) {
+    mCurrent  = mPrevious;
+    mPrevious = pick(mCurrent, jid);
+  }
+}
+
+// Records a wait status in `p`.
+static void record(Process& p, int wait_status) noexcept {
+  if (WIFEXITED(wait_status)) {
+    p.status    = ProcStatus::Done;
+    p.exit_code = WEXITSTATUS(wait_status);
+  } else if (WIFSIGNALED(wait_status)) {
+    p.status    = ProcStatus::Killed;
+    p.stop_sig  = WTERMSIG(wait_status);
+    p.exit_code = 128 + p.stop_sig;
+#ifdef WCOREDUMP
+    p.core      = WCOREDUMP(wait_status);
+#endif
+  } else if (WIFSTOPPED(wait_status)) {
+    p.status   = ProcStatus::Stopped;
+    p.stop_sig = WSTOPSIG(wait_status);
+  } else if (WIFCONTINUED(wait_status)) {
+    p.status   = ProcStatus::Running;
+  }
+}
+
+void JobTable::as_superjobs() {
+  for (auto& j : mTable) {
+    if (not j.job_id or j.super_pid <= 0) continue;
+    Process shell;
+    shell.pid      = j.super_pid;
+    shell.text     = j.super_text;
+    shell.status   = ProcStatus::Stopped;
+    shell.stop_sig = SIGTSTP;
+    j.procs = s::move(j.super_procs);
+    str text;
+    for (const auto& p : j.procs) text += p.text + " | ";
+    j.procs.push_back(s::move(shell));
+    j.text = text + j.super_text;
+    j.super_procs.clear();
+    j.super_pid = 0;
+  }
+}
+
+void JobTable::sub_done(Job& j) {
+  // zsh's handle_sub: a process killed by a signal kills the shell too.
+  int killed_by = 0;
+  for (const auto& p : j.procs)
+    if (p.status == ProcStatus::Killed) {
+      killed_by = p.stop_sig;
+      break;
+    }
+  // `time`'s report for the job's own processes comes now (zsh deletes
+  // the subjob).
+  if (on_remove and not j.timing.empty()) on_remove(j);
+  j.timing.clear();
+  j.flags &= ~JOB_TIMED;
+  Process shell;
+  shell.pid  = j.super_pid;
+  shell.text = j.super_text;
+  if (j.super_status >= 0) record(shell, j.super_status);
+  j.procs = s::move(j.super_procs);
+  j.super_procs.clear();
+  // Alone, or after stages whose group is gone, the shell leads the job's
+  // group, and has the terminal (zsh's handle_sub, its `cp`).
+  bool gone = s::all_of(j.procs.begin(), j.procs.end(), [](const Process& p) { return p.done(); })
+          and ::kill(-j.pgid, 0) == -1 and errno == ESRCH;
+  if (j.procs.empty() or gone) j.pgid = j.super_pid;
+  // The job's text: its processes', as zsh's printjob joins them.
+  str text;
+  for (const auto& p : j.procs) text += p.text + " | ";
+  j.procs.push_back(s::move(shell));
+  j.text = text + j.super_text;
+  j.flags |= JOB_WASSUPER;
+  j.super_text.clear();
+  j.super_pid = 0;
+  j.super_status = -1;
+  free_sub_slot(s::exchange(j.sub_slot, 0));
+  j.status = JobStatus::Running;
+  if (on_sub_done and j.procs.back().status == ProcStatus::Running) on_sub_done(j, killed_by);
+  if (j.flags & JOB_DISOWNLATER) j.flags |= JOB_DISOWNED;
+  mCurrent = j.job_id;   // (zsh's handle_sub: curjob)
 }
 
 bool JobTable::update(Pid pid, int wait_status) noexcept {
   for (auto& j : mTable) {
     if (not j.job_id) continue;
+    // The shell that goes on after the job: only its end before then
+    // counts (its own SIGSTOP doesn't).
+    if (j.super_pid == pid) {
+      if (WIFEXITED(wait_status) or WIFSIGNALED(wait_status)) j.super_status = wait_status;
+      return true;
+    }
+    for (auto& p : j.super_procs)
+      if (p.pid == pid) {
+        record(p, wait_status);
+        return true;
+      }
     for (auto& p : j.procs) {
       if (p.pid != pid) continue;
-      if (WIFEXITED(wait_status)) {
-        p.status    = ProcStatus::Done;
-        p.exit_code = WEXITSTATUS(wait_status);
-      } else if (WIFSIGNALED(wait_status)) {
-        p.status    = ProcStatus::Killed;
-        p.stop_sig  = WTERMSIG(wait_status);
-        p.exit_code = 128 + p.stop_sig;
-#ifdef WCOREDUMP
-        p.core      = WCOREDUMP(wait_status);
-#endif
-      } else if (WIFSTOPPED(wait_status)) {
-        p.status   = ProcStatus::Stopped;
-        p.stop_sig = WSTOPSIG(wait_status);
-      } else if (WIFCONTINUED(wait_status)) {
-        p.status   = ProcStatus::Running;
-      }
+      record(p, wait_status);
+      if (not WIFCONTINUED(wait_status)) j.flags &= ~JOB_BGSUPER;
       if (p.done() and j.is_async()) remember(p.pid, p.exit_code);
 
-      bool all_done = s::all_of(j.procs.begin(), j.procs.end(),
-                                [](const Process& q) { return q.done(); });
+      auto finished = [&] {
+        return s::all_of(j.procs.begin(), j.procs.end(),
+                         [](const Process& q) { return q.done(); });
+      };
+      bool all_done = finished();
+      if (all_done and j.super_pid > 0) {
+        sub_done(j);   // (`p` is gone)
+        all_done = finished();
+      }
       if (all_done) {
         if (not j.is_done()) {
           j.flags |= JOB_DONE | JOB_CHANGED;
@@ -253,6 +434,14 @@ bool JobTable::update(Pid pid, int wait_status) noexcept {
       }
       return true;
     }
+  }
+  // A command waited for without a job (wait_command), reaped by someone
+  // else meanwhile (a trap's reaping): its status is kept for its waiter.
+  if (s::find(mExpected.begin(), mExpected.end(), pid) != mExpected.end()
+      and (WIFEXITED(wait_status) or WIFSIGNALED(wait_status))) {
+    remember(pid, WIFEXITED(wait_status) ? WEXITSTATUS(wait_status)
+                                         : 128 + WTERMSIG(wait_status));
+    return true;
   }
   return false;
 }
@@ -295,12 +484,15 @@ Result<int> JobTable::find(strv spec) const {
   };
   strv s = spec;
   if (s.starts_with('%')) s.remove_prefix(1);
+  auto shown = [&](int k) {
+    return live(k) and not (mTable[static_cast<s::size_t>(k)].flags & JOB_SUBSLOT);
+  };
   if (s.empty() or s == "%" or s == "+") {
-    if (not live(mCurrent)) return fail("no current job");
+    if (not shown(mCurrent)) return fail("no current job");
     return mCurrent;
   }
   if (s == "-") {
-    if (not live(mPrevious)) return fail("no previous job");
+    if (not shown(mPrevious)) return fail("no previous job");
     return mPrevious;
   }
   if (s::all_of(s.begin(), s.end(),
@@ -325,6 +517,17 @@ Result<int> JobTable::find(strv spec) const {
     if (hit) return it->job_id;
   }
   return fail("job not found: " + str(s));
+}
+
+int JobTable::named(strv prefix) const noexcept {
+  for (auto it = mTable.rbegin(); it != mTable.rend(); ++it) {
+    if (not it->job_id or not (it->is_async() or it->is_stopped()) or it->procs.empty())
+      continue;
+    const Process& first = it->procs.front();
+    strv text = first.text.empty() and it->procs.size() == 1 ? strv(it->text) : strv(first.text);
+    if (not text.empty() and text.starts_with(prefix)) return it->job_id;
+  }
+  return 0;
 }
 
 str JobTable::format(const Job& j, bool long_format, bool pgid_only) const {
@@ -406,13 +609,13 @@ bool JobTable::has_changes() const noexcept {
 
 void JobTable::for_each(func<void(const Job&)> fn) const {
   for (const auto& j : mTable)
-    if (j.job_id) fn(j);
+    if (j.job_id and not (j.flags & JOB_SUBSLOT)) fn(j);
 }
 
 vec<int> JobTable::ids() const {
   vec<int> v;
   for (const auto& j : mTable)
-    if (j.job_id) v.push_back(j.job_id);
+    if (j.job_id and not (j.flags & JOB_SUBSLOT)) v.push_back(j.job_id);
   return v;
 }
 

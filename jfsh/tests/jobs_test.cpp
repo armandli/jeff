@@ -1665,4 +1665,55 @@ TEST(TrapsM14Review, ChldTrapRunsOncePerJob) {
   }
 }
 
+// M19b: a subshell's job table, as zsh's clearjobtab leaves it: job 1 is
+// the subshell's own, so its jobs count from 2, and a job it starts marks
+// nothing (spawnjob); the current and previous job numbers stay the
+// parent's.
+TEST(JobsM19b, SubshellJobTables) {
+  Shell sh;
+  EXPECT_EQ(out(sh, "(sleep 0.1 & jobs); wait"), "[2]    running    sleep 0.1\n");
+  EXPECT_EQ(out(sh, "sleep 0.2 & sleep 0.2 & (sleep 0.1 & jobs); wait"),
+            "[2]  + running    sleep 0.1\n");
+  EXPECT_EQ(out(sh, "(sleep 0.1 & sleep 0.1 & jobs); wait"),
+            "[2]    running    sleep 0.1\n[3]    running    sleep 0.1\n");
+  EXPECT_EQ(out(sh, "(/bin/sleep 0.1 & /usr/bin/true; jobs); wait"),
+            "[2]    running    /bin/sleep 0.1\n");
+  EXPECT_EQ(out(sh, "echo $(sleep 0.1 & jobs); wait"), "[2] running sleep 0.1\n");
+  auto r = sh.run("(sleep 0.1 & jobs %%; jobs); wait");
+  EXPECT_EQ(r.out, "[2]    running    sleep 0.1\n");
+  EXPECT_EQ(r.err, "jfsh:jobs:1: no current job\n");
+}
+
+// A first word starting with `%` names a job: `%1` is `fg %1`, `%1 &` is
+// `bg %1` (status 0), `%1 &|` is `disown %1`.
+TEST(JobsM19b, JobWordsAsCommands) {
+  Shell sh;
+  auto r = sh.run("sleep 0.2 & %1; echo $?; wait");
+  EXPECT_EQ(r.out, "1\n");
+  EXPECT_EQ(r.err, "jfsh:fg:1: no job control in this shell.\n");
+  r = sh.run("sleep 0.2 & %1 & echo $?; wait");
+  EXPECT_EQ(r.out, "0\n");
+  EXPECT_EQ(r.err, "jfsh:bg:1: no job control in this shell.\n");
+  EXPECT_EQ(out(sh, "sleep 0.2 & %1 &| ; jobs; echo r$?"), "r0\n");
+}
+
+// Each pipeline being run holds a job slot (zsh's execpline), so a job
+// started inside a loop, `{ }`, function or subshell is numbered after the
+// pipelines around it, and the previous-job mark may sit on such a slot.
+TEST(JobsM19b, JobsStartedInsideCommandsAreNumberedAfterThem) {
+  // (Each in a shell of its own, as each was a `zsh -f -c`.)
+  for (auto [src, want] : {
+         s::pair<strv, strv>{"for i in 1; do sleep 0.1 & jobs; done; wait",
+                             "[2]  + running    sleep 0.1\n"},
+         {"f() { sleep 0.1 & jobs }; f; wait", "[2]  + running    sleep 0.1\n"},
+         {"sleep 0.2 & f() { sleep 0.1 & jobs }; f; wait",
+          "[1]    running    sleep 0.2\n[3]  + running    sleep 0.1\n"},
+         {"(for i in 1; do sleep 0.1 & jobs; done); wait", "[3]    running    sleep 0.1\n"},
+         {"sleep 0.1 & jobs; wait", "[1]  + running    sleep 0.1\n"},
+         {"f() { coproc cat; jobs }; f; coproc exit; wait", "[2]  + running    cat\n"}}) {
+    Shell sh;
+    EXPECT_EQ(out(sh, src), want) << src;
+  }
+}
+
 }  // namespace jfsh

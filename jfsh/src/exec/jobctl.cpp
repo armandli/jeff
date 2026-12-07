@@ -27,25 +27,50 @@ static void to_tty(ExecContext& ctx, const str& text) {
   s::fflush(stderr);
 }
 
-static str pad9(str s) {
-  if (s.size() < 9) s.append(9 - s.size(), ' ');
-  return s;
+// What wait_foreground_job waits on: the job's process group, but a
+// pipeline's processes one by one once the shell that went on after them
+// (a superjob's, in a group of its own) is one of them.
+static Pid wait_target(const Job& j) {
+  if (not (j.flags & JOB_WASSUPER) or j.procs.size() < 2) return -j.pgid;
+  for (const auto& p : j.procs)
+    if (p.status == ProcStatus::Running) return p.pid;
+  return -j.pgid;
 }
 
-int wait_foreground_job(ExecContext& ctx, int jid) {
+int wait_foreground_job(ExecContext& ctx, int jid, bool nested) {
   auto found = ctx.jobs.get(jid);
   if (not found) return 0;
   Job& j = found->get();
   auto& sig = ctx.signals;
+  struct Waiting {
+    int&      jid;
+    int       outer;
+    Executor* ex;
+    ~Waiting() {
+      jid = outer;
+      if (ex) ex->end_foreground_wait();
+    }
+  } waiting{ctx.waiting_jid, s::exchange(ctx.waiting_jid, jid), ctx.executor};
+  if (ctx.executor) ctx.executor->begin_foreground_wait();
 
   sig.give_terminal(j.pgid);
+again:
   while (not j.settled()) {
     int status = 0;
     sig.let_kept_through(true);
-    pid_t pid = wait_child(-j.pgid, &status, WUNTRACED);
+    pid_t pid = sig.wait_or_signal(wait_target(j), &status, WUNTRACED);
     sig.let_kept_through(false);
     if (pid < 0) {
       if (errno == EINTR) {
+        // Traps that run while waiting, and the other jobs' changes; an
+        // `exit` there leaves at once, the job left be (zsh's zexit); in a
+        // function it waits for the job and the function to end (zsh's
+        // exit_pending).
+        if (ctx.executor) {
+          ctx.executor->while_waiting(jid);
+          if (ctx.exiting and ctx.func_depth == 0 and not sig.pending(SIGHUP))
+            return ctx.exit_val;
+        }
         // Hung up: as zsh, the shell goes at once; the job is SIGHUPed with
         // the others on the way out (hangup_jobs).
         if (sig.pending(SIGHUP) and not sig.traps().trapped(SIGHUP)
@@ -60,9 +85,6 @@ int wait_foreground_job(ExecContext& ctx, int jid) {
             return 128 + SIGHUP;
           }
         }
-        // TRAPS_ASYNC: a trap runs while the job is waited for, not after.
-        if (ctx.opts.get(OPT_TRAPSASYNC) and sig.pending_trapped() and ctx.executor)
-          ctx.executor->handle_signals();
         continue;
       }
       // Nothing left to wait for (already reaped): count it as done.
@@ -95,16 +117,40 @@ int wait_foreground_job(ExecContext& ctx, int jid) {
     int stop = SIGTSTP;
     for (const auto& p : j.procs)
       if (p.stopped()) { stop = p.stop_sig; break; }
-    // The terminal echoed ^Z without a newline.  On the terminal, as
-    // zsh's printjob writes it to shout.
-    str line = (stop == SIGTSTP ? "\n" : "") + str("jfsh: ") + pad9(j.status_text()) + "  "
-             + j.text + "\n";
-    to_tty(ctx, line);
+    // Stopped inside a command the shell runs itself: a forked shell goes
+    // on with the rest of it once the job is done (zsh's execpline).
+    bool fork = nested and ctx.executor and ctx.executor->stops_inside();
+    // On the terminal, as zsh's printjob writes it to shout.  The job's
+    // own report (the terminal echoed ^Z without a newline) isn't made for
+    // one inside such a command unless it is timed (zsh's STAT_NOPRINT);
+    // a superjob's report comes after it, as the job's again.
+    // (Stages in different states get a line each: `done  true |`.)
+    str line = ctx.jobs.format_foreground(j) + "\n";
+    if (not fork or (j.flags & JOB_TIMED))
+      to_tty(ctx, (stop == SIGTSTP ? "\n" : "") + line);
+    if (j.super_pid > 0) to_tty(ctx, line);
     ctx.jobs.set_current(jid);
-    // Stopped inside a loop: give the prompt back rather than run the next
-    // iteration in the foreground.  (zsh goes further and makes the rest
-    // of the loop a suspended job of its own.)
-    if (ctx.loop_depth > 0) ctx.aborting = true;
+    if (fork) {
+      auto shell = ctx.executor->fork_rest(jid);
+      // The forked shell: on with the rest once continued (`j` is gone
+      // from its table).
+      if (shell and not *shell) return 128 + stop;
+      if (shell) {
+        to_tty(ctx, line);
+        ctx.aborting = ctx.line_suspended = true;
+        return 128 + stop;
+      }
+      // No fork: zsh's message, and the job goes on in the foreground.
+      zwarnf("job can't be suspended");
+      s::fflush(stderr);
+      (void)signal_job(j, SIGCONT);
+      j.continued();
+      if (j.has_tmodes) sig.write_modes(j.tmodes);
+      sig.give_terminal(j.pgid);
+      goto again;
+    }
+    // (Elsewhere, `fg` in a loop for one, what comes next goes on, as
+    // after zsh's bin_fg.)
     return 128 + stop;
   }
 
@@ -157,6 +203,13 @@ int wait_foreground_job(ExecContext& ctx, int jid) {
 }
 
 Result<void> signal_job(const Job& job, int sig) {
+  // A forked shell goes on after the job (Job::super_pid): it is continued
+  // once the job's processes are done, but other signals reach it now, as
+  // zsh's killjb gives them to the superjob too; once it is the job's own
+  // process, it is in a group of its own.
+  if (job.super_pid > 0 and sig != SIGCONT) (void)::kill(job.super_pid, sig);
+  if ((job.flags & JOB_WASSUPER) and job.procs.size() > 1 and not job.procs.back().done())
+    (void)::kill(job.procs.back().pid, sig);
   if (job.flags & JOB_PGRP) return SignalManager::kill_job(job.pgid, sig);
   for (const auto& p : job.procs) {
     if (p.done() or p.pid <= 1) continue;
@@ -171,10 +224,13 @@ int resume_job(ExecContext& ctx, int jid, bool foreground) {
   if (not found) return 1;
   Job& j = found->get();
   bool was_stopped = j.is_stopped();
-  // The line shows the job's mark from before it became current (`fg %-`
-  // says `-`), as zsh's.
-  str line = ctx.jobs.format_status(j, was_stopped ? "continued" : j.status_text());
-  ctx.jobs.set_current(jid);
+  // The line shows the marks as zsh's bin_fg leaves them (`fg` of the
+  // current job with another one about says `-`); POSIX_JOBS shows just
+  // the job's text.
+  ctx.jobs.resuming(jid, not foreground);
+  str line = ctx.opts.get(OPT_POSIXJOBS)
+           ? j.text
+           : ctx.jobs.format_status(j, was_stopped ? "continued" : j.status_text());
   to_tty(ctx, line + "\n");
 
   if (not foreground) {
@@ -184,6 +240,10 @@ int resume_job(ExecContext& ctx, int jid, bool foreground) {
     }
     j.continued();
     j.flags |= JOB_ASYNC;
+    // A superjob's line was its own processes' (zsh's printjob shows the
+    // subjob), so its change stays to be reported: by `wait`, or under
+    // NO_NOTIFY at the prompt.
+    if (j.super_pid > 0) j.flags |= ctx.opts.get(OPT_NOTIFY) ? +JOB_BGSUPER : +JOB_CHANGED;
     return 0;
   }
 
@@ -239,7 +299,10 @@ int wait_background_process(ExecContext& ctx, int jid, s::size_t proc_index) {
     // and runs the CHLD trap before the wait returns.
     ctx.jobs.update(pid, status);
     if (ctx.executor) {
+      // (The SIGCHLD is taken: any other child that ended with it is
+      // reaped now, not left for a signal that won't come.)
       ctx.signals.clear_pending(SIGCHLD);
+      ctx.signals.reap(ctx.jobs);
       ctx.executor->children_ended();
     }
   }

@@ -52,13 +52,14 @@ str lower_first(const char* msg) {
 // Calls `fn` for each job named by `specs` (the current job when there
 // are none), in order; a spec that names no job gets zsh's message, and
 // the status becomes 127 (1 for the missing current job).
+// `table`: where the jobs are looked up, the shell's own by default.
 void for_each_named(const char* name, vec<str> specs, ExecContext& ctx, int& rc,
-                    const func<void(int)>& fn) {
+                    const func<void(int)>& fn, const JobTable* table = nullptr) {
   bool implicit = specs.empty() or (specs.size() == 1 and specs[0] == "--");
   if (not specs.empty() and specs[0] == "--") specs.erase(specs.begin());
   if (implicit) specs = {"%%"};
   for (const auto& spec : specs) {
-    auto id = ctx.jobs.find(spec);
+    auto id = (table ? *table : ctx.jobs).find(spec);
     if (not id) {
       // Under POSIX_BUILTINS without a word (zsh's getjob).
       if (not ctx.opts.get(OPT_POSIXBUILTINS))
@@ -68,6 +69,12 @@ void for_each_named(const char* name, vec<str> specs, ExecContext& ctx, int& rc,
     }
     fn(*id);
   }
+}
+
+// `%1` (or `1`) naming a subshell's own job 1 (JobTable::own_slot).
+bool names_own_slot(const ExecContext& ctx, strv spec) {
+  if (spec.starts_with('%')) spec.remove_prefix(1);
+  return spec == "1" and ctx.jobs.own_slot(1);
 }
 
 }  // namespace
@@ -187,25 +194,38 @@ int builtin_jobs(vec<str>& args, ExecContext& ctx) {
   }
   // (After the options, as zsh's bin_fg runs scanjobs.)
   if (ctx.executor) ctx.executor->scan_jobs();
+  ctx.jobs.check_current();
   if (not ctx.opts.monitor()) ctx.jobs.forget_finished_async();
+  // A subshell without job control of its own lists the jobs of the shell
+  // it was forked from, as they were then (zsh's oldjobtab), when there
+  // were any; job specs name them too.
+  const bool parents = not ctx.parent_jobs.empty();
+  JobTable& table = parents ? ctx.parent_jobs : ctx.jobs;
   int rc = 0;
+  // (Job specs look there whenever zsh's oldjobtab is set; under job
+  // control `%1` is the subshell's own job, with nothing to list.)
+  JobTable& named = ctx.jobs_copied ? ctx.parent_jobs : ctx.jobs;
   auto list = [&](int id) {
-    auto found = ctx.jobs.get(id);
+    auto found = table.get(id);
     if (not found) return;
     Job& j = found->get();
     if (running and not j.is_running()) return;
     if (stopped and not j.is_stopped()) return;
-    s::printf("%s\n", ctx.jobs.format(j, long_fmt, pgid).c_str());
+    if (j.flags & JOB_DISOWNED) return;
+    s::printf("%s\n", table.format(j, long_fmt, pgid).c_str());
     s::fflush(stdout);
-    j.flags &= ~JOB_CHANGED;
-    if (j.is_done()) ctx.jobs.remove(id);
+    j.flags &= ~(JOB_CHANGED | JOB_BGSUPER);
+    if (j.is_done() and not parents) ctx.jobs.remove(id);
   };
   if (i < args.size()) {
-    for_each_named("jobs", {args.begin() + static_cast<s::ptrdiff_t>(i), args.end()}, ctx, rc,
-                   list);
+    vec<str> specs{args.begin() + static_cast<s::ptrdiff_t>(i), args.end()};
+    if (ctx.opts.monitor())
+      s::erase_if(specs, [&](const str& spec) { return names_own_slot(ctx, spec); });
+    if (specs.empty()) return 0;
+    for_each_named("jobs", s::move(specs), ctx, rc, list, &named);
   } else {
-    for (int id : ctx.jobs.ids()) {
-      const Job& j = ctx.jobs.get(id)->get();
+    for (int id : table.ids()) {
+      const Job& j = table.get(id)->get();
       if (j.is_async() or j.is_stopped()) list(id);
     }
   }
@@ -218,6 +238,7 @@ static int fg_bg(vec<str>& args, ExecContext& ctx, bool fg) {
   const char* name = fg ? "fg" : "bg";
   // zsh's bin_fg starts with scanjobs under NO_NOTIFY.
   if (ctx.executor) ctx.executor->scan_jobs();
+  ctx.jobs.check_current();
   if (not ctx.signals.job_control()) {
     zwarnnamf(name, "no job control in this shell.");
     return 1;
@@ -264,6 +285,10 @@ void drop_if_done(ExecContext& ctx, int jid) {
 // zsh's zwaitjob reports the job if it changed before the wait began; as
 // it ends meanwhile, update_job reports it only under NOTIFY.
 void report_before_wait(ExecContext& ctx, int jid) {
+  if (auto found = ctx.jobs.get(jid); found and (found->get().flags & JOB_BGSUPER)) {
+    found->get().flags &= ~JOB_BGSUPER;
+    found->get().flags |= JOB_CHANGED;
+  }
   if (ctx.executor) ctx.executor->report_job(jid);
 }
 void report_after_wait(ExecContext& ctx, int jid) {
@@ -273,22 +298,36 @@ void report_after_wait(ExecContext& ctx, int jid) {
 // Waits for every process of job `jid`; its status, or 128 + a signal.
 int wait_job(ExecContext& ctx, int jid) {
   auto found = ctx.jobs.get(jid);
-  if (not found) return 127;
-  s::size_t n = found->get().procs.size();
+  if (not found) return ctx.jobs.own_slot(jid) ? 0 : 127;
   Pid last = found->get().procs.empty() ? 0 : found->get().procs.back().pid;
-  // A job that finished and was forgotten meanwhile (a CHLD trap's
-  // handling, without MONITOR): the status its last process left.
+  // Still the job (a trap may have started another with its number); a
+  // superjob turns into the shell that went on after it, which is waited
+  // for in its place.
+  Pid shell = found->get().super_pid;
+  // A job that finished and was forgotten meanwhile (reported under
+  // NOTIFY, or a CHLD trap's handling without MONITOR): the status its
+  // last process left, a superjob's shell's once it ran.
   auto gone = [&] {
-    auto st = ctx.jobs.take_remembered(last);
+    auto st = shell > 0 ? ctx.jobs.take_remembered(shell) : s::nullopt;
+    if (not st) st = ctx.jobs.take_remembered(last);
     return st ? *st : 127;
   };
-  // Still the job (a trap may have started another with its number).
   auto same = [&] {
     auto f = ctx.jobs.get(jid);
-    return f and not f->get().procs.empty() and f->get().procs.back().pid == last;
+    if (not f or f->get().procs.empty()) return false;
+    Pid now = f->get().procs.back().pid;
+    return now == last or (shell > 0 and now == shell);
   };
   report_before_wait(ctx, jid);
-  for (s::size_t i = 0; i < n; ++i) {
+  // Each process still running, looked up afresh each time: a superjob's
+  // processes become the stages and the shell that goes on after them.
+  for (;;) {
+    auto f = ctx.jobs.get(jid);
+    if (not f or not same()) return gone();
+    const auto& procs = f->get().procs;
+    s::size_t i = 0;
+    while (i < procs.size() and (procs[i].done() or procs[i].stopped())) ++i;
+    if (i == procs.size()) break;
     int rc = wait_background_process(ctx, jid, i);
     if (wait_interrupted(ctx)) return rc;
     if (not same()) return gone();
@@ -346,6 +385,17 @@ static int wait_for(vec<str>& args, ExecContext& ctx) {
       }
       continue;
     }
+    // In a subshell of a shell with job control, zsh's oldjobtab is set:
+    // no job of its can be waited for.  `%1` alone names the subshell's own
+    // job, which there is nothing to wait for in.
+    if (ctx.jobs_copied) {
+      zwarnnamf("wait", "can't manipulate jobs in subshell");
+      return 1;
+    }
+    if (names_own_slot(ctx, arg)) {
+      rc = 0;
+      continue;
+    }
     auto id = ctx.jobs.find(arg.starts_with('%') ? arg : "%" + arg);
     if (not id) {
       if (not ctx.opts.get(OPT_POSIXBUILTINS))
@@ -364,6 +414,7 @@ static int wait_for(vec<str>& args, ExecContext& ctx) {
 // A trapped signal ends the wait with 128 + its number.
 int builtin_wait(vec<str>& args, ExecContext& ctx) {
   if (ctx.executor) ctx.executor->scan_jobs();
+  ctx.jobs.check_current();
   bool waits = args.size() > 1;
   for (int id : ctx.jobs.ids()) waits = waits or ctx.jobs.get(id)->get().is_async();
   int rc = wait_for(args, ctx);
@@ -394,15 +445,32 @@ int builtin_suspend(vec<str>& args, ExecContext& ctx) {
 
 int builtin_disown(vec<str>& args, ExecContext& ctx) {
   if (ctx.executor) ctx.executor->scan_jobs();
+  ctx.jobs.check_current();
+  if (ctx.jobs_copied) {
+    zwarnnamf("disown", "can't manipulate jobs in subshell");
+    return 1;
+  }
   int rc = 0;
   for_each_named("disown", {args.begin() + 1, args.end()}, ctx, rc, [&](int id) {
     auto found = ctx.jobs.get(id);
     if (not found) return;
-    if (found->get().is_stopped())
+    // AUTO_CONTINUE: a stopped job is continued first, as `bg` does it
+    // (zsh's bin_fg turns the disown into a bg).
+    bool autocont = found->get().is_stopped() and ctx.opts.get(OPT_AUTOCONTINUE);
+    // A job a forked shell goes on after goes once that shell is
+    // continued (zsh's STAT_DISOWN), and isn't warned about.
+    if (found->get().super_pid > 0) {
+      if (autocont) (void)resume_job(ctx, id, false);
+      if (auto again = ctx.jobs.get(id)) again->get().flags |= JOB_DISOWNLATER;
+      return;
+    }
+    if (autocont)
+      (void)resume_job(ctx, id, false);
+    else if (found->get().is_stopped())
       zwarnnamf("disown",
                 "warning: job is suspended, use `kill -CONT -%d' to resume",
                 static_cast<int>(found->get().pgid));
-    ctx.jobs.remove(id);
+    ctx.jobs.remove(id, false);
   });
   return rc;
 }
@@ -575,7 +643,13 @@ int builtin_kill(vec<str>& args, ExecContext& ctx) {
   for (; i < args.size(); ++i) {
     const str& target = args[i];
     if (target.starts_with('%')) {
-      auto id = ctx.jobs.find(target);
+      // In a subshell the parent's jobs are found (zsh's selectjobtab),
+      // but what zsh's killjb signals then is the subshell's own job of
+      // that number: none.  Under job control `%1` is its own job.
+      if (ctx.opts.monitor() and names_own_slot(ctx, target)) continue;
+      bool parents = ctx.jobs_copied;
+      auto id = (parents ? ctx.parent_jobs : ctx.jobs).find(target);
+      if (id and parents) continue;
       if (not id) {
         if (not ctx.opts.get(OPT_POSIXBUILTINS))
           zwarnnamf("kill", "%s", id.error().message.c_str());

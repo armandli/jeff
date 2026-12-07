@@ -224,7 +224,11 @@ struct SignalManager {
   // for itself, drop traps (see SignalTable::reset_for_child), give up job
   // control, and open a self-pipe of its own.
   // Returns the signals the child keeps blocked (see the definition).
-  sigset_t child_reset(ChildKind kind, bool keep_ignored = false) noexcept;
+  // `keep_job_control`: a `( … )` that POSIX_JOBS lets keep job control
+  // (zsh's ESUB_JOB_CONTROL): the terminal, its own group as the shell's,
+  // and the stop signals' dispositions stay.
+  sigset_t child_reset(ChildKind kind, bool keep_ignored = false,
+                       bool keep_job_control = false) noexcept;
 
   // Sets a trap and installs the disposition that goes with it.  Fails
   // for an unknown signal number.
@@ -279,9 +283,21 @@ struct SignalManager {
   bool pending(int sig) const noexcept { return mPending.test(sig); }
   // Takes the pending set and drains the self-pipe.
   SignalCounts take_pending() noexcept;
+  // Empties the self-pipe and leaves the pending set as it is.
+  void drain_wake() noexcept;
+  // Some signal other than `sig` is pending.
+  bool pending_besides(int sig) const noexcept;
   // The first pending signal that has a trap, or 0.
   // `except`: a signal not to count (the `wait` builtin's SIGCHLD).
   int  pending_trapped(int except = 0) const noexcept;
+
+  // Waits for `pid` (wait4's: -pgid for a group) as wait_child does, but
+  // as zsh's signal_suspend: a signal caught meanwhile, or since the last
+  // such wait, ends the wait with -1 and EINTR, as does a SIGCHLD already
+  // pending (some other child's, the caller's to look at and clear), so no
+  // change of a background job and no TRAPS_ASYNC trap waits for the
+  // foreground job to end.
+  Pid wait_or_signal(Pid pid, int* status, int options) noexcept;
 
   // Reaps every child whose state changed (WNOHANG, with stops and
   // continues) into `jobs`.  Safe to call anytime.
@@ -338,6 +354,8 @@ private:
   int            mTtyFd        = -1;
   Pid            mShellPgid    = -1;
   Pid            mOrigPgid     = -1;   // the group the shell was started in
+  s::atomic<s::uint32_t> mArrivals{0};  // signals caught, ever (note)
+  s::uint32_t    mSeen = 0;              // mArrivals at the last wait_or_signal
   // Blocked in this process and its children: a subshell forked while a
   // trap for the signal ran (child_reset).
   sigset_t       mKeepBlocked{};

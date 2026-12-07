@@ -116,10 +116,25 @@ Executor::Executor(ExecContext& ctx) : mCtx(ctx) {
     JobTiming t{s::move(j.timing), 0, (j.flags & JOB_TIMED) != 0};
     report_job_times(t, true);
   };
+  // A superjob's own processes are done (zsh's handle_sub): the shell that
+  // goes on after them is continued, with the terminal first when the job
+  // is in the foreground, or, when one was killed, killed the same way.
+  mCtx.jobs.on_sub_done = [this](Job& j, int killed_by) {
+    Pid shell = j.procs.back().pid;
+    if (killed_by) {
+      if (j.procs.size() > 1) (void)SignalManager::kill_job(j.pgid, killed_by);
+      ::kill(shell, SIGCONT);
+      ::kill(shell, killed_by);
+      return;
+    }
+    if (j.job_id == mCtx.waiting_jid) mCtx.signals.give_terminal(j.pgid);
+    ::kill(shell, SIGCONT);
+  };
 }
 
 Executor::~Executor() {
   mCtx.jobs.on_remove = nullptr;
+  mCtx.jobs.on_sub_done = nullptr;
   if (mCtx.zle == mOwnZle.get()) mCtx.zle = nullptr;
   if (WarnCtx == &mCtx) {
     WarnCtx = mPrevWarnCtx;
@@ -1124,6 +1139,25 @@ static opt<s::uint32_t> line_at(const ExecState& es) noexcept {
   return l >= es.prog->line_base ? l - es.prog->line_base : 0;
 }
 
+// Whether the pipeline at `pc` (a WC_PIPE) is a single simple command
+// whose first word begins with `%`: a job named as a command.
+static bool job_word_first(const CompiledProgram& prog, s::size_t pc) {
+  if (wc_pipe_count(prog.prog[pc]) != 1) return false;
+  s::size_t i = pc + 1;
+  for (; i < prog.prog.size(); ) {
+    WordCode op = wc_code(prog.prog[i]);
+    if (op == WC_ASSIGN)     i += 3;
+    else if (op == WC_REDIR) i += 2;
+    else break;
+  }
+  if (i + 1 >= prog.prog.size()) return false;
+  WordCode head = prog.prog[i];
+  if ((wc_code(head) != WC_SIMPLE and wc_code(head) != WC_TYPESET) or wc_data(head) == 0
+      or wc_code(prog.prog[i + 1]) == WC_ASSIGN)
+    return false;
+  return prog.strs[wc_data(prog.prog[i + 1])].starts_with('%');
+}
+
 int Executor::exec_list(ExecState& es, ExecFlags flags) {
   // $LINENO is put back once the list is done, as zsh's execlist does;
   // not after an `exit` that leaves at once (zsh exits from inside it, so
@@ -1187,6 +1221,20 @@ int Executor::exec_list(ExecState& es, ExecFlags flags) {
       bool chain  = (slf & WC_SUBLIST_TYPE) != WC_SUBLIST_END;
       bool coproc = (slf & WC_SUBLIST_COPROC) and not (slf & WC_SUBLIST_TIMED);
       bool negated = (slf & WC_SUBLIST_NOT) and not (slf & WC_SUBLIST_COPROC);
+      // `%1 &` is `bg %1` and `%1 &|` `disown %1`, with AUTO_CONTINUE
+      // on for it, run here (zsh's execcmd_exec); $? is 0 after it.
+      if (lone and job_word_first(*es.prog, es.pc + 1)) {
+        mJobVerb = disown ? "disown" : "bg";
+        bool autocont = mCtx.opts.get(OPT_AUTOCONTINUE);
+        if (disown) mCtx.opts.assign(OPT_AUTOCONTINUE, true);
+        (void)exec_sublist(es, static_cast<ExecFlags>(flags & ~EF_EXITING));
+        mCtx.opts.assign(OPT_AUTOCONTINUE, autocont);
+        if (not disown) mCtx.jobs.spawned_nothing();
+        rc = mCtx.last_exit = 0;   // as for any job put in the background
+        es.pc = end;
+        if (mCtx.exiting) return mCtx.exit_val;
+        continue;
+      }
       if (chain or coproc or negated) {
         rc = mCtx.last_exit = exec_sublist(es, static_cast<ExecFlags>(
                                                  (flags & ~EF_EXITING) | EF_ASYNC
@@ -1226,11 +1274,21 @@ int Executor::exec_list(ExecState& es, ExecFlags flags) {
         exit_child(exec_sublist(se, static_cast<ExecFlags>(
                                       EF_NOERRCHECK | EF_EXITING | (lone ? +EF_NOFORK : 0))));
       } else if (disown) {
+        mCtx.parent_jobs.clear();
+        mCtx.jobs_copied = false;
         mCtx.last_bg_pid = pid;
         rc = mCtx.last_exit = 0;
       } else {
+        // A subshell's own job: `jobs` lists its jobs from now on, not the
+        // parent's (zsh's clearoldjobtab).
+        mCtx.parent_jobs.clear();
+        mCtx.jobs_copied = false;
+        // (Its own slot, held while the marks move, as zsh's execpline
+        // holds it for spawnjob.)
+        int slot = mCtx.jobs.reserve();
         int jid = mCtx.jobs.alloc(pid, JOB_ASYNC | JOB_NOTIFY | (jc ? +JOB_PGRP : 0),
-                                  text);
+                                  text, true, slot);
+        mCtx.jobs.release(slot);
         Process p;
         p.pid    = pid;
         p.text   = text;
@@ -1242,8 +1300,10 @@ int Executor::exec_list(ExecState& es, ExecFlags flags) {
           mCtx.jobs.get(jid)->get().timing.emplace_back(pid, text);
         }
         mCtx.last_bg_pid = pid;
-        // On the terminal, with job control only, as zsh (`[1] 4242`).
-        if (job_control()) write_tty("[" + s::to_string(jid) + "] " + s::to_string(pid) + "\n");
+        // On the terminal, with job control only, as zsh (`[1] 4242`); not
+        // in a subshell (POSIX_JOBS's `( … )`).
+        if (job_control() and mCtx.zsh_subshell == 0)
+          write_tty("[" + s::to_string(jid) + "] " + s::to_string(pid) + "\n");
         rc = mCtx.last_exit = 0;
       }
     } else {
@@ -1389,7 +1449,7 @@ int Executor::exec_sublist(ExecState& es, ExecFlags flags) {
         if (mCtx.returning) mCtx.return_val = rc;
       }
       // The `time` is zsh's command of its own: $pipestatus is its status.
-      if (f & WC_SUBLIST_TIMED) mCtx.pipestatus.assign(1, rc);
+      if ((f & WC_SUBLIST_TIMED) and not mCtx.line_suspended) mCtx.pipestatus.assign(1, rc);
       // A TRAPxxx's abort leaves its status, or whatever came after it, in
       // $?: what an enclosing { }, if, loop or function returns doesn't
       // replace it, as zsh's lastval.
@@ -1440,20 +1500,131 @@ int Executor::exec_pline(ExecState& es, ExecFlags flags) {
     Depth& operator=(const Depth&) = delete;
     int& d;
   } depth{mPlineDepth};
-  // `time` alone times the shell.
+  // The pipeline's job slot (zsh's initjob in execpline), for its job.
+  struct Slot {
+    Executor& ex;
+    ~Slot() {
+      ex.mCtx.jobs.release(ex.mSlots.back());
+      ex.mSlots.pop_back();
+    }
+  } slot{*this};
+  mSlots.push_back(mCtx.jobs.reserve());
+  if (mPlineDepth == 1) {
+    mTopProg  = es.prog;
+    mTopPc    = es.pc;
+    mTopTimed = timed;
+  }
+  int rc = 0;
   if (timed and wc_pipe_count(es.peek()) == 0) {
+    // `time` alone times the shell.
     es.fetch();
     print_shell_times(mCtx.params);
-    return 0;
+  } else if (not (timed or reporting())) {
+    rc = exec_pline_stages(es, flags);
+  } else {
+    mJobTimings.push_back(JobTiming{{}, mPlineDepth, timed});
+    rc = exec_pline_stages(es, flags);
+    // (A shell fork_rest forked has none: the job's are its parent's.)
+    if (not mJobTimings.empty()) {
+      JobTiming t = s::move(mJobTimings.back());
+      mJobTimings.pop_back();
+      report_job_times(t);
+    }
   }
-  bool watch = timed or reporting();
-  if (not watch) return exec_pline_stages(es, flags);
-  mJobTimings.push_back(JobTiming{{}, mPlineDepth, timed});
-  int rc = exec_pline_stages(es, flags);
-  JobTiming t = s::move(mJobTimings.back());
-  mJobTimings.pop_back();
-  report_job_times(t);
+  // The shell fork_rest forked leaves once the top pipeline is done: with
+  // 0, as zsh's execpline _exits, unless it ran `exit`.
+  if (mRestChild and mPlineDepth == 1) {
+    s::fflush(nullptr);
+    _exit(mCtx.exiting ? mCtx.exit_val : 0);
+  }
   return rc;
+}
+
+bool Executor::stops_inside() const noexcept {
+  return job_control() and not mRestChild and mCtx.zsh_subshell == 0
+     and (mPlineDepth > 1 or mTopTimed);
+}
+
+opt<bool> Executor::fork_rest(int jid) {
+  // The job's text once it is the shell's: the top pipeline's last stage
+  // (zsh's list_pipe_text), with its `time`.
+  str text;
+  if (mTopProg) {
+    auto texts = pipeline_stage_texts(*mTopProg, mTopPc);
+    if (not texts.empty()) text = s::move(texts.back());
+    if (mTopTimed) text = "time " + text;
+  }
+  int synch[2];
+  if (::pipe(synch) != 0) return s::nullopt;
+  s::fflush(nullptr);
+  sigset_t all, old;
+  sigfillset(&all);
+  ::sigprocmask(SIG_BLOCK, &all, &old);
+  pid_t pid = ::fork();
+  if (pid < 0) {
+    ::sigprocmask(SIG_SETMASK, &old, nullptr);
+    ::close(synch[0]);
+    ::close(synch[1]);
+    return s::nullopt;
+  }
+  if (pid == 0) {
+    // A group of its own, stopped until the job is done; then on as a
+    // subshell with no job control, nor the job (zsh's entersubsh with
+    // ESUB_ASYNC, then INTERACTIVE off).
+    ::setpgid(0, 0);
+    ::close(synch[0]);
+    // (It goes on through the waits it was forked in, which end as it
+    // unwinds: their count stays.)
+    int waits = mFgWaits;
+    enter_child(ChildKind::Subshell);
+    mFgWaits = waits;
+    mCtx.parent_jobs.clear();
+    mCtx.jobs_copied = false;
+    mCtx.pipeline_pgid = 0;
+    mCtx.pipeline_jid  = 0;
+    mCtx.opts.assign(OPT_INTERACTIVE, false);
+    mCtx.opts.assign(OPT_ZLE, false);
+    mRestChild = true;
+    ::close(synch[1]);
+    ::kill(::getpid(), SIGSTOP);
+    return false;
+  }
+  ::setpgid(pid, pid);
+  ::sigprocmask(SIG_SETMASK, &old, nullptr);
+  ::close(synch[1]);
+  char c;
+  while (::read(synch[0], &c, 1) < 0 and errno == EINTR) {}
+  ::close(synch[0]);
+  {
+    Job& j = mCtx.jobs.get(jid)->get();
+    j.super_pid  = pid;
+    j.super_text = s::move(text);
+  }
+  // A pipeline whose last stage the shell ran: its other processes go
+  // with the shell, stopped meanwhile (zsh's list_pipe_job), and it is no
+  // job of its own any more.
+  int top = mSlots.empty() ? 0 : mSlots.front();
+  bool piped = false;
+  if (mCtx.pipeline_jid and mCtx.pipeline_jid != jid) {
+    if (auto outer = mCtx.jobs.get(mCtx.pipeline_jid)) {
+      Job& o = outer->get();
+      // (Stopping them moves the marks as zsh's update_job does: the
+      // previous one onto the job's own slot, below.)
+      piped = s::any_of(o.procs.begin(), o.procs.end(),
+                        [](const Process& p) { return not p.done(); });
+      if (piped) (void)SignalManager::kill_job(o.pgid, SIGSTOP);
+      vec<Process> procs = s::move(o.procs);
+      o.procs.clear();
+      mCtx.jobs.remove(mCtx.pipeline_jid, false);
+      mCtx.jobs.get(jid)->get().super_procs = s::move(procs);
+    }
+  }
+  // The job takes the top pipeline's slot, as zsh's superjob is that
+  // pipeline's job; with stages still running, zsh's previous mark rests
+  // on the job's own slot (its subjob), so `fg` and `bg` show it with `-`.
+  if (top and mCtx.jobs.move_to_super(jid, top) == top and piped)
+    mCtx.jobs.previous_is_subjob(top);
+  return true;
 }
 
 int Executor::exec_coproc(ExecState& es, bool timed) {
@@ -1560,6 +1731,20 @@ void Executor::report_job_times(JobTiming& t, bool removed) {
   for (auto& [u, text] : used) print_times(mCtx.params, u.end - u.start, u.ru, *text);
 }
 
+namespace {
+
+// A foreground wait of the executor's own (begin/end_foreground_wait).
+struct ForegroundWait {
+  explicit ForegroundWait(Executor& e) : ex(e) { ex.begin_foreground_wait(); }
+  ~ForegroundWait() { ex.end_foreground_wait(); }
+  ForegroundWait(const ForegroundWait&) = delete;
+  ForegroundWait& operator=(const ForegroundWait&) = delete;
+
+  Executor& ex;
+};
+
+}  // namespace
+
 int Executor::exec_pline_stages(ExecState& es, ExecFlags flags) {
   s::size_t pipe_pc = es.pc;
   WordCode w     = es.fetch();  // WC_PIPE
@@ -1576,7 +1761,8 @@ int Executor::exec_pline_stages(ExecState& es, ExecFlags flags) {
     // $pipestatus; anything else runs as a job, whose status it is.
     bool simple = mSimpleSublist;
     int rc = exec_cmd(es, flags);
-    if (not simple) mCtx.pipestatus.assign(1, rc);
+    // (A job stopped inside keeps its own: fork_rest.)
+    if (not simple and not mCtx.line_suspended) mCtx.pipestatus.assign(1, rc);
     return rc;
   }
   bool jc = job_control();
@@ -1696,6 +1882,9 @@ int Executor::exec_pline_stages(ExecState& es, ExecFlags flags) {
   // they are reaped.
   // As in zsh, a stage before `|&` shows as `cmd 2>&1`.
   auto texts = pipeline_stage_texts(*es.prog, pipe_pc);
+  // In a function the last stage of a foreground pipeline has no text
+  // (zsh's execcmd names it only outside one, `!sfcontext`): `sleep 1 | `.
+  if (not async and mCtx.func_depth > 0 and not texts.empty()) texts.back().clear();
   str text;
   for (s::size_t i = 0; i < texts.size(); ++i) {
     if (i + 1 < texts.size() and wc_pipe_stderr(w, static_cast<s::uint32_t>(i)))
@@ -1714,15 +1903,19 @@ int Executor::exec_pline_stages(ExecState& es, ExecFlags flags) {
     mCtx.jobs.add_process(jid, s::move(p));
   };
   if (async and disown) {
+    mCtx.parent_jobs.clear();
+    mCtx.jobs_copied = false;
     mCtx.last_bg_pid = pids.back();
     return 0;
   }
   if (async) {
+    mCtx.parent_jobs.clear();   // as for any job in the background
+    mCtx.jobs_copied = false;
     int jid = mCtx.jobs.alloc(pgid, JOB_ASYNC | JOB_NOTIFY | (jc ? +JOB_PGRP : 0),
-                              s::move(text));
+                              s::move(text), true, held_slot());
     for (s::size_t i = 0; i < pids.size(); ++i) add_process(jid, i, pids[i]);
     mCtx.last_bg_pid = pids.back();
-    if (job_control()) {
+    if (job_control() and mCtx.zsh_subshell == 0) {
       str line = "[" + s::to_string(jid) + "]";
       for (pid_t p : pids) line += " " + s::to_string(p);
       write_tty(line + "\n");
@@ -1731,7 +1924,7 @@ int Executor::exec_pline_stages(ExecState& es, ExecFlags flags) {
   }
   bool timed = timing_job() and mJobTimings.back().timed;
   int jid = mCtx.jobs.alloc(pgid, (jc ? +JOB_PGRP : 0) | (timed ? +JOB_TIMED : 0), s::move(text),
-                            false);
+                            false, held_slot());
   for (s::size_t i = 0; i < pids.size(); ++i) add_process(jid, i, pids[i]);
 
   // The last stage, in the shell with its stdin from the last pipe.
@@ -1764,6 +1957,9 @@ int Executor::exec_pline_stages(ExecState& es, ExecFlags flags) {
     mCtx.jobs.remove(jid);
     return last_rc;
   }
+  // A job stopped in the last stage took the other stages with the rest
+  // of the command into a job of its own (fork_rest), in this slot.
+  if (auto j = mCtx.jobs.get(jid); not j or j->get().super_pid > 0) return last_rc;
   bool in_shell = last.pid < 0 and not fork_last;
   if (not in_shell and not fork_last) add_process(jid, n - 1, last.pid);
   struct Unlink {
@@ -1774,23 +1970,27 @@ int Executor::exec_pline_stages(ExecState& es, ExecFlags flags) {
 
   int rc = 0;
   if (jc) {
-    rc = wait_foreground_job(mCtx, jid);
+    rc = wait_foreground_job(mCtx, jid, true);
     if (mCtx.jobs.get(jid)) return rc;   // stopped: it stays a job
   } else if (auto found = mCtx.jobs.get(jid)) {
     auto& job = found->get();
+    ForegroundWait waiting{*this};
     for (auto& p : job.procs) {
       int status = 0;
       while (not p.done()) {
         mCtx.signals.let_kept_through(true);
-        pid_t got = wait_child(p.pid, &status, 0);
+        pid_t got = mCtx.signals.wait_or_signal(p.pid, &status, 0);
         mCtx.signals.let_kept_through(false);
         if (got > 0) {
           mCtx.jobs.update(got, status);
         } else if (errno != EINTR) {
           // Reaped already, as the job's record says.
           if (not p.done()) p.status = ProcStatus::Done;
-        } else if (mCtx.opts.get(OPT_TRAPSASYNC) and mCtx.signals.pending_trapped()) {
-          handle_signals();   // TRAPS_ASYNC: the trap runs while waiting
+        } else {
+          while_waiting(jid);
+          // An `exit` in a trap run meanwhile leaves at once (zsh's zexit),
+          // but in a function only once it unwinds (exit_pending).
+          if (mCtx.exiting and mCtx.func_depth == 0) return mCtx.exit_val;
         }
       }
     }
@@ -1950,6 +2150,22 @@ int Executor::exec_simple_cmd(ExecState& es, ExecFlags flags, bool simple) {
       words.emplace_back(es.fetch_str());
     }
   }
+  // A first word starting with `%` names a job: `%1` is `fg %1` (`bg` or
+  // `disown` before `&` or `&|`, which exec_list runs here), as zsh's
+  // execcmd_exec.  AUTO_RESUME: a lone word with no redirection that
+  // begins the text of a job's first command resumes it (zsh's
+  // findjobnam), not in a pipeline or a forked job.
+  str job_verb = s::exchange(mJobVerb, {});
+  s::size_t before = words.size();
+  if (not words.empty() and words[0].starts_with('%')) {
+    words.insert(words.begin(), job_verb.empty() ? str("fg") : job_verb);
+  } else if (mCtx.opts.get(OPT_AUTORESUME) and wc_code(head) == WC_SIMPLE
+             and words.size() == 1 and redirs.empty()
+             and not (flags & (EF_PIPELAST | EF_NOFORK))) {
+    scan_jobs();
+    if (mCtx.jobs.named(words[0])) words.insert(words.begin(), "fg");
+  }
+  for (auto& a : typeset_args) a.position += words.size() - before;
   mTypesetCmd = wc_code(head) == WC_TYPESET;
   int rc = exec_simple(s::move(words), s::move(assigns), s::move(redirs),
                        flags, s::move(typeset_args), simple);
@@ -2447,7 +2663,11 @@ int Executor::exec_repeat(ExecState& es, WordCode head) {
 int Executor::exec_subsh(ExecState& es, WordCode head, ExecFlags flags) {
   s::size_t end = es.pc + wc_cmd_skip(head);
   bool in_place = (flags & EF_EXITING) and not (flags & EF_NOFORK) and runs_in_place();
+  // POSIX_JOBS: a `( … )` forked in the foreground keeps job control.
+  mKeepJobControl = mCtx.opts.get(OPT_POSIXJOBS) and job_control() and not in_place
+                and not (flags & EF_NOFORK);
   pid_t pid = (flags & EF_NOFORK) or in_place ? 0 : fork_command(flags, ChildKind::Subshell);
+  mKeepJobControl = false;
   if (pid < 0) {
     es.pc = end;
     return 1;
@@ -5287,30 +5507,48 @@ int Executor::wait_command(pid_t pid) {
   if (job_control()) {
     Pid pgid = mChildPgid > 0 ? mChildPgid : pid;
     bool timed = timing_job() and mJobTimings.back().timed;
-    int jid = mCtx.jobs.alloc(pgid, JOB_PGRP | (timed ? +JOB_TIMED : 0), current_job_text(),
-                              false);
+    // A command forked inside a function has no text (execcmd's
+    // `!sfcontext`): `jfsh: suspended  ` alone.
+    int jid = mCtx.jobs.alloc(pgid, JOB_PGRP | (timed ? +JOB_TIMED : 0),
+                              mCtx.func_depth > 0 ? str{} : current_job_text(), false,
+                              held_slot());
     Process p;
-    p.pid = pid;
+    p.pid  = pid;
+    p.text = mCtx.jobs.get(jid)->get().text;   // ($jobtexts joins these)
     mCtx.jobs.add_process(jid, s::move(p));
-    return wait_foreground_job(mCtx, jid);
+    return wait_foreground_job(mCtx, jid, true);
   }
   int status = 0;
+  ForegroundWait waiting{*this};
+  // (A trap run while waiting may reap it: its status is kept then.)
+  struct Expected {
+    JobTable& jobs;
+    Pid       pid;
+    ~Expected() { jobs.unexpect(pid); }
+  } expected{mCtx.jobs, pid};
+  mCtx.jobs.expect(pid);
   for (;;) {
     mCtx.signals.let_kept_through(true);
-    pid_t got = wait_child(pid, &status, 0);
+    pid_t got = mCtx.signals.wait_or_signal(pid, &status, 0);
     mCtx.signals.let_kept_through(false);
     if (got >= 0) break;
+    if (errno == ECHILD)
+      if (auto st = mCtx.jobs.take_remembered(pid)) {
+        drop_trap_signals();
+        return *st;
+      }
     if (errno != EINTR) {
       zwarnf("waitpid: %s", s::strerror(errno));
       return 1;
     }
+    while_waiting(0);
+    // An `exit` in a trap run meanwhile leaves at once (zsh's zexit), but
+    // in a function only once it unwinds (exit_pending).
+    if (mCtx.exiting and mCtx.func_depth == 0) return mCtx.exit_val;
     // Hung up: as zsh, the shell goes at once, leaving the command be.
     if (mCtx.signals.pending(SIGHUP) and not mCtx.signals.traps().trapped(SIGHUP)
         and mCtx.signals.traps().get(SIGHUP).action != TrapAction::Ignore)
       return 128 + SIGHUP;
-    // TRAPS_ASYNC: a trap runs while the command is waited for, not after
-    // (zsh's handler, signals.c).
-    if (mCtx.opts.get(OPT_TRAPSASYNC) and mCtx.signals.pending_trapped()) handle_signals();
   }
   drop_trap_signals();
   if (WIFEXITED(status))   return WEXITSTATUS(status);
@@ -5694,14 +5932,34 @@ void Executor::fill_command_hash(bool keep) {
 // ---- Job control and signals -----------------------------------------------
 
 void Executor::enter_child(ChildKind kind, bool again) {
-  sigset_t keep = mCtx.signals.child_reset(kind, mCtx.opts.get(OPT_POSIXTRAPS));
+  bool keep_jc = s::exchange(mKeepJobControl, false);
+  sigset_t keep = mCtx.signals.child_reset(kind, mCtx.opts.get(OPT_POSIXTRAPS), keep_jc);
   if (not again) ++mCtx.zsh_subshell;
   // What `limit` set for the shell's commands (zsh's setlimits).
   if (not mCtx.child_limits.empty()) apply_child_limits(mCtx);
   // The parent's jobs' times aren't the child's; its own commands run at
   // the next pipeline depth.
   mJobTimings.clear();
-  mCtx.jobs.clear();
+  // A subshell starts a job table of its own (zsh's clearjobtab), keeping
+  // the parent's jobs for `jobs` under MONITOR without POSIX_JOBS; and
+  // MONITOR is off in it, but in a `( … )` that POSIX_JOBS gives job
+  // control of its own (zsh's entersubsh).
+  if (kind == ChildKind::Other) {
+    mCtx.jobs.clear();
+  } else {
+    if (mCtx.opts.get(OPT_POSIXJOBS)) {
+      mCtx.parent_jobs.clear();
+      mCtx.jobs_copied = false;
+    } else if (mCtx.opts.monitor()) {
+      mCtx.jobs_copied = true;
+      mCtx.parent_jobs = mCtx.jobs;
+      mCtx.parent_jobs.on_remove   = nullptr;
+      mCtx.parent_jobs.on_sub_done = nullptr;
+      mCtx.parent_jobs.as_superjobs();
+    }
+    mCtx.jobs.enter_subshell();
+  }
+  if (not keep_jc) mCtx.opts.assign(OPT_MONITOR, false);
   mExitTrapRan = false;
   // A `[[ ]]` the child runs (in a command substitution of the parent's)
   // traces a line of its own, after what it inherited of the parent's.
@@ -5710,6 +5968,13 @@ void Executor::enter_child(ChildKind kind, bool again) {
   if (kind != ChildKind::Stage) mInTrap = {};
   mQueued  = {};
   mBacklog = {};
+  // A CHLD trap's hold on the other traps (background_changed) goes with
+  // the child, as zsh's trap queueing does, until its first wait for a
+  // command ends (end_foreground_wait; zsh's zwaitjob unqueues them): its
+  // own traps then run, and as they come after it.
+  mHoldTraps    = mHoldTraps > 0 ? 1 : 0;
+  mHoldReleased = false;
+  mFgWaits      = 0;
   mChildOwed = 0;
   mExitFromTrap  = -1;
   mTryEndedChild = false;
@@ -5880,6 +6145,18 @@ long Executor::tmout_seconds() const {
 }
 
 void Executor::handle_signals() {
+  // While a CHLD trap runs inside a foreground wait (background_changed),
+  // the other signals wait for the job, as zsh's queue_traps holds them:
+  // only further children are seen to.
+  if (mHoldTraps > 0) {
+    if (not mCtx.signals.pending(SIGCHLD)) return;
+    mCtx.signals.clear_pending(SIGCHLD);
+    mCtx.signals.reap(mCtx.jobs);
+    if (not mCtx.opts.monitor()) mCtx.jobs.forget_finished_async();
+    continue_pipeline_stages();
+    run_child_trap();
+    return;
+  }
   SignalCounts counts = mCtx.signals.take_pending();
   auto has = [&](int sig) { return counts[static_cast<s::size_t>(sig)] > 0; };
   if (has(SIGCHLD)) {
@@ -5935,6 +6212,71 @@ void Executor::children_ended() {
   run_child_trap();
 }
 
+// While the shell waits for foreground job `fg_jid` (0: a command
+// with no job), zsh's SIGCHLD handler reaps the other jobs' processes as
+// they change (signal_suspend): under NOTIFY each change is reported at
+// once and the CHLD trap runs then, in the middle of the wait
+// (update_job).  Only the jobs' own processes are reaped here: a process
+// substitution's or a command substitution's stay their waiters'.
+void Executor::background_changed(int fg_jid) {
+  bool any = false;
+  for (int id : mCtx.jobs.ids()) {
+    if (id == fg_jid) continue;
+    for (s::size_t i = 0;; ++i) {
+      auto found = mCtx.jobs.get(id);
+      if (not found or i >= found->get().procs.size()) break;
+      const Process& p = found->get().procs[i];
+      if (p.done() or p.pid <= 0) continue;
+      Pid pid = p.pid;
+      int status = 0;
+      Pid got;
+      while ((got = wait_child(pid, &status, WNOHANG | WUNTRACED | WCONTINUED)) < 0
+             and errno == EINTR) {}
+      if (got == pid) any = mCtx.jobs.update(pid, status) or any;
+    }
+  }
+  if (not any) return;
+  if (not mCtx.opts.monitor()) mCtx.jobs.forget_finished_async();
+  // (Without TRAPS_ASYNC the other traps wait for the job: handle_signals;
+  // not once a wait inside the CHLD trap let them in: end_foreground_wait.)
+  bool hold = not mCtx.opts.get(OPT_TRAPSASYNC) and not mHoldReleased;
+  if (hold) ++mHoldTraps;
+  children_ended();
+  if (hold and mHoldTraps > 0) --mHoldTraps;
+}
+
+void Executor::while_waiting(int fg_jid) {
+  // Traps that run while the shell waits (TRAPS_ASYNC, or a hold let go)
+  // come first: a signal sent, then the end of the job that sent it, as
+  // zsh runs them in the order they come.
+  bool now  = mCtx.opts.get(OPT_TRAPSASYNC) or mHoldReleased;
+  bool chld = mCtx.signals.pending(SIGCHLD);
+  if (now and mCtx.signals.pending_trapped(SIGCHLD)) {
+    mCtx.signals.clear_pending(SIGCHLD);
+    handle_signals();
+  }
+  // Another job changed: reported (NOTIFY) and the CHLD trap run now.
+  if (chld or mCtx.signals.pending(SIGCHLD)) {
+    mCtx.signals.clear_pending(SIGCHLD);
+    background_changed(fg_jid);
+  }
+  if (now and mCtx.signals.pending_trapped()) handle_signals();
+}
+
+void Executor::begin_foreground_wait() noexcept { ++mFgWaits; }
+
+void Executor::end_foreground_wait() noexcept {
+  if (mFgWaits > 0) --mFgWaits;
+  // A wait the CHLD trap ran inside an outer one lets the traps it held
+  // in: they run at its next command, and from now on the outer wait runs
+  // traps as they come (zsh's unqueue_traps turns the queueing off).
+  if (mHoldTraps > 0) {
+    mHoldTraps    = 0;
+    mHoldReleased = true;
+  }
+  if (mFgWaits == 0) mHoldReleased = false;
+}
+
 // zsh's scanjobs, which bin_fg runs first under NO_NOTIFY: every job
 // change not reported yet is reported, and the jobs that are done go, so
 // `fg`, `bg`, `jobs`, `wait` and `disown` don't find them.
@@ -5954,9 +6296,16 @@ void Executor::report_jobs(bool background, bool editing) {
   // (A done job reported already, by `wait`, goes too.)
   for (int id : mCtx.jobs.ids()) {
     auto found = mCtx.jobs.get(id);
+    // (A disowned superjob goes, unreported, once its shell runs.)
+    if (found and (found->get().flags & JOB_DISOWNED)) {
+      mCtx.jobs.remove(id);
+      continue;
+    }
+    // (A stopped job that ended meanwhile, `kill %1`, is one to report.)
     if (background and found
         and (id == mCtx.pipeline_jid
-             or (not found->get().is_async() and not found->get().is_stopped())))
+             or (not found->get().is_async() and not found->get().is_stopped()
+                 and not found->get().is_done())))
       continue;
     report_job(id);
     if (auto j = mCtx.jobs.get(id); j and j->get().is_done()) mCtx.jobs.remove(id);
@@ -6086,6 +6435,9 @@ void Executor::continue_pipeline_stages() {
 
 void Executor::wait_for_input() {
   mCtx.signals.dispatch_pending(mCtx.jobs);   // drains the self-pipe
+  // NOTIFY: as zsh's handler, a job's end is reported at once (before
+  // the CHLD trap).
+  if (mCtx.opts.get(OPT_NOTIFY)) report_jobs(true);
   handle_signals();
 }
 
@@ -6104,6 +6456,14 @@ void Executor::run_trap(int sig) {
   int  saved_status = mCtx.last_exit;
   bool saved_err    = mCtx.err_reported;
   bool was_returning = mCtx.returning;
+  // A `return` on its way out (a trap's that ended a `read`) waits while
+  // the trap runs, which runs its commands (zsh's dotrapargs keeps retflag
+  // aside), and goes on after it.
+  int  held_return_val    = mCtx.return_val;
+  bool held_return_line   = mCtx.return_line;
+  bool held_trap_return   = s::exchange(mTrapReturned, false);
+  bool held_return_forced = mCtx.return_forced;
+  mCtx.returning = false;
   opt<int> abort_status;
   opt<int> errexit_status;
   opt<TrapErrorScope> scope;
@@ -6158,6 +6518,13 @@ void Executor::run_trap(int sig) {
   // A `return` in the trap's command returns from the function the trap
   // interrupted (at the top level it ends the script), as in zsh.
   if (mCtx.returning and not was_returning and sig != SIGEXIT) mTrapReturned = true;
+  if (was_returning and not mCtx.returning) {
+    mCtx.returning     = true;
+    mCtx.return_val    = held_return_val;
+    mCtx.return_line   = held_return_line;
+    mCtx.return_forced = held_return_forced;
+    mTrapReturned      = held_trap_return;
+  }
   if (abort_status) mTrapAbort = {sig, *abort_status};
   // An `exit` in a signal trap run from the EXIT trap gives the status
   // but lets the EXIT trap finish, as in zsh (not for a -c string that ran
