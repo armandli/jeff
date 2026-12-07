@@ -173,7 +173,7 @@ int builtin_trap(vec<str>& args, ExecContext& ctx) {
 // jobs [-lprs] [job …]: -l adds pids, -p shows process groups, -r and -s
 // list only running or stopped jobs.  Finished jobs are listed once.
 int builtin_jobs(vec<str>& args, ExecContext& ctx) {
-  ctx.ran_jobs = true;
+  ctx.loop.stop_msg = 2;   // an exit right after goes ahead (zsh's bin_fg)
   ctx.signals.reap(ctx.jobs);   // list what is true now
   bool long_fmt = ctx.opts.get(OPT_LONGLISTJOBS);
   bool pgid = false, running = false, stopped = false;
@@ -639,6 +639,7 @@ int builtin_kill(vec<str>& args, ExecContext& ctx) {
     return 1;
   }
 
+  ctx.jobs.check_current();   // (zsh's bin_kill runs setcurjob first)
   int errors = 0;
   for (; i < args.size(); ++i) {
     const str& target = args[i];
@@ -656,11 +657,17 @@ int builtin_kill(vec<str>& args, ExecContext& ctx) {
         ++errors;
         continue;
       }
-      const Job& j = ctx.jobs.get(*id)->get();
+      Job& j = ctx.jobs.get(*id)->get();
       if (auto r = signal_job(j, sig); not r) {
         zwarnnamf("kill", "kill %s failed: %s", target.c_str(),
                   lower_first(s::strerror(errno)).c_str());
         ++errors;
+        continue;
+      }
+      // Running again from now on (zsh's killjb runs makerunning): an
+      // `exit` right after doesn't take it for stopped.
+      if (sig == SIGCONT and j.is_stopped()) {
+        j.continued();
         continue;
       }
       // A stopped job can't act on most signals until it runs again.

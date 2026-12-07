@@ -314,6 +314,7 @@ int main(int argc, char* argv[]) {
   // the logout files is still the last command's; an `exit` there sets the
   // shell's status.
   auto finish = [&](int rc, bool ran_off = false) {
+    ctx.loop.shell_exiting = true;
     if (ctx.exiting) rc = ctx.exit_val;
     write_history();
     save_history  = false;
@@ -330,6 +331,7 @@ int main(int argc, char* argv[]) {
     if (not ctx.loop.single_done and not ctx.loop.exit_in_editor) {
       ctx.last_exit = status;
       jfsh::run_hook(executor, "zshexit");
+      if (ctx.exiting) rc = ctx.exit_val;   // an `exit` in it (zsh's exit_val)
     }
     s::fflush(nullptr);
     return rc;
@@ -403,8 +405,11 @@ int main(int argc, char* argv[]) {
           reported = true;
         }
       }
+      // (zsh draws the prompt again after the job's line, and the trap
+      // then writes where the cursor is: `P> CHLD`; nothing is drawn
+      // again after it, the editor taking the prompt to be where it was.)
       bool printed = jfsh::Signals.pending_trapped() != 0;
-      if (printed) ed.forget_display();
+      if (printed and reported) ed.redraw();
       auto& scope = ctx.zle->hooks.trap_scope;
       if (printed and scope) scope(ed, true);
       executor.handle_signals();
@@ -414,10 +419,14 @@ int main(int argc, char* argv[]) {
       // and retflag there).
       bool returned = executor.end_prompt_trap();
       if ((ctx.aborting or returned) and not ctx.exiting) {
-        // (The trap's output ends a line of its own, as zsh's.)
-        s::fputc('\n', stderr);
+        // (The trap's output ends a line of its own, as zsh's, and the
+        // prompt is drawn again below it; an error's message, `${x?}`'s,
+        // already ended one.)
+        if (not ctx.hard_error) s::fputc('\n', stderr);
+        ed.forget_display();
         printed = true;
         ctx.aborting = ctx.abort_line = ctx.interrupt = ctx.intr_echoed = ctx.lookup_error = false;
+        ctx.hard_error = false;
         ctx.end_trap_abort();
       }
       if (opts.monitor() and opts.get(jfsh::OPT_NOTIFY) and ctx.jobs.has_changes()) {
@@ -447,8 +456,7 @@ int main(int argc, char* argv[]) {
       if (action != jfsh::TrapAction::Command and action != jfsh::TrapAction::Function)
         return true;
       // zsh runs the trap from its signal handler: its output goes where
-      // the cursor is, the line staying; it is drawn again after.
-      ed.forget_display();
+      // the cursor is, the line staying; only what changed is drawn after.
       ed.suspend();
       ::kill(::getpid(), SIGINT);
       auto& scope = ctx.zle->hooks.trap_scope;
@@ -471,28 +479,20 @@ int main(int argc, char* argv[]) {
       if (not (ctx.aborting or returned)) return false;
       ctx.zle->trap_break = ctx.last_exit;
       ctx.aborting = ctx.abort_line = ctx.interrupt = ctx.intr_echoed = ctx.lookup_error = false;
+      ctx.hard_error = false;
       ctx.end_trap_abort();
       return true;
     };
 
     // CHECK_JOBS: the first attempt to exit with stopped (or, with
     // CHECK_RUNNING_JOBS, running) jobs only warns.  Exiting again right
-    // away, or after `jobs`, goes ahead.
-    bool warned        = false;
-    bool prev_ran_jobs = false;
+    // away, or after `jobs`, goes ahead (LoopState::stop_msg).  An `exit`
+    // is checked as it runs (exit_refused); this is for the other ways
+    // out (Ctrl-D, an exit a trap at the prompt left).
     int  line_no       = 1;   // the next line's number, for $LINENO
     int  eofs_ignored  = 0;   // Ctrl-Ds under IGNORE_EOF since the last command
     auto exit_blocked = [&] {
-      if (ctx.hangup or warned or prev_ran_jobs) return false;
-      if (not opts.get(jfsh::OPT_CHECKJOBS) or not jfsh::Signals.job_control()) return false;
-      if (ctx.jobs.stopped_count() > 0) {
-        jfsh::zwarn("you have suspended jobs.");
-      } else if (opts.get(jfsh::OPT_CHECKRUNNINGJOBS) and ctx.jobs.running_count() > 0) {
-        jfsh::zwarn("you have running jobs.");
-      } else {
-        return false;
-      }
-      warned = true;
+      if (not jfsh::exit_refused(ctx)) return false;
       // The `exit` that didn't leave has status 0, as in zsh.
       ctx.last_exit = 0;
       return true;
@@ -510,7 +510,8 @@ int main(int argc, char* argv[]) {
       // the notices and precmd; not when a trap is making the shell exit.)
       if (not ctx.exiting) editor.prompt_sp();
       if (opts.monitor()) executor.report_jobs();
-      ctx.aborting = ctx.line_suspended = false;
+      // (Every error, `${x?}`'s too: zsh's loop resets errflag.)
+      ctx.aborting = ctx.line_suspended = ctx.hard_error = false;
       ctx.end_trap_abort();
       (void)executor.end_prompt_trap();
       if (ctx.exiting) {   // SIGHUP, or an EXIT-ing trap
@@ -699,7 +700,6 @@ int main(int argc, char* argv[]) {
       } else {
         // 7–8. The line is parsed, preexec sees it, then it runs; $? and
         // ZERR come from the executor.
-        ctx.ran_jobs = false;
         if (not prog) {
           executor.report_parse_error(prog.error());
           ctx.last_exit = 1;
@@ -708,6 +708,9 @@ int main(int argc, char* argv[]) {
           // has it (HIST_REDUCE_BLANKS): zsh keeps it in the ring while it
           // runs even when the history then drops it.
           jfsh::before_exec(executor, stored, **prog);
+          // (zsh's loop, after preexec: a warning, or `jobs`, lets the exit
+          // go ahead up to the next line.)
+          if (ctx.loop.stop_msg > 0) --ctx.loop.stop_msg;
           // An `exit` leaves $? as it was, for the logout files.
           if (not ctx.exiting)
             if (int rc = executor.exec_parsed(**prog); not ctx.exiting) ctx.last_exit = rc;
@@ -728,16 +731,14 @@ int main(int argc, char* argv[]) {
 
       if (ctx.exiting) {
         if (not exit_blocked()) break;
-        ctx.exiting   = false;
-        prev_ran_jobs = ctx.ran_jobs;
+        ctx.exiting = false;
         continue;
       }
-      warned        = false;
-      prev_ran_jobs = ctx.ran_jobs;
-      eofs_ignored  = 0;
+      eofs_ignored = 0;
       // -t: after one line the shell runs its EXIT trap and leaves at once
       // (zsh's loop: dotrap, realexit), without the rest of zexit.
       if (opts.get(jfsh::OPT_SINGLECOMMAND)) {
+        ctx.loop.shell_exiting = true;
         int rc = executor.run_exit_trap(ctx.last_exit);
         s::fflush(nullptr);
         return rc;

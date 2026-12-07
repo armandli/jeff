@@ -2441,14 +2441,11 @@ widgets keep the region), the describe-key cases in the widget test.
   Combining characters join their base character (B25); zsh, with COMBINING_CHARS
   unset by default, shows them as `<0301>` and moves over them one by one. Reason: B25's
   utf8.cpp stepping is shared by the whole shell.
-- After trap output at the prompt that doesn't exit, jfsh draws the prompt and line
-  again below it (`% abcTR` then `% abcd`); zsh redraws only what changed from where it
-  thinks the cursor is (`% abcTR` then `d`); the same after a widget writes to the
-  terminal. Trap output that doesn't end in a newline (`print -n TR`) is overwritten by
-  that redraw (`% abcd`; zsh: `% abcTRd`). An error printed while the editor reads (a
-  trap's, `zle w` recursing) comes after the line; zsh's zwarning moves below the line
-  first (trashzle). Reason: matching zsh's partial redraw would need its zrefresh;
-  errors are printed in many places.
+- After a widget writes to the terminal, jfsh draws the prompt and line again below
+  it; zsh redraws only what changed from where it thinks the cursor is.  (Trap output
+  at the prompt does as zsh's since 19e: `% abcTR` then `d`.)  An error printed while
+  the editor reads (a trap's, `zle w` recursing) comes after the line; zsh's zwarning
+  moves below the line first (trashzle). Reason: errors are printed in many places.
 - With `$BAUD` set zsh skips redrawing while keys are typed ahead; jfsh redraws after
   every key not pushed back by a macro.
 - Ctrl-C typed together with other keys: zsh's terminal (ISIG) flushes the keys before
@@ -8499,37 +8496,14 @@ times and the differences below).
 
 **Left after 19b** (the rest of M19's plan below, for later phases)
 - (`typeset -n` namerefs: done in 19c, below.)
-- At the prompt zsh draws the prompt again after a NOTIFY done line and
-  then writes the CHLD trap's output at the cursor (`P> CHLD`); jfsh
-  writes the trap's output before drawing the prompt.
-- `exit` in a trap during a foreground wait with no other job (on a
-  terminal: `trap 'echo chld-trap; exit 4' CHLD; (/bin/sleep 0.2) &
-  /bin/sleep 2; echo after`, rv19be/i2): zsh's CHECK_JOBS counts the job
-  waited for (no longer thisjob while the trap runs), says `you have
-  running jobs.`, waits and prints `after`; jfsh leaves at 0.2 s without
-  the warning (main left without it once the job had ended).
-- A signal that comes while a trap (not TRAPS_ASYNC) runs builtins may
-  wait past that trap's end, through the next commands and the next
-  foreground job, where zsh's dotrapargs runs it as the trap ends
-  (unqueue_signals): rv19be/r7.sh (USR2 during a busy USR1 trap in a
-  function: zsh `usr2` before `t-end`, jfsh often after the `/bin/sleep
-  0.5` that follows, as main) and r4.sh (the USR2 that comes during the
-  trap's `return $(( … ))` never runs; also on main).
-- Under TRAPS_ASYNC, rv19be/e4.sh (a USR1 trap's `return 3` during
-  `/bin/sleep 0.1` in a function, a CHLD trap that waits for a command
-  run after it): zsh's function returns 3, jfsh's 0 (the command's
-  status, as for e2.sh where zsh gives 0 too); main gave 3 with the traps
-  in the wrong order.  In rv19be/e5.sh–e8.sh (the USR1 trap's `return 3`
-  comes while a CHLD trap waits for a command) zsh loses the return
-  (`inner=0`); jfsh keeps it, the function returning.
-- A non-interactive shell dies of an untrapped SIGINT at once; zsh holds
-  it while a trap runs (rv19bd/s.sh: a CHLD trap running during the
-  foreground wait finishes, `chld-end`, before zsh ends with 130; jfsh
-  ends at the SIGINT, as main, which ran the trap only after the wait).
-- The current mark after a backgrounded piped superjob is done and another
-  job is then killed (`sleep 20 &`, `sleep 1 | for …` ^Z, `bg`, `wait %2`,
-  `kill -9 %1`): zsh reports `[1]  + killed`, jfsh `-` (zsh's curjob is
-  set again somewhere this model doesn't follow).
+- (The trap, signal and job-timing items: done in 19e, below, or recorded
+  there under "Not copied": the CHLD trap's output at the prompt after a
+  NOTIFY line; `exit` in a trap during a foreground wait with no other
+  job (rv19be/i2); a signal during a trap's builtins (rv19be/r7.sh,
+  r4.sh: already so, the probes' differences were timing); TRAPS_ASYNC's
+  rv19be/e4.sh and e5.sh–e8.sh (not copied); SIGINT held while a CHLD
+  trap runs (rv19bd/s.sh); the current mark after a backgrounded piped
+  superjob (rv19bc/p16); and the minor findings of 19b's review.)
 
 **Phase 19c — done** (branch `jfsh-m19c-namerefs`): named references
 (`typeset -n`), with zsh 5.10's semantics (zsh 5.9 has none: `bad option:
@@ -8918,9 +8892,142 @@ and $nameddirs' order and the shell's name in a message).
   level both give `0 0`); `typeset -p1` of a tie prints the array on one
   line (zsh one element a line).
 
+**Phase 19e — done** (branch `jfsh-m19e-traps`): the trap, signal and
+job-timing leftovers of 19b, checked against zsh 5.9 (`zsh -f` scripts,
+about 40, and `zsh -f -i` on a pty driven with keystrokes, about 25
+sessions, rv19b*'s probes among them; the same through jfsh, the same
+output but for pids, times and what is below).
+- At the prompt a trap writes where the cursor is and the line isn't drawn
+  again after it, typing going on from there (`P> CHLD` then `echo next`
+  below it; `% abcTR` then `d`); after a NOTIFY report the prompt is
+  drawn again first (zsh's zrefresh in its handler).  A trap that ends
+  its line still draws the prompt below its output.  (M9's difference
+  about trap output at the prompt is gone with it.)
+- CHECK_JOBS as zsh's zexit runs it, as `exit` runs (`exit_refused`, from
+  builtin_exit and the REPL's other ways out): the first job by number
+  that is stopped, or with CHECK_RUNNING_JOBS running, is warned of (zsh's
+  order: a running job 1 before a stopped job 2 says `running`), as an
+  error (`f: you have running jobs.` in a function, the line ended, $? 0);
+  in a trap the trap ends there and the line goes on.  A trap's `exit`
+  while the shell waits for a command counts that command (zsh's thisjob
+  is the trap's own then; not one inside a command the shell runs itself,
+  zsh's STAT_NOPRINT: `ExecContext::waiting_noprint`), so rv19be/i2 warns,
+  waits and prints `after`.  zsh's stopmsg (`LoopState::stop_msg`, 2 when
+  it warns or `jobs` runs, one off as each line starts) replaces the REPL's
+  own flags: `jobs; exit` on one line leaves, and so does the Ctrl-D after
+  a warning even once another line ran.  `kill -CONT %1` marks the job
+  running at once (zsh's killjb runs makerunning), so an `exit` right
+  after doesn't take it for stopped.  Before it looks, what NO_NOTIFY
+  left is reported (zsh's zexit runs scanjobs): `[1]  + done …` as the
+  shell leaves.
+- An untrapped SIGINT that comes while the shell waits for a foreground
+  command (not under TRAPS_ASYNC) waits for it, and for a CHLD trap run
+  meanwhile (zsh's signal_suspend has it in the sigsuspend mask): the
+  waits hold it (`SignalManager::hold_interrupt`, nested waits too) and
+  let it through once what woke them is done (`pass_interrupt`, also as
+  the outermost trap ends, before a SIGCHLD that came meanwhile runs the
+  CHLD trap again).  A shell without a handler for it dies of it then:
+  rv19bd/s.sh gives `chld-end` before the 130, and `kill -INT $$` during
+  `/bin/sleep 1` ends the script when the sleep does.  The `wait` builtin
+  lets it through as it waits, inside such a trap too (zsh's wait_cmd;
+  `SignalManager::let_interrupt_through`).
+- The CHLD trap runs for a superjob's own job as it is done (zsh's subjob
+  is never thisjob): resumed with `fg`, before the rest of the command
+  goes on, or as ^C kills it (`^CCHLD`); in the background, then again as
+  the whole job is done (`JobTable::update` counts it,
+  `Executor::subjob_done`).
+- Under TRAPS_ASYNC, a job that ended with the signal whose trap runs
+  while the shell waits has its CHLD trap run inside that trap, at its
+  first command (zsh's SIGCHLD handler inside the other's;
+  `mChildIntoTrap`): rv19be/e10.sh's `trap,trap`.
+- `kill` moves the current mark off a job that is gone first (zsh's
+  bin_kill runs setcurjob): rv19bc/p16's `[1]  + killed`.
+- JobTable::clear() and enter_subshell() forget the expected pids (19b's
+  review); the table is a deque, so a job a trap starts while the shell
+  waits for another doesn't move the one waited for, and the waits look
+  the job up again after the traps they run, ending when one reported it
+  done and removed it (a CHLD trap's `wait; jobs`): its status is lost
+  then, $? left as it was, as zsh's (rv19ea/w2: `rc=0` in both).
+- Found on the way and fixed: `${x?}` at an interactive prompt left its
+  error set, so the next line was dropped unrun (also on main); in a trap
+  it now ends the line around the trap, as zsh's ERRFLAG_HARD, where any
+  other error in a trap still lets the line go on; run at an idle prompt,
+  its message is the line's end (no blank line after it) and the next line
+  runs.
+- Found already working: a signal that comes while a trap runs builtins is
+  handled as the builtin ends, inside the trap (rv19be/r7.sh, r4.sh): the
+  probes' differences were timing (jfsh's `${(l:30000000:)x}` takes half
+  zsh's time, so the USR2 came after the trap, during the `/bin/sleep 0.5`
+  that waits for it, or after the shell was gone); with the trap kept busy
+  (or sending the signal itself) both shells agree.
+- Not copied: when a trap's own wait (`wait`, a CHLD trap's command) reaps
+  the foreground command, zsh loses that command's status (rv19bf/a1.sh,
+  a6.sh: `rc=0` for a command that exited 7; rv19be/e4.sh: the function
+  returns 3, the status the USR1 trap's `return 3` left, not the
+  command's): jfsh keeps the command's status (19b's `JobTable::expect`),
+  as zsh does when nothing reaps it first (rv19bd/e2.sh).  A trap's
+  `return` that comes while the CHLD trap waits for a command (rv19be/
+  e5.sh–e8.sh) is lost in zsh, its function going on (`inner=0`); jfsh
+  keeps it, the function returning once the command is done, with its
+  status, as when no CHLD trap runs (rv19be/e3.sh).  Both are zsh's
+  bookkeeping going wrong, not behaviour to rely on.  Commands a trap
+  forks while SIGINT is held start with it unblocked in jfsh; zsh's
+  inherit the signal handler's mask, SIGINT blocked through exec
+  (rv19ea/e.sh: a `/bin/sh -c 'kill -INT $$; …'` in the CHLD trap survives
+  in zsh, ^C during the CHLD trap's `/bin/sleep 1` without MONITOR doesn't
+  stop it): the handler's mask leaking into the commands.
+- Tests: `AsyncTrapM19e.*` (InterruptWaitsForTheCommandAndTheChldTrap,
+  ASignalDuringATrapRunsInsideIt, ChldTrapRunsInsideAnotherUnderTrapsAsync,
+  ATrapsWaitAndTheForegroundCommand: also the JobTable::expect regression
+  19b's review asked for), `InteractiveM19e.*`
+  (TrapOutputAtThePromptGoesWhereTheCursorIs, ExitInATrapChecksTheJobs,
+  CheckJobsAsZsh, ChldTrapForASuperjobsOwnJob, HardErrorsEndOnlyTheirLine,
+  CurrentJobAfterABackgroundSuperjob); run_jfsh_script gives 128 + the
+  signal for a shell a signal killed.
+- Review round 1: the `wait` builtin in a CHLD trap during a held wait
+  let SIGINT wait for the trap (rv19ea/iw.sh); a `${x?}` in a trap at an
+  idle prompt left the error set and dropped the next line, with a blank
+  line after its message; ATrapsWaitAndTheForegroundCommand's e4 case
+  raced (the USR1 sender ended with the signal: it now lingers 0.05 s);
+  the waits no longer read a job a trap removed (rv19ea/w2); NO_NOTIFY's
+  report as an `exit` runs; the holds are kept by the wait scopes (a
+  `bool`, no depth bitmask) and the SIGINT mask helpers are inline.
+- Review round 2: the waits told a removed job by its group, which a
+  superjob's changes when its own job is done, so a wait in a trap that
+  reaped that job made `fg` return while the rest still ran (rv19eb/g5):
+  a job has a serial now (`Job::serial`, from alloc, kept by
+  move_to_super and sub_done), and the wait also runs the CHLD trap for a
+  subjob such a wait reaped; an `exit` in the EXIT trap or zshexit isn't
+  checked once the shell is leaving (`LoopState::shell_exiting`, zsh's
+  shell_exiting), and zshexit's `exit N` gives the shell's status (6, not
+  the 2 of the `exit` that started it; also on main); the `wait` builtin
+  lets a held SIGINT through even where a subshell keeps it blocked.
+
+**Left after 19e**
+- `kill -INT $$` while an interactive shell waits for a command: zsh's $?
+  is 130 after, jfsh's the command's (0), with a blank line before the
+  prompt; and a CHLD trap for a job that ended meanwhile runs after it in
+  jfsh, where zsh's dotrapargs runs no trap while errflag is set (rv19bd/
+  s.sh on a terminal: zsh runs the trap once, jfsh twice).
+- A trap at the prompt that ends its line (an error, a `return`) leaves
+  what was typed in jfsh (`abc` then `d` runs `abcd`); zsh drops it (`d`),
+  and starts its next prompt afresh, with PROMPT_SP's mark (jfsh draws it
+  again in place).
+- Traps for signals that came together run in signal-number order in jfsh
+  (a CHLD trap before a USR1 one when both came during a builtin), in the
+  order they came in zsh, whose handler runs each as it comes, nested.
+  Under TRAPS_ASYNC rv19be/e10.sh's CHLD trap is nested only when the job's
+  end has come by the time the USR1 trap starts or before it ends; jfsh's
+  short trap is often done first (zsh's takes longer): about half the runs.
+- Seen in probes, timing: a background job that `kill -STOP` stops is
+  reported before the next prompt in jfsh, after it (redrawn) in zsh;
+  `kill -9 %1; exit` counts the killed job in `warning: 1 jobs SIGHUPed`
+  when it isn't reaped yet (zsh's handler reaps it first).
+
 **Tests**
 - `tests/coproc_test.cpp`, `tests/fdalloc_test.cpp` (19a), `tests/async_trap_test.cpp`
-  (19b), `tests/nameref_test.cpp` (19c), `tests/typeset_m19d_test.cpp` (19d).
+  (19b, 19e), `tests/nameref_test.cpp` (19c), `tests/typeset_m19d_test.cpp` (19d),
+  `InteractiveM19e.*` in `tests/interactive_test.cpp` (19e).
 
 ### M20. zsh compatibility corpus, CI, packaging
 

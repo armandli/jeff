@@ -201,6 +201,12 @@ int builtin_exec(vec<str>& args, ExecContext& ctx) {
 int builtin_exit(vec<str>& args, ExecContext& ctx) {
   auto n = status_arg(args, ctx);
   if (not n) return 1;
+  // CHECK_JOBS: an error that leaves the shell as it is (zsh's zerr in
+  // checkjobs), with status 0; in a trap the commands after it go on.
+  if (exit_refused(ctx)) {
+    ctx.aborting = true;
+    return 0;
+  }
   ctx.exiting  = true;
   ctx.exit_val = *n & 0xff;
   // Outside a function zsh exits at once; in one, the exit unwinds it.

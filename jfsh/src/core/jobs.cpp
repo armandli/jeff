@@ -161,6 +161,7 @@ int JobTable::alloc(Pid pgid, s::uint32_t flags, str text,
   auto& j = mTable[static_cast<s::size_t>(id)];
   j = Job{};
   j.job_id = id;
+  j.serial = ++mSerials;
   j.pgid   = pgid;
   j.flags  = flags;
   j.text   = s::move(text);
@@ -413,6 +414,10 @@ bool JobTable::update(Pid pid, int wait_status) noexcept {
       if (all_done and j.super_pid > 0) {
         sub_done(j);   // (`p` is gone)
         all_done = finished();
+        // The subjob, never the job in the foreground, ran its course:
+        // the CHLD trap runs for it (zsh's update_job), the job resumed
+        // with `fg` or not.
+        ++mChildEvents;
       }
       if (all_done) {
         if (not j.is_done()) {
@@ -617,13 +622,6 @@ vec<int> JobTable::ids() const {
   for (const auto& j : mTable)
     if (j.job_id and not (j.flags & JOB_SUBSLOT)) v.push_back(j.job_id);
   return v;
-}
-
-int JobTable::stopped_count() const noexcept {
-  int n = 0;
-  for (const auto& j : mTable)
-    if (j.job_id and j.is_stopped()) ++n;
-  return n;
 }
 
 int JobTable::running_count() const noexcept {
