@@ -32,6 +32,7 @@ add_executable(jfsh_tests
   modules_m11_test.cpp
   modules_m11_review_test.cpp
   nameref_test.cpp
+  typeset_m19d_test.cpp
   zftp_m11_review_test.cpp
   compctl_m11_review_test.cpp
   compat_rc_test.cpp

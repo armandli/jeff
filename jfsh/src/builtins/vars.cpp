@@ -29,6 +29,9 @@ struct TypesetAttrs {
   opt<int>    width_zero{};
   s::uint32_t on     = 0;   // PM_EXPORTED, PM_READONLY, PM_UPPER, PM_LOWER, …
   s::uint32_t off    = 0;
+  // The types taken away: +i PM_INTEGER, +F PM_FLOAT, +E PM_EFLOAT, +a
+  // PM_ARRAY, +A PM_HASH (see type_bits).
+  s::uint32_t off_types = 0;
   char        type   = 0;   // 'a', 'A', 'i' or 'F'; 0 for scalar
   bool        global = false;
   bool        print  = false;      // -p
@@ -70,6 +73,27 @@ static bool readonly_special(strv name, const ExecContext& ctx) {
   for (strv n : {"HISTCMD", "LINENO", "PPID", "TTYIDLE", "ZSH_EVAL_CONTEXT", "ZSH_SUBSHELL"})
     if (name == n) return true;
   return ctx.zsh_params and (name == "ARGC" or name == "status" or name == "zsh_eval_context");
+}
+
+// `p`'s type as TypesetAttrs::off_types names it: a float made with -E is
+// PM_EFLOAT, one made with -F PM_FLOAT.
+static s::uint32_t type_bits(const Param& p) {
+  if (p.is_float()) return (p.flags & PM_EFLOAT) ? +PM_EFLOAT : +PM_FLOAT;
+  return p.flags & (PM_INTEGER | PM_ARRAY | PM_HASH);
+}
+
+// Whether what typeset acts on for `name` counts as one of zsh's specials
+// (zsh_special_param): the parameter of the scope it declares in, or the
+// new local it makes there (zsh_special_local, over the parameter that
+// local hides).  zsh refuses another type, an array or a tie for one, and
+// never leaves one PM_DEFAULTED.
+static bool typeset_special(strv name, const TypesetAttrs& attrs, ExecContext& ctx) {
+  auto& params = ctx.params;
+  bool local = not attrs.global and params.local_scope() > 0;
+  auto here = local ? params.lookup_local(name) : params.lookup_ref(name);
+  if (here or not local) return zsh_special_param(here ? &here->get() : nullptr, name);
+  auto outer = params.lookup_ref(name);
+  return zsh_special_local(outer ? &outer->get() : nullptr, name, attrs.on, attrs.off);
 }
 
 // typeset_one's status for a failure zsh only warns of (zwarnnam): the
@@ -120,17 +144,15 @@ static int typeset_nameref(strv cmd, strv arg, const TypesetAttrs& attrs, ExecCo
   auto raw = params.lookup_ref(name);
   Param* pm = raw ? &raw->get() : nullptr;
   bool use = pm and pm->is_set() and (not local or pm->scope == params.local_scope());
-  // A special parameter can't become a reference, nor can a new local
+  // A special parameter can't become a reference, nor can a new
   // reference hide one but with -h (zsh's typeset_single: the special's
   // type change).  (jfsh keeps some of zsh's specials, and their locals,
-  // as plain parameters; one made with -h is none.)
-  bool special = pm ? not pm->is_nameref()
-                      and ((pm->flags & PM_SPECIAL)
-                           or (not (pm->flags & PM_HIDE) and zsh_special(name)))
-                    : zsh_special(name);
-  bool hide = (attrs.on & PM_HIDE) or (pm and (pm->flags & PM_HIDE & ~attrs.off));
-  if (special and (use or not hide))
-    return fatal(name + ": can't change type of a special parameter");
+  // as plain parameters: zsh_special_param, zsh_special_local.)
+  const Param* plain = pm and not pm->is_nameref() ? pm : nullptr;
+  bool special = use ? plain and zsh_special_param(plain, name)
+                     : not (pm and pm->is_nameref())
+                       and zsh_special_local(plain, name, attrs.on, attrs.off);
+  if (special) return fatal(name + ": can't change type of a special parameter");
   if (use and not pm->is_nameref()) {
     // Another parameter becomes a reference, its value (unless one is
     // given) the name: made anew in its scope.
@@ -172,6 +194,8 @@ static int typeset_nameref(strv cmd, strv arg, const TypesetAttrs& attrs, ExecCo
     pm->width = 0;
     pm->handlers.reset();
     pm->flags = PM_NAMEREF | (on & ~attrs.off) | (keep & ~PM_READONLY) | local_flag;
+    // A placeholder under TYPESET_TO_UNSET is unset (zsh's PM_DEFAULTED).
+    if (not has_value and ctx.opts.get(OPT_TYPESETTOUNSET)) pm->flags |= PM_DEFAULTED;
     params.note_assigned(name);
   }
   if (has_value) {
@@ -267,7 +291,8 @@ static int typeset_one_param(strv cmd, strv arg, const TypesetAttrs& attrs,
     }
     return 0;
   }
-  if (not is_identifier(name)) {
+  // ($0 is a parameter, zsh's argzero.)
+  if (not is_identifier(name) and name != "0") {
     // A value for one of the punctuation specials ($#, $?, …) is zsh's
     // zerr: the line ends.
     if (has_value and name.size() == 1 and strv("#?!$*@").find(name[0]) != strv::npos) {
@@ -360,6 +385,18 @@ static int typeset_one_param(strv cmd, strv arg, const TypesetAttrs& attrs,
                and (ctx.params.lookup_raw(name)->get().flags & PM_AUTOLOAD);
   auto existing = attrs.global ? (tried ? ctx.params.lookup_raw(name) : ctx.params.lookup(name))
                                : ctx.params.lookup_local(name);
+  // One TYPESET_TO_UNSET left unset is made anew, as an unset one (zsh's
+  // createparam): its type and attributes go, read-only and exported too.
+  if (existing and existing->get().is_defaulted()
+      and not zsh_special_param(&existing->get(), name)
+      and not (existing->get().flags & PM_TIED)) {
+    Param& d = existing->get();
+    d.flags = PM_SCALAR | PM_UNSET | (d.flags & (PM_LOCAL | PM_PRIVATE | PM_HIDE | PM_ZSH_SPECIAL));
+    d.value = str{};
+    d.base  = 0;
+    d.width = 0;
+    d.handlers.reset();
+  }
   // `typeset +r` takes the attribute away, except from a special; a
   // read-only special (a function's local of one too) keeps its type
   // unless a number becomes another base (the type rule below).
@@ -373,6 +410,31 @@ static int typeset_one_param(strv cmd, strv arg, const TypesetAttrs& attrs,
   // (An array value, `name=(…)`, is assigned once typeset returns.)
   const Param* ep = existing ? &existing->get() : nullptr;
   bool array_value = ctx.typeset_array != nullptr;
+  // Taking its type away (+i, +F, +E, +a, +A) makes the parameter anew
+  // (zsh's typeset_single), in the scope it had: a scalar, which keeps the
+  // value of a number when none is given, still read-only and exported.
+  // A special's type stays.  An array value makes a number an array; an
+  // array or association it can't take once +a or +A took the type.
+  if (ep and ep->is_set() and not attrs.type and (attrs.off_types & type_bits(*ep))) {
+    if (ep->flags & PM_SPECIAL)
+      return builtin_error(cmd, name + ": can't change type of a special parameter");
+    if (array_value and (attrs.off_types & type_bits(*ep) & (PM_ARRAY | PM_HASH)))
+      return builtin_error(cmd, name + ": inconsistent type for assignment");
+    TypesetAttrs made = attrs;
+    made.off_types = 0;
+    made.off_array = false;
+    made.on |= ep->flags & (PM_READONLY | PM_EXPORTED) & ~attrs.off;
+    str made_arg(arg);
+    if (not has_value and not array_value and not ep->is_array() and not ep->is_hash())
+      made_arg = name + "=" + ep->scalar();
+    existing->get().flags &= ~PM_READONLY;
+    if (auto r = ctx.params.unset_param(existing->get()); not r) {
+      zwarn(r.error().message);
+      ctx.aborting = true;
+      return 1;
+    }
+    return typeset_one_param(cmd, made_arg, made, ctx);
+  }
   // A value that doesn't fit the type given, or the parameter's own, is
   // refused before anything changes (zsh's typeset_single): an array value
   // without -a or -A makes an array (but of an array or association), a
@@ -442,6 +504,27 @@ static int typeset_one_param(strv cmd, strv arg, const TypesetAttrs& attrs,
   }
   Param* p = existing ? &existing->get() : nullptr;
   bool created = not p;   // made below: a new local (or global)
+  // Under TYPESET_TO_UNSET one typeset makes (or makes again, being unset)
+  // with no value stays unset (zsh's PM_DEFAULTED): a special keeps its.
+  // So is one whose type changes to or from an array or association,
+  // which keeps no value.
+  // (Whether it counts as one of zsh's specials: see typeset_special.)
+  bool hidden_special = typeset_special(name, attrs, ctx);
+  // One of zsh's specials jfsh keeps as a plain parameter, unset (at the
+  // start, or by the user: jfsh drops its node) or not there, stays unset
+  // outside a new local: zsh keeps its node, unset, and typeset with no
+  // value doesn't set it.  (Not one zsh always has set that jfsh doesn't
+  // keep: zsh_special_not_kept.)
+  bool special_stays_unset = hidden_special and not has_value and not array_value
+                             and not zsh_special_not_kept(name)
+                             and (not p or (not p->is_set() and not (p->flags & PM_SPECIAL)))
+                             and (attrs.global or ctx.params.local_scope() == 0
+                                  or (p and p->scope == ctx.params.local_scope()));
+  bool defaulted = ctx.opts.get(OPT_TYPESETTOUNSET) and not has_value and not array_value
+                   and not hidden_special
+                   and (not p or not p->is_set()
+                        or (type_change and (p->is_array() or p->is_hash() or attrs.type == 'a'
+                                             or attrs.type == 'A')));
   // Under POSIX_BUILTINS `export x` or `readonly x` of a name not set
   // leaves it unset (zsh's typeset_single).
   bool posix_unset = ctx.opts.get(OPT_POSIXBUILTINS) and not has_value
@@ -461,6 +544,21 @@ static int typeset_one_param(strv cmd, strv arg, const TypesetAttrs& attrs,
                       or (integer and attrs.type == 'F')))
         or (array and attrs.type != 'a'))
       return builtin_error(cmd, name + ": can't change type of a special parameter");
+    // One of zsh's specials jfsh keeps as a plain parameter keeps zsh's
+    // type: a string one takes none, an integer one -i only (but a local
+    // made plain: typeset_special).
+    if (not special and not array and not (sp and (sp->get().flags & PM_SPECIAL))
+        and hidden_special) {
+      strv t = zsh_special_type(name);
+      bool scalar = t == "scalar" or t == "integer";
+      // (A new local is made as a special anew: its type change first.)
+      bool new_local = not attrs.global and ctx.params.local_scope() > 0 and not existing;
+      if (scalar and ctx.typeset_array and not new_local)
+        return builtin_error(cmd, name + ": can't assign array value to non-array special");
+      if (t == "scalar" or (t == "integer" and attrs.type != 'i')
+          or (t == "array" and attrs.type != 'a'))
+        return builtin_error(cmd, name + ": can't change type of a special parameter");
+    }
   }
   if (not p) {
     // A new local is not exported (unless -x), even when the parameter it
@@ -553,7 +651,8 @@ static int typeset_one_param(strv cmd, strv arg, const TypesetAttrs& attrs,
     }
     if (attrs.type == 'i' and not has_value and not p->is_readonly()) p->set(s::int64_t{0});
     if (attrs.type == 'F' and not has_value and not p->is_readonly()) p->set(0.0);
-  } else if (not p->is_set() and not has_value and not (p->flags & PM_SPECIAL)) {
+  } else if (not p->is_set() and not has_value and not (p->flags & PM_SPECIAL)
+             and not defaulted) {
     // `local x` after `unset x` sets it again, empty (an unset special,
     // RPS1 at the start, stays unset: `export RPS1`).
     p->set(str{});
@@ -619,7 +718,9 @@ static int typeset_one_param(strv cmd, strv arg, const TypesetAttrs& attrs,
       break;
     default:
       // `typeset +a`: an array becomes an empty scalar.
-      if (attrs.off_array and (p->is_array() or p->is_hash()) and not (p->flags & PM_SPECIAL))
+      // (Only for the type it has: `+a` leaves an association, `+A` an
+      // array, as zsh's chflags.)
+      if (attrs.off_array and (attrs.off_types & type_bits(*p)) and not (p->flags & PM_SPECIAL))
         p->set(str{});
       if (has_value) {
         if (p->is_integer() or p->is_float()) {
@@ -676,7 +777,12 @@ static int typeset_one_param(strv cmd, strv arg, const TypesetAttrs& attrs,
   // A named directory follows the value, as an assignment's does.
   if (has_value and p->is_scalar() and not p->handlers and ctx.params.tracks_named_dir(*p))
     if (auto* v = s::get_if<str>(&p->value)) ctx.params.named_dir_hook(*p, v);
-  if (posix_unset) p->flags |= PM_UNSET;
+  if (posix_unset or special_stays_unset) p->flags |= PM_UNSET;
+  if (defaulted and not hidden_special) p->flags |= PM_DEFAULTED;
+  // A new local made special keeps it, whatever +h or a type change does
+  // to it later (zsh's newspecial).
+  if (created and p->scope > 0 and hidden_special and not (p->flags & PM_SPECIAL))
+    p->flags |= PM_ZSH_SPECIAL;
   return 0;
 }
 
@@ -756,14 +862,14 @@ str typeset_line(const Param& p, const ParamTable& params, int locallevel, bool 
     out += shell_quote(scalar->name) + ' ';
     const Param& array = p.is_array() ? p : *peer;
     str line = out + shell_quote(array.name);
-    if (array.flags & PM_HIDEVAL) return line;
+    if ((array.flags & PM_HIDEVAL) or array.is_defaulted()) return line;
     line += '=' + param_value_text(array);
     char sep = scalar->handlers ? scalar->handlers->tie_sep : ':';
     if (sep != ':' and not (scalar->flags & PM_SPECIAL)) line += ' ' + shell_quote(str(1, sep));
     return line;
   }
   out += shell_quote(p.name);
-  if (p.flags & PM_HIDEVAL) return out;
+  if ((p.flags & PM_HIDEVAL) or p.is_defaulted()) return out;
   out += '=';
   if (lines and (p.is_array() or p.is_hash())) {
     out += '(';
@@ -818,7 +924,10 @@ int typeset_list(const TypesetAttrs& attrs, const vec<str>& patterns, ExecContex
     // As printparamnode: an unset parameter isn't shown (but in a POSIX
     // listing one with the attribute), nor with -p a special that is
     // read-only by design.
-    if (not p.is_set() and not (p.flags & posix_flag)) return false;
+    // (`typeset -m` passes over one TYPESET_TO_UNSET left unset.)
+    if (not p.is_set() and not (p.flags & posix_flag)
+        and not (p.is_defaulted() and not (attrs.pattern and not attrs.names_only)))
+      return false;
     // (makeprivate gives a private parameter PM_RO_BY_DESIGN.)
     if (attrs.print and (ro_by_design(p) or (p.flags & (PM_AUTOLOAD | PM_PRIVATE))))
       return false;
@@ -839,7 +948,7 @@ int typeset_list(const TypesetAttrs& attrs, const vec<str>& patterns, ExecContex
     } else if (attrs.print)
       s::printf("%s\n", typeset_line(*p, ctx.params,
                                      ctx.params.local_scope(), attrs.lines).c_str());
-    else if (attrs.names_only or (p->flags & PM_AUTOLOAD)
+    else if (attrs.names_only or (p->flags & PM_AUTOLOAD) or p->is_defaulted()
              or ((p->flags & PM_HIDEVAL) and not attrs.pattern))
       s::printf("%s%s\n",
                 attrs.on or attrs.type
@@ -906,6 +1015,15 @@ int typeset_tie(strv cmd, const vec<str>& names, const TypesetAttrs& attrs, Exec
   if (ap and special_tied(ap->get()))
     return fail(array + " special parameter can only be tied to special parameter "
                 + ctx.params.tied_partner(array).value_or(str{}));
+  // Another of zsh's specials (also one jfsh keeps as a plain parameter)
+  // can't be tied (zsh's zerrnam), but a local made plain
+  // (typeset_special).
+  for (const str& n : {scalar, array}) {
+    if (typeset_special(n, attrs, ctx)) {
+      ctx.aborting = true;
+      return fail(n + ": can't change type of a special parameter");
+    }
+  }
   if (sp and (sp->get().flags & PM_TIED) and sp->get().scope == ctx.params.current_scope()) {
     if (not sp->get().is_scalar()) return fail("already tied as non-scalar: " + scalar);
     if (ctx.params.tied_partner(scalar) != array)
@@ -915,7 +1033,7 @@ int typeset_tie(strv cmd, const vec<str>& names, const TypesetAttrs& attrs, Exec
   TypesetAttrs plain = attrs;
   plain.tie = false;
   plain.type = 'a';
-  plain.on &= PM_UNIQUE;
+  plain.on &= PM_UNIQUE | PM_HIDE;
   if (typeset_one(cmd, array, plain, ctx) != 0) return 1;
   plain.type = 0;
   plain.on = attrs.on & ~PM_READONLY;   // -U shows on the scalar too, as zsh's
@@ -945,7 +1063,7 @@ int typeset_tie_assign(strv cmd, const vec<str>& names, const TypesetAttrs& attr
       ctx.aborting = true;
       return 0;
     }
-    if (auto r = ctx.params.set_array(a.name, a.elements, a.append); not r) {
+    if (auto r = set_array_value(ctx, a.name, a); not r) {
       ctx.assign_failed(r.error());
       return 1;
     }
@@ -992,11 +1110,16 @@ int typeset_common(vec<str>& args, ExecContext& ctx, strv implied) {
       case 'a': case 'A':
         attrs.type = on ? c : 0;
         attrs.off_array = not on;
+        if (not on) attrs.off_types |= c == 'a' ? +PM_ARRAY : +PM_HASH;
         return true;
-      case 'i': attrs.type = on ? c : 0; return true;
+      case 'i':
+        attrs.type = on ? c : 0;
+        if (not on) attrs.off_types |= PM_INTEGER;
+        return true;
       case 'F': case 'E':
         attrs.type = on ? 'F' : 0;
         if (on) (c == 'E' ? attrs.on : attrs.off) |= PM_EFLOAT;
+        else attrs.off_types |= c == 'E' ? +PM_EFLOAT : +PM_FLOAT;
         return true;
       case 'g': attrs.global = on; return true;
       case 'p': attrs.print = true; return true;   // +p too, as zsh's OPT_ISSET
@@ -1207,7 +1330,8 @@ int typeset_common(vec<str>& args, ExecContext& ctx, strv implied) {
       }
       // As printparamnode: an unset one, or a special read-only by
       // design, prints nothing.
-      if (not p->get().is_set() or ro_by_design(p->get()) or (p->get().flags & PM_PRIVATE))
+      if ((not p->get().is_set() and not p->get().is_defaulted()) or ro_by_design(p->get())
+          or (p->get().flags & PM_PRIVATE))
         continue;
       s::printf("%s\n", typeset_line(p->get(), ctx.params,
                                      ctx.params.local_scope(), attrs.lines).c_str());
@@ -1242,19 +1366,24 @@ int typeset_common(vec<str>& args, ExecContext& ctx, strv implied) {
       if (t.tail == names.size() - k) array = &t;
     if (show and name.find('=') == str::npos and not array) {
       auto p = ctx.params.lookup_local(name);
-      // A named reference shows what it stands for (a placeholder itself).
+      // A named reference shows what it stands for (a placeholder itself,
+      // its name alone when TYPESET_TO_UNSET left it unset) when that is
+      // of this scope; else typeset makes it here, as zsh's typeset_single
+      // (in a function a local of the name).
       if (p and p->get().is_nameref()) {
         auto t = ctx.params.assign_target(name);
-        p = t.param ? optref<Param>{*t.param} : optref<Param>{};
-        if (not p) {
+        const Param* q = t.param;
+        int here = ctx.params.local_scope();
+        if (not q or (here > 0 and q->scope != here)) {
           if (typeset_one(cmd, typeset_target(name, one_attrs, ctx), one_attrs, ctx) != 0) rc = 1;
           continue;
         }
-        if (p->get().is_set()) {
-          s::printf("%s=%s\n", shell_quote(p->get().name).c_str(),
-                    param_value_text(p->get()).c_str());
+        if (q->is_set() or (q->is_defaulted() and q->is_nameref())) {
+          s::printf("%s%s%s\n", shell_quote(q->name).c_str(), q->is_set() ? "=" : "",
+                    q->is_set() ? param_value_text(*q).c_str() : "");
           continue;
         }
+        p = *t.param;
       }
       // A module's mark shows as its name, and its module stays out.
       if (p and (p->get().flags & PM_AUTOLOAD) and ctx.params.local_scope() == 0) {
@@ -1300,7 +1429,7 @@ int typeset_common(vec<str>& args, ExecContext& ctx, strv implied) {
     auto p = ctx.params.lookup(aname);
     bool lift = p and p->get().is_readonly();
     if (lift) p->get().flags &= ~PM_READONLY;
-    auto r = ctx.params.set_array(aname, a.elements, a.append);
+    auto r = set_array_value(ctx, aname, a);
     if (lift)
       if (auto q = ctx.params.lookup(aname)) q->get().flags |= PM_READONLY;
     if (not r) {
@@ -1505,13 +1634,24 @@ int builtin_unset(vec<str>& args, ExecContext& ctx) {
     }
     // A named reference to a positional parameter takes it out of $@ (not
     // $0), the ones after it moving down (zsh's unsetparam_pm on argn).
+    str target = name;
     if (auto raw = ctx.params.lookup_ref(name); raw and raw->get().is_nameref() and not ref) {
-      if (auto t = ctx.params.assign_target(name); t.positional()) {
+      auto t = ctx.params.assign_target(name);
+      if (t.positional()) {
         s::size_t n = s::strtoul(t.name.c_str(), nullptr, 10);
         if (n >= 1 and n <= ctx.positional.size())
           ctx.positional.erase(ctx.positional.begin() + static_cast<s::ptrdiff_t>(n - 1));
         continue;
       }
+      if (not t.param) target = t.name;
+    }
+    // $ARGC (computed, no parameter jfsh keeps) is one of zsh's read-only
+    // specials: zsh's zerr ends the line.
+    if (target == "ARGC" and ctx.zsh_params and not ctx.params.lookup_raw(target)) {
+      zwarnf("read-only variable: %s", target.c_str());
+      rc = 1;
+      abort.fatal = true;
+      continue;
     }
     if (auto r = ctx.params.unset(name, ref); not r) {
       zwarn(r.error().message);

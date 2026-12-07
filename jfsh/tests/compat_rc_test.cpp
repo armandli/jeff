@@ -545,7 +545,8 @@ TEST(CompatRc, CorpusParsesAndPassesTheCheck) {
 // which writes jfsh's over them), options with no effect yet, unknown
 // options and modules, and what doesn't parse.  Comments are skipped;
 // coproc and its I/O are no longer findings (M19a), nor TRAPS_ASYNC,
-// POSIX_JOBS and AUTO_RESUME (M19b), nor `typeset -n` (M19c).
+// POSIX_JOBS and AUTO_RESUME (M19b), nor `typeset -n` (M19c), nor
+// TYPESET_TO_UNSET (M19d).
 TEST(CompatRc, CompatCheckFindings) {
   TempDir dir;
   auto file = dir.file("rc", "# coproc in a comment\n"
@@ -577,12 +578,11 @@ TEST(CompatRc, CompatCheckFindings) {
           + f + ":10: no effect: .zwc: only jfsh's own zcompile's files are read, zsh's are "
                 "passed over\n"
           + f + ":11: unsupported: zmodload zsh/nosuchmod: no such module\n"
-          + f + ":13: no effect: TYPESET_TO_UNSET: typeset leaves new parameters set (empty)\n"
           + f + ":14: unsupported: parse error near `)'\n"
-            "zsh-compat-check: 1 file(s): 8 finding(s), 3 unsupported, 5 with no effect\n");
+            "zsh-compat-check: 1 file(s): 7 finding(s), 3 unsupported, 4 with no effect\n");
   EXPECT_EQ(p.rc, 1);
   p = compat_check({"-q", f});
-  EXPECT_EQ(p.out, "zsh-compat-check: 1 file(s): 8 finding(s), 3 unsupported, 5 with no effect\n");
+  EXPECT_EQ(p.out, "zsh-compat-check: 1 file(s): 7 finding(s), 3 unsupported, 4 with no effect\n");
 }
 
 // With no file, the zsh startup files in $ZDOTDIR; a file that can't be

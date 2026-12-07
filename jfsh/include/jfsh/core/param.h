@@ -71,6 +71,16 @@ enum ParamFlags : s::uint32_t {
   // that name was found in when it was set, and PM_UPPER (-u) has it look
   // past its own scope.
   PM_NAMEREF   = 0x0400'0000,
+  // Declared by typeset under TYPESET_TO_UNSET with no value (zsh's
+  // PM_DECLARED, PM_DEFAULTED with PM_UNSET): it stays unset, but shows
+  // its type and attributes; any value takes it away.
+  PM_DECLARED  = 0x0800'0000,
+  PM_DEFAULTED = PM_DECLARED | PM_UNSET,
+  // A function's local of one of zsh's specials that jfsh keeps as a plain
+  // parameter, made as zsh makes a special local (its typeset_single's
+  // newspecial: the parameter it hides special and not hidden, no -h):
+  // it keeps the special's type.  Independent of PM_HIDE, which +h clears.
+  PM_ZSH_SPECIAL = 0x1000'0000,
 };
 
 using ParamValue = s::variant<
@@ -80,6 +90,14 @@ using ParamValue = s::variant<
   vec<str>,
   umap<str, str>
 >;
+
+// A `[key]=value` element of an array value (zsh 5.5's key/value
+// assignment, `a=([2]=x)`, `h=([k]=v)`): the index of its key among the
+// expanded words, its value the word after it; `append` for `[key]+=value`.
+struct KeyedWord {
+  s::uint32_t at     = 0;
+  bool        append = false;
+};
 
 struct ParamHandlers {
   func<str()>                     get_scalar;
@@ -139,6 +157,11 @@ struct Param {
   opt<ParamValue> restore;
 
   bool is_set()      const noexcept { return not (flags & PM_UNSET); }
+  // Declared, typeset's type and attributes and all, but unset
+  // (TYPESET_TO_UNSET).
+  bool is_defaulted() const noexcept { return (flags & PM_DEFAULTED) == PM_DEFAULTED; }
+  // Set, or declared so: its type is what an assignment goes by.
+  bool is_declared() const noexcept { return is_set() or is_defaulted(); }
   bool is_exported() const noexcept { return flags & PM_EXPORTED; }
   bool is_readonly() const noexcept { return flags & PM_READONLY; }
   bool is_array()    const noexcept { return flags & PM_ARRAY; }
@@ -187,27 +210,27 @@ struct Param {
 
   void set(str s) noexcept {
     value = s::move(s);
-    flags = (flags & ~(PM_UNSET | PM_INTEGER | PM_FLOAT | PM_ARRAY | PM_HASH))
+    flags = (flags & ~(PM_DEFAULTED | PM_INTEGER | PM_FLOAT | PM_ARRAY | PM_HASH))
           | PM_SCALAR;
   }
   void set(s::int64_t i) noexcept {
     value = i;
-    flags = (flags & ~(PM_UNSET | PM_SCALAR | PM_FLOAT | PM_ARRAY | PM_HASH))
+    flags = (flags & ~(PM_DEFAULTED | PM_SCALAR | PM_FLOAT | PM_ARRAY | PM_HASH))
           | PM_INTEGER;
   }
   void set(double f) noexcept {
     value = f;
-    flags = (flags & ~(PM_UNSET | PM_SCALAR | PM_INTEGER | PM_ARRAY | PM_HASH))
+    flags = (flags & ~(PM_DEFAULTED | PM_SCALAR | PM_INTEGER | PM_ARRAY | PM_HASH))
           | PM_FLOAT;
   }
   void set(vec<str> a) noexcept {
     value = s::move(a);
-    flags = (flags & ~(PM_UNSET | PM_SCALAR | PM_INTEGER | PM_FLOAT | PM_HASH))
+    flags = (flags & ~(PM_DEFAULTED | PM_SCALAR | PM_INTEGER | PM_FLOAT | PM_HASH))
           | PM_ARRAY;
   }
   void set(umap<str, str> h) noexcept {
     value = s::move(h);
-    flags = (flags & ~(PM_UNSET | PM_SCALAR | PM_INTEGER | PM_FLOAT | PM_ARRAY))
+    flags = (flags & ~(PM_DEFAULTED | PM_SCALAR | PM_INTEGER | PM_FLOAT | PM_ARRAY))
           | PM_HASH;
   }
 };
@@ -359,6 +382,10 @@ struct ParamTable {
   // array with `sep`, assigning it splits the text into the array.  Both
   // get PM_TIED.
   void tie(Param& scalar, str array, char sep);
+  // Ends the user's tie `p` is one side of (zsh's resetparam): `p` stays
+  // where it is, a plain parameter with no handlers, and the other side is
+  // unset; refused (nothing changed) when the other side is read-only.
+  Result<void> untie(Param& p);
   // The other side of `name`'s tie (zsh's ename), if it is tied.
   opt<str> tied_partner(const str& name) const {
     auto it = mTies.find(name);
@@ -388,7 +415,9 @@ struct ParamTable {
   // Whether assigning `name` would reach a private parameter it may not
   // change: another scope's (with no outer one to see through to), or
   // this scope's after an unset.
-  bool private_blocks(strv name) const noexcept;
+  bool private_blocks(strv name) const noexcept { return private_blocker(name) != nullptr; }
+  // The private parameter that blocks it, or null.
+  const Param* private_blocker(strv name) const noexcept;
   // Makes `p` (a local of the current function) private, counted so that
   // private_blocks costs nothing while there are none.
   void mark_private(Param& p) noexcept;

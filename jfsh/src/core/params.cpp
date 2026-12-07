@@ -140,9 +140,10 @@ static bool hidden_private(const Param& p, int scope, int current) noexcept {
 // zsh/param/private: a name whose only parameter is another scope's
 // private one, or this scope's private one after an unset, can't be
 // assigned: zsh's createparam finds the private (special) parameter and
-// refuses to change it ("can't change parameter attribute").
-bool ParamTable::private_blocks(strv name) const noexcept {
-  if (mPrivates == 0) return false;   // the common case: no private parameter
+// refuses to change it ("can't change parameter attribute").  One
+// TYPESET_TO_UNSET left unset can.
+const Param* ParamTable::private_blocker(strv name) const noexcept {
+  if (mPrivates == 0) return nullptr;   // the common case: no private parameter
   str key(name);
   for (int i = static_cast<int>(mScopes.size()) - 1; i >= 0; --i) {
     auto it = mScopes[static_cast<s::size_t>(i)].find(key);
@@ -154,13 +155,13 @@ bool ParamTable::private_blocks(strv name) const noexcept {
         auto o = mScopes[static_cast<s::size_t>(j)].find(key);
         if (o != mScopes[static_cast<s::size_t>(j)].end()
             and not hidden_private(o->second, j, local_scope()))
-          return false;
+          return nullptr;
       }
-      return true;
+      return &p;
     }
-    return (p.flags & PM_PRIVATE) and not p.is_set();
+    return (p.flags & PM_PRIVATE) and not p.is_set() and not p.is_defaulted() ? &p : nullptr;
   }
-  return false;
+  return nullptr;
 }
 
 void ParamTable::mark_private(Param& p) noexcept {
@@ -170,7 +171,16 @@ void ParamTable::mark_private(Param& p) noexcept {
   }
 }
 
-static ShellError private_error(strv name) {
+// The error of an assignment to `name` that private parameter `blocker`
+// keeps from it (private_blocker).  Through a named reference `as_named`
+// (zsh's createparam on the PM_RO_BY_DESIGN parameter the reference
+// reaches): the reference can't be modified, or, the private one being
+// unset, it is read-only.
+static ShellError private_error(strv name, strv as_named = {}, const Param* blocker = nullptr) {
+  if (not as_named.empty() and as_named != name and blocker)
+    return ShellError{ErrorKind::ExecError,
+                      blocker->is_set() ? str(as_named) + ": can't modify read-only parameter"
+                                        : "read-only variable: " + str(name)};
   return ShellError{ErrorKind::ExecError, str(name) + ": can't change parameter attribute"};
 }
 
@@ -313,7 +323,8 @@ Result<void> ParamTable::set_ref(Param& ref, str name) {
   if (not name.empty() and not valid_ref_name(name, ref.flags & PM_UPPER))
     return s::unexpected(ShellError{ErrorKind::ExecError, "invalid variable name: " + name});
   ref.value = s::move(name);
-  ref.flags = (ref.flags & ~(PM_UNSET | PM_SCALAR | PM_INTEGER | PM_FLOAT | PM_ARRAY | PM_HASH))
+  ref.flags = (ref.flags
+               & ~(PM_DEFAULTED | PM_SCALAR | PM_INTEGER | PM_FLOAT | PM_ARRAY | PM_HASH))
             | PM_NAMEREF;
   return bind_ref(ref);
 }
@@ -421,7 +432,7 @@ Result<void> ParamTable::set_scalar(
   if (not found) return s::unexpected(found.error());
   str name = s::move(found->name);
   note_assigned(name);
-  if (private_blocks(name)) return s::unexpected(private_error(name));
+  if (auto b = private_blocker(name)) return s::unexpected(private_error(name, as_named, b));
   if (auto existing = found->param) {
     Param& p = existing->get();
     // A placeholder reference (or, under NoRefs, any) refers to the name.
@@ -494,7 +505,7 @@ Result<void> ParamTable::set_slice(
   auto p = found->param;
   if (p and (p->get().flags & PM_NAMEREF))
     return s::unexpected(quiet_error(str(name) + ": can't change type of a named reference"));
-  if (private_blocks(tname)) return s::unexpected(private_error(tname));
+  if (auto b = private_blocker(tname)) return s::unexpected(private_error(tname, name, b));
   auto error = [](str msg) {
     return s::unexpected(ShellError{ErrorKind::ExecError, s::move(msg)});
   };
@@ -511,7 +522,7 @@ Result<void> ParamTable::set_slice(
   if (first == 0) first = 1;
   // An unset special scalar ($RPS1, or $PS1 after unset) is still a
   // string, empty or its getter's value: the subscript picks characters.
-  bool scalar = p and (p->get().is_set() or p->get().scalar_special())
+  bool scalar = p and (p->get().is_declared() or p->get().scalar_special())
             and not p->get().is_array() and not p->get().is_hash();
   if (scalar and array) return error(tname + ": attempt to assign array value to non-array");
   str text;
@@ -603,13 +614,13 @@ Result<void> ParamTable::set_array(
     if (target and (target->get().flags & PM_NAMEREF))
       return s::unexpected(quiet_error(str(as_named) + ": can't change type of a named reference"));
     const Param* t = target ? &target->get() : nullptr;
-    if (t and t->is_set() and not t->is_array() and not t->is_hash()
+    if (t and t->is_declared() and not t->is_array() and not t->is_hash()
         and not (t->flags & (PM_SPECIAL | PM_TIED)) and hidden(*t))
       return s::unexpected(hidden_error(*t));
     via_ref = true;
   }
   auto existing_param = [&] { return via_ref ? target : lookup_noget(name); };
-  if (private_blocks(name)) return s::unexpected(private_error(name));
+  if (auto b = private_blocker(name)) return s::unexpected(private_error(name, as_named, b));
   // A module's mark: the module comes in once.  One that came without the
   // parameter is the error, and nothing is assigned; a mark whose module
   // didn't load is replaced by the array, as zsh's.  (What lookup_raw
@@ -686,7 +697,7 @@ Result<void> ParamTable::set_array(
     }
     if (append) {
       auto old = p.is_array() ? p.array()
-               : (p.is_set() ? vec<str>{p.scalar()}
+               : (p.is_declared() ? vec<str>{p.scalar()}
                              : vec<str>{});
       old.insert(old.end(), s::make_move_iterator(words.begin()),
                  s::make_move_iterator(words.end()));
@@ -782,8 +793,14 @@ Result<void> ParamTable::unset_at(int i, HashTable<Param>::iterator it) {
   // both).  A special's pair stays, unset; a user's tie (typeset -T)
   // ends, both names gone, as zsh's.
   if (it->second.flags & PM_TIED) {
+    // (The other side in this scope or below: not a local hiding it.)
     auto partner = mTies.find(name);
-    auto other = partner != mTies.end() ? lookup_raw(partner->second) : s::nullopt;
+    optref<Param> other;
+    for (int j = partner != mTies.end() ? i : -1; j >= 0 and not other; --j) {
+      auto& sc = mScopes[static_cast<s::size_t>(j)];
+      if (auto o = sc.find(partner->second); o != sc.end() and (o->second.flags & PM_TIED))
+        other = o->second;
+    }
     if (other and (other->get().flags & PM_TIED)) {
       // (PermissionDenied: zsh's error comes from the other side's
       // unset, which leaves unset's status 0.)
@@ -823,6 +840,7 @@ Result<void> ParamTable::unset_at(int i, HashTable<Param>::iterator it) {
       it->second.handlers->set_array({});
     scope.erase(it);
   } else if (i == 0) {
+    it->second.flags &= ~PM_DECLARED;
     // Unsetting it again changes nothing (the string it may share).
     if (not it->second.is_set()) return {};
     // The array of a tie stays an array (its scalar follows it unset),
@@ -838,7 +856,7 @@ Result<void> ParamTable::unset_at(int i, HashTable<Param>::iterator it) {
     // A local stays local, so the outer parameter doesn't show through.
     it->second.value = str{};
     it->second.flags = PM_SCALAR | PM_UNSET
-                     | (it->second.flags & (PM_LOCAL | PM_PRIVATE | PM_HIDE));
+                     | (it->second.flags & (PM_LOCAL | PM_PRIVATE | PM_HIDE | PM_ZSH_SPECIAL));
   }
   return {};
 }
@@ -951,6 +969,30 @@ void ParamTable::tie(Param& scalar, str array, char sep) {
   if (Param* a = find()) a->flags |= PM_TIED;
   mTies[scalar.name] = array;
   mTies[array]       = scalar.name;
+}
+
+Result<void> ParamTable::untie(Param& p) {
+  // The other side is the one of p's scope or below (zsh's unsetparam_pm
+  // walks its old chain to the tie's level), not a local hiding it.
+  auto partner = mTies.find(p.name);
+  Param* other = nullptr;
+  for (int i = partner != mTies.end() ? scope_of(p) : -1; i >= 0 and not other; --i) {
+    auto& sc = mScopes[static_cast<s::size_t>(i)];
+    if (auto it = sc.find(partner->second); it != sc.end() and (it->second.flags & PM_TIED))
+      other = &it->second;
+  }
+  if (other and other->is_readonly())
+    return s::unexpected(ShellError{ErrorKind::ExecError, "read-only variable: " + other->name});
+  if (partner != mTies.end()) {
+    mTies.erase(partner->second);
+    mTies.erase(p.name);
+  }
+  p.flags &= ~PM_TIED;
+  p.handlers.reset();
+  if (not other) return {};
+  other->flags &= ~PM_TIED;
+  other->handlers.reset();
+  return unset_param(*other);
 }
 
 // mScopes[0] is the global scope and is never popped.

@@ -434,7 +434,8 @@ static Result<void> expand_assignment(Expander& ex, Assignment& a, bool glob_ass
     a.name.resize(lb);
   }
   if (a.array) {
-    auto el = ex.array_elements(a.value);
+    a.keyed.clear();
+    auto el = ex.array_elements(a.value, &a.keyed);
     if (not el) return s::unexpected(el.error());
     a.elements = s::move(*el);
   } else {
@@ -4572,11 +4573,71 @@ static Result<str> hash_flags_key(ExecContext& ctx, const Assignment& a, strv ke
       : ": attempt to set associative array to scalar")});
 }
 
+// The elements `a`'s words with `[key]=value` pairs make over `base`
+// (zsh's assignaparam with ASSPM_KEY_VALUE on an array): a key is the
+// index of its value (from 0 under KSH_ARRAYS), the next word goes after
+// it, the elements left out are empty.
+static Result<vec<str>> keyed_elements(ExecContext& ctx, const Assignment& a, vec<str> base) {
+  bool ksh = ctx.opts.get(OPT_KSH_ARRAYS);
+  const vec<str>& words = a.elements;
+  vec<opt<str>> full(s::make_move_iterator(base.begin()), s::make_move_iterator(base.end()));
+  s::size_t next = 0;
+  auto k = a.keyed.begin();   // the next pair, in the order of the words
+  for (s::size_t i = 0; i < words.size(); ++i) {
+    if (k == a.keyed.end() or k->at != i) {
+      if (next >= full.size()) full.resize(next + 1);
+      full[next++] = words[i];
+      continue;
+    }
+    auto n = math_eval(words[i], ctx.params, math_options(ctx), &ctx.modules.math_funcs());
+    if (not n) return s::unexpected(n.error());
+    s::int64_t at = n->as_int();
+    if (at < 0 or (not ksh and at == 0))
+      return s::unexpected(ShellError{ErrorKind::ExecError,
+          "bad subscript for direct array assignment: " + words[i]});
+    if (not ksh) --at;
+    // Past 2^28 elements (set_slice's limit) it would take gigabytes:
+    // zsh's message for an array it can't allocate.
+    if (at >= s::int64_t{1} << 28)
+      return s::unexpected(ShellError{ErrorKind::ExecError, "array too large"});
+    auto slot = static_cast<s::size_t>(at);
+    if (slot >= full.size()) full.resize(slot + 1);
+    const str& value = words[++i];
+    full[slot] = k->append and full[slot] ? *full[slot] + value : value;
+    next = slot + 1;
+    ++k;
+  }
+  vec<str> out;
+  for (auto& e : full) out.push_back(e ? s::move(*e) : str{});
+  return out;
+}
+
 // `name[sub]=value` (or `+=`, or `=(…)` for an array slice): one element
 // of an associative array — through the handlers of a special one such as
 // $mapfile — or of an ordinary array, which grows to fit.  On a scalar the
 // subscript picks a character.
 static Result<void> assign_element(ExecContext& ctx, const Assignment& a) {
+  // One of zsh's scalar specials jfsh keeps as a plain parameter, unset
+  // (a special's node, $RPROMPT's, keeps its shared string):
+  // zsh's node is a scalar, so `LANG[2]=x` sets characters, not elements.
+  if (zsh_special_unset_at_start(a.name))
+    if (auto p = ctx.params.lookup(a.name);
+        not p or (not p->get().is_declared() and not (p->get().flags & PM_SPECIAL)))
+      if (auto r = ctx.params.set_scalar(a.name, str{}); not r) return r;
+  // `a[i]=([k]=v …)`: the elements the pairs make, put in there.
+  if (a.array and not a.keyed.empty()) {
+    // (With `+=` they are made over the whole array's elements, as zsh's
+    // augment, and replace the element or slice.)
+    auto cur = a.append ? ctx.params.lookup(a.name) : s::nullopt;
+    auto elements = keyed_elements(ctx, a, cur and cur->get().is_array() ? cur->get().array()
+                                                                        : vec<str>{});
+    if (not elements) return s::unexpected(elements.error());
+    Assignment plain = a;
+    plain.elements = s::move(*elements);
+    plain.keyed.clear();
+    plain.append = false;
+    return assign_element(ctx, plain);
+  }
   const str& key = *a.subscript;
   auto failures = ctx.params.lookup_failures;
   auto raw = ctx.params.lookup_noget(a.name);
@@ -4599,7 +4660,7 @@ static Result<void> assign_element(ExecContext& ctx, const Assignment& a) {
         "read-only variable: " + a.name});
   } else if (a.subscript_whole) {
     // `name[@]=…` is the whole parameter, whatever its type.
-    bool set = p and p->get().is_set();
+    bool set = p and p->get().is_declared();
     if (set and not p->get().is_array() and a.array)
       return s::unexpected(ShellError{ErrorKind::ExecError,
           a.name + ": attempt to assign array value to non-array"});
@@ -4610,7 +4671,7 @@ static Result<void> assign_element(ExecContext& ctx, const Assignment& a) {
     if (set and not p->get().is_array())
       return ctx.params.set_scalar(a.name, a.value, a.append);
     return ctx.params.set_array(a.name, a.array ? a.elements : vec<str>{a.value}, a.append);
-  } else if (p and p->get().is_set() and (p->get().is_integer() or p->get().is_float())) {
+  } else if (p and p->get().is_declared() and (p->get().is_integer() or p->get().is_float())) {
     // As in zsh, a number has no elements: the whole value is assigned,
     // once its subscript has been checked (`k=@; i[$k]=5` and `i[0]=5` fail).
     // As zsh's getindex on a number: a search or a word flag (w f s)
@@ -4647,7 +4708,8 @@ static Result<void> assign_element(ExecContext& ctx, const Assignment& a) {
   // An array for a set scalar's element is refused before its subscript
   // is read (zsh's assignaparam order: `a=''; a[(r)q]=(P Q)`).
   if (a.array)
-    if (auto p = ctx.params.lookup(a.name); p and p->get().is_set() and not p->get().is_array())
+    if (auto p = ctx.params.lookup(a.name);
+        p and p->get().is_declared() and not p->get().is_array())
       return s::unexpected(ShellError{ErrorKind::ExecError,
           a.name + ": attempt to assign array value to non-array"});
   auto math = [&](strv text) -> Result<s::int64_t> {
@@ -4669,7 +4731,7 @@ static Result<void> assign_element(ExecContext& ctx, const Assignment& a) {
   }
   bool ksh = ctx.opts.get(OPT_KSH_ARRAYS);
   auto p = ctx.params.lookup(a.name);
-  bool scalar = p and p->get().is_set() and not p->get().is_array();
+  bool scalar = p and p->get().is_declared() and not p->get().is_array();
   // One search: the index it gives, as the user counts (KSH_ARRAYS from
   // 0): the first match, one past the end for r i, none (0) for R I.
   auto search_index = [&](const WrittenFlags& g, strv pattern) -> Result<s::int64_t> {
@@ -4687,8 +4749,8 @@ static Result<void> assign_element(ExecContext& ctx, const Assignment& a) {
     bool mb = ctx.opts.multibyte();
     auto pat = CompiledPattern::compile(pattern, false, ctx.opts.extended_glob(), mb);
     static const vec<str> NONE;
-    const vec<str>& arr = p and p->get().is_set() and p->get().is_array() ? p->get().array_ref()
-                                                                          : NONE;
+    bool array = p and p->get().is_declared() and p->get().is_array();
+    const vec<str>& arr = array ? p->get().array_ref() : NONE;
     // The scalar's own text when it holds one (no copy), else its value.
     const str* held = scalar ? s::get_if<str>(&p->get().value) : nullptr;
     str made = scalar and not held ? p->get().scalar() : str{};
@@ -4819,6 +4881,56 @@ static Result<void> assign_element(ExecContext& ctx, const Assignment& a) {
                               ctx.opts.multibyte());
 }
 
+bool refuses_array(ExecContext& ctx, strv name) {
+  strv type = zsh_special_type(name);
+  if (type != "scalar" and type != "integer") return false;
+  // (A special jfsh has refuses it itself: ParamTable::set_array.)
+  auto p = ctx.params.lookup_raw(name);
+  if (p and (p->get().flags & PM_SPECIAL)) return false;
+  return zsh_special_param(p ? &p->get() : nullptr, name);
+}
+
+Result<void> set_array_value(ExecContext& ctx, strv name, const Assignment& a) {
+  if (refuses_array(ctx, name))
+    return s::unexpected(ShellError{ErrorKind::ExecError,
+        str(name) + ": attempt to assign array value to non-array"});
+  if (a.keyed.empty()) return ctx.params.set_array(name, a.elements, a.append);
+  // (Through named references, its value read through its getter.)
+  auto found = ctx.params.lookup(name);
+  // (One TYPESET_TO_UNSET left unset has its type.)
+  const Param* p = found and (found->get().is_set() or found->get().is_defaulted())
+                 ? &found->get() : nullptr;
+  const vec<str>& words = a.elements;
+  vec<str> out;
+  if (p and p->is_hash()) {
+    // Each word a key or its value (zsh's assignaparam), the pairs taken
+    // in order: `[k]+=v` adds to what the key has by then.
+    if (a.keyed.size() * 2 != words.size())
+      return s::unexpected(ShellError{ErrorKind::ExecError,
+          "bad [key]=value syntax for associative array"});
+    umap<str, str> now;
+    const umap<str, str> none;
+    const umap<str, str>& before = a.append ? p->hash_ref() : none;
+    for (const auto& k : a.keyed) {
+      const str& key = words[k.at];
+      str value = words[k.at + 1];
+      if (k.append) {
+        auto n = now.find(key);
+        auto b = before.find(key);
+        value = (n != now.end() ? n->second : b != before.end() ? b->second : str{}) + value;
+      }
+      now[key] = value;
+      out.push_back(key);
+      out.push_back(s::move(value));
+    }
+    return ctx.params.set_array(name, s::move(out), a.append);
+  }
+  if (a.append and p) out = p->is_array() ? p->array() : vec<str>{p->scalar()};
+  auto full = keyed_elements(ctx, a, s::move(out));
+  if (not full) return s::unexpected(full.error());
+  return ctx.params.set_array(name, s::move(*full), false);
+}
+
 // One assignment, expanded: `name=value` on an integer or float is
 // arithmetic, `name+=value` on an array appends an element, as in zsh.
 static Result<void> assign_one(ExecContext& ctx, const Assignment& a) {
@@ -4836,6 +4948,8 @@ static Result<void> assign_one(ExecContext& ctx, const Assignment& a) {
       return s::unexpected(ShellError{ErrorKind::ExecError,
                                       a.name + ": attempt to assign array value to non-array"});
     s::size_t n = s::strtoul(a.name.c_str(), nullptr, 10);
+    // ($0 itself is a parameter: read-only, or a local that hides it.)
+    if (a.name == "0") return ctx.params.set_scalar(a.name, a.value, a.append);
     if (n == 0) {
       ctx.arg0 = a.append ? ctx.arg0 + a.value : a.value;
       return {};
@@ -4852,7 +4966,7 @@ static Result<void> assign_one(ExecContext& ctx, const Assignment& a) {
   // an element takes them as an array, a[2]=q* splicing them in.)
   if (a.glob_assigned) (void)ctx.params.unset(a.name);
   // (A special scalar refuses an array: ParamTable::set_array.)
-  if (a.array) return ctx.params.set_array(a.name, a.elements, a.append);
+  if (a.array) return set_array_value(ctx, a.name, a);
   // A module's mark: the module comes in once (zsh's assignsparam).  One
   // that came without the parameter is the error, and nothing is assigned;
   // a mark whose module didn't load takes the value itself, as zsh's does
@@ -4867,7 +4981,8 @@ static Result<void> assign_one(ExecContext& ctx, const Assignment& a) {
       return {};
     }
   }
-  if (auto p = ctx.params.lookup(a.name); p and p->get().is_set()) {
+  // (One TYPESET_TO_UNSET left unset keeps its type.)
+  if (auto p = ctx.params.lookup(a.name); p and (p->get().is_set() or p->get().is_defaulted())) {
     Param& old = p->get();
     if (old.is_integer() or old.is_float()) return set_numeric(ctx, old, a);
     if (a.append and old.is_array())
@@ -5880,6 +5995,19 @@ opt<FpathFunction> Executor::find_fpath_function(const str& name, bool aliases, 
   return s::nullopt;
 }
 
+// Whether program `prog` is just `name() { … }` (zsh's stripkshdef finds
+// that): a named definition of the one name, then the end.
+static bool is_definition_file(const CompiledProgram& prog, const str& name) {
+  const auto& code = prog.prog;
+  if (code.size() <= 5 or wc_code(code[3]) != WC_FUNCDEF
+      or wc_cmd_type(code[3]) != WC_FUNCDEF_NAMED or wc_code(code[4]) != WC_WORDS
+      or wc_code(code[5]) != WC_STRING)
+    return false;
+  s::size_t after = 4 + wc_cmd_skip(code[3]);
+  return after + 1 == code.size() and wc_code(code[after]) == WC_END and wc_data(code[4]) == 1
+     and prog.strs[wc_data(code[5])] == name;
+}
+
 bool Executor::load_autoload(const str& name) {
   // After a failed `autoload +X` nothing is loaded, and nothing said
   // (see AutoloadMark): a call runs nothing.
@@ -5904,7 +6032,6 @@ bool Executor::load_autoload(const str& name) {
   ProgRef prog = s::move(found->prog);
   // A file that is just `name() { … }` defines the function when run, as
   // does any file in ksh style; any other file is the function's body.
-  const auto& code = prog->prog;
   // KSH_AUTOLOAD as the call will have it: under the sticky emulation
   // the function was marked in, if that is another (zsh's loadautofn runs
   // inside the call).
@@ -5917,15 +6044,7 @@ bool Executor::load_autoload(const str& name) {
   // The style zcompile -k / -z recorded comes before autoload's.
   bool ksh_style = found->ksh == 1 ? has('k') or (ksh_autoload and not has('z'))
                                    : found->ksh == 2;
-  if (not ksh_style and code.size() > 5 and wc_code(code[3]) == WC_FUNCDEF
-      and wc_cmd_type(code[3]) == WC_FUNCDEF_NAMED and wc_code(code[4]) == WC_WORDS
-      and wc_code(code[5]) == WC_STRING) {
-    s::size_t after = 4 + wc_cmd_skip(code[3]);
-    bool only = after + 1 == code.size() and wc_code(code[after]) == WC_END
-            and wc_data(code[4]) == 1
-            and prog->strs[wc_data(code[5])] == name;
-    ksh_style = only;
-  }
+  if (not ksh_style) ksh_style = is_definition_file(*prog, name);
   // Ksh style: the file is the body, run in the call's frame, which then
   // runs what it defined (call_function); the autoload stays until it
   // has (zsh's execautofn).
@@ -5943,6 +6062,17 @@ bool Executor::load_autoload(const str& name) {
     mCtx.function_files[name] = found->path;
   }
   return true;
+}
+
+ProgRef Executor::definition_body(const CompiledProgram& prog, const str& name) const {
+  if (not is_definition_file(prog, name)) return nullptr;
+  const auto& code = prog.prog;
+  s::size_t after = 4 + wc_cmd_skip(code[3]);
+  // (The words are WC_WORDS and the one name: the body starts after them.)
+  ProgRef body = extract_body(prog, 6, after);
+  body->line_base = prog.line_map.size() > 3 ? prog.line_map[3] : 0;
+  body->redir_body = (wc_cmd_type(code[3]) & WC_FUNCDEF_REDIRS) != 0;
+  return body;
 }
 
 // Under FUNCTION_ARGZERO zsh's doshfunc names $0 after the function before

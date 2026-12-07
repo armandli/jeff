@@ -8018,8 +8018,8 @@ the same corpus files run by both shells).
   until M19a, `typeset -n` until M19c, `setopt` of an unknown option, `zmodload` of a module
   jfsh doesn't have, what `jfsh -n` can't parse; `zcompile` and `.zwc`
   files until M10z) and no effect (`.zwc` files since M10z: zsh's are
-  passed over; CORRECT, CORRECT_ALL, TYPESET_TO_UNSET since M19c
-  (TRAPS_ASYNC, POSIX_TRAPS, POSIX_JOBS, AUTO_CONTINUE and AUTO_RESUME
+  passed over; CORRECT, CORRECT_ALL, TYPESET_TO_UNSET from M19c until
+  M19d (TRAPS_ASYNC, POSIX_TRAPS, POSIX_JOBS, AUTO_CONTINUE and AUTO_RESUME
   until M19b), only when turned
   on: `unsetopt correct` and `setopt no_correct_all` are fine); each command of a line
   (its words as `${(Z+C+)}` reads them, so a `#` in quotes is no
@@ -8660,45 +8660,22 @@ what is listed under "Left after 19c".
   `CompatRc.CompatCheckFindings`, `CompatRc.CompatCheckUsage` updated.
 
 **Left after 19c**
-- TYPESET_TO_UNSET (jfsh has none, for any parameter): K01 sets it, so
-  its placeholders are declared but unset (`typeset -n ptr` shows `ptr`,
-  `${+ref}` is 0, `${(!)r1-unset}` is `unset`, `typeset -t var` through a
-  reference leaves `var` unset); jfsh's are set, the name empty
-  (`ptr=''`).
+- (Done in 19d, below: TYPESET_TO_UNSET.)
 - Namespaces (`.K01.scalar`, `foo.bar`, zsh 5.10): K01's "references to
   invalid variable names" and "unset various types" cases with dots.
-- `functions -c` (zsh 5.9 has it, jfsh: bad option), which K01 uses for
-  `k`.
-- `typeset -A h=([k]=v …)` and `h=([k]=v)` (zsh 5.5's key/value
-  assignment; jfsh: `no matches found`): K01's ksh-emulation test, whose
-  `${!arr[1,2]}` is `invalid subscript` in zsh too (jfsh gives the
-  slice).
-- Type changes by typeset that zsh 5.9 makes anew: `typeset +i var=x`,
-  `+a`/`+A` with a value, `-i` over an array or association, `-a`/`-A`
-  over a number (jfsh keeps the type or says `inconsistent type for
-  assignment`): K01's "type changes via typed typeset to references".
-- `typeset -p 0` (zsh: `typeset -g 0=…`; jfsh has no `0` parameter, and
-  without `--` takes `0` for -p's number) and `unset ARGC` (zsh:
-  `read-only variable: ARGC`, also through a reference).
+- (Done in 19d, below: `functions -c`; `h=([k]=v)` and `a=([2]=x)`,
+  and `${!arr[1,2]}`'s `invalid subscript`; the types typeset takes away;
+  `$0` as a parameter and `unset ARGC`.)
 - zsh/random's `$SRANDOM` (jfsh has no zsh/random): K01's autoload cases.
   A reference to a module's parameter not loaded yet loads it when bound
   (bind_ref), as zsh's setscope; untested.
-- Private references (zsh/param/private, zsh master's V10private.ztst
-  nameref cases): `private -n p=val` is accepted and refers, but isn't
-  checked as zsh's: a caller's reference reaching a private one out of
-  its scope gives `ptr2: can't change parameter attribute` where zsh says
-  `ptr1: can't modify read-only parameter` or `read-only variable: ptr2`
-  (createparam's PM_RO_BY_DESIGN path); and `typeset -p` of a private
-  parameter prints nothing (zsh: `typeset -hn p=val`), as for any private
-  one before 19c.
+- (Done in 19d, below: private references' errors.  `typeset -p` of a
+  private parameter printing nothing is zsh 5.9's; zsh master's `typeset
+  -hn p=val` is the `-h` item below.)
 - `typeset -p` shows no `-h` (zsh 5.9's pmtypes has no letter for it;
   zsh 5.10's prints `typeset -hn ref`, `typeset -h var`).
-- `typeset -g` through a reference to a parameter a local hides acts on
-  the innermost of that name (K01's "part 14" is an expected failure in
-  zsh too); `typeset ref` with no attribute shows what `ref` refers to,
-  from the sources, not checked.  (`typeset +n` in a function of a
-  caller's reference makes a local scalar and leaves the reference, as
-  zsh's typeset_single and createparam do, by reading the source.)
+- (Done in 19d, below: `typeset -g` through a reference, and `typeset
+  ref` with no attribute.)
 
 - (Done in 19a, above: `coproc cmd` as zsh's single coprocess rather than
   the `$COPROC` pairs planned here; `print -p`, `read -p`; `cmd |& cmd`
@@ -8712,9 +8689,238 @@ what is listed under "Left after 19c".
   TRAPS_ASYNC, POSIX_TRAPS, POSIX_JOBS, AUTO_CONTINUE, AUTO_RESUME; `time`
   and $REPORTTIME per pipeline.)
 
+**Phase 19d — done** (branch `jfsh-m19d-typeset`): the typeset and
+parameter leftovers of 19c, checked against zsh 5.9 (`zsh -f -c`, about
+230 probes, the same run through jfsh), and for named references against
+zsh master's sources and Test/K01nameref.ztst and V10private.ztst (read
+only).  K01, run as 19c's reviewers' harness runs it: 30 of its 133
+cases failed before, 9 after: namespaces, `$SRANDOM` and `-h` (two
+each, under "Left after 19d"), part 14 (an expected failure in zsh too),
+and two the harness can't compare (a `q` case's `$$` and `$-` patterns,
+and $nameddirs' order and the shell's name in a message).
+- TYPESET_TO_UNSET (zsh's PM_DECLARED, `PM_DEFAULTED` with PM_UNSET;
+  `Param::is_defaulted`): what typeset makes (or makes again, being
+  unset) with no value, and what changes type to or from an array or
+  association, stays unset; `typeset -p` and the listings show its
+  attributes and name (`typeset -i x`, `typeset -T X x`, `local x`),
+  ${(t)…} its type, $parameters nothing; `typeset -m pat` passes over it;
+  a value of any kind (`x+=1` arithmetic on a number, `x+=(a)`, `h[k]=v`)
+  sets it; an unset of a global special clears the flag.  A named
+  reference's placeholder is unset too (`typeset -n ptr` shows `ptr`,
+  `${+ref}` 0), and `typeset ph` names it.  A private parameter left so
+  takes a value.  zsh-compat-check no longer reports the option.
+- `functions -c old new` (zsh 5.9's bin_functions): a copy of the
+  function, an autoloaded one loaded first; `-c: requires two arguments`,
+  `no such function`, `invalid option(s)` with -m or -x.
+- `name=([key]=value …)`, `+=` and typeset's (zsh 5.5's
+  keyvalpairelement and assignaparam with ASSPM_KEY_VALUE): a word with an
+  unquoted `[` first and `=` or `+=` after its first unquoted `]` is a key
+  and a value, each expanded as one word (`KeyedWord`,
+  `Assignment::keyed`, `Expander::array_elements`); with any, no empty
+  element is dropped.  `set_array_value` (executor.h): an association takes
+  the pairs (all must be: `bad [key]=value syntax for associative array`),
+  `[k]+=v` adding to the key's value; anything else becomes an array, each
+  value at its index (`bad subscript for direct array assignment: k`, from
+  0 under KSH_ARRAYS), the other words after it, the elements left out
+  empty.
+- (k) without (v) on an array's subscript (zsh's getindex, an inverse
+  subscript): the index itself, a negative one counted from the end, an
+  index past the end kept; a range is `invalid subscript`: ksh's
+  `${!arr[1,2]}` (K01's ksh-emulation case).
+- Types taken away (zsh's typeset_single `tc`): +i, +F, +E, +a, +A on a
+  parameter of that type make it anew, a scalar, with the number's value
+  when none is given (`typeset -i16 v=255; typeset +i v` is `v='16#FF'`),
+  read-only and exported kept; a special's is `can't change type of a
+  special parameter`; an array value makes a number an array, but after
+  +a or +A is `inconsistent type for assignment`
+  (`TypesetAttrs::off_types`).  `-i` over an array or association and
+  `-a`/`-A` over a number were zsh 5.9's already.
+- `$0` is a parameter (zsh's argzero, a special scalar over
+  `ExecContext::arg0`): `typeset -p -- 0` (`typeset -g 0=f` in a
+  function), `typeset 0=x`, `local 0` hiding it for the function,
+  `typeset -r 0`, `typeset -h 0=a`, listings and `set`; unset leaves it.
+  (`typeset -p 0` without `--` takes 0 as -p's number, as zsh does, and
+  lists everything, `$0` first.)
+- `unset ARGC`, also through a reference: zsh's `read-only variable:
+  ARGC`, which ends the line (in a shell started as `sh`, no $ARGC).
+- `${(AA)=x::=…}` (19c's review): one side of a tie unties, the other side
+  going (zsh's resetparam: `read-only variable: X` for a read-only other
+  side); a special is refused first, then a read-only parameter, and only
+  then an odd number of words, the parameter an empty association by then.
+- Private references (zsh master's createparam on a PM_RO_BY_DESIGN
+  parameter): a reference reaching another scope's private parameter is
+  `ptr1: can't modify read-only parameter`, or for an unset one `read-only
+  variable: ptr2` (`ParamTable::private_blocker`); V10private's nameref
+  cases give zsh master's output but for its `typeset -hn` lines.
+- `typeset ref` with no attribute shows what the reference stands for
+  when that is of this scope, else makes it here as typeset of the name
+  would (a local of a caller's parameter: zsh master's typeset_single).
+  `typeset -g var=…` through a `-u` reference to a name a local hides acts
+  on the innermost (K01's part 14, an expected failure in zsh too: jfsh
+  gives what zsh does).
+- Tests: `TypesetM19d.*` in the new `tests/typeset_m19d_test.cpp`
+  (TypesetToUnset, FunctionsCopy, KeyValueAssignment,
+  KeysOfAnArraySubscript, TypeTakenAway, ZeroAndArgc,
+  AssociationAssignmentInExpansion, PrivateReferences,
+  PlainTypesetOfAReference); `NamerefM19c.*` run under TYPESET_TO_UNSET as
+  K01 does, with K01's placeholders (`ptr`, not `ptr=''`), all of K01's
+  typed-typeset type changes and `functions -c j k`;
+  `CompatRc.CompatCheckFindings` updated.
+- Review round 1: an association TYPESET_TO_UNSET left unset takes
+  `[k]=v` pairs (it went the array way: `bad subscript for direct array
+  assignment`); one left so and typeset again is made anew, its type and
+  attributes gone (`typeset -i b; typeset -x b` is `export b`); `set` and
+  `set +` list it by name (`set +` alone lists the names, as zsh's
+  hadplus; it listed nothing).  ${(AA)…::=…} on one side of a local tie
+  unties in place (`ParamTable::untie`), the association staying in the
+  function (it was made global).  +i, +F, +E with an array value make
+  an array (`typeset -ri x=1; typeset +i x=(1 2)` is `-ar x=( 1 2 )`).
+  `functions -c` (and +c, which zsh takes for -c) of an autoloaded
+  function whose file is just its definition copies the body
+  (`Executor::definition_body`, zsh's stripkshdef), not the file.  A
+  `[key]=value` index of 2^28 or more is `array too large` (zsh 5.9
+  crashes; it was a bad_alloc); with a pair, an array's empty elements
+  stay (`Expander` keeps empty words: `mKeepEmpty`); `a[i]=(…)` and
+  `a[i,j]=(…)` with pairs splice in the elements the pairs make
+  (`keyed_elements`; with `+=` made over the whole array, replacing the
+  slice, as zsh).  `${0::=x}`, `${1::=x}` and `${3:=x}` set $0 and the
+  positional parameters (it was `can't set 0`); another special is zsh's
+  `not an identifier: ?`.  `NamerefM19c.PlaceholdersWithoutTypesetToUnset`
+  keeps placeholders without the option tested; the cases are in
+  `TypesetM19d.*`.
+- Review round 2: zsh's specials are never left unset by
+  TYPESET_TO_UNSET (`local IFS` is set, empty: it split words), also
+  those jfsh keeps as plain parameters and their locals (PS3, IFS, path,
+  LANG; `special_param`, not one made with -h).  An element, a slice and
+  `+=(…)` go by the declared type of one left unset (`Param::is_declared`:
+  `typeset s; s[1]=x` is a scalar, `typeset -i n; n+=(a)` is `( 0 a )`).
+  `ParamTable::untie` finds the other side in the tie's own scope or
+  below, not a local of that name hiding it.  With a `[key]=value` pair
+  (s)/(f) keep their empty words at the top level and a glob that matched
+  nothing (NULL_GLOB, (N)) gives no empty element (`mKeepEmpty`,
+  `mGlobRemoved`).  `${(A)1::=a b}` joins the words into $1, `${(AA)1::=…}`
+  is `1: can't change type of a special parameter`.  load_autoload tests
+  a definition file without copying its body (`is_definition_file`).
+  `typeset +a` leaves an association and `+A` an array (only the type
+  the parameter has is taken away; on main they were emptied).  Unset of
+  one side of a tie also finds the other side in the tie's scope or
+  below (a local of that name hid it).  `${n::=…}` and `${n:=…}` assign
+  as `n=…` does (arithmetic for a number: `typeset -i n; : ${n::=3+1}` is
+  4; on main the text, making n a scalar).
+- Review round 3: RPS1 and RPS2 are among zsh's specials (`zsh_special`),
+  so a local of either is set, empty, under TYPESET_TO_UNSET; one of
+  zsh's specials jfsh keeps as a plain parameter, unset or not there,
+  stays unset when typeset declares it without a value outside a new local
+  (`typeset LC_ALL TERM LANG`, with or without the option: zsh keeps its
+  node, unset; on main it was set, empty).  `${(AA)=…}` of an unset one
+  (RPS1 at the start, IFS after `unset IFS`) is `attempt to assign array
+  value to non-array`.  With a `[key]=value` pair CSH_NULL_GLOB's `no
+  match` is for the whole list (`csh_list_begin`, as words()), and (e)'s
+  re-scan of a top-level word keeps (s)'s empty words too
+  (`Scan::reeval_top`).
+- Review round 4: of zsh's specials jfsh keeps as plain parameters,
+  those unset at zsh's start (`zsh_special_unset_at_start`: LANG, LC_*,
+  TERM, TERMINFO, TERMINFO_DIRS, POSTEDIT, ERRNO, ZLE_RPROMPT_INDENT,
+  RPS1, RPS2, …) or unset by the user (`unset IFS; typeset IFS`) stay
+  unset when typeset declares them without a value; $COLUMNS, $LINES,
+  $WORDCHARS, $FUNCNEST, … (always set in zsh, not kept by jfsh:
+  `zsh_special_not_kept`) are set as on main.  Those of zsh's scalar or
+  integer type take no array (`refuses_array`: `LANG=(a b)`,
+  `${(A)=IFS::=…}` after `unset IFS`: `attempt to assign array value to
+  non-array`; `typeset -a LANG=(a)`: `can't assign array value to
+  non-array special`), but a local made with -h.  `${(AA)=…}` of an
+  unset array special ($path after `unset
+  path`) assigns the words as an array, of one jfsh doesn't keep but zsh
+  has set ($watch) is `can't change type of a special parameter`.  An
+  element of one of those unset-at-start specials, unset, is a character
+  (`LANG[2]=x` is `x`, also on main an array).  A type for one of zsh's
+  specials jfsh keeps as a plain parameter is refused as zsh's
+  (`zsh_special_type`: `typeset -i LANG`, `-a ZLE_RPROMPT_INDENT`,
+  `local -i LANG`; not with -h), as is tying one (`typeset -T LC_ALL lc`,
+  `-T X LANG`; not a function's new local made plain, see round 6).
+- Review round 5: a local -h makes (or made) in a function can be one
+  side of a tie (`typeset_tie` keeps -h for the array side, so `typeset
+  -hT foo LANG` works); at top level -h does not hide the special itself,
+  so `typeset -h LANG; LANG=(a b)`, `typeset -h LANG=(a b)` and `typeset
+  -hi LANG` are refused as zsh refuses them.  The stays-unset rule's test
+  is `not zsh_special_not_kept(name)` alone (the two lists share no name).
+- Review round 6: zsh's typeset_single newspecial rule, as one helper
+  for every refusal (another type, an array, a tie, a named reference,
+  `${(A)…}`/`${(AA)…}`, TYPESET_TO_UNSET): `zsh_special_param` says
+  whether a parameter counts as one of zsh's specials (a special jfsh
+  has; a global of one of zsh's, hidden or not; a function local made
+  special, PM_ZSH_SPECIAL), `zsh_special_local` whether a new local is
+  made special (the parameter it hides counts and isn't hidden, but with
+  +h, and no -h), and vars.cpp's `typeset_special` what typeset acts on.
+  So a function's new local over a hidden parameter (a top-level
+  `typeset -h LANG`, `-gh`, an outer function's `local -h`, or a plain
+  local over one of those) is plain: it takes an array, a type, a tie, as
+  in zsh and on main; one over a special that isn't hidden keeps the
+  special's rules, whatever +h does to it later (the bit is apart from
+  PM_HIDE, and kept by unset and TYPESET_TO_UNSET).  At top level -h does
+  not hide the special itself (`typeset -h IFS; ${(AA)=IFS::=a b}` is
+  refused).  rv19de's and rv19df's probes: no case where main matched zsh
+  and the branch doesn't.
+
+**Left after 19d**
+- Namespaces (`.K01.scalar`, `foo.bar`, zsh 5.10): K01's "references to
+  invalid variable names" and "unset various types" cases.
+- zsh/random's `$SRANDOM` (jfsh has no zsh/random): K01's autoload cases.
+- `typeset -p` shows no `-h` (zsh 5.9 has no letter for it; zsh master's
+  `typeset -hn ref`, `typeset -h var`, and `typeset -hn p=val` for a
+  private reference): K01's "hidden global" and "hidden special" cases,
+  V10private's `-hn` lines; V10private's `local -P` is zsh 5.10's too.
+- Found on the way, not done: `typeset -u x; x=ab; typeset -p x` shows
+  `x=AB` (zsh 5.9 keeps `ab`, upper-casing as it reads it); zsh 5.9's
+  `private` isn't parsed as an assignment builtin (`private -a a=(1 2)` is
+  a glob qualifier error there; jfsh takes the array); `${(kP)${:-a}[2]}`
+  gives the element, zsh 5.9 the index; a local tie's `${(AA)=x::=…}` on
+  its array side makes an association of x in the function (zsh 5.9
+  makes it an array there, oddly: `typeset -a x=( k v )`); `: ${$::=3}`
+  says `not an identifier: ` without the `$`, `: ${#::=3}` without the
+  `#`.
+- Found in review, already so on main: a read-only special (`typeset -r
+  0`, PS3, HISTSIZE) is hidden by a function's `local 0=y` where zsh says
+  `read-only variable: 0`; `typeset -i 0` is `invalid base` where zsh
+  takes the 0 as the base and lists the integers; `set` and `set +` list
+  no `! # $ * - ? @ ARGC` and others the expander answers, nor $COLUMNS,
+  $LINES, … (zsh does); `typeset -p` of a local `path` shows `-a path`,
+  zsh `-aT PATH path`; a function's `local -T X x` over a global tie of
+  the same names, then `unset x`, leaves the global pair mixed up (zsh
+  keeps it); a function's `local -T X x` then `unset X` removes both
+  names (zsh keeps them in place, unset, until the function ends: `typeset
+  -p X x` there prints nothing), and with `local -T Y x` over a global `-T
+  X x` jfsh's listing of x loses Y; under TYPESET_TO_UNSET `typeset X` on
+  a declared tie's scalar keeps `-T` (zsh shows `typeset X` while x stays
+  `-aT X x`); `local watch WATCH` is set where zsh -f, without zsh/watch,
+  has neither as a special (so leaves them unset under TYPESET_TO_UNSET);
+  `typeset -l s; s[1]=X` stores `x` (zsh `X`, lower-casing as it reads,
+  as for `-u` above); `unset WORDCHARS` (or another special jfsh doesn't
+  keep) then `${(AA)=WORDCHARS::=…}` says `can't change type` where zsh,
+  having it unset, says `attempt to assign array value to non-array`;
+  `typeset -a watch` is accepted (zsh -f: `can't change type of
+  autoloaded parameter`); `unset COLUMNS; typeset COLUMNS` (LINES,
+  WORDCHARS, WATCH, watch, FUNCNEST, KEYBOARD_HACK: zsh's always set,
+  jfsh doesn't keep them) sets it again where zsh leaves it unset; a named
+  reference to LANG takes an array (`typeset -n r=LANG; r=(a b)`: the
+  refusal looks at the name written, unconfirmed against zsh master);
+  `typeset LINES COLUMNS` prints nothing (zsh
+  shows `LINES=0`: jfsh keeps neither), `typeset -i COLUMNS=(1)` says
+  `inconsistent type for assignment` (zsh `can't assign array value to
+  non-array`); with `local -h IFS` an unset IFS still splits as zsh's
+  ($IFS's own) where zsh's `${(AA)=IFS::=a b}` makes the local an
+  association; `${(t)TERM}` after a function's `typeset -h TERM` (or
+  `-hT TERM t`) shows `scalar-local-special` (zsh `scalar-local-hide`,
+  `scalar-local-tied-hide`); a type change keeps -h (zsh drops it:
+  `typeset -h LANG; typeset -i LANG=3` is `integer-local` there,
+  `integer-local-hide` in jfsh); a function's `typeset -T FOO foo=(a b);
+  unset foo` leaves FOO unset (zsh `${+FOO} ${+foo}` is `0 1`; at top
+  level both give `0 0`); `typeset -p1` of a tie prints the array on one
+  line (zsh one element a line).
+
 **Tests**
 - `tests/coproc_test.cpp`, `tests/fdalloc_test.cpp` (19a), `tests/async_trap_test.cpp`
-  (19b), `tests/nameref_test.cpp` (19c).
+  (19b), `tests/nameref_test.cpp` (19c), `tests/typeset_m19d_test.cpp` (19d).
 
 ### M20. zsh compatibility corpus, CI, packaging
 
