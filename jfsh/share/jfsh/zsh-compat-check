@@ -155,10 +155,13 @@ for file in $files; do
     if [[ $line == (#b)(|*[\;\&\|\(\{[:space:]])(typeset|local|declare)[[:space:]]##(-[[:alnum:]]#n[[:alnum:]]#)([[:space:]]*|) ]]; then
       report $file $lineno unsupported "$match[2] -n: named references are not supported yet"
     fi
+    # jfsh's zcompile writes its own wordcode, over zsh's file of the same
+    # name; a .zwc file zsh wrote is passed over for its source (or not
+    # read, with none).
     if [[ $line == (|*[\;\&\|\(\{[:space:]])zcompile([[:space:]]*|) ]]; then
-      report $file $lineno unsupported 'zcompile: there are no compiled (.zwc) files; the sources are read'
+      report $file $lineno 'no effect' "zcompile: jfsh writes its own .zwc format, replacing zsh's file of that name (zsh reads the source until it compiles again)"
     elif [[ $line == *.zwc* ]]; then
-      report $file $lineno unsupported '.zwc: compiled files are not read'
+      report $file $lineno 'no effect' ".zwc: only jfsh's own zcompile's files are read, zsh's are passed over"
     fi
     # setopt/unsetopt NAME…, `set -o NAME` and zmodload MODULE…: each
     # command in the line, its words up to the next separator.

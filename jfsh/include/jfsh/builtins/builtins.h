@@ -125,6 +125,8 @@ int builtin_getln     (vec<str>&, ExecContext&);
 // pushln: `print -nz`, its arguments all words (zsh's bin_print as pushln).
 int builtin_pushln    (vec<str>&, ExecContext&);
 int builtin_source    (vec<str>&, ExecContext&);
+// zcompile: writes and lists .zwc files (exec/zwc.cpp).
+int builtin_zcompile  (vec<str>&, ExecContext&);
 int builtin_hash      (vec<str>&, ExecContext&);
 int builtin_rehash    (vec<str>&, ExecContext&);
 int builtin_pwd       (vec<str>&, ExecContext&);

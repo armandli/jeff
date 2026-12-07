@@ -75,11 +75,16 @@ opt<str> zdotdir(ExecContext& ctx) {
   return s::nullopt;
 }
 
-// Sources `path` when it can be read, as zsh's source() does: a missing
-// startup file is no error.  Returns false once the shell is exiting.
+// Sources `path` when it can be read, or when there is a `path.zwc`
+// (zsh's source() tries try_source_file first): a missing startup file is
+// no error.  Returns false once the shell is exiting.
 bool source_if_exists(Executor& ex, const str& path) {
   struct stat st{};
-  if (::stat(path.c_str(), &st) != 0 or S_ISDIR(st.st_mode)) return true;
+  if (::stat(path.c_str(), &st) != 0) {
+    if (::stat((path + ".zwc").c_str(), &st) != 0) return true;
+  } else if (S_ISDIR(st.st_mode)) {
+    return true;
+  }
   ex.source_file(path, {}, path, /*startup=*/true);
   return not ex.context().exiting;
 }

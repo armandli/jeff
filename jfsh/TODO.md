@@ -2916,6 +2916,120 @@ only for a command with redirections (a 200,000-iteration loop is 2.39 s on main
 the branch, zsh 2.20 s). Rows in `ModulesM10Review.FailedAutoloads`. Counts: m10rv7
 (a1–a7, 331 probes, -m) 0 regressions; m10rv4–6 0 regressions, unchanged; table.py 82/82; r6.py as round 6; M7 1,652 probes, 0 regressions, 21 fixed. The remaining m10rv7 differences are the Still open items below and assignments in a forked command's redirection (`> ${x::=f}`) staying in the parent.
 
+**M10z — done** (branch `jfsh-m10z-zcompile`): `zcompile` and `.zwc` files, as
+zsh 5.9's dump files (Src/parse.c), in src/exec/zwc.cpp and include/jfsh/exec/zwc.h.
+- `zcompile [-U] [-z|-k] [-R|-M] file [name …]`, `-c`/`-a` [`-m`] from the shell's
+  functions and `-t file [name …]`: bin_zcompile's option checks and messages ("illegal
+  combination of options", "too few arguments", "functions will use zsh style
+  autoloading"), build_dump (`zcompile file` writes `file.zwc`, a `.zwc` name alone
+  gives `name.zwc.zwc`; `-k`/`-z` among the files change the style of those after;
+  "can't open file", "can't read file" after the parse error at the file's line, "can't
+  write zwc file"; the old file is unlinked first, the new one is 0444 and removed again
+  on an error), build_cur_dump/cur_add_func ("no functions", "unknown function", "bad
+  pattern", "function is not loaded", "function is already loaded", "can't load
+  function"; a ksh-style autoload loaded but not run is stored ksh style, an autoloaded
+  one is its file, parsed with its `-U`), and the `-t` listing (`zwc file (read|mapped)
+  for VERSION`, the names as given; with names, status 1 when one is missing).  Aliases
+  are expanded at compile time unless `-U`.
+- Reading back: zsh's getfpfunc/try_dump_file for each `$fpath` element (an element
+  ending in `.zwc`, else the digest `dir.zwc` when it is as new as `dir/name` and
+  `dir/name.zwc`, then `dir/name.zwc` when as new as `dir/name`; the same second counts
+  as newer), also for `autoload /dir/name`; the style recorded with `-k`/`-z` comes
+  before KSH_AUTOLOAD and autoload's `-k`/`-z`, a file of just `name() { … }` still
+  defines the function.  `.`/`source` and the startup files run `file.zwc` when it is as
+  new as `file` (try_source_file), as a whole, in eval context `filecode`; a path with a
+  slash may name only the `.zwc`.  `autoload -w file[.zwc]` marks each function in it for
+  autoloading as a new function (a defined one too) with the flags given, loaded at once
+  with `+X` (dump_autoload); its errors are zsh's.
+- Format (decision for this milestone): zsh's header layout, so each shell refuses the
+  other's files cleanly (FD_MAGIC, the flags/other word, a 40-byte version field, then
+  zsh's per-function descriptions: start, len, npats 0, strs, hlen, flags | name tail
+  << 2, the name padded to a word), then jfsh's own serialized `CompiledProgram` per
+  function (word count, string count, line_base, a redir_body flag, an FNV-1a checksum;
+  the wordcode, its line map, the string lengths and bytes), in the writer's byte order
+  only (the "other" offset points at the end).  The version string is
+  `jfsh-<PROJECT_VERSION>-zwc<ZWC_FORMAT>-<hash>` (e.g. `jfsh-0.1.0-zwc1-bf0921d4`): the
+  hash is the first 8 hex digits of a SHA-256 over the files that define the wordcode
+  and its serialization (core/wordcode.h, parser/parser.h, parser.cpp, exec/zwc.h,
+  zwc.cpp; CMake's JFSH_ZWC_LAYOUT_FILES, configure dependencies, defined for zwc.cpp
+  alone), so any build that changes them refuses older files even if ZWC_FORMAT
+  wasn't raised; `Zcompile.SerializedFormIsStable` is a golden check of the bytes.  Messages and `-t` show a jfsh version as it is and zsh's as `zsh-5.9`:
+  `zwc file has wrong version (zsh-5.9): f.zwc` for `-t`/`-w`, silently passed over for
+  the source in fpath and `.` lookups (zsh's own and compinit's `.zwc` files keep
+  working next to their sources); zsh reports jfsh's as `wrong version
+  (zsh-jfsh-0.1.0-zwc1)`.  Every offset and length is checked against the file (header
+  entries, name NULs and tails, body bounds, string lengths, trailing padding, npats and
+  strs against the body), opcodes must be known, string indexes in range and the
+  program have the parser's layout: a verifier walks wordcode.h's grammar (each list,
+  sublist and compound skip, pipeline count, argc, WC_WORDS and typeset count inside
+  its construct, the operands that are strings WC_STRING, redirection types known, a
+  `for`/`select`/named function with at least one name, a typeset with its command
+  name first, compound commands nested at most 2500 deep (counted once per construct;
+  zcompile says "can't write zwc file" rather than write what would be refused, and
+  jfsh itself runs out of stack from a source nested about 4000 deep), `[[ ]]` trees
+  walked without recursion as the executor does); the checksum catches what was cut
+  short, overwritten or bit-flipped.
+  A damaged file is "invalid zwc file" to `-t`/`-w` and passed over by the lookups.
+  Headers are cached by path with the file's dev, inode, size, mtime and ctime, a
+  name index for lookups, and the body read through the same fd (2000 functions from
+  one digest: 0.04 s, as from their files).
+- Tests: `Zcompile.*` in tests/zcompile_test.cpp (options, listing, write errors,
+  source, digests, per-function files, styles, `-c`/`-a`/`-m`, `-U`, a round trip of
+  every construct through autoload and `.` compared with the source, `autoload -w`,
+  zsh's and later versions' files, serialization, and files cut at every length, with
+  bytes changed and of random bytes; words changed with the checksum made again, the
+  structure check over zsh's whole function library, a golden serialization, startup
+  files that are only their `.zwc`, `autoload -w` of a TRAPxxx, `autoload /name`).
+  zsh-compat-check reports `zcompile` as "no effect" (jfsh's format replaces zsh's file
+  of that name) and a `.zwc` elsewhere too (zsh's files are passed over).  Compared with zsh 5.9
+  on 18 scenario scripts (about 150 commands) run by both shells: the same but for the
+  hash-table order of `-c`/`-m`, a pre-existing parser difference (`echo (` is a parse
+  error in jfsh, a bad pattern at run time in zsh), and the startup files' pre-existing
+  `$ZSH_EVAL_CONTEXT` (`toplevel:filecode` where zsh has `filecode`, as for `file`).
+- Different from zsh on purpose: `zcompile -c` of `f() { … } > file` keeps the
+  redirections (zsh's dupeprog of the body loses them); see Still open for the rest.
+
+**M10z review fixes, round 1.** Startup files are read when only their `.zwc` exists
+(source_if_exists, as zsh's source() tries try_source_file first); the structure check
+above (a `.zwc` with one word changed and its checksum made again crashed jfsh with
+SIGBUS) and load_autoload's `name() { … }` check reading code[4]/[5] only when they are
+WC_WORDS and WC_STRING; the layout hash in the version string; `autoload -w` doesn't
+make a TRAPxxx the trap (dump_autoload has no settrap); `autoload /name` looks in `/`
+and `/.zwc`, not `.zwc` in the current directory; headers cached (above);
+zsh-compat-check notes `zcompile`.
+
+**M10z review fixes, round 2.** The structure check took a `for`/`select` with no names
+(`WC_WORDS(0)`, which the parser never writes): `select` read `names[0]` of an empty
+vector, `for` stepped by 0 and never ended.  Names are now required, and an audit of what
+the executor assumes of what it reads found two more: a typeset's command name (first
+item, a string) and a named function's names; pipeline stages, case arms and patterns,
+`if` branches, cond operands and redirections are taken in any number, and arbitrary
+strings are what source text gives anyway.  `wc_pipe_stderr` (and the parser's `|&`
+mask) no longer shift by 32 or more for a pipeline of more than 19 stages.  Nesting is
+counted once per compound command (2500, was 1000 at two per level, so 500 nested
+`{ }` from a `.zwc` were refused), and zcompile refuses what wouldn't read back.
+`Zcompile.StructureIsChecked` now prints (function_text, program_text) and runs each
+mutant the check lets through (570) in a child with a 0.3 s limit: none dies of a
+signal; the 18 still running are loops the change made (`until false`, `while :`, a
+`for ((…))` step that doesn't advance).  `Zcompile.LoopsNeedNames` has the review's
+files.  The review's fuzz.py on an ASan+UBSan build (35,690 mutants of two programs):
+its 77 flagged runs are 65 such loops and 12 stack overflows from self-recursion the
+change made (`: () { … : … }`, a function calling itself), which overflow ASan's stack
+from source too (`f() { f }; f`); every one was checked by deparsing it.  hfuzz.py
+(708 header mutants and truncations): 0.  Under ASan the executor overflows its stack
+running 600 nested `{ }` from source as from a `.zwc` (not M10z's).
+
+**M10z review fixes, round 3** (tests only).  `Zcompile.NestingLimit`: 2500 nested
+`{ }` compile and run from the `.zwc` alone; 2501 give `can't write zwc file: d.zwc`,
+status 1, no file.  `Zcompile.FunctionsAndTypesetsNeedTheirNames`: a named function
+with `WC_WORDS(0)`, a typeset whose first item is an assignment and an empty typeset
+refused, each beside the program taken.  `Zcompile.LongPipelinesKeepTheirFirstStderrPipes`:
+25 stages with `|&` after the 1st and the 22nd, run, shown by `functions` and through
+a `.zwc` (the 22nd a plain `|`, as above), so a UBSan build sees the shift guard.
+StructureIsChecked's children are waited for each millisecond with `waitid(WNOWAIT)`,
+their process group killed before they are reaped (no recycled id signalled), 0.2 s
+each: 6 s, was 14.
+
 **Still open** (moved to follow-up work; not blocking M10 "done"):
 - Still different from zsh, on purpose or for want of the shell feature: modules are
   compiled in, so `module_path=()` doesn't stop `zmodload zsh/x` and a dlopen'd module
@@ -2929,11 +3043,17 @@ the branch, zsh 2.20 s). Rows in `ModulesM10Review.FailedAutoloads`. Counts: m10
   arrays such as `$reswords` follow zsh's order); PCRE2's error messages; a zstyle
   pattern with an unbalanced `(` isn't refused; zsh's messages from a function name
   their function (`f: Can't add module parameter …`).
-- **M10z — `zcompile`** (zsh's core builtin; the plan lists it with zsh/zutil and it
-  has been deferred since Phase 2a): `zcompile [-U] [-z|-k] [-R|-M] file [name …]`,
-  `-c`/`-m`/`-a` from the loaded functions, `-t` listing; `.zwc` read back by
-  `autoload` and `source`.  jfsh's compiled programs would need a stable on-disk
-  form first, so this is its own milestone.
+- M10z leftovers (see **M10z — done** above): `zcompile -c`/`-a`/`-m` take the
+  functions in name order where zsh walks its hash table (so with several errors
+  the first reported, and the order `-t` lists, can differ); `-M` records the flag
+  but the file is read, not mapped; the default `(mapped)` comes from jfsh's file
+  size, not zsh's; no copy in the other byte order is written.  Not M10z's, seen
+  while comparing: `autoload -X` at a script's top level is zsh's "invalid option(s)"
+  (status 1, the script goes on), jfsh's "bad autoload" (the script ends).  A
+  pipeline of more than 255 stages overflows WC_PIPE's 8-bit count in the parser
+  (zcompile refuses such a file, as it doesn't read back).  `|&` after a pipeline's
+  19th stage is a plain `|`, at run time and in `functions` (WC_PIPE has 19 mask bits;
+  zsh pipes stderr).  Both pre-existing.
 - The other core builtins jfsh lacks: zsh/compctl's `compcall` (`getln`, `pushln`,
   zsh/rlimits' `limit` and `unlimit` came in M18, `suspend` before), so its feature
   list and `$builtins` are short of it.  jfsh's own `_command_names`, `_directories`, `_files` and
@@ -3036,9 +3156,8 @@ is no `zstat` alias.)
   `zformat -f var spec args…` and `zformat -a var sep key=val…`;
   `zregexparse [-c] [-d] [-A arr] [-M arr] subject regex`;
   `zparseopts [-D] [-K] [-M] [-E] [-F] [-A arr] [-a arr] spec…` with
-  `name+=` / `name:` / `name:-` / `name::` forms. (`zcompile` is M10z, under Still
-  open; `is-at-least` is zsh's `$fpath` function.) Needed by compsys and every
-  non-trivial zsh script.
+  `name+=` / `name:` / `name:-` / `name::` forms. (`zcompile` is M10z, done; `is-at-least` is zsh's
+  `$fpath` function.) Needed by compsys and every non-trivial zsh script.
 - `zsh/system`: `syserror [-e var] [-p prefix] errno`, `sysopen -o flags
   -u fd file`, `sysread [-c count] [-i fd] [-o fd] [-s size] [-t secs]
   [name]`, `sysseek [-u fd] [-w start|end|current] offset`, `syswrite
@@ -7669,8 +7788,8 @@ PRIVILEGED, checked against zsh 5.9 (`zsh -f -c`, script files, `zsh -f
 - CHASE_LINKS: `~user` is the real path of the user's home (zsh's
   xsymlink, for a home that doesn't exist the real path of what does).
 - `autoload -w file` says zsh's `can't open zwc file: file.zwc` or, for a
-  file that exists, `invalid zwc file: …` (jfsh reads no wordcode), status
-  1.
+  file that exists, `invalid zwc file: …`, status 1 (since M10z it reads the
+  `.zwc` files jfsh's zcompile writes and marks their functions).
 - `zsystem flock` locks closed on exec (not `-e`) keep the last command
   from running in place (zsh's fdtable_flocks: `ExecContext::flock_fds`).
 - History: HIST_EXPIRE_DUPS_FIRST as zsh's putoldhistentryontop — when
@@ -7791,8 +7910,6 @@ PRIVILEGED, checked against zsh 5.9 (`zsh -f -c`, script files, `zsh -f
 - `time coproc …` is still a parse error (coproc is M19).
 - `read -p`, `print -p`, `read -u p`, `print -u p` with a coprocess and
   `typeset -n` namerefs: M19 (see "Builtins (left after 17a)").
-- `autoload -w` can't load `.zwc` files until there is a `zcompile`
-  (wordcode files); it only gives zsh's errors.
 - zsh_directory_name's `c` direction (completing `~[`) is left to the
   completion work.
 - `$REPORTTIME`/`$REPORTMEMORY` are looked up (two hash lookups) for each
@@ -7918,9 +8035,10 @@ the same corpus files run by both shells).
   jfsh (or zsh) script that scans `.zshrc` and the like (by default the
   zsh startup files in `${ZDOTDIR:-$HOME}`) and prints `FILE:LINE: KIND:
   what` and a summary: unsupported (coproc and `print -p`/`read -p`,
-  `typeset -n`, `zcompile` and `.zwc` files, `setopt` of an unknown
-  option, `zmodload` of a module jfsh doesn't have, what `jfsh -n` can't
-  parse) and no effect (CORRECT, CORRECT_ALL, TRAPS_ASYNC, POSIX_TRAPS,
+  `typeset -n`, `setopt` of an unknown option, `zmodload` of a module
+  jfsh doesn't have, what `jfsh -n` can't parse; `zcompile` and `.zwc`
+  files until M10z) and no effect (`.zwc` files since M10z: zsh's are
+  passed over; CORRECT, CORRECT_ALL, TRAPS_ASYNC, POSIX_TRAPS,
   POSIX_JOBS, AUTO_CONTINUE, AUTO_RESUME, only when turned on: `unsetopt
   correct` and `setopt no_auto_resume` are fine); each command of a line
   (its words as `${(Z+C+)}` reads them, so a `#` in quotes is no

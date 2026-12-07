@@ -90,6 +90,7 @@ void BuiltinTable::register_all() {
   add({"zmodload", builtin_zmodload,   BINF_NONE});
   add({"autoload", builtin_autoload,   BINF_NONE});
   add({"functions",builtin_functions,  BINF_NONE});
+  add({"zcompile", builtin_zcompile,   BINF_NONE});
   add({"whence",   builtin_whence,     BINF_NONE});
   add({"where",    builtin_where,      BINF_NONE});
   add({"ttyctl",   builtin_ttyctl,     BINF_NONE});
