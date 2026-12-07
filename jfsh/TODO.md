@@ -8387,7 +8387,7 @@ use.
   - the first word is a builtin, function, alias or `PATH` executable;
   - or the line contains shell syntax (pipes, redirections, assignments).
   The Python side already has a "known-command cascade"; mirror it.
-- **Heuristic router:** stop shelling out to `zsh -n` through `system()` (bug B42). Once
+- **Heuristic router:** stop shelling out to `zsh -n` through `system()` (bugs B42, B66). Once
   jfsh's own parser works, use `Parser` in syntax-check mode.
 - **Recovery and failure handling:**
   - a manual override: a prefix to force each verdict (e.g. `,question` → agent and
@@ -8480,6 +8480,7 @@ Severity:
 |---|---|---|---|
 | B10 | `src/lexer/lexer.cpp:192` | Fd-number prefixes are not part of the redirection: `2>&1` lexes as word `2`, redir `>&`, word `1`, so `2` becomes a command argument. | code reading |
 | B13 | `src/core/params.cpp:83` | Shell assignments now go through `set_scalar`, which updates the right scope and enforces readonly. The lower-level `assign()` still writes into the innermost scope, ignores `PM_READONLY`, and with `flags` 0 makes the parameter `PM_SCALAR` even for an integer or array value; `typeset`/`local`/`export` (M7) must not use it for plain updates. | code reading |
+| B66 | `src/router/router.cpp:22`, `src/main.cpp:670` | A router check that couldn't run is read as "not shell", so ordinary commands go to the agent. When fds run out (an interactive shell at `ulimit -n` 12–13 with fds 3–9 in use), `HeuristicRouter`'s `system("zsh -n -c …")` fails (-1, or 127 from the shell it started), and every result other than 0 becomes `Agent`. At 12, `sleep .1 &` prints `jfsh: agent error: model 'llama3' not found`. At 13 the agent's libressl prints `Auto configuration failed` and calls `exit(1)`, which ends the interactive shell; zsh survives. Fix: route to `Run` when the check could not run (`system` returning -1, or 127 / a signal from the child) and when a model backend errors, and only route to `Agent` on a real "not shell" verdict. B42's in-process `Parser` check would remove the fork altogether. | M19a review round 6 (pty probe, `scratchpad/rv19f/pp3.py`) |
 | B44 | `src/main.cpp:134`, `src/agent/provider.cpp:30` | `ProviderConfig::from_env()` picks the default model **before** `--provider` is applied, so `--provider anthropic` with no `--llm-model` sends `llama3` to Anthropic. An unknown `JFSH_PROVIDER` leaves the kind at its default silently. | code reading |
 
 ### Medium
