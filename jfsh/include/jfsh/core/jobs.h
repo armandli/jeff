@@ -13,6 +13,7 @@
 #include <termios.h>
 
 #include <algorithm>
+#include <deque>
 #include <functional>
 #include <optional>
 #include <string>
@@ -106,6 +107,9 @@ struct Job {
   Pid            super_pid    = 0;
   int            super_status = -1;   // its wait status, if it ended first
   int            sub_slot     = 0;    // the slot the job had (JOB_SUBSLOT)
+  // Which job this is, whatever slot, group or processes it has now: set
+  // by alloc, never reused (a wait looks for it again after traps).
+  s::uint32_t    serial       = 0;
   JobStatus      status  = JobStatus::Running;
   bool           has_tmodes = false;
 
@@ -166,6 +170,7 @@ struct JobTable {
     mRemembered.clear();
     mChildEvents = 0;
     mHeld.clear();
+    mExpected.clear();
     mSubshell = false;
   }
   // A forked subshell's table, as zsh's clearjobtab leaves it: no jobs,
@@ -177,6 +182,7 @@ struct JobTable {
     mRemembered.clear();
     mChildEvents = 0;
     mHeld.clear();
+    mExpected.clear();
     mSubshell = true;
   }
   // A copy of the table shows a job a forked shell goes on after as zsh's
@@ -258,7 +264,6 @@ struct JobTable {
   // Live job ids in ascending order.
   vec<int> ids() const;
 
-  int stopped_count() const noexcept;
   int running_count() const noexcept;
 
   // Exit statuses of finished background processes, so `wait $!` works
@@ -299,13 +304,16 @@ protected:
   void spawned(int id) noexcept;
 
 private:
-  vec<Job> mTable;    // sparse array indexed by job_id (slot 0 unused)
+  // Sparse, indexed by job_id (slot 0 unused).  A deque: a job a trap
+  // starts while the shell waits for another doesn't move that one.
+  s::deque<Job> mTable;
   vec<s::pair<Pid,   int>> mRemembered;
   vec<int> mHeld;     // reserve's slots, innermost last
   vec<Pid> mExpected;  // see expect
   int      mCurrent  = 0;
   int      mPrevious = 0;
   int      mChildEvents = 0;   // see take_child_events
+  s::uint32_t mSerials = 0;    // the last Job::serial given
   bool     mSubshell = false;  // see enter_subshell
 };
 

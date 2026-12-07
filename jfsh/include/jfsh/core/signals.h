@@ -265,6 +265,29 @@ struct SignalManager {
   // through (zsh's sigsuspend waits with none blocked): a default one ends
   // the subshell, though the children it forked keep the block.
   void let_kept_through(bool on) const noexcept;
+  // zsh's signal_suspend: while the shell waits for a foreground command
+  // (not under TRAPS_ASYNC, SIGINT untrapped) SIGINT is held, through what
+  // the shell does as the wait wakes (a CHLD trap run then), so the
+  // command can decide first and the trap finishes; the outermost wait
+  // passes it on once that is done (an untrapped one then ends a shell
+  // without a handler for it).  Holds nest, as waits inside such a trap.
+  void hold_interrupt() noexcept {
+    if (mIntHolds++ == 0) mask_interrupt(SIG_BLOCK);
+  }
+  void pass_interrupt() noexcept {
+    if (mIntHolds != 1) return;
+    mask_interrupt(SIG_UNBLOCK);   // one held is delivered here
+    mask_interrupt(SIG_BLOCK);
+  }
+  void end_interrupt_hold() noexcept {
+    if (mIntHolds > 0 and --mIntHolds == 0) mask_interrupt(SIG_UNBLOCK);
+  }
+  // The `wait` builtin lets a held one through while it waits, even one a
+  // subshell keeps blocked (zsh's signal_suspend with wait_cmd suspends
+  // with none blocked); without a hold let_kept_through sees to it.
+  void let_interrupt_through(bool on) const noexcept {
+    if (mIntHolds > 0) block_interrupt(on ? SIG_UNBLOCK : SIG_BLOCK);
+  }
   // Acts on `sig` as its default disposition would: one that ends the
   // process does (SIGUSR1, SIGTERM …); one ignored by default does nothing.
   void raise_default(int sig) noexcept;
@@ -345,6 +368,17 @@ protected:
   // lets it through again, as zsh's.
   void unblock(int sig) noexcept;
   void open_self_pipe() noexcept;
+  // Blocks or unblocks SIGINT, unless a subshell keeps it blocked
+  // (mKeepBlocked).
+  void mask_interrupt(int how) const noexcept {
+    if (not sigismember(&mKeepBlocked, SIGINT)) block_interrupt(how);
+  }
+  static void block_interrupt(int how) noexcept {
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGINT);
+    ::sigprocmask(how, &set, nullptr);
+  }
 
 private:
   SignalTable    mTraps;
@@ -356,6 +390,7 @@ private:
   Pid            mOrigPgid     = -1;   // the group the shell was started in
   s::atomic<s::uint32_t> mArrivals{0};  // signals caught, ever (note)
   s::uint32_t    mSeen = 0;              // mArrivals at the last wait_or_signal
+  s::uint32_t    mIntHolds = 0;          // hold_interrupt … end_interrupt_hold
   // Blocked in this process and its children: a subshell forked while a
   // trap for the signal ran (child_reset).
   sigset_t       mKeepBlocked{};

@@ -84,6 +84,13 @@ struct LoopState {
   // from the signal handler): the history is saved and the EXIT trap
   // runs, but no logout files and no zshexit hook.
   bool            exit_in_editor = false;
+  // zsh's stopmsg: CHECK_JOBS warned (or `jobs` ran), so an exit goes
+  // ahead until two command lines have started (exit_refused sets 2, the
+  // REPL takes one off as each line starts).
+  s::uint8_t      stop_msg = 0;
+  // The shell is leaving (zsh's shell_exiting -1): the logout files, the
+  // EXIT trap and zshexit run, and an `exit` there isn't checked.
+  bool            shell_exiting = false;
 };
 
 // Where modules hook into the running shell (M11).  Each hook is tagged
@@ -278,13 +285,15 @@ struct ExecContext {
   // Counts the function bodies, evals and sourced files run: a `! f` whose
   // f ran commands is not exempt from ERR_EXIT and ZERR, as in zsh 5.9.
   s::uint64_t code_runs = 0;
-  bool ran_jobs    = false; // `jobs` ran (lets exit go on with stopped jobs)
   // The parameters only a shell started in zsh's emulation has (zsh's
   // special_params after its sh ones): $argv, $ARGC, $status, $pipestatus,
   // $HISTCHARS, $prompt and $PROMPT…, $MANPATH, and the arrays tied to
   // $PATH, $FPATH, $CDPATH, …; an `sh` or `ksh` has those as plain colon
   // lists.  Set by main() before the parameters are made.
   bool zsh_params  = true;
+  // That job is one inside a command the shell runs itself, not timed
+  // (zsh's STAT_NOPRINT): CHECK_JOBS doesn't count it.
+  bool waiting_noprint = false;
   int  waiting_jid = 0;    // the job wait_foreground_job waits for
 
   HashTable<ProgRef> functions{};  // shell functions: name → body
@@ -727,6 +736,8 @@ struct Executor {
   // the rest of that command once the job is done, as one job with it
   // (its superjob).
   bool stops_inside() const noexcept;
+  // The pipeline being run is inside another one (zsh's pline_level).
+  bool nested_pipeline() const noexcept { return mPlineDepth > 1; }
   // Forks that shell (zsh's execpline): true in the shell, which records
   // it on job `jid`; false in the forked one, which, continued, goes on
   // as a subshell without job control and leaves once the top pipeline is
@@ -736,6 +747,10 @@ struct Executor {
   // for a command without one): the other jobs' processes are reaped,
   // and their changes reported (NOTIFY) with the CHLD trap run, at once.
   void background_changed(int fg_jid);
+  // The foreground job, a superjob, turned into its shell's job as the
+  // wait reaped its own processes (zsh's handle_sub): the CHLD trap runs
+  // for its subjob now, the other traps held as by background_changed.
+  void subjob_done();
   // What the shell does as a signal wakes a wait for foreground job
   // `fg_jid` (0: a command with no job): the traps that run while it waits
   // (TRAPS_ASYNC, or once a CHLD trap's own wait let them in), then the
@@ -743,9 +758,11 @@ struct Executor {
   void while_waiting(int fg_jid);
   // Around each wait for a foreground command: one that ends inside a
   // CHLD trap run during an outer wait lets the traps that trap held in,
-  // as zsh's unqueue_traps.
-  void begin_foreground_wait() noexcept;
-  void end_foreground_wait() noexcept;
+  // as zsh's unqueue_traps.  begin holds SIGINT for the wait unless
+  // TRAPS_ASYNC or an INT trap (SignalManager::hold_interrupt), and says
+  // whether it did, for end to let go.
+  bool begin_foreground_wait() noexcept;
+  void end_foreground_wait(bool held) noexcept;
   // Runs the trap for `sig` (a real or pseudo-signal), keeping $?.
   void run_trap(int sig);
   // After waiting for a command: drops a signal whose trap is running, as
@@ -1161,6 +1178,7 @@ private:
   bool           mReturnAfterCommand = false;   // see exec_simple
   bool           mSelfSignal  = false;   // handle_signals after `kill` to the shell
   bool           mHoldReleased = false;   // see end_foreground_wait
+  bool           mChildIntoTrap = false;  // see while_waiting
   bool           mParseFailed = false;   // exec_string hit a parse error (source)
   bool           mSimpleSublist = false;   // the sublist being run is WC_SUBLIST_SIMPLE
   bool           mTopReturn   = false;   // see take_top_return
@@ -1231,6 +1249,14 @@ Result<void> signal_job(const Job& job, int sig);
 // status, or 128 + the signal when a trapped signal (or Ctrl-C under job
 // control) interrupts the wait.
 int wait_background_process(ExecContext& ctx, int jid, s::size_t proc_index);
+
+// CHECK_JOBS as zsh's zexit runs checkjobs before an interactive shell with
+// job control exits: unless it warned since the line before last
+// (LoopState::stop_msg), the first job (by number) stopped, or with
+// CHECK_RUNNING_JOBS running, the one being waited for too (a trap's
+// `exit`), is warned of and the exit doesn't happen.  True then.  What
+// NO_NOTIFY left is reported first (zsh's scanjobs).
+bool exit_refused(ExecContext& ctx);
 
 // Sends SIGHUP to the running jobs an exiting interactive shell leaves
 // behind, unless NO_HUP or disowned; after a SIGHUP of its own, stopped

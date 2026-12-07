@@ -43,20 +43,45 @@ int wait_foreground_job(ExecContext& ctx, int jid, bool nested) {
   Job& j = found->get();
   auto& sig = ctx.signals;
   struct Waiting {
-    int&      jid;
-    int       outer;
-    Executor* ex;
     ~Waiting() {
-      jid = outer;
-      if (ex) ex->end_foreground_wait();
+      ctx.waiting_jid     = outer;
+      ctx.waiting_noprint = outer_noprint;
+      if (ctx.executor) ctx.executor->end_foreground_wait(held);
     }
-  } waiting{ctx.waiting_jid, s::exchange(ctx.waiting_jid, jid), ctx.executor};
-  if (ctx.executor) ctx.executor->begin_foreground_wait();
+
+    ExecContext& ctx;
+    int          outer;
+    bool         outer_noprint;
+    bool         held = false;   // begin_foreground_wait held SIGINT
+  } waiting{ctx, s::exchange(ctx.waiting_jid, jid), ctx.waiting_noprint};
+  ctx.waiting_noprint = ctx.executor and ctx.executor->nested_pipeline()
+                        and not (j.flags & JOB_TIMED);
+  if (ctx.executor) waiting.held = ctx.executor->begin_foreground_wait();
+
+  // A trap run meanwhile may report the job done and remove it (its
+  // `wait`, `jobs`): its status is lost then, $? left as it was (zsh's
+  // too), and `j` no longer looked at.  (A superjob's slot, group and
+  // processes change as its own job is done; its serial doesn't.)
+  auto gone = [&, serial = j.serial] {
+    auto now = ctx.jobs.get(jid);
+    return not now or now->get().serial != serial;
+  };
+  auto lost = [&] {
+    if (ctx.executor) ctx.executor->drop_trap_signals();
+    if (ctx.pipeline_pgid and ::kill(-ctx.pipeline_pgid, 0) == 0)
+      sig.give_terminal(ctx.pipeline_pgid);
+    else
+      sig.take_terminal();
+    return ctx.last_exit;
+  };
 
   sig.give_terminal(j.pgid);
 again:
   while (not j.settled()) {
     int status = 0;
+    // (A superjob whose own job is done, here or by a wait in a trap, runs
+    // the CHLD trap for it: subjob_done.)
+    bool super = j.super_pid > 0;
     sig.let_kept_through(true);
     pid_t pid = sig.wait_or_signal(wait_target(j), &status, WUNTRACED);
     sig.let_kept_through(false);
@@ -70,12 +95,18 @@ again:
           ctx.executor->while_waiting(jid);
           if (ctx.exiting and ctx.func_depth == 0 and not sig.pending(SIGHUP))
             return ctx.exit_val;
+          if (gone()) return lost();
+          if (super and j.super_pid == 0) {
+            ctx.executor->subjob_done();
+            if (gone()) return lost();
+          }
         }
         // Hung up: as zsh, the shell goes at once; the job is SIGHUPed with
         // the others on the way out (hangup_jobs).
         if (sig.pending(SIGHUP) and not sig.traps().trapped(SIGHUP)
             and sig.traps().get(SIGHUP).action != TrapAction::Ignore and ctx.executor) {
           ctx.executor->handle_signals();
+          if (gone()) return ctx.hangup and ctx.exiting ? 128 + SIGHUP : lost();
           if (ctx.hangup and ctx.exiting) {
             // The terminal stays the job's, so the hangup reaches it (even
             // under NO_HUP).  A job started inside a function is zsh's
@@ -95,6 +126,10 @@ again:
       break;
     }
     ctx.jobs.update(pid, status);
+    if (super and j.super_pid == 0 and ctx.executor) {
+      ctx.executor->subjob_done();
+      if (gone()) return lost();
+    }
   }
   if (ctx.executor) ctx.executor->drop_trap_signals();
   // Inside the last stage of a pipeline, which runs in the shell, the
@@ -283,7 +318,9 @@ int wait_background_process(ExecContext& ctx, int jid, s::size_t proc_index) {
     int status = 0;
     Pid target = p.pid;
     ctx.signals.let_kept_through(true);
+    ctx.signals.let_interrupt_through(true);
     pid_t pid = wait_child(-1, &status, jc ? WUNTRACED : 0);
+    ctx.signals.let_interrupt_through(false);
     ctx.signals.let_kept_through(false);
     if (pid < 0) {
       if (errno == EINTR) continue;
@@ -413,6 +450,27 @@ void print_shell_times(const ParamTable& params) {
   print_times(params, elapsed, ru, "shell");
   ::getrusage(RUSAGE_CHILDREN, &ru);
   print_times(params, elapsed, ru, "children");
+}
+
+bool exit_refused(ExecContext& ctx) {
+  if (ctx.hangup or ctx.loop.shell_exiting or ctx.loop.stop_msg > 0 or not ctx.opts.monitor())
+    return false;
+  // What NO_NOTIFY left is reported first (zsh's zexit runs scanjobs).
+  if (ctx.executor) ctx.executor->scan_jobs();
+  if (not ctx.signals.job_control() or not ctx.opts.get(OPT_CHECKJOBS)) return false;
+  // (The job waited for is no longer zsh's thisjob while a trap runs.)
+  bool running = ctx.opts.get(OPT_CHECKRUNNINGJOBS);
+  const Job* first = nullptr;
+  ctx.jobs.for_each([&](const Job& j) {
+    if (first or (j.flags & JOB_DISOWNED)) return;
+    bool waited = j.job_id == ctx.waiting_jid and not ctx.waiting_noprint;
+    if (j.is_stopped() or (running and j.is_running() and (j.is_async() or waited)))
+      first = &j;
+  });
+  if (not first) return false;
+  zwarn(first->is_stopped() ? "you have suspended jobs." : "you have running jobs.");
+  ctx.loop.stop_msg = 2;
+  return true;
 }
 
 int hangup_jobs(ExecContext& ctx) {

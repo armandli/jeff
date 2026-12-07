@@ -456,7 +456,10 @@ void SignalManager::raise_default(int sig) noexcept {
 }
 
 void SignalManager::let_kept_through(bool on) const noexcept {
-  if (mHaveKept) ::sigprocmask(on ? SIG_UNBLOCK : SIG_BLOCK, &mKeepBlocked, nullptr);
+  if (not mHaveKept) return;
+  sigset_t kept = mKeepBlocked;
+  if (mIntHolds > 0) sigdelset(&kept, SIGINT);   // held as it is
+  ::sigprocmask(on ? SIG_UNBLOCK : SIG_BLOCK, &kept, nullptr);
 }
 
 void SignalManager::unblock(int sig) noexcept {
@@ -706,6 +709,7 @@ sigset_t SignalManager::child_reset(ChildKind kind, bool keep_ignored,
   mJobControl  = false;
   mOrigPgid    = -1;
   mInteractive = false;
+  mIntHolds    = 0;   // (the child's mask is set from keep_blocked)
   if (keep_job_control) {
     // Its own group leads its jobs' terminal handovers.
     mShellPgid = ::getpgrp();

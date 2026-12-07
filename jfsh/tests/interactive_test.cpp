@@ -2056,3 +2056,194 @@ TEST(InteractiveM19b, JobsInSubshells) {
   sh.line("kill %1");
   EXPECT_TRUE(sh.expect("terminated  sleep 30\r\n")) << sh.out;
 }
+
+// ---- M19e ------------------------------------------------------------------
+
+namespace {
+
+// At the prompt a trap writes where the cursor is, and the line isn't
+// drawn again after it: typing goes on from there (zsh's handler).  After
+// a NOTIFY report the prompt is drawn again first (`% CHLD`).
+TEST(InteractiveM19e, TrapOutputAtThePromptGoesWhereTheCursorIs) {
+  Pty sh;
+  ASSERT_TRUE(sh.expect("% "));
+  sh.line("trap 'echo CHLD' CHLD");
+  ASSERT_TRUE(sh.expect("% ")) << sh.out;
+  sh.line("sleep 0 &");
+  EXPECT_TRUE(sh.expect("[1]  + done       sleep 0\r\n")) << sh.out;
+  ASSERT_TRUE(sh.expect("CHLD\r\n")) << sh.out;
+  sh.line("echo next");
+  EXPECT_TRUE(sh.expect("\nnext\r\n")) << sh.out;
+  EXPECT_NE(sh.out.find("done       sleep 0\r\n\r\x1b[J% CHLD\r\necho next"), std::string::npos)
+      << sh.out;
+  ASSERT_TRUE(sh.expect("% ")) << sh.out;
+  sh.line("trap - CHLD; trap 'print -n TR' USR1");
+  ASSERT_TRUE(sh.expect("% ")) << sh.out;
+  sh.send("abc");
+  ASSERT_TRUE(sh.expect("abc")) << sh.out;
+  ::kill(sh.pid, SIGUSR1);
+  EXPECT_TRUE(sh.expect("TR")) << sh.out;
+  sh.line("d");
+  EXPECT_TRUE(sh.expect("command not found: abcd\r\n")) << sh.out;
+  EXPECT_NE(sh.out.find("abcTRd"), std::string::npos) << sh.out;
+}
+
+// CHECK_JOBS as an `exit` runs (zsh's zexit): in a trap run while the
+// shell waits for a command, that command counts as a running job (zsh's
+// thisjob is the trap's own then); the warning is an error in the trap,
+// which ends, and the line goes on (rv19be/i2, i3).  An `exit` right
+// after goes ahead.
+TEST(InteractiveM19e, ExitInATrapChecksTheJobs) {
+  Pty sh;
+  ASSERT_TRUE(sh.expect("% "));
+  sh.line("trap 'echo chld-trap; exit 4' CHLD; (true) & /bin/sleep 1; echo after");
+  EXPECT_TRUE(sh.expect("chld-trap\r\njfsh: you have running jobs.\r\n")) << sh.out;
+  EXPECT_TRUE(sh.expect("after\r\n")) << sh.out;
+  sh.line("trap - CHLD; sleep 30 &");
+  ASSERT_TRUE(sh.expect("% ")) << sh.out;
+  sh.line("trap 'echo t; exit 4; echo in-trap' USR1; kill -USR1 $$; echo after $?");
+  EXPECT_TRUE(sh.expect("t\r\njfsh: you have running jobs.\r\nafter 0\r\n")) << sh.out;
+  EXPECT_EQ(sh.out.find("in-trap\r\n"), std::string::npos) << sh.out;
+  sh.line("exit");
+  int st = 0;
+  ASSERT_TRUE(sh.exits(st)) << sh.out;
+  EXPECT_NE(sh.out.find("jfsh: warning: 1 jobs SIGHUPed"), std::string::npos) << sh.out;
+}
+
+// The other ways CHECK_JOBS goes as zsh's: `jobs; exit` on one line
+// leaves, an `exit` in a function warns with the function's name and ends
+// the line, and `kill -CONT` makes a stopped job running at once (zsh's
+// killjb), so NO_CHECK_RUNNING_JOBS lets the exit go.
+TEST(InteractiveM19e, CheckJobsAsZsh) {
+  {
+    Pty sh;
+    ASSERT_TRUE(sh.expect("% "));
+    sh.line("sleep 30 &");
+    sh.line("f() { exit 3; echo inf }; f; echo after2");
+    EXPECT_TRUE(sh.expect("f: you have running jobs.\r\n")) << sh.out;
+    sh.line("echo $?");
+    EXPECT_TRUE(sh.expect("\r\n0\r\n")) << sh.out;
+    EXPECT_EQ(sh.out.find("after2\r\n"), std::string::npos) << sh.out;
+    sh.line("echo x");
+    ASSERT_TRUE(sh.expect("x\r\n")) << sh.out;
+    sh.line("jobs; exit");
+    int st = 0;
+    EXPECT_TRUE(sh.exits(st)) << sh.out;
+  }
+  Pty sh;
+  ASSERT_TRUE(sh.expect("% "));
+  sh.line("sleep 30 &");
+  sh.line("kill -STOP %1");
+  EXPECT_TRUE(sh.expect("suspended (signal)  sleep 30\r\n")) << sh.out;
+  sh.line("setopt nocheckrunningjobs; kill -CONT %1; exit");
+  int st = 0;
+  EXPECT_TRUE(sh.exits(st)) << sh.out;
+  EXPECT_EQ(sh.out.find("you have suspended jobs"), std::string::npos) << sh.out;
+  // An `exit` in the EXIT trap or zshexit, once the shell is leaving,
+  // isn't checked, and gives the status (review round 2).
+  for (const char* line : {"trap '/bin/sleep 1 >/dev/null & exit 5' EXIT",
+                           "zshexit() { /bin/sleep 1 >/dev/null & exit 5 }"}) {
+    Pty ex;
+    ASSERT_TRUE(ex.expect("% "));
+    ex.line(line);
+    ex.line("exit 2");
+    ASSERT_TRUE(ex.exits(st)) << ex.out;
+    EXPECT_TRUE(WIFEXITED(st) and WEXITSTATUS(st) == 5) << ex.out;
+    EXPECT_EQ(ex.out.find("running jobs"), std::string::npos) << ex.out;
+  }
+  // What NO_NOTIFY left is reported as the shell exits (zsh's zexit runs
+  // scanjobs; review round 1).
+  Pty nn;
+  ASSERT_TRUE(nn.expect("% "));
+  nn.line("setopt nonotify");
+  nn.line("sleep 0 &");
+  ASSERT_TRUE(nn.expect("[1] ")) << nn.out;
+  nn.pump(300ms);
+  nn.line("exit");
+  EXPECT_TRUE(nn.exits(st)) << nn.out;
+  EXPECT_NE(nn.out.find("[1]  + done       sleep 0\r\n"), std::string::npos) << nn.out;
+}
+
+// The CHLD trap runs as a superjob's own job is done (its subjob, never
+// the job in the foreground): resumed with `fg`, before the rest of the
+// command goes on; and as ^C kills it there.
+TEST(InteractiveM19e, ChldTrapForASuperjobsOwnJob) {
+  Pty sh;
+  ASSERT_TRUE(sh.expect("% "));
+  sh.line("trap 'echo CHLD' CHLD");
+  sh.line("for i in 1 2; do /bin/sleep 1; echo i$i; done");
+  ASSERT_TRUE(sh.key_until("\x1a", "jfsh: suspended  /bin/sleep 1\r\n")) << sh.out;
+  sh.line("fg");
+  EXPECT_TRUE(sh.expect("continued  /bin/sleep 1\r\nCHLD\r\ni1\r\ni2\r\n")) << sh.out;
+  ASSERT_TRUE(sh.expect("% ")) << sh.out;
+  sh.line("for i in 1 2; do /bin/sleep 5; done");
+  ASSERT_TRUE(sh.key_until("\x1a", "jfsh: suspended  /bin/sleep 5\r\n")) << sh.out;
+  sh.line("fg");
+  ASSERT_TRUE(sh.expect("continued  /bin/sleep 5\r\n")) << sh.out;
+  sh.pump(300ms);
+  sh.send("\x03");
+  EXPECT_TRUE(sh.expect("CHLD\r\n")) << sh.out;
+  sh.line("echo st=$?");
+  EXPECT_TRUE(sh.expect("st=130\r\n")) << sh.out;
+  // Its own job done while a trap's wait runs: `fg` goes on waiting for
+  // the rest (review round 2, rv19eb/g5); and under TRAPS_ASYNC the CHLD
+  // trap runs for it then too, inside the USR1 trap.
+  sh.line("for i in 1 2; do /bin/sleep 1; echo i$i; done");
+  ASSERT_TRUE(sh.key_until("\x1a", "jfsh: suspended  /bin/sleep 1\r\n")) << sh.out;
+  sh.line("trap 'trap - CHLD; echo T; /bin/sleep 0.9; echo T-end' CHLD; { /bin/sleep 0.2 } & "
+          "fg %1; echo after-fg $?");
+  EXPECT_TRUE(sh.expect("T\r\ni1\r\nT-end\r\ni2\r\nafter-fg 0\r\n")) << sh.out;
+  sh.line("for i in 1 2; do /bin/sleep 1; echo j$i; done");
+  ASSERT_TRUE(sh.key_until("\x1a", "jfsh: suspended  /bin/sleep 1\r\n")) << sh.out;
+  sh.line("setopt trapsasync; trap 'echo C' CHLD; trap 'echo U; /bin/sleep 0.9; echo U-end' "
+          "USR1; { /bin/sleep 0.2; kill -USR1 $$ } & fg %1; echo after-fg $?");
+  EXPECT_TRUE(sh.expect("U\r\n")) << sh.out;
+  EXPECT_TRUE(sh.expect("C\r\nC\r\nj1\r\nU-end\r\nj2\r\nafter-fg 0\r\n")) << sh.out;
+}
+
+// `${x?}`, an error that ends more than the command (zsh's ERRFLAG_HARD),
+// ends the line around a trap too, and only that line: the next one runs
+// (it was dropped, the error left set).
+TEST(InteractiveM19e, HardErrorsEndOnlyTheirLine) {
+  Pty sh;
+  ASSERT_TRUE(sh.expect("% "));
+  sh.line(": ${x?boom}; echo no");
+  EXPECT_TRUE(sh.expect("x: boom\r\n")) << sh.out;
+  sh.line("echo hello");
+  EXPECT_TRUE(sh.expect("hello\r\n")) << sh.out;
+  sh.line("trap ': ${x?boom}' USR1; kill -USR1 $$; echo after");
+  EXPECT_TRUE(sh.expect("x: boom\r\n")) << sh.out;
+  sh.line("echo hello2");
+  EXPECT_TRUE(sh.expect("hello2\r\n")) << sh.out;
+  EXPECT_EQ(sh.out.find("after\r\n"), std::string::npos) << sh.out;
+  EXPECT_EQ(sh.out.find("no\r\n"), std::string::npos) << sh.out;
+  // The trap run at an idle prompt: the error's line is its own, and the
+  // next line runs (review round 1).
+  ASSERT_TRUE(sh.expect("% ")) << sh.out;
+  sh.pump(200ms);
+  ::kill(sh.pid, SIGUSR1);
+  ASSERT_TRUE(sh.expect("x: boom\r\n")) << sh.out;
+  sh.line("echo after1");
+  EXPECT_TRUE(sh.expect("\nafter1\r\n")) << sh.out;
+  EXPECT_EQ(sh.out.find("x: boom\r\n\r\n"), std::string::npos) << sh.out;
+}
+
+// The current job after a superjob put in the background is done: `kill`
+// first moves the mark off a job that is gone (zsh's setcurjob in
+// bin_kill), so the killed job is `+` (rv19bc/p16).
+TEST(InteractiveM19e, CurrentJobAfterABackgroundSuperjob) {
+  Pty sh;
+  ASSERT_TRUE(sh.expect("% "));
+  sh.line("sleep 20 &");
+  sh.line("sleep 1 | for i in 1 2; do sleep 1; done");
+  ASSERT_TRUE(sh.key_until("\x1a", "jfsh: suspended  sleep 1\r\n")) << sh.out;
+  sh.line("bg");
+  EXPECT_TRUE(sh.expect("[2]  - continued  sleep 1\r\n")) << sh.out;
+  sh.line("wait %2; echo st=$?");
+  EXPECT_TRUE(sh.expect("[2]  + done       sleep 1 | for i in 1 2; do; sleep 1; done\r\n"
+                        "st=0\r\n")) << sh.out;
+  sh.line("kill -9 %1");
+  EXPECT_TRUE(sh.expect("[1]  + killed     sleep 20\r\n")) << sh.out;
+}
+
+}  // namespace

@@ -144,7 +144,7 @@ TEST(AsyncTrapM19b, TrapsAsyncDuringAForegroundCommand) {
 }
 
 // `jfsh -f file` for a script `text`, with the same bound as run_jfsh;
-// `rc` gets its exit status.
+// `rc` gets its exit status (128 + the signal for one that killed it).
 std::string run_jfsh_script(const std::string& text, int& rc) {
   Fifo f;
   std::string file = (f.dir / "script").string();
@@ -152,8 +152,9 @@ std::string run_jfsh_script(const std::string& text, int& rc) {
     std::fputs(text.c_str(), out);
     std::fclose(out);
   }
+  // (A shell a signal killed: 128 + the signal, as a shell reports it.)
   std::string cmd = "perl -e 'setpgrp; $SIG{ALRM} = sub { kill 9, -$$ }; alarm 10; "
-                    "exit(system(@ARGV) >> 8)' "
+                    "my $r = system @ARGV; exit($r & 127 ? 128 + ($r & 127) : $r >> 8)' "
                   + std::string(JFSH_BINARY) + " --norouter -f " + file + " 2>&1 </dev/null";
   std::FILE* p = ::popen(cmd.c_str(), "r");
   if (not p) return {};
@@ -300,6 +301,139 @@ TEST(AsyncTrapM19b, ReadTimeoutGoesOnAfterTheChldTrap) {
   EXPECT_EQ(run_jfsh("trap \"echo chld\" CHLD; trap \"echo usr1\" USR1; exec 3< <(sleep 3); "
                      "sleep 0.1 & { sleep 0.4; kill -USR1 $$ } & read -t 2 x <&3; echo read=$?"),
             "usr1\nchld\nread=1\n");
+}
+
+// ---- M19e ------------------------------------------------------------------
+
+// Seconds since `t0`.
+double since(std::chrono::steady_clock::time_point t0) {
+  return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+}
+
+// An untrapped SIGINT that comes while the shell waits for a foreground
+// command waits for it (zsh's signal_suspend holds it), and for a CHLD
+// trap that runs meanwhile, which finishes; then a shell without a
+// handler for it dies of it.  Not under TRAPS_ASYNC, nor with an INT
+// trap (rv19bd/s.sh).
+TEST(AsyncTrapM19e, InterruptWaitsForTheCommandAndTheChldTrap) {
+  int rc = 0;
+  auto t0 = std::chrono::steady_clock::now();
+  std::string out = run_jfsh_script(
+      "{ /bin/sleep 0.2; kill -INT $$; /bin/sleep 2 } >/dev/null 2>&1 &\n/bin/sleep 1\n"
+      "echo after\n", rc);
+  EXPECT_GE(since(t0), 0.9) << out;
+  EXPECT_LT(since(t0), 1.8) << out;
+  EXPECT_EQ(out, "");
+  EXPECT_EQ(rc, 128 + SIGINT);
+  t0  = std::chrono::steady_clock::now();
+  out = run_jfsh_script(
+      "{ /bin/sleep 0.2; kill -INT $$; /bin/sleep 2 } >/dev/null 2>&1 &\n"
+      "/bin/sleep 1 | /bin/sleep 1\necho after\n", rc);
+  EXPECT_GE(since(t0), 0.9) << out;
+  EXPECT_EQ(rc, 128 + SIGINT) << out;
+  out = run_jfsh_script(
+      "typeset -F1 SECONDS\n"
+      "trap 'echo chld; while (( SECONDS < 1 )); do :; done; echo chld-end' CHLD\n"
+      "{ /bin/sleep 0.1 } &\n{ /bin/sleep 0.3; kill -INT $$ } &\n/bin/sleep 3 >/dev/null 2>&1\n"
+      "echo fg-done\n", rc);
+  EXPECT_EQ(out, "chld\nchld-end\n");
+  EXPECT_EQ(rc, 128 + SIGINT);
+  t0  = std::chrono::steady_clock::now();
+  out = run_jfsh_script("setopt trapsasync\n"
+                        "{ /bin/sleep 0.2; kill -INT $$; /bin/sleep 2 } >/dev/null 2>&1 &\n"
+                        "/bin/sleep 1 >/dev/null 2>&1\necho after\n", rc);
+  EXPECT_LT(since(t0), 0.8) << out;
+  EXPECT_EQ(rc, 128 + SIGINT);
+  EXPECT_EQ(run_jfsh_script("trap 'echo int' INT\n{ /bin/sleep 0.2; kill -INT $$ } &\n"
+                            "/bin/sleep 0.6\necho after\n", rc),
+            "int\nafter\n");
+  // The `wait` builtin lets it through, in a CHLD trap during the wait too
+  // (zsh's signal_suspend with wait_cmd; review round 1, rv19ea/iw.sh).
+  t0  = std::chrono::steady_clock::now();
+  out = run_jfsh_script(
+      "trap 'trap - CHLD; echo chld; /bin/sleep 1 >/dev/null 2>&1 & wait $!; echo chld-end $?' "
+      "CHLD\n{ /bin/sleep 0.1 } &\n{ /bin/sleep 0.4; kill -INT $$ } &\n"
+      "/bin/sleep 3 >/dev/null 2>&1\necho fg-done\n", rc);
+  EXPECT_LT(since(t0), 0.9) << out;
+  EXPECT_EQ(out, "chld\n");
+  EXPECT_EQ(rc, 128 + SIGINT);
+}
+
+// A signal that comes while a trap runs builtins is handled as the
+// builtin ends, inside the trap (zsh's unqueue_signals), not after the
+// commands that follow the trap (rv19be/r7.sh and r4.sh, made
+// deterministic: the trap is busy until well after the signal comes, or
+// sends it itself).
+TEST(AsyncTrapM19e, ASignalDuringATrapRunsInsideIt) {
+  int rc = 0;
+  EXPECT_EQ(run_jfsh_script(
+                "trap 'echo usr2' USR2\n"
+                "f() { trap 'echo t; while (( SECONDS < 1 )); do :; done; echo t-end' USR1; "
+                "kill -USR1 $$; echo inner=$?; }\n{ /bin/sleep 0.2; kill -USR2 $$ } &\n"
+                "f; echo out=$?; /bin/sleep 0.3; echo end\n", rc),
+            "t\nusr2\nt-end\ninner=0\nout=0\nend\n");
+  EXPECT_EQ(run_jfsh_script(
+                "trap 'echo usr2' USR2\n"
+                "f() { trap 'return $(( 3 + $(/bin/kill -USR2 $$; echo 0) ))' USR1; "
+                "kill -USR1 $$; echo inner=$?; }; f; echo out=$?\n"
+                "g() { trap '/bin/kill -USR2 $$; echo t-end' USR1; kill -USR1 $$; "
+                "echo inner=$?; }; g; echo out=$?\n"
+                "h() { trap 'echo t; /bin/kill -USR2 $$; : $(/bin/sleep 0.2); echo t-end' "
+                "USR1; kill -USR1 $$; echo inner=$?; }; h; echo out=$?\n", rc),
+            "usr2\nout=0\nusr2\nt-end\ninner=0\nout=0\nt\nusr2\nt-end\ninner=0\nout=0\n");
+}
+
+// Under TRAPS_ASYNC a job that ends while another trap runs has its CHLD
+// trap run inside that one (zsh's SIGCHLD handler; rv19be/e10.sh, with
+// the USR1 trap kept busy until the job is done).
+TEST(AsyncTrapM19e, ChldTrapRunsInsideAnotherUnderTrapsAsync) {
+  int rc = 0;
+  EXPECT_EQ(run_jfsh_script(
+                "setopt trapsasync\ntypeset -F1 SECONDS\n"
+                "trap 'echo chld ${(j:,:)zsh_eval_context}' CHLD\n"
+                "f() { trap 'echo usr1 ${(j:,:)zsh_eval_context}; while (( SECONDS < 0.5 )); "
+                "do :; done; echo u2; return 3' USR1; { kill -USR1 $$; /bin/sleep 0.1 } & "
+                "/bin/sleep 1; echo inner=$?; }; f; echo out=$?\n", rc),
+            "usr1 toplevel,shfunc,trap\nchld toplevel,shfunc,trap,trap\nu2\nout=0\n");
+  // Without it, the USR1 trap waits for the command, and the CHLD trap
+  // doesn't (zsh too).
+  EXPECT_EQ(run_jfsh_script(
+                "typeset -F1 SECONDS\ntrap 'echo chld ${(j:,:)zsh_eval_context}' CHLD\n"
+                "f() { trap 'echo usr1 ${(j:,:)zsh_eval_context}; echo u2; return 3' USR1; "
+                "{ kill -USR1 $$; /bin/sleep 0.1 } & /bin/sleep 0.5; echo inner=$?; }; f; "
+                "echo out=$?\n", rc),
+            "chld toplevel,shfunc,trap\nusr1 toplevel,shfunc,trap\nu2\nout=3\n");
+}
+
+// A foreground command a trap's own wait reaps keeps its status (19b's
+// JobTable::expect: `waitpid: No child processes` before), where zsh loses
+// it (rv19bf/a1.sh and a6.sh: zsh's rc=0; jfsh keeps 7 on purpose).  And
+// a trap's `return` that comes while the CHLD trap waits for a command
+// still returns from the function, with the status of the command it
+// waited for, as when no CHLD trap runs (rv19be/e5.sh: zsh loses it).
+TEST(AsyncTrapM19e, ATrapsWaitAndTheForegroundCommand) {
+  int rc = 0;
+  EXPECT_EQ(run_jfsh_script("trap 'echo chld; wait' CHLD\n"
+                            "( /bin/sleep 0.1 ) & /bin/sh -c 'sleep 0.4; exit 7'; echo rc=$?\n",
+                            rc),
+            "chld\nrc=7\n");
+  EXPECT_EQ(run_jfsh_script("setopt trapsasync\ntrap 'echo usr1; wait; echo waited $?' USR1\n"
+                            "( /bin/sleep 0.1; kill -USR1 $$ ) & "
+                            "/bin/sh -c 'sleep 0.4; exit 7'; echo rc=$?\n", rc),
+            "usr1\nwaited 0\nrc=7\n");
+  EXPECT_EQ(run_jfsh_script("setopt trapsasync\n"
+                            "trap 'echo chld; /bin/sleep 0.2; echo chld-end' CHLD\n"
+                            "f() { trap 'echo usr1; return 3' USR1; "
+                            "{ kill -USR1 $$; /bin/sleep 0.05 } & "
+                            "/bin/sleep 0.1; (/bin/sleep 0.05; kill -USR1 $$) & /bin/sleep 1; "
+                            "echo inner=$?; }; f; echo out=$?\n", rc),
+            "usr1\nchld\nchld-end\nout=0\n");
+  EXPECT_EQ(run_jfsh_script("setopt trapsasync\n"
+                            "trap 'echo chld; /bin/sleep 0.3; echo chld-end' CHLD\n"
+                            "f() { trap 'echo usr1; return 3' USR1; ( /bin/sleep 0.1 ) & "
+                            "( /bin/sleep 0.2; kill -USR1 $$ ) & /bin/sleep 1; echo inner=$?; }; "
+                            "f; echo out=$?\n", rc),
+            "chld\nusr1\nout=0\n");
 }
 
 }  // namespace

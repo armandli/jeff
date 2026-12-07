@@ -293,7 +293,8 @@ struct TrapErrorScope {
     if (not was_aborting) ctx.interrupt = false;
   }
   ~TrapErrorScope() {
-    if (not was_aborting and ctx.aborting and not ctx.interrupt) {
+    // (`${x?}`, zsh's ERRFLAG_HARD, ends the line around the trap too.)
+    if (not was_aborting and ctx.aborting and not ctx.interrupt and not ctx.hard_error) {
       ctx.aborting = ctx.abort_line = false;
       ctx.end_trap_abort();
     }
@@ -1744,12 +1745,13 @@ namespace {
 
 // A foreground wait of the executor's own (begin/end_foreground_wait).
 struct ForegroundWait {
-  explicit ForegroundWait(Executor& e) : ex(e) { ex.begin_foreground_wait(); }
-  ~ForegroundWait() { ex.end_foreground_wait(); }
+  explicit ForegroundWait(Executor& e) : ex(e), held(e.begin_foreground_wait()) {}
+  ~ForegroundWait() { ex.end_foreground_wait(held); }
   ForegroundWait(const ForegroundWait&) = delete;
   ForegroundWait& operator=(const ForegroundWait&) = delete;
 
   Executor& ex;
+  bool      held;   // it holds SIGINT
 };
 
 }  // namespace
@@ -2000,6 +2002,12 @@ int Executor::exec_pline_stages(ExecState& es, ExecFlags flags) {
           // An `exit` in a trap run meanwhile leaves at once (zsh's zexit),
           // but in a function only once it unwinds (exit_pending).
           if (mCtx.exiting and mCtx.func_depth == 0) return mCtx.exit_val;
+          // (A trap that removed the job lost its status, as
+          // wait_foreground_job's.)
+          if (auto now = mCtx.jobs.get(jid); not now or &now->get() != &job) {
+            drop_trap_signals();
+            return mCtx.last_exit;
+          }
         }
       }
     }
@@ -6444,15 +6452,27 @@ void Executor::background_changed(int fg_jid) {
   if (hold and mHoldTraps > 0) --mHoldTraps;
 }
 
+void Executor::subjob_done() {
+  bool hold = not mCtx.opts.get(OPT_TRAPSASYNC) and not mHoldReleased;
+  if (hold) ++mHoldTraps;
+  run_child_trap();
+  if (hold and mHoldTraps > 0) --mHoldTraps;
+}
+
 void Executor::while_waiting(int fg_jid) {
   // Traps that run while the shell waits (TRAPS_ASYNC, or a hold let go)
   // come first: a signal sent, then the end of the job that sent it, as
   // zsh runs them in the order they come.
+  // The jobs that ended with them are seen to at the trap's first
+  // command, the CHLD trap inside it, as zsh's SIGCHLD handler runs
+  // inside the other's trap (mChildIntoTrap).
   bool now  = mCtx.opts.get(OPT_TRAPSASYNC) or mHoldReleased;
   bool chld = mCtx.signals.pending(SIGCHLD);
   if (now and mCtx.signals.pending_trapped(SIGCHLD)) {
     mCtx.signals.clear_pending(SIGCHLD);
+    mChildIntoTrap = chld;
     handle_signals();
+    mChildIntoTrap = false;
   }
   // Another job changed: reported (NOTIFY) and the CHLD trap run now.
   if (chld or mCtx.signals.pending(SIGCHLD)) {
@@ -6460,12 +6480,22 @@ void Executor::while_waiting(int fg_jid) {
     background_changed(fg_jid);
   }
   if (now and mCtx.signals.pending_trapped()) handle_signals();
+  // What woke the wait is seen to: a SIGINT held meanwhile acts now.
+  mCtx.signals.pass_interrupt();
 }
 
-void Executor::begin_foreground_wait() noexcept { ++mFgWaits; }
+bool Executor::begin_foreground_wait() noexcept {
+  ++mFgWaits;
+  // SIGINT waits for the command (zsh's signal_suspend), unless its trap
+  // or TRAPS_ASYNC is to run as it comes.
+  bool hold = not mCtx.opts.get(OPT_TRAPSASYNC) and not mCtx.signals.traps().trapped(SIGINT);
+  if (hold) mCtx.signals.hold_interrupt();
+  return hold;
+}
 
-void Executor::end_foreground_wait() noexcept {
+void Executor::end_foreground_wait(bool held) noexcept {
   if (mFgWaits > 0) --mFgWaits;
+  if (held) mCtx.signals.end_interrupt_hold();
   // A wait the CHLD trap ran inside an outer one lets the traps it held
   // in: they run at its next command, and from now on the outer wait runs
   // traps as they come (zsh's unqueue_traps turns the queueing off).
@@ -6649,6 +6679,7 @@ void Executor::run_trap(int sig) {
   mInTrap[static_cast<s::size_t>(sig)] = true;
   ++mTrapDepth;
   mCtx.signals.begin_trap(sig, s::exchange(mSelfSignal, false));
+  if (is_real_signal(sig) and s::exchange(mChildIntoTrap, false)) mCtx.signals.note(SIGCHLD);
   // A signal trap the EXIT trap brought on (see call_function).
   bool outer_sig_in_exit = mInExitTrap and is_real_signal(sig) and not mSigTrapInExit;
   if (outer_sig_in_exit) mSigTrapInExit = true;
@@ -6765,6 +6796,10 @@ void Executor::run_trap(int sig) {
       }
     }
   }
+  // A SIGINT a foreground wait held while the trap ran acts as the trap
+  // ends, before what else came meanwhile (zsh's handler returns into
+  // signal_suspend, which lets it through).
+  if (mTrapDepth == 0) mCtx.signals.pass_interrupt();
   // A signal that came while the trap ran (its own, sent from inside it)
   // is handled as soon as it ends, as in zsh.  The depth bounds the
   // recursion of a trap that keeps raising its signal (zsh loops for
