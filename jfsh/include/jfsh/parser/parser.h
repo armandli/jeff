@@ -57,7 +57,11 @@ struct Parser {
   const ShellError& error() const noexcept { return mError; }
 
 protected:
+  // The largest skip the wordcode holds (a sublist's, the narrowest).
+  static constexpr s::size_t MAX_SKIP = (s::size_t{1} << (WC_DATA - WC_SUBLIST_FLAG_BITS)) - 1;
+
   s::size_t emit(WordCode w);
+  WordCode  words_after(s::size_t addr);
   s::size_t emit_str(str s);
   void        patch(s::size_t addr, WordCode w) { mProg->prog[addr] = w; }
   // Drops the code emitted from `addr` on (zsh's `ecused--`).
@@ -74,6 +78,7 @@ protected:
   // (`time | cat`), these the sublist flags of its WC_TIMED.
   bool par_pline(WordCode timed_first = 0);
   bool par_cmd();
+  opt<bool> par_compound();
   // `time [!] pipeline` as a command (zsh's par_time), a pipeline's stage:
   // WC_TIMED and a sublist with `flags`.  The pipeline is left out at a
   // `|` or the end of the list; `consume`: the `time` (and `!`) are next.
@@ -95,14 +100,25 @@ protected:
   bool eat_open_brace();
   void split_array_span(strv text, s::size_t open);
   void split_for_cond_span(strv text);
-  bool par_funcdef_body(vec<str> names, bool keyword = false);
+  // Redirections parsed before a named function's definition (`>f
+  // function g { … }`, `>f g() …`), taken out of the program: zsh's
+  // execcmd_exec gives them to the function, after its `}` (redir_prog).
+  struct LeadRedirs {
+    vec<WordCode>    code;
+    vec<s::uint32_t> lines;
+  };
+  // The code from `from` on (redirections only), taken out.
+  LeadRedirs take_lead_redirs(s::size_t from);
+  void       put_lead_redirs(const LeadRedirs& lead);
+  bool par_funcdef_body(vec<str> names, bool keyword = false, const LeadRedirs* lead = nullptr);
   // `{ list }`, or any single command (`f() echo hi`); after `function`
   // (`keyword`) a list of one sublist or none.  `anon`: the redirections
   // after `}` are the call's; for a named function they become part of
-  // the body (`*wrapped` says so).
-  bool par_function_body(bool keyword, bool anon, bool* wrapped = nullptr);
-  bool par_function_body_inner(bool keyword, bool anon);
-  bool wrap_body_redirs(s::size_t start);
+  // the body (`*wrapped` says so), after those in `lead`.
+  bool par_function_body(bool keyword, bool anon, bool* wrapped = nullptr,
+                         const LeadRedirs* lead = nullptr);
+  bool par_function_body_inner(bool keyword, bool anon, const LeadRedirs* lead);
+  bool wrap_body_redirs(s::size_t start, const LeadRedirs* lead);
   bool par_cond();
   bool par_cond_expr();
   bool par_cond_primary();
@@ -143,7 +159,7 @@ protected:
   // Redirections after a compound command that starts at `start`, moved in
   // front of it once the whole input is parsed (apply_redir_moves), so
   // nesting doesn't move the same words again at each level.
-  bool par_trailing_redirs(s::size_t start);
+  bool par_trailing_redirs(s::size_t start, const LeadRedirs* lead = nullptr);
   void apply_redir_moves();
   void emit_words(vec<str> words);
 
@@ -185,6 +201,7 @@ private:
   CompiledProgram* mProg = nullptr;
   const AliasTable* mAliases = nullptr;
   bool             mLineMode = false;   // parse_line: stop at a newline
+  bool             mTooLarge = false;   // a skip too long for the wordcode
   // The command just parsed was null: a `nocorrect` with no command after
   // it, which zsh's par_simple returns as nothing (no code, no error), for
   // the pipeline, sublist and list around it to decide.
@@ -196,6 +213,9 @@ private:
   // inpartime): `time time` runs the time command.
   bool             mInTime = false;
   bool             mBodyRedirs = false;   // a function body took redirections
+  // par_simple's leading redirections for `>f function g { … }`, taken by
+  // par_funcdef (put back for an anonymous function).
+  LeadRedirs       mLeadRedirs;
   vec<s::size_t> mPendingHeredocs;   // strs indices awaiting bodies
   // Redirections at [mid, end) that go in front of the command at start.
   struct RedirMove {

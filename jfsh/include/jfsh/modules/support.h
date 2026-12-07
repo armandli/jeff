@@ -3,6 +3,7 @@
 // jfsh/modules/support.h — small helpers shared by the M11 modules.
 
 #include <cerrno>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -116,6 +117,19 @@ inline bool set_hparam(ExecContext& ctx, const str& name, vec<str> pairs) {
   }
   return set_aparam(ctx, name, s::move(pairs));
 }
+
+// dup2(from, to) for an fd the user named: an end of the shell's signal
+// pipe there (below 10 under a low open-file limit) moves out of the way
+// first.
+inline int dup_onto(int from, int to) {
+  Signals.vacate(to);
+  return ::dup2(from, to);
+}
+
+// An fd the user named for reading or writing: one no open fd has (so the
+// call fails with EBADF, as zsh's on a closed fd) for an end of the
+// shell's signal pipe, which zsh doesn't have.
+inline int user_fd(int fd) { return Signals.is_self_pipe(fd) ? INT_MAX : fd; }
 
 // zsh's movefd: the descriptor moved to 10 or above.
 inline int movefd(int fd) {

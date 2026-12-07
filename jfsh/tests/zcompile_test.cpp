@@ -65,7 +65,7 @@ constexpr s::int64_t T2022 = 1640995200;
 
 // SerializedFormIsStable's program, as this build writes it.
 constexpr s::size_t   GOLDEN_SIZE = 396;
-constexpr s::uint32_t GOLDEN_HASH = 1858890521u;
+constexpr s::uint32_t GOLDEN_HASH = 30508548u;
 
 TEST(Zcompile, OptionErrors) {
   Shell sh;
@@ -221,6 +221,25 @@ TEST(Zcompile, FpathDigests) {
   r = sh.run("(fpath=(" + (d.path / "fn.zwc").string() + "); autoload f1 f2 f4; f1; f2; f4)");
   EXPECT_EQ(r.out, "f1 body\nf2 def\n");
   EXPECT_EQ(r.err, "jfsh:1: f4: function definition file not found\n");
+}
+
+// Redirections before a compound command, and before a named function's
+// definition (whose they are), compile and read back (M19a).
+TEST(Zcompile, RedirectionsBeforeACompoundCommand) {
+  TempDir d;
+  sf::create_directory(d.path / "fn");
+  d.file("fn/f", ">o { echo braced; }\n2>/dev/null if true; then echo iffed; fi\n"
+                 ">o2 function g { echo gee; }\n", RW);
+  Shell sh;
+  ASSERT_EQ(sh.run(in_dir(d, "zcompile fn.zwc fn/f")).err, "");
+  sf::remove(d.path / "fn/f");
+  auto r = sh.run(in_dir(d, "(fpath=($PWD/fn.zwc); autoload f; f; cat o; g; cat o2; "
+                            "functions f g)"));
+  EXPECT_EQ(r.out, "iffed\nbraced\ngee\n"
+                   "f () {\n\t{\n\t\techo braced\n\t} > o\n\tif true\n\tthen\n"
+                   "\t\techo iffed\n\tfi 2> /dev/null\n\tg () {\n\t\techo gee\n\t} > o2\n}\n"
+                   "g () {\n\techo gee\n} > o2\n");
+  EXPECT_EQ(r.err, "");
 }
 
 TEST(Zcompile, FpathFunctionFiles) {
@@ -703,7 +722,8 @@ TEST(Zcompile, LoopsNeedNames) {
     return deserialize_program(b.data(), b.size()) != nullptr;
   };
   // for: names WORDS(0), values WORDS(2) "1" "2" (the review's file).
-  vec<WordCode> for0{3649, 26626, 35, 2826, 24, 88, 86, 118, 1345, 8194, 35, 69, 22, 54, 0, 0};
+  vec<WordCode> for0{3649, make_wc_sublist(0, 13), 35, 2826, 24, 88, 86, 118,
+                     1345, make_wc_sublist(0, 4), 35, 69, 22, 54, 0, 0};
   EXPECT_FALSE(check(for0, {"echo", "x", "1", "2"}));
   // The same length with names WORDS(1) "x" and values WORDS(1) "1".
   vec<WordCode> for1 = for0;
@@ -712,7 +732,8 @@ TEST(Zcompile, LoopsNeedNames) {
   for1[6] = make_wc(WC_WORDS, 1);
   for1[7] = make_wc(WC_STRING, 2);
   EXPECT_TRUE(check(for1, {"echo", "x", "1", "2"}));
-  vec<WordCode> select0{3393, 24578, 35, 2572, 24, 56, 86, 1345, 8194, 35, 69, 22, 54, 0, 0};
+  vec<WordCode> select0{3393, make_wc_sublist(0, 12), 35, 2572, 24, 56, 86,
+                        1345, make_wc_sublist(0, 4), 35, 69, 22, 54, 0, 0};
   EXPECT_FALSE(check(select0, {"echo", "x", "1"}));
 }
 

@@ -78,6 +78,20 @@ int cond_numeric(strv op, const MathNum& l, const MathNum& r) noexcept {
 
 static int status(bool b) noexcept { return b ? 0 : 1; }
 
+// `/dev/fd/N` naming an end of the shell's signal pipe: no file to the
+// user, as to zsh, which has no such pipe.
+static bool hidden_fd_path(strv path) noexcept {
+  constexpr strv dir = "/dev/fd/";
+  if (not path.starts_with(dir) or path.size() == dir.size() or path.size() > dir.size() + 9)
+    return false;
+  int fd = 0;
+  for (char c : path.substr(dir.size())) {
+    if (c < '0' or c > '9') return false;
+    fd = fd * 10 + (c - '0');
+  }
+  return Signals.is_self_pipe(fd);
+}
+
 // Whether the subscript `sub` of a scalar covers its whole value, as
 // zsh's getindex leaves it (start 0, end -1): `@`, `*`, or a range from 1
 // (without KSH_ARRAYS) or 0 to -1.  None when a bound is no expression:
@@ -225,19 +239,21 @@ int cond_unary(strv op, const str& arg, ExecContext& ctx,
       s::int64_t n = fd->as_int();
       return status(n >= 0 and n <= INT32_MAX and ::isatty(static_cast<int>(n)));
     }
-    case 'r': return status(::access(arg.c_str(), R_OK) == 0);
-    case 'w': return status(::access(arg.c_str(), W_OK) == 0);
-    case 'x': return status(::access(arg.c_str(), X_OK) == 0);
-    case 'h': case 'L': {
-      struct stat st;
-      return status(::lstat(arg.c_str(), &st) == 0 and S_ISLNK(st.st_mode));
-    }
+    case 'r': case 'w': case 'x': case 'h': case 'L':
+      if (hidden_fd_path(arg)) return 1;
+      if (c == 'r') return status(::access(arg.c_str(), R_OK) == 0);
+      if (c == 'w') return status(::access(arg.c_str(), W_OK) == 0);
+      if (c == 'x') return status(::access(arg.c_str(), X_OK) == 0);
+      {
+        struct stat st;
+        return status(::lstat(arg.c_str(), &st) == 0 and S_ISLNK(st.st_mode));
+      }
     case 0:
 
       break; default: {
       if (not cond_is_unary(op)) break;
       struct stat st;
-      if (::stat(arg.c_str(), &st) != 0) return 1;
+      if (hidden_fd_path(arg) or ::stat(arg.c_str(), &st) != 0) return 1;
       switch (c) {
         case 'a': case 'e': return 0;
         case 'b': return status(S_ISBLK(st.st_mode));
@@ -272,6 +288,7 @@ static s::int64_t mtime_ns(const struct stat& st) noexcept {
 
 int cond_file_binary(strv op, const str& l, const str& r) {
   struct stat a, b;
+  if (hidden_fd_path(l) or hidden_fd_path(r)) return 1;
   if (::stat(l.c_str(), &a) != 0 or ::stat(r.c_str(), &b) != 0) return 1;
   if (op == "-nt") return status(mtime_ns(a) > mtime_ns(b));
   if (op == "-ot") return status(mtime_ns(a) < mtime_ns(b));

@@ -357,8 +357,8 @@ fails to take it (`type echo >&-`) is dropped when the redirections are undone
   shell's, so the shell doesn't wait for it (zsh doesn't either).
 - The `wait` builtin's `%jobid`, `-n`, `-f` came with M6. `$(<file)` and `{fd}>file`
   belong to other milestones.
-- `wait $!` after `cmd1 && cmd2 &` and `! cmd &` differ from zsh (zsh reports the pid
-  as not a child, and ignores the `!`).
+- (`cmd1 && cmd2 &` runs `cmd1` in the shell and only `cmd2` in the background, and
+  `! cmd &` ignores the `!`, as zsh's execlist: M19a's review.)
 
 ### M3. Word expansion [exec/expand], [subst/*]
 
@@ -549,8 +549,7 @@ tests in `tests/subst_test.cpp`, `GlobPatternMatch.LongSubjectsAndPatterns`,
 - (A quote, `${`, `$(` … the input ends inside; an operand's `~`, `=cmd` and braces;
   a case pattern's `~` and `=cmd`; `"${=x:-a b c}"`; read-only special locals: done
   in the follow-ups to M12's review.)
-- `coproc { … }` is a parse error, as is every `coproc` (`coproc cat` too): jfsh has no
-  coprocesses yet (no `coproc` parse, `print -p`, `read -p`, `>&p`). Reason: M19.
+- (`coproc { … }` and every `coproc`, `print -p`, `read -p`, `>&p`: done in M19a.)
 - Locale: jfsh sets `LC_CTYPE` and `LC_COLLATE` once at startup; assigning `LANG` or
   `LC_*` in the shell does not call setlocale again as zsh does. MULTIBYTE patterns in
   builtins without the shell's options (`print -m`, `zstyle`, …) follow the locale only.
@@ -1573,7 +1572,7 @@ trap.
   Planned elsewhere (M17): `typeset -Z/-L/-R` padding and `-t` (and `functions -t/-T`);
   `autoload -w`; `read -z -c -l -n -p`; `print -z`; `hash -d`; a forked stage's
   HASH_CMDS. (zsh's message prefixes came in the follow-ups to M12's review.)
-  Coprocesses (`print -p`, `coproc` in a function) are M19's.
+  (Coprocesses, `print -p` and `coproc` in a function, came in M19a.)
   (Special-builtin errors under POSIX_BUILTINS, `emulate -l`, `emulate nosuch`, its `-c`
   messages and sticky emulation came in M12's review.)
 - `typeset -u`/`-l` fold the value when it is assigned; zsh keeps it as given and
@@ -1641,9 +1640,8 @@ trap.
 - A lone `nocorrect` typed at an interactive prompt is a parse error in zsh (`parse
   error near '\n'`, $? 1); jfsh runs nothing (also main). Reason: jfsh's interactive
   lines are parsed as a list, not as zsh's par_event (M9 reads the lines).
-- `time nocorrect` and `coproc nocorrect` are null commands in zsh (status 0, `time`
-  printing its times); jfsh's parser has neither reserved word (also main). Reason:
-  `time` is M17's, `coproc` M19's.
+- (`time nocorrect` and `coproc nocorrect` are null commands, as in zsh: M17a and
+  M19a.)
 - `true && nocorrect & echo b` is a parse error near `&` in zsh; jfsh runs it (also
   main). Reason: zsh's par_sublist marks the reduced sublist complex before the `&`,
   which jfsh's list doesn't track.
@@ -1895,9 +1893,9 @@ logout file, zshexit and HISTFILE in
 - (Done in M9's review: an `exit` in a trap at the prompt leaves the screen as it is;
   `$TMOUT` is implemented.)
 - With HIST_REDUCE_BLANKS, a line jfsh can't parse is stored as typed (zsh's hend
-  rule), so `time …`, `coproc …` and `$(case … esac)` lines keep their blanks where
-  zsh reduces them. Reason: `time` and `coproc` are parse errors (M17); the lines
-  don't run either.
+  rule), so `$(case … esac)` lines keep their blanks where zsh reduces them.
+  (`time …` and `coproc …` lines parse since M17a and M19a and are reduced as
+  zsh's.)
 - (Checked again in M9's review: vared's and `^R`'s screens are zsh's; what is left of
   the display after trap output is in M9's Left.)
 - `sched` events only run before a prompt; zsh also runs them while the line editor
@@ -3099,7 +3097,8 @@ each: 6 s, was 14.
   builtin cat` is 1 (zsh 0); `setopt posixbuiltins; command -p cd /` doesn't cd; a
   `noglob` command's redirection targets aren't globbed; a builtin's autoload mark
   brings its module in after the redirections are expanded, zsh before; `typeset -T FOO bar` on a FOO already tied is accepted (zsh: "can't tie
-  already tied scalar"), `typeset +T` doesn't untie; `time cmd` and `coproc cmd` are parse errors.
+  already tied scalar"), `typeset +T` doesn't untie.  (`time cmd` and `coproc cmd` parse
+  since M17a and M19a.)
 - A forked command's own expansions are done in jfsh's parent, so what they change
   stays (a module they load, a mark they use up) where zsh's child takes it away;
   `XX[1]=v` on a mark whose module doesn't load tries it twice more than zsh.
@@ -3909,8 +3908,7 @@ those and every earlier corpus, M10's to M12's review's, with no regression).
   saves its history); an `exit`, or a `return` at the top, in it ends the shell the
   usual way; under POSIX_BUILTINS exec runs only external commands.
 - Already as zsh's on main (M6): `trap "return 3" USR1` fired in a sourced file leaves
-  `$?` 0.  Left: every `coproc` is a parse error (no coprocesses before M19), so
-  `coproc { … }` is too.
+  `$?` 0.  (`coproc` and `coproc { … }`: M19a.)
 - The scratchpad's runners (`m12rv1/p.py`, `m12/reg/reg7.py`, `reg10.py`, `drv8.py`)
   read jfsh's new `jfsh:1:`/`jfsh:cd:1:` prefixes as zsh's (`zsh:…`) before their own
   normalisation, so main's old `jfsh: cd:` and the branch's compare alike; `fu/p.py`
@@ -6572,7 +6570,7 @@ superseded: compsys is zsh's shell-function library, run as is.
 - Library files that do not parse yet: `_growisofs` and `compinstall`.
 - `zmodload` completion offers only module aliases: jfsh's modules are
   built in, so there is no `$module_path` with module files.
-- No coprocesses (`coproc`, `>&p`).
+- (Coprocesses, `coproc` and `>&p`, came in M19a.)
 - Parameters zsh always defines that jfsh leaves unset in `-c` mode:
   `IFS`, `PS1`…`PS4`, `PROMPT*`, `LINES`/`COLUMNS`, `HISTSIZE`/`SAVEHIST`,
   `WORDCHARS`, `TTY`, `ZSH_SUBSHELL`, `histchars`, `MAILCHECK`, `FUNCNEST`,
@@ -7629,9 +7627,7 @@ interactive parts).
   `Parser.TimeMarksTheSublist`, `Read.MoreOptions` updated.
 
 **Builtins** (left after 17a)
-- `read -p`, `print -p`, `read -u p`, `print -u p`: coprocess I/O, once
-  `coproc` exists (M19); they say `-p: no coprocess` now, as zsh does
-  without one.
+- (`read -p`, `print -p`, `read -u p`, `print -u p` with a coprocess: M19a.)
 - `typeset -n ref=name`: zsh 5.9 has no `-n` (`bad option: -n`, jfsh the
   same); namerefs come with zsh 5.10's semantics in M19.
 
@@ -7907,9 +7903,9 @@ PRIVILEGED, checked against zsh 5.9 (`zsh -f -c`, script files, `zsh -f
   after ^Z and `bg` of a timed job zsh's done line says `done time
   /bin/sleep N` (and it prints the `suspended` line twice); jfsh says
   `done /bin/sleep N` once.
-- `time coproc …` is still a parse error (coproc is M19).
-- `read -p`, `print -p`, `read -u p`, `print -u p` with a coprocess and
-  `typeset -n` namerefs: M19 (see "Builtins (left after 17a)").
+- (`time coproc …`, and `read -p`, `print -p`, `read -u p`, `print -u p`
+  with a coprocess: M19a.)  `typeset -n` namerefs: M19 (see "Builtins (left
+  after 17a)").
 - zsh_directory_name's `c` direction (completing `~[`) is left to the
   completion work.
 - `$REPORTTIME`/`$REPORTMEMORY` are looked up (two hash lookups) for each
@@ -8034,8 +8030,8 @@ the same corpus files run by both shells).
 - `share/jfsh/zsh-compat-check` (installed as `bin/zsh-compat-check`): a
   jfsh (or zsh) script that scans `.zshrc` and the like (by default the
   zsh startup files in `${ZDOTDIR:-$HOME}`) and prints `FILE:LINE: KIND:
-  what` and a summary: unsupported (coproc and `print -p`/`read -p`,
-  `typeset -n`, `setopt` of an unknown option, `zmodload` of a module
+  what` and a summary: unsupported (coproc and `print -p`/`read -p`
+  until M19a, `typeset -n`, `setopt` of an unknown option, `zmodload` of a module
   jfsh doesn't have, what `jfsh -n` can't parse; `zcompile` and `.zwc`
   files until M10z) and no effect (`.zwc` files since M10z: zsh's are
   passed over; CORRECT, CORRECT_ALL, TRAPS_ASYNC, POSIX_TRAPS,
@@ -8100,16 +8096,229 @@ the same corpus files run by both shells).
 
 ### M19. Coprocesses, fd allocation, named references, async traps [exec/*]
 
-- `coproc cmd`: fork the command into a subshell with its stdin/stdout
-  connected to shell-accessible fds; set `$COPROC` to the fd pair and
-  `$!` to the pid. Multiple concurrent coprocs allowed (one named per fd
-  pair).
-- `print -p`, `read -p`: coproc I/O (M17 adds the flags; this milestone
-  wires them to the coproc fds).
-- `cmd |& cmd` (stderr merge) stays as-is, separate from `coproc`.
-- Fd allocation `{var}>file`, `{var}<file`, `{var}>&-`, `{var}<&fd`:
-  parser allocates a shell-reserved fd ≥ 10 and stores it in `$var`; close
-  on last use unless the user explicitly closes it.
+**Phase 19a — done** (branch `jfsh-m19a-coproc`): coprocesses and `{name}`
+fd allocation, checked against zsh 5.9 (`zsh -f -c`, script files, `zsh -f
+-i` on a pty; about 110 coprocess and 120 fd probes, the same output but
+for pids, times and the differences below).
+- The plan was wrong, zsh followed: zsh has one coprocess at a time, its
+  pipes in `coprocin`/`coprocout` (no `$COPROC`, no named coprocesses, as
+  bash has); a new `coproc` closes the pipes of the one before, which then
+  sees the end of its input.
+- `coproc` is a reserved word before a sublist's pipeline, instead of `!`
+  (zsh's par_sublist2: `coproc ! x`, `! coproc x`, `a | coproc b` and
+  `x=1 coproc` are parse errors), also after `&&`/`||` and in `time
+  coproc` (WC_SUBLIST_COPROC; `time coproc` keeps which came first in the
+  `!` bit, `coproc time` is the coprocess's own WC_TIMED); alone (`coproc`,
+  `time coproc`, `coproc nocorrect`) it runs nothing, status 0, and the
+  coprocess there is stays.  `! ;` and `!` before a newline are a negated
+  null command (status 1), as zsh's.  Function text shows it as written.
+- The pipeline runs in the background on two new pipes (moved above 9,
+  close-on-exec), its first stage reading the shell's `coproc_out` and its
+  last writing `coproc_in` (`Executor::exec_coproc`, the stages' ends in
+  `mAsyncIn`/`mAsyncOut`); status 0, `$!` its last process, a job (`jobs`
+  names the pipeline without `coproc`; `wait`, `kill %1`); `&` changes
+  nothing and `&|` doesn't disown it (zsh's coproc sets Z_ASYNC).  The
+  shell's forked children that stay shells keep the pipes (a subshell, `$(
+  )`, a background job, the coprocess itself: a `coproc { while read …; }`
+  never sees the end of its input, as in zsh); commands they run don't
+  (zsh closes them before execve).
+- `print -p`, `print -u p`, `read -p`, `read -u p` (-p before -u N, also
+  for -k and -q), `>&p`, `<&p` (`p` from an expansion too), `exec 3>&p`,
+  `{fd}<&p`; read at the end of the coprocess's output (not -k/-q, as zsh)
+  closes both pipes, after which there is none (`-p: no coprocess`).
+  `>&N` refuses the coprocess's fds; `{fd}>&-` may close them.
+- `{name}` fds number as zsh's: jfsh keeps fds where zsh keeps its own and
+  none elsewhere.  The signal self-pipe moved from 10/11 to the highest
+  free fds below the open-file limit (1024 at most); -c keeps /dev/null and
+  a script keeps its file open above 9 (zsh's SHIN), `.`/`source` and the
+  startup files keep theirs while they run, and a shell that isn't
+  interactive keeps its terminal open (zsh's SHTTY), all refused by `>&N`
+  and `{fd}>&-` as the shell's.  (`exec {a}>/dev/null {b}</dev/null` gives
+  11 12 for -c without a terminal, as zsh; 12 13 before.)
+- `{name}` redirections: here-documents (`{fd}<<E`, `<<-`), `{fd}&>file`,
+  `{fd}&>>file`, `{fd}>&file` (standard error goes there too, its copy
+  made first, as zsh's dfil); the parameter set as zsh's setiparam (an
+  integer when new or an array or association, its type kept otherwise);
+  any identifier characters (`{9}` sets $9, `{1a}` is `not an identifier`
+  when run); a read-only parameter (`can't allocate file descriptor to
+  readonly parameter`, `can't close file descriptor from readonly
+  parameter`); NO_CLOBBER keeps a parameter holding an fd a `{name}`
+  opened (`can't clobber parameter a containing file descriptor 11`, with
+  zsh's extra errno-0 message for a read); `{fd}>&-` reads the parameter
+  as zsh's zstrtol (base 0, blanks, `16#c`; a bad base is zsh's error and
+  ends the line); `{fd}<&word` ends the line; `{fd}>&N` refuses the
+  shell's fds.  `{name}>` is a simple command's only: in command position
+  its `{` opens a group (`{a}>/dev/null` runs `a`), also after leading
+  redirections; after assignments or `nocorrect` it is a parse error near
+  `{`, and after a compound command near `{` or, after `fi`/`done`/`end`,
+  near `{a}` (zsh's lexer state there).
+- Found already working (tests added): `{fd}>file`, `>>`, `<>`, `<<<`,
+  `< <(…)`, `>&N`, closing, a fd kept after a non-`exec` command (also a
+  function's), `{a}2>` is a word and `2>`.
+- Also: the .zwc format changed (ZWC_FORMAT 2: the sublist flag bits);
+  zsh-compat-check no longer reports `coproc`, `print -p` and `read -p`.
+- Matched zsh, deliberately not copied: zsh's coprocess fds are in its
+  fdtable as unused, and once `max_zsh_fd` has shrunk below `coprocout`
+  zsh lets `>&N` duplicate it and a `{fd}>&-` closing it leaves `print -p`
+  writing to the closed fd (`bad file number: 14`); jfsh refuses `>&N` for
+  both pipes and forgets a pipe closed so (`-p: no coprocess`).  A
+  `{fd}>&-` of a negative number says `bad file descriptor` (zsh prints
+  whatever errno was left, often `no such file or directory`).  zsh frees
+  an fd a `{name}` opened in the last stage of a pipeline (`echo x | {
+  exec {e}>/dev/null }`) once the pipeline is done; jfsh keeps it.
+  Multibyte parameter names (`{é}`) are taken, but `$é` is not jfsh's yet.
+- Review round 1:
+  - `.`/`source` and a script read their file from the one fd they keep
+    (`read_file_keep`), so a fifo is opened once (it hung).
+  - `{name}` before a redirection with blanks between (`echo {a} >f`), as
+    zsh's par_simple takes the word; `echo {a} 2>f` and `{a} <(cmd)` stay
+    words.
+  - The redirections after a `{name}` one are expanded as they are applied
+    (`Redirection::expand_late`), so `exec {fd}>f 2>&$fd` sees the fd; an
+    error there ends the line as one before running would.
+  - Before `&` a `&&`/`||` chain runs in the shell and only its last
+    pipeline in the background, without its `!` (zsh's execlist gives just
+    that one Z_ASYNC): `cd /tmp && cmd &` changes the shell's directory, a
+    coprocess anywhere in the chain is the shell's, `false && x &` leaves
+    $? 1, `! cmd &` runs cmd as it is (M2's "`wait $!` after `cmd1 && cmd2
+    &`" item).  `time coproc cmd &` is a timed job forked whole (zsh's
+    WC_TIMED), so its coprocess isn't the shell's.
+  - Redirections may come before any compound command (`>f { … }`,
+    `2>/dev/null if …`, `>f [[ … ]]`), as zsh's par_cmd: they stay in
+    front of it (`Parser::par_compound`); this was a parse error before.
+  - `read -u p -u 0` reads fd 0: the last -u counts and only -p beats it.
+  - Under a low open-file limit (fewer than 10 fds above 9) the signal
+    pipe stays below 10 (round 2: on the highest free fds), moved out of a
+    redirection's way
+    (`SignalManager::vacate`); a shell pipe (a pipeline's, the
+    coprocess's) that can't go above 9 stays where it is; a coprocess
+    whose pipes can't be made runs as a plain background job (zsh's
+    fallback, with its `pipe failed` message).  With `ulimit -n 12`/`13`
+    jfsh's coprocess works where zsh's movefd leaves it half made
+    (`-p: no coprocess`, `cat: stdin: Bad file descriptor`).
+  - A construct longer than a sublist's skip (2^20 - 1 words, about
+    200000 commands in one `{ … }`) is `program too large` instead of
+    being miscompiled; zsh runs it.  (`|` pipelines of more than 255
+    stages are left as they were.)
+  - Also deliberate: `{x}>&-` of the coprocess's input makes `read -p` say
+    `-p: no coprocess` where zsh reads the closed fd (status 1, no
+    message).
+- Review round 2:
+  - Redirections before a named function's definition are the
+    function's, shown after its `}` (`>f function g { … }`, `>f g() …`,
+    `>f g h() …`; zsh's execcmd_exec passes them to execfuncdef as
+    redir_prog): the parser takes them out and puts them with the body's
+    own (`Parser::LeadRedirs`, the `{ … } redirs` body form), before any
+    written after `}`; before an anonymous function they stay the call's.
+    `>f time { … }` is taken too.
+  - `time coproc cmd &`'s job text keeps `coproc`.
+  - Out of fds for a `{name}` (a low limit), zsh's `cannot moved fd 3:
+    too many open files`, which ends the line; the signal pipe goes on the
+    highest free fds below 10 then, so the fd zsh names is the same.
+  - Deliberate: after `time coproc cat` (in the foreground) zsh's
+    coprocess is job 2 (the `time` takes job 1) and its time is reported
+    when its pipes are closed; jfsh's is job 1, timed until it ends.
+    Ctrl-C during the first part of `a || b &` (on a terminal) ends the
+    line in jfsh; zsh still forks `b`, which dies at once of the
+    interrupt it inherited (`[1]  + exit 130`).  `x=1 >f g() …` is a
+    parse error near `(` (zsh `()`).
+- Review round 3: under a low limit the signal pipe sits below 10, so
+  every place that puts something on an fd the user names moves it out
+  of the way first (`dup_onto` in modules/support.h: `sysopen -u`,
+  `zsocket -d`, `ztcp -d`; `SignalManager::vacate` in SavedFds' save and
+  restore and before `{x}>&-` closes), and every place that reads, writes
+  or watches one treats the pipe's ends as closed, as they are to zsh,
+  which has no such pipe: `print -u N` (`bad file number: N`), `read -u
+  N` (status 1), `sysread -i`/`-o`, `syswrite -o`, `sysseek -u` (status
+  2, `user_fd`), `zselect` (`error on select: bad file descriptor`);
+  `>&N` and `{x}<&N` refused them already.  Audited and left: `zle -F
+  fd` watches without reading (zsh polls a closed fd there too), the
+  pipeline and process-substitution dup2s go onto 0-2, zpty and zftp
+  move their fds above 9, `systell` on the pipe is -1 like a closed fd's.
+  Not in scope, seen while probing: `print $(( systell(55) ))` gives
+  `bad option: -1` (print reads `-1` as options; zsh prints it), and
+  `zselect` on a closed fd says `error on select` where zsh, past its fd
+  limit or with poll, can return 1 silently.
+- Review round 4, and a sweep of fd-using commands (redirections of
+  builtins, groups, if/for, functions and external commands, MULTIOS,
+  `exec N>`/`N<&M`/`N>&-`, `{name}` opening and closing, coproc,
+  `<(…)`, here-documents and strings, `$(…)` and subshells, sysopen,
+  zsocket, ztcp, print/read -u, `[[ -e /dev/fd/N ]]`) at `ulimit -n`
+  11-18, 20 and the default, each followed by a trapped signal and a
+  background job, against zsh:
+  - The signal pipe's place is chosen in one place (`copy_to_its_place`):
+    the highest free fds below the limit, or under a low one 9 down to 3;
+    `vacate` moves it there first and, with no fd left at all, drops it
+    until a signal is next caught (the handler then writes nowhere).  A
+    restore that closes an fd leaves the pipe alone when it has moved
+    there (it closed the read end before: SIGPIPE killed the shell).
+  - A redirection copies the fd it replaces away before it opens anything
+    above 9, as zsh's addfd: the opened fd is put straight on it (only one
+    kept for a MULTIOS stream moves above 9, below 10 when it can't), and
+    one that took the closed fd's own number is noted as closed.  An fd
+    that can't be copied is zsh's `cannot duplicate fd N: …`, which ends
+    the line, the fd left as it was (no more redirections without a way
+    back); a close that can't copy closes all the same, as zsh's.  In a
+    forked child whose command is the last (EF_NOFORK: a pipeline stage,
+    a lone background job) and an external command's child nothing is
+    copied, as zsh's forked child saves nothing.
+  - `read -u N -q` on a pipe end is read's end of input (2), and
+    `/dev/fd/N` of one is no file to `[[ ]]`/test.
+  - Deliberately different, all where zsh's movefd can't go above 9 and it
+    runs on with a -1 fd (`write error: bad file descriptor`, lost output,
+    `cat: stdout: Bad file descriptor`, `-p: no coprocess`): jfsh keeps
+    such a pipe or MULTIOS fd below 10 and works (coprocesses at 11-14,
+    `<(…)` and `$(…)` at 11-12, MULTIOS and stage redirections at 12-16).
+    At 11-13, where both fail, the messages can differ (zsh's own is often
+    lost to the fd it couldn't set up).
+- Review round 5:
+  - The line editor asks for the signal pipe's read end before each wait
+    (`Editor::set_wake` takes a getter; `SignalManager::wake_fd_now`
+    makes the pipe again if `vacate` dropped it): it kept the fd it was
+    given, so after a redirection moved the pipe under a low limit it
+    spun on a stale fd and stopped reading keys.  The other users of the
+    pipe read its fds afresh each time (read's wait, the handler, the
+    drain, a child's reset); the zle -F, zselect, zpty and socket polls
+    watch only the user's fds.
+  - A forked child that keeps its redirections (`SavedFds::permanent`)
+    still waits for its `>(…)`/`<(…)` processes and MULTIOS copies, the
+    fds it redirected closed first so they see the end of their input
+    (they were dropped: `echo z > >(sleep .3; cat >h) & wait` ended
+    before h was written).  Checked against zsh and main for builtins,
+    functions, groups, loops, coprocesses and external commands in the
+    background and in pipelines.
+  - `SavedFds` lost its unused `fail` and its move operations.
+- Tests: `CoprocM19a.*` in the new `tests/coproc_test.cpp`
+  (PrintAndReadThroughTheCoprocess, WhatACoprocessRuns, ParsingAndText,
+  StatusJobsAndTheEnd, NoCoprocess, ChildrenAndCommands, ReadOptions,
+  InTheBackground), `FdallocM19a.*` in the new `tests/fdalloc_test.cpp`
+  (NumbersAsZshGivesThem and CoprocessFdsAndLimits, run as the binary
+  without a terminal; FifoInput, Forms, TheParameter,
+  BlanksAndLaterRedirections, OnlyASimpleCommandsRedirection),
+  `Zcompile.RedirectionsBeforeACompoundCommand`,
+  `Interactive.TheSignalPipeMovedByARedirection`,
+  `FdallocM19a.ProcessSubstitutionsInTheBackground`,
+  `Parser.ProgramTooLarge` (`CompoundM4Review.LongAndDeepConditions`
+  nests 200000 deep now: 300000 is too large), `Parser.CoprocMarksTheSublist`
+  (replacing `Parser.UnimplementedConstructsFailClearly`),
+  `CompatRc.CompatCheckFindings`/`CompatCheckUsage` and
+  `Zcompile.LoopsNeedNames`/`SerializedFormIsStable` updated.
+
+**Left after 19a** (the rest of M19's plan below, for later phases)
+- `typeset -n` namerefs (zsh 5.9 has none and jfsh gives its `bad option:
+  -n`; zsh 5.10's semantics); anonymous functions' details.
+- `( )` honouring EF_NOFORK in a forked stage; `jobs -l` with each
+  stage's pid; a suspended command's remaining pipeline as its own job.
+- The job and trap options (POSIX_JOBS, AUTO_CONTINUE, AUTO_RESUME; what
+  is left of TRAPS_ASYNC and POSIX_TRAPS after M12's review), with NOTIFY
+  and traps while the shell waits for a foreground job (17c's left item).
+- `time` / `$REPORTTIME` per pipeline as planned below.
+- `tests/nameref_test.cpp`, `tests/async_trap_test.cpp`.
+
+- (Done in 19a, above: `coproc cmd` as zsh's single coprocess rather than
+  the `$COPROC` pairs planned here; `print -p`, `read -p`; `cmd |& cmd`
+  unchanged; `{var}` fd allocation, which keeps the fd until it is closed,
+  as zsh, not until its last use.)
 - `typeset -n ref=name`: nameref semantics; assignment to `$ref` writes
   through to `name`; scope-aware lookup for `$name` resolution.
 - `anonymous () { … } args`: `$0 = (anon)`, correct scoping, arguments
@@ -8125,7 +8334,7 @@ the same corpus files run by both shells).
   this milestone adds the per-pipeline timing hook in the executor).
 
 **Tests**
-- `tests/coproc_test.cpp`, `tests/fdalloc_test.cpp`, `tests/nameref_test.cpp`,
+- `tests/coproc_test.cpp`, `tests/fdalloc_test.cpp` (19a), `tests/nameref_test.cpp`,
   `tests/async_trap_test.cpp`.
 
 ### M20. zsh compatibility corpus, CI, packaging

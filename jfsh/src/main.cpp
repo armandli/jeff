@@ -180,8 +180,10 @@ int main(int argc, char* argv[]) {
   // still prompts on the terminal.
   int shell_tty = open_shell_tty();
   opts.assign(jfsh::OPT_MONITOR,       inv.monitor.value_or(interactive) and shell_tty >= 0);
+  // A shell that isn't interactive keeps the terminal open all the same,
+  // as zsh's init_io does, unused.
   if (not interactive and shell_tty >= 0) {
-    ::close(shell_tty);
+    jfsh::Executor::keep_shell_fd(shell_tty);
     shell_tty = -1;
   }
   opts.assign(jfsh::OPT_ZLE,           inv.zle.value_or(interactive));
@@ -344,6 +346,8 @@ int main(int argc, char* argv[]) {
     // A $ENV that failed to expand leaves zsh's errflag set: the string
     // doesn't run.
     if (startup_error) return finish(1);
+    // zsh's init_misc reads the string with /dev/null as its input.
+    (void)jfsh::Executor::open_shell_input("/dev/null");
     // Its last command may run in place of the shell (zsh's execstring
     // with `exiting`).
     int rc = executor.exec_string(*inv.command, false, 1, false, true);
@@ -364,17 +368,19 @@ int main(int argc, char* argv[]) {
             break;
           }
     }
-    opt<str> source = file.empty() ? s::nullopt : jfsh::read_file(file);
+    // zsh's setupshin reads the script from an fd it keeps.
+    auto source = file.empty() ? s::nullopt : jfsh::read_file_keep(file);
     if (not source) {
       s::fprintf(stderr, "%s: can't open input file: %s\n", inv.arg0.c_str(), script.c_str());
       return 127;
     }
+    (void)jfsh::Executor::keep_shell_input(source->fd);
     // $0 is the script from now on; the startup files saw the shell's.
     // It is also the file being read (zsh's scriptfilename).
     ctx.arg0 = ctx.source_name = script;
     executor.set_top_command_hook(
         [&](const jfsh::CompiledProgram& prog) { jfsh::before_exec(executor, {}, prog); });
-    return finish(executor.exec_string(*source, /*by_line=*/true));
+    return finish(executor.exec_string(source->text, /*by_line=*/true));
   }
 
   if (interactive) {
@@ -414,7 +420,7 @@ int main(int argc, char* argv[]) {
       if (quit) ctx.loop.exit_in_editor = true;
       return printed;
     };
-    editor.set_wake(jfsh::Signals.wake_fd(),
+    editor.set_wake([] { return jfsh::Signals.wake_fd_now(); },
                     [&](bool& quit) { return ctx.zle->on_wake(editor, quit); });
 
     // The interrupt key in the line editor (the prompt, PS2, isearch, vared)

@@ -10,6 +10,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <poll.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <termios.h>
@@ -44,11 +45,16 @@ struct Pty {
 
   // The startup files come from `zdotdir`: by default one that doesn't
   // exist, so the user's own files stay out of the tests.
-  // `flag` is one more option for the shell (`-l`, `-f`).
+  // `flag` is one more option for the shell (`-l`, `-f`); `nofile`, when
+  // set, its open-file limit.
   explicit Pty(const std::string& zdotdir = "/nonexistent/jfsh-test-zdotdir",
-               const char* flag = nullptr) {
+               const char* flag = nullptr, rlim_t nofile = 0) {
     pid = ::forkpty(&fd, nullptr, nullptr, nullptr);
     if (pid == 0) {
+      if (nofile) {
+        struct rlimit rl{nofile, nofile};
+        ::setrlimit(RLIMIT_NOFILE, &rl);
+      }
       ::setenv("PS1", "%% ", 1);
       ::setenv("TERM", "dumb", 1);
       ::setenv("ZDOTDIR", zdotdir.c_str(), 1);
@@ -161,6 +167,22 @@ TEST(Interactive, CtrlZSuspendsAndFgResumes) {
   sh.send("\x03");
   sh.line("echo status=$?");
   EXPECT_TRUE(sh.expect("status=130")) << sh.out;
+}
+
+// M19a: under a low open-file limit the signal pipe sits below 10, and a
+// redirection moves it; the line editor watches where it is now, so the
+// next line runs and a signal still wakes the prompt.
+TEST(Interactive, TheSignalPipeMovedByARedirection) {
+  Pty sh("/nonexistent/jfsh-test-zdotdir", "-f", 13);
+  ASSERT_TRUE(sh.expect("% "));
+  sh.line("echo x 9>/dev/null; exec 8>/dev/null");
+  ASSERT_TRUE(sh.expect("% ")) << sh.out;
+  sh.line("echo after-$((1+1))");
+  EXPECT_TRUE(sh.expect("after-2\r\n")) << sh.out;
+  sh.line("trap 'echo got-usr1' USR1; (sleep 0.3; kill -USR1 $$) &");
+  EXPECT_TRUE(sh.expect("got-usr1")) << sh.out;
+  sh.line("echo still-$((2+2))");
+  EXPECT_TRUE(sh.expect("still-4\r\n")) << sh.out;
 }
 
 TEST(Interactive, CtrlCEndsTheCommandLineButNotTheShell) {

@@ -43,8 +43,11 @@ namespace {
 
 bool is_digit(char c) { return c >= '0' and c <= '9'; }
 
-// zsh's handle_digits: `text` from `pos` is a descriptor for `set`.
-bool handle_digits(strv nam, const str& text, s::size_t pos, fd_set& set, int& fdmax) {
+// zsh's handle_digits: `text` from `pos` is a descriptor for `set`.  An
+// end of the shell's signal pipe is no fd of the user's: left out, and
+// `self_pipe` set, for select's error on a closed fd.
+bool handle_digits(strv nam, const str& text, s::size_t pos, fd_set& set, int& fdmax,
+                   bool& self_pipe) {
   if (pos >= text.size() or not is_digit(text[pos])) {
     mod_error(nam, "expecting file descriptor: " + text.substr(pos));
     return false;
@@ -59,6 +62,10 @@ bool handle_digits(strv nam, const str& text, s::size_t pos, fd_set& set, int& f
     mod_error(nam, "expecting file descriptor: " + text.substr(pos));
     return false;
   }
+  if (Signals.is_self_pipe(fd)) {
+    self_pipe = true;
+    return true;
+  }
   FD_SET(fd, &set);
   if (fd + 1 > fdmax) fdmax = fd + 1;
   return true;
@@ -72,6 +79,7 @@ int bin_zselect(vec<str>& args, ExecContext& ctx) {
   fd_set fdset[3];
   for (auto& set : fdset) FD_ZERO(&set);
   int fdsetind = 0, fdmax = 0;
+  bool self_pipe = false;   // (handle_digits)
   struct timeval tv{};
   struct timeval* tvptr = nullptr;
   str outarray = "reply";
@@ -81,7 +89,7 @@ int bin_zselect(vec<str>& args, ExecContext& ctx) {
   for (s::size_t ai = 1; ai < args.size(); ++ai) {
     const str* arg = &args[ai];
     if (arg->empty() or (*arg)[0] != '-') {
-      if (not handle_digits(nam, *arg, 0, fdset[fdsetind], fdmax)) return 1;
+      if (not handle_digits(nam, *arg, 0, fdset[fdsetind], fdmax, self_pipe)) return 1;
       continue;
     }
     for (s::size_t p = 1; p < arg->size(); ++p) {
@@ -135,12 +143,13 @@ int bin_zselect(vec<str>& args, ExecContext& ctx) {
 
       break; default:
         // Digits after options are descriptors.
-        if (not handle_digits(nam, *arg, p, fdset[fdsetind], fdmax)) return 1;
+        if (not handle_digits(nam, *arg, p, fdset[fdsetind], fdmax, self_pipe)) return 1;
         p = arg->size();
       }
     }
   }
 
+  if (self_pipe) return mod_error(nam, "error on select: " + errno_text(EBADF));
   int i;
   errno = 0;
   do {

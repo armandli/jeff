@@ -35,6 +35,7 @@
 #include <csignal>
 #include <cstring>
 #include <fcntl.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -330,6 +331,72 @@ void SignalManager::note(int sig) noexcept {
   }
 }
 
+namespace {
+
+// The open-file limit, 1024 at most.
+int fd_limit() noexcept {
+  int top = 1024;
+  struct rlimit rl{};
+  if (::getrlimit(RLIMIT_NOFILE, &rl) == 0 and rl.rlim_cur < static_cast<rlim_t>(top))
+    top = static_cast<int>(rl.rlim_cur);
+  return top;
+}
+
+// A copy of `fd` on the highest free fd from `hi` down to `lo`,
+// close-on-exec; -1 when none is free.  `fd` stays open.
+int copy_into(int fd, int hi, int lo) noexcept {
+  for (int to = hi; to >= lo; --to) {
+    if (::fcntl(to, F_GETFD) >= 0 or errno != EBADF) continue;
+    return ::fcntl(fd, F_DUPFD_CLOEXEC, to);
+  }
+  return -1;
+}
+
+// Where the signal pipe lives: the highest free fds below the open-file
+// limit.  zsh has no self-pipe: the fds from 10 up stay free for what zsh
+// puts there, so `{fd}>file` numbers as zsh's.  Under a limit that leaves
+// fewer than 10 fds above 9 the highest free ones below 10 instead,
+// leaving 3 and up to what zsh's opens take (its "cannot moved fd 3") and
+// 10 and up to the shell's saved fds; SignalManager::vacate moves it out
+// of a redirection's way.  A copy of `fd` there, or -1.
+int copy_to_its_place(int fd) noexcept {
+  int top = fd_limit();
+  if (top - 10 < 10) return copy_into(fd, 9, 3);
+  return copy_into(fd, top - 1, 10);
+}
+
+// `fd` moved to copy_to_its_place, or left where it is when there is no
+// room.
+int move_to_top(int fd) noexcept {
+  int moved = copy_to_its_place(fd);
+  if (moved < 0) return fd;
+  ::close(fd);
+  return moved;
+}
+
+}  // namespace
+
+void SignalManager::vacate(int fd) noexcept {
+  for (int& end : mSelfPipe) {
+    if (end != fd or fd < 0) continue;
+    int moved = copy_to_its_place(fd);
+    if (moved < 0) moved = ::fcntl(fd, F_DUPFD_CLOEXEC, 10);
+    if (moved < 0) moved = ::fcntl(fd, F_DUPFD_CLOEXEC, 3);
+    if (moved < 0) {
+      // No fd left for it: the pipe goes (the handler writes to none),
+      // and comes back when a signal is next caught and there is room.
+      int ends[2] = {mSelfPipe[0], mSelfPipe[1]};
+      mSelfPipe[1] = mSelfPipe[0] = -1;
+      for (int e : ends) ::close(e);
+      return;
+    }
+    // (The handler writes to whichever it reads: the old one stays open
+    // until the new one is in place.)
+    end = moved;
+    ::close(fd);
+  }
+}
+
 void SignalManager::open_self_pipe() noexcept {
   if (mSelfPipe[0] >= 0) return;
   int pfd[2] = {-1, -1};
@@ -347,13 +414,8 @@ void SignalManager::open_self_pipe() noexcept {
 #endif
   // Kept on high fds, as zsh keeps its own: `exec 3<file` must not close
   // the read end, or the handler's next write kills the shell (SIGPIPE).
-  for (int& fd : pfd) {
-    if (fd < 0 or fd >= 10) continue;
-    int high = ::fcntl(fd, F_DUPFD_CLOEXEC, 10);
-    if (high < 0) continue;
-    ::close(fd);
-    fd = high;
-  }
+  for (int& fd : pfd)
+    if (fd >= 0) fd = move_to_top(fd);
   mSelfPipe[0] = pfd[0];
   mSelfPipe[1] = pfd[1];
 }

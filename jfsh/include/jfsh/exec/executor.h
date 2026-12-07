@@ -36,7 +36,6 @@ enum ExecFlags : s::uint32_t {
   EF_NOPRINT = 1 << 1,  // don't print job info (used internally)
   EF_DASH    = 1 << 2,  // - prefix: login shell argv[0]
   EF_NOFORK  = 1 << 3,  // exec instead of fork (last cmd in subshell)
-  EF_COPROC  = 1 << 4,  // set up coprocess pipes
   // The last stage of a pipeline, run from the shell: a command that forks
   // joins the pipeline's job, and exec_pline waits for it.
   EF_PIPELAST = 1 << 5,
@@ -126,12 +125,29 @@ struct AutoloadMark {
 struct Assignment;
 
 struct ExecContext {
+  // A coprocess sees the end of its input once its shell is gone, also one
+  // that ends without exiting (an in-process shell of the tests).
+  ~ExecContext() { close_coproc(); }
+
   // Clears trap_failed and trap_status (below); wherever `aborting` is
   // cleared.
   void end_trap_abort() noexcept {
     trap_failed  = false;
     trap_status  = -1;
     lookup_error = false;
+  }
+
+  // Closes the coprocess's pipes: a new coprocess, or `read -p` at the end
+  // of its output.
+  void close_coproc() noexcept {
+    if (coproc_in >= 0) ::close(coproc_in);
+    if (coproc_out >= 0) ::close(coproc_out);
+    coproc_in = coproc_out = -1;
+  }
+  // `fd` was closed: no longer one of the coprocess's (zsh's zclose).
+  void coproc_fd_closed(int fd) noexcept {
+    if (fd == coproc_in) coproc_in = -1;
+    if (fd == coproc_out) coproc_out = -1;
   }
 
   // The failed autoload's zerr: the line ends (zsh's ERRFLAG_ERROR).
@@ -153,6 +169,11 @@ struct ExecContext {
 
   int  last_exit   = 0;     // $?
   Pid  last_bg_pid = -1;    // $!
+  // The coprocess's pipes (zsh's coprocin and coprocout): the shell reads
+  // its output from coproc_in and writes its input to coproc_out; -1 with
+  // none.  Close-on-exec, kept by the shell's forked children.
+  int  coproc_in   = -1;
+  int  coproc_out  = -1;
   // The last :s modifier's sides (zsh's hsubl and hsubr), for :& and an
   // empty left side; the right one with its quoting resolved and `\`
   // kept before `&` and `\`, each character marked active or not.
@@ -465,32 +486,38 @@ struct Redirection {
   RedirType type    = REDIR_READ;
   int       fd      = -1;
   str       target;
-  bool      literal = false;   // here-doc with a quoted delimiter
   str       varid;             // `{name}>file`: the fd is new, put in $name
+  bool      literal = false;   // here-doc with a quoted delimiter
+  // After a `{name}` redirection: expanded as it is applied, to see $name.
+  bool      expand_late = false;
 };
 
 // RAII guard that restores a set of fds when it goes out of scope.
 // Used around in-process builtins and shell functions so their redirections
-// do not leak into the next command.  `fail` is set when any step of the
-// setup failed; the caller treats this as exit status 1.
+// do not leak into the next command.
 struct SavedFds {
   SavedFds() = default;
   SavedFds(const SavedFds&)            = delete;
   SavedFds& operator=(const SavedFds&) = delete;
-  SavedFds(SavedFds&& other) noexcept
-    : entries(s::move(other.entries)), tees(s::move(other.tees)), fail(other.fail) {
-    other.entries.clear();
-    other.tees.clear();
-  }
-  SavedFds& operator=(SavedFds&&) noexcept;
   ~SavedFds() { restore(); }
 
   // Duplicate `dst` into a new high fd (CLOEXEC) if not already saved, so
   // the destructor can restore it with dup2.  If `dst` was closed, records
   // that fact, and restore closes it again.
-  void save(int dst);
-  // Puts the fds back, then waits for the MULTIOS tees, which see the end
-  // of their input once the fds writing to them are closed.
+  // False (errno set) when dst is open but can't be copied: the caller
+  // then leaves dst alone.  In a forked child whose command is its last
+  // (`permanent`) nothing is copied, as zsh's forked child saves nothing:
+  // dst is only noted, for restore to close.
+  bool save(int dst);
+  // dst was closed, and the fd opened for it took its number: restore
+  // closes it again.
+  void mark_closed(int dst) {
+    for (const auto& e : entries) if (e.dst == dst) return;
+    entries.push_back({dst, -1});
+  }
+  // Puts the fds back (closes them, `permanent`), then waits for the
+  // MULTIOS tees and process substitutions, which see the end of their
+  // input once the fds writing to them are closed.
   void restore() noexcept;
   // Keeps the redirections: forgets the saved fds instead of restoring them
   // (`exec >file`); the tees go on running.
@@ -498,8 +525,10 @@ struct SavedFds {
 
   struct Entry { int dst; int backup; };
   vec<Entry> entries;
-  vec<Pid>   tees;     // MULTIOS helpers forked for these redirections
-  bool fail = false;
+  // MULTIOS helpers and `>(…)`/`<(…)` processes forked for these
+  // redirections.
+  vec<Pid>   tees;
+  bool permanent = false;
 };
 
 // A function's file found along $fpath (zsh's getfpfunc): the program read
@@ -535,6 +564,17 @@ struct Executor {
   // An fd the user opened through a builtin (sysopen, zsh's FDT_EXTERNAL):
   // not one of the shell's, so `exec {fd}<&-` may close it.
   static void note_user_fd(int fd);
+  // The fds zsh keeps for itself, kept by jfsh too so that `{fd}>file`
+  // numbers as zsh's: its terminal (SHTTY) and the input it reads (SHIN:
+  // a script, a sourced file, /dev/null for -c).  keep_shell_input moves
+  // `fd` to a close-on-exec fd above 9 that `>&N` and `{fd}>&-` refuse and
+  // returns it (-1 when it can't; errno kept), open_shell_input does so
+  // for `path` opened read-only, close_shell_input closes it;
+  // keep_shell_fd marks an fd already open so.
+  static int  keep_shell_input(int fd);
+  static int  open_shell_input(const char* path);
+  static void close_shell_input(int fd);
+  static void keep_shell_fd(int fd);
   // A `return` ended the outermost string (a script's top level); cleared
   // when read.  Lets a script read from standard input a chunk at a time
   // stop there.
@@ -695,6 +735,10 @@ protected:
   int exec_pline  (ExecState& es, ExecFlags);
   // exec_pline's work, without `time` and $REPORTTIME.
   int exec_pline_stages(ExecState& es, ExecFlags);
+  // `coproc pipeline`: the pipeline in the background on new coprocess
+  // pipes, those of the coprocess before closed (zsh's execpline with
+  // WC_SUBLIST_COPROC).  Status 0.
+  int exec_coproc(ExecState& es, bool timed);
   int exec_cmd    (ExecState& es, ExecFlags);
   int exec_simple_cmd(ExecState& es, ExecFlags, bool simple);
 
@@ -995,6 +1039,11 @@ private:
   s::uint32_t            mProcSubsts = 0;   // `<( )` and `>( )` made so far
   vec<JobTiming>         mJobTimings;   // see timing_job
   int                    mPlineDepth = 0;   // exec_pline calls running
+  // A background pipeline's first stage reads mAsyncIn and its last
+  // writes mAsyncOut (the coprocess's pipes), taken by exec_pline_stages;
+  // -1 for the shell's own.
+  int                    mAsyncIn    = -1;
+  int                    mAsyncOut   = -1;
   bool                   mTimeNext   = false;   // the next exec_pline is timed
 
   s::array<bool, TRAP_TABLE_SIZE> mInTrap{};

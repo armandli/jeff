@@ -82,7 +82,7 @@ void tcp_close(int fd) {
 
 int redup(int x, int y) {
   if (x == y) return y;
-  int ret = ::dup2(x, y) == -1 ? -1 : y;
+  int ret = dup_onto(x, y) == -1 ? -1 : y;
   ::close(x);
   return ret;
 }

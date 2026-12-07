@@ -548,6 +548,8 @@ int bin_sysread(vec<str>& args, ExecContext& ctx) {
   opt<str> outvar;
   if (ops.isset('i') and (infd = getposint(ops.arg('i'), nam)) < 0) return 1;
   if (ops.isset('o') and (outfd = getposint(ops.arg('o'), nam)) < 0) return 1;
+  infd = user_fd(infd);
+  if (outfd >= 0) outfd = user_fd(outfd);
   if (ops.isset('s') and (bufsize = getposint(ops.arg('s'), nam)) < 0) return 1;
   if (ops.isset('c')) {
     countvar = &ops.arg('c');
@@ -608,6 +610,7 @@ int bin_syswrite(vec<str>& args, ExecContext& ctx) {
   int outfd = 1;
   const str* countvar = nullptr;
   if (ops.isset('o') and (outfd = getposint(ops.arg('o'), nam)) < 0) return 1;
+  outfd = user_fd(outfd);
   if (ops.isset('c')) {
     countvar = &ops.arg('c');
     if (not zsh_isident(*countvar)) return mod_error(nam, "not an identifier: " + *countvar);
@@ -696,7 +699,7 @@ int bin_sysopen(vec<str>& args, ExecContext& ctx) {
   int moved = fd;
   if (explicit_fd > -1) {
     if (fd != explicit_fd) {
-      moved = ::dup2(fd, explicit_fd);
+      moved = dup_onto(fd, explicit_fd);
       ::close(fd);
     }
   } else {
@@ -718,6 +721,7 @@ int bin_sysseek(vec<str>& args, ExecContext& ctx) {
   strv nam = args[0];
   int w = SEEK_SET, fd = 0;
   if (ops.isset('u') and (fd = getposint(ops.arg('u'), nam)) < 0) return 1;
+  fd = user_fd(fd);
   if (ops.isset('w')) {
     const str& whence = ops.arg('w');
     if (::strcasecmp(whence.c_str(), "current") == 0 or whence == "1") w = SEEK_CUR;
