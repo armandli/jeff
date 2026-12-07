@@ -2812,7 +2812,8 @@ TEST(BuiltinsM17c, ChaseLinksForAUsersHome) {
 }
 
 TEST(BuiltinsM17c, AutoloadZwcFilesAndFlockFds) {
-  // `autoload -w` reads `.zwc` files, which jfsh can't (zsh's messages);
+  // `autoload -w` refuses what isn't a `.zwc` file (zsh's messages; the
+  // files zcompile writes are in zcompile_test.cpp);
   // a lock zsystem flock holds keeps a subshell's last command from
   // running in its place, unless it is -e (left open across exec) or
   // given back (zsh's fdtable_flocks).

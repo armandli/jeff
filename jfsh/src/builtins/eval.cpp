@@ -34,7 +34,6 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
-#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -47,6 +46,7 @@
 #include <jfsh/core/aliases.h>
 #include <jfsh/core/warn.h>
 #include <jfsh/exec/executor.h>
+#include <jfsh/exec/zwc.h>
 #include <jfsh/glob/glob.h>
 #include <jfsh/parser/parser.h>
 
@@ -63,10 +63,12 @@ bool can_source(const str& path, bool dir_ok) {
 }
 
 // Where `.` (and `source`, which tries the current directory first) finds
-// `name`: as given when it has a slash, otherwise along $PATH.
+// `name`: as given when it has a slash (also when only its .zwc file is
+// there, which zsh's source() reads first), otherwise along $PATH.
 opt<str> find_sourced(const str& name, bool cwd_first, ExecContext& ctx) {
   if (name.find('/') != str::npos)
-    return can_source(name, true) ? opt<str>{name} : s::nullopt;
+    return can_source(name, true) or can_source(name + str(ZWC_EXT), false) ? opt<str>{name}
+                                                                           : s::nullopt;
   if (cwd_first and can_source(name, false)) return name;
   for (const auto& dir : path_dirs(ctx.params)) {
     str candidate = dir.empty() ? name : dir + "/" + name;
@@ -335,18 +337,56 @@ int builtin_autoload(vec<str>& args, ExecContext& ctx) {
     for (const auto& n : names) s::printf("%s\n", autoload_stub(ctx, n).c_str());
     return 0;
   }
+  // Marks `name` for autoloading with the flags given; `fresh` (-w) as a
+  // new function, whatever it was (zsh's dump_autoload adds a new node).
+  // Returns false when +X couldn't load it.
+  auto mark_autoload = [&](const str& name, bool fresh) {
+    if (fresh) {
+      ctx.functions.erase(name);
+      ctx.function_files.erase(name);
+      ctx.autoloads[name] = AutoloadMark{nullptr, on, false};
+    } else {
+      // A new one keeps the sticky emulation it is marked in (zsh's
+      // shfunc_set_sticky).
+      if (not ctx.autoloads.contains(name)) ctx.autoloads[name].sticky = ctx.sticky;
+      str& flags = ctx.autoloads[name].flags;
+      str merged;
+      for (char c : strv("UtTkzc"))
+        if ((flags.find(c) != str::npos or on.find(c) != str::npos) and off.find(c) == str::npos)
+          merged += c;
+      flags = s::move(merged);
+    }
+    // An autoloaded TRAPxxx is that signal's trap already (zsh's
+    // shfunctab addnode sets it), loaded when the signal comes; not one
+    // from -w (dump_autoload adds its node without settrap).
+    if (not fresh and name.starts_with("TRAP"))
+      if (auto sig = SignalTable::name_to_sig(strv(name).substr(4));
+          sig and not s::isdigit(static_cast<unsigned char>(name[4])))
+        ctx.signals.set_trap(*sig, TrapAction::Function);
+    if (not o.has_plus('X')) return true;
+    // Loaded, not run: its first call is an ordinary one.
+    // Each `+X` tries again.
+    if (auto m = ctx.autoloads.find(name); m != ctx.autoloads.end()) m->second.failed = false;
+    if (not ctx.executor->load_autoload(name)) {
+      if (auto m = ctx.autoloads.find(name); m != ctx.autoloads.end()) m->second.failed = true;
+      return false;
+    }
+    if (auto f = ctx.functions.find(name); f != ctx.functions.end())
+      f->second->fresh_autoload = false;
+    return true;
+  };
   int rc = 0;
   for (s::size_t i = o.next; i < args.size(); ++i) {
     str name = args[i];
     if (o.has('w') or o.has_plus('w')) {
-      // -w names a `.zwc` file (zsh's dump_autoload).  jfsh has no
-      // zcompile and can't read zsh's wordcode, so any file it opens is
-      // invalid to it; the status is the last file's, as zsh's.
-      str file = name.ends_with(".zwc") ? name : name + ".zwc";
-      int fd = ::open(file.c_str(), O_RDONLY | O_CLOEXEC);
-      if (fd >= 0) ::close(fd);
-      zwarnnam(args[0], (fd < 0 ? "can't open zwc file: " : "invalid zwc file: ") + file);
-      rc = 1;
+      // -w names a `.zwc` file (zsh's dump_autoload): each function in it
+      // is marked for autoloading, to be found along $fpath as any other.
+      // The status is the last file's, as zsh's.
+      auto header = load_zwc_header(name.ends_with(ZWC_EXT) ? name : name + str(ZWC_EXT), args[0]);
+      rc = header ? 0 : 1;
+      if (header)
+        for (const auto& e : header->entries)
+          if (not mark_autoload(str(e.function_name()), true)) rc = 1;
       continue;
     }
     str path;
@@ -355,32 +395,8 @@ int builtin_autoload(vec<str>& args, ExecContext& ctx) {
       name = name.substr(slash + 1);
     }
     if (name.empty() or ctx.functions.contains(name)) continue;
-    // A new one keeps the sticky emulation it is marked in (zsh's
-    // shfunc_set_sticky).
-    if (not ctx.autoloads.contains(name)) ctx.autoloads[name].sticky = ctx.sticky;
-    str& flags = ctx.autoloads[name].flags;
-    str merged;
-    for (char c : strv("UtTkzc"))
-      if ((flags.find(c) != str::npos or on.find(c) != str::npos) and off.find(c) == str::npos)
-        merged += c;
-    flags = s::move(merged);
     if (not path.empty()) ctx.function_files[name] = path;
-    // An autoloaded TRAPxxx is that signal's trap already (zsh's
-    // shfunctab addnode sets it), loaded when the signal comes.
-    if (name.starts_with("TRAP"))
-      if (auto sig = SignalTable::name_to_sig(strv(name).substr(4));
-          sig and not s::isdigit(static_cast<unsigned char>(name[4])))
-        ctx.signals.set_trap(*sig, TrapAction::Function);
-    if (o.has_plus('X')) {
-      // Loaded, not run: its first call is an ordinary one.
-      // Each `+X` tries again.
-      if (auto m = ctx.autoloads.find(name); m != ctx.autoloads.end()) m->second.failed = false;
-      if (not ctx.executor->load_autoload(name)) {
-        rc = 1;
-        if (auto m = ctx.autoloads.find(name); m != ctx.autoloads.end()) m->second.failed = true;
-      } else if (auto f = ctx.functions.find(name); f != ctx.functions.end())
-        f->second->fresh_autoload = false;
-    }
+    if (not mark_autoload(name, false)) rc = 1;
   }
   return rc;
 }

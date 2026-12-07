@@ -470,7 +470,8 @@ bool Parser::par_pline(WordCode timed_first) {
     ++n;
     if (not (at(TokType::TK_PIPE) or at(TokType::TK_PIPEAMP))) break;
     mCmplx = true;   // a pipeline (zsh's par_pline)
-    if (at(TokType::TK_PIPEAMP)) stderr_mask |= (1u << (n - 1));
+    if (at(TokType::TK_PIPEAMP) and n - 1 < WC_DATA - WC_PIPE_COUNT_BITS)
+      stderr_mask |= (1u << (n - 1));
     mLex.consume();
     skip_newlines();
   }

@@ -68,6 +68,7 @@
 #include <jfsh/editor/editor.h>
 #include <jfsh/editor/zle.h>
 #include <jfsh/exec/subst.h>
+#include <jfsh/exec/zwc.h>
 #include <jfsh/glob/glob.h>
 #include <jfsh/history/history.h>
 #include <jfsh/lexer/input.h>
@@ -5127,13 +5128,18 @@ int Executor::exec_replace(const vec<str>& args, vec<Assignment> assigns,
 
 int Executor::source_file(const str& path, const vec<str>& args, const str& name,
                           bool startup) {
-  auto text = read_file(path);
-  // A directory reads as nothing, as zsh's source() finds it.
-  if (not text and errno == EISDIR) text = str{};
-  // One that can't be opened is zsh's SOURCE_NOT_FOUND: a startup file is
-  // skipped, `.` says why (errno is left for it).
-  if (not text) return startup ? 0 : SOURCE_NOT_FOUND;
-  EvalContextScope context{mCtx, "file"};
+  // What zcompile made of it, when that is as new (zsh's try_source_file).
+  ProgRef compiled = try_source_file(path);
+  opt<str> text;
+  if (not compiled) {
+    text = read_file(path);
+    // A directory reads as nothing, as zsh's source() finds it.
+    if (not text and errno == EISDIR) text = str{};
+    // One that can't be opened is zsh's SOURCE_NOT_FOUND: a startup file
+    // is skipped, `.` says why (errno is left for it).
+    if (not text) return startup ? 0 : SOURCE_NOT_FOUND;
+  }
+  EvalContextScope context{mCtx, compiled ? "filecode" : "file"};
   vec<str> saved_positional;
   bool     set_args = not args.empty();
   if (set_args) saved_positional = s::exchange(mCtx.positional, args);
@@ -5167,7 +5173,8 @@ int Executor::source_file(const str& path, const vec<str>& args, const str& name
     // the shell's top level: an error ends the file, not the shell.
     opt<StringDepth> outer;
     if (mStringDepth == 0) outer.emplace(*this);
-    rc = exec_string(*text, /*by_line=*/true);
+    // A compiled file runs as a whole, as zsh's execode of it.
+    rc = compiled ? exec_parsed(*compiled) : exec_string(*text, /*by_line=*/true);
   }
   --mCtx.source_depth;
   mCtx.opts.assign(OPT_SHINSTDIN, saved_shinstdin);
@@ -5203,11 +5210,18 @@ int Executor::source_file(const str& path, const vec<str>& args, const str& name
   return rc;
 }
 
-bool Executor::load_autoload(const str& name) {
-  // After a failed `autoload +X` nothing is loaded, and nothing said
-  // (see AutoloadMark): a call runs nothing.
-  if (auto m = mCtx.autoloads.find(name); m != mCtx.autoloads.end() and m->second.failed)
-    return false;
+Result<ProgRef> Executor::parse_file(strv text, bool aliases) {
+  StringInputSource in{str(text)};
+  Lexer lex{in};
+  lex.set_options(&mCtx.opts);
+  lex.push_state(LEX_SKIPCOMMENTS);
+  Parser parser{lex};
+  if (aliases and mCtx.opts.get(OPT_ALIASES)) parser.set_aliases(&mCtx.aliases);
+  return parser.parse();
+}
+
+opt<FpathFunction> Executor::find_fpath_function(const str& name, bool aliases, bool& failed) {
+  failed = false;
   vec<str> dirs;
   if (auto p = mCtx.params.lookup("fpath"); p and p->get().is_set()) {
     dirs = p->get().array();
@@ -5221,32 +5235,36 @@ bool Executor::load_autoload(const str& name) {
       start = end + 1;
     }
   }
-  vec<str> candidates;
+  // Each place to look: the file, and the directory whose .zwc digest
+  // may have it (none when the file isn't `dir/name`).
+  struct Candidate {
+    str  path;
+    str  dir;
+    bool dumps;
+  };
+  vec<Candidate> candidates;
   // `autoload /dir/name` named its file.
-  if (auto f = mCtx.function_files.find(name); f != mCtx.function_files.end())
-    candidates.push_back(f->second);
-  for (const auto& dir : dirs) candidates.push_back((dir.empty() ? str(".") : dir) + "/" + name);
-  for (const auto& path : candidates) {
+  if (auto f = mCtx.function_files.find(name); f != mCtx.function_files.end()) {
+    const str& file = f->second;
+    bool in_dir = file.size() > name.size() and file.ends_with("/" + name);
+    // `/name` is in `/` (zsh's add_autoload_function), not in "".
+    str dir = in_dir ? file.substr(0, file.size() - name.size() - 1) : str{};
+    if (in_dir and dir.empty()) dir = "/";
+    candidates.push_back({file, s::move(dir), in_dir});
+  }
+  for (const auto& dir : dirs)
+    candidates.push_back({(dir.empty() ? str(".") : dir) + "/" + name, dir, true});
+  for (const auto& [path, dir, dumps] : candidates) {
+    // A compiled file first, when it is at least as new as the source
+    // (zsh's try_dump_file); zsh's own and broken ones are passed over.
+    if (dumps)
+      if (auto z = try_dump_file(dir, name, path))
+        return FpathFunction{s::move(z->prog), path, z->ksh};
     struct stat st{};
     if (stat(path.c_str(), &st) != 0 or not S_ISREG(st.st_mode)) continue;
     auto text = read_file(path);
     if (not text) continue;
-    // The flags autoload gave it (zsh's loadautofn): -U parses without
-    // aliases, -k and -z pick ksh or zsh style over KSH_AUTOLOAD.
-    str flags;
-    sptr<const StickyEmulation> stub_sticky;
-    if (auto f = mCtx.autoloads.find(name); f != mCtx.autoloads.end()) {
-      flags       = f->second.flags;
-      stub_sticky = f->second.sticky;
-    }
-    auto has = [&](char c) { return flags.find(c) != str::npos; };
-    StringInputSource in{*text};
-    Lexer lex{in};
-    lex.set_options(&mCtx.opts);
-    lex.push_state(LEX_SKIPCOMMENTS);
-    Parser parser{lex};
-    if (not has('U') and mCtx.opts.get(OPT_ALIASES)) parser.set_aliases(&mCtx.aliases);
-    auto prog = parser.parse();
+    auto prog = parse_file(*text, aliases);
     if (not prog) {
       // Named by the function, at the file's line, as inside the call
       // (zsh's getfpfunc parses with scriptname set to it).
@@ -5254,49 +5272,77 @@ bool Executor::load_autoload(const str& name) {
       ++mCtx.func_depth;
       report_parse_error(prog.error());
       --mCtx.func_depth;
-      return false;
+      failed = true;
+      return s::nullopt;
     }
-    // A file that is just `name() { … }` defines the function when run, as
-    // does any file in ksh style; any other file is the function's body.
-    const auto& code = (*prog)->prog;
-    // KSH_AUTOLOAD as the call will have it: under the sticky emulation
-    // the function was marked in, if that is another (zsh's loadautofn runs
-    // inside the call).
-    bool ksh_autoload = mCtx.opts.get(OPT_KSH_AUTOLOAD);
-    if (stub_sticky and (not mCtx.sticky or *mCtx.sticky != *stub_sticky)) {
-      OptionState o = mCtx.opts;
-      o.apply_sticky(*stub_sticky);
-      ksh_autoload = o.get(OPT_KSH_AUTOLOAD);
-    }
-    bool ksh_style = has('k') or (ksh_autoload and not has('z'));
-    if (not ksh_style and code.size() > 4 and wc_code(code[3]) == WC_FUNCDEF
-        and wc_cmd_type(code[3]) == WC_FUNCDEF_NAMED) {
-      s::size_t after = 4 + wc_cmd_skip(code[3]);
-      bool only = after + 1 == code.size() and wc_code(code[after]) == WC_END
-              and wc_data(code[4]) == 1
-              and (*prog)->strs[wc_data(code[5])] == name;
-      ksh_style = only;
-    }
-    // Ksh style: the file is the body, run in the call's frame, which then
-    // runs what it defined (call_function); the autoload stays until it
-    // has (zsh's execautofn).
-    // It keeps the sticky emulation it was marked in.
-    (*prog)->sticky = stub_sticky;
-    (*prog)->keeps_patterns = true;
-    (*prog)->fresh_autoload = true;
-    (*prog)->trace = static_cast<s::uint8_t>((has('t') ? FN_TRACED : 0)
-                                             | (has('T') ? FN_TRACED_LOCAL : 0));
-    mCtx.functions[name] = *prog;
-    if (ksh_style) {
-      (*prog)->run_after = true;
-    } else {
-      mCtx.autoloads.erase(name);
-      mCtx.function_files[name] = path;
-    }
-    return true;
+    return FpathFunction{s::move(*prog), path, 1};
   }
-  zwarnf("%s: function definition file not found", name.c_str());
-  return false;
+  return s::nullopt;
+}
+
+bool Executor::load_autoload(const str& name) {
+  // After a failed `autoload +X` nothing is loaded, and nothing said
+  // (see AutoloadMark): a call runs nothing.
+  if (auto m = mCtx.autoloads.find(name); m != mCtx.autoloads.end() and m->second.failed)
+    return false;
+  // The flags autoload gave it (zsh's loadautofn): -U parses without
+  // aliases, -k and -z pick ksh or zsh style over KSH_AUTOLOAD.
+  str flags;
+  sptr<const StickyEmulation> stub_sticky;
+  if (auto f = mCtx.autoloads.find(name); f != mCtx.autoloads.end()) {
+    flags       = f->second.flags;
+    stub_sticky = f->second.sticky;
+  }
+  auto has = [&](char c) { return flags.find(c) != str::npos; };
+  bool failed = false;
+  auto found = find_fpath_function(name, not has('U'), failed);
+  if (failed) return false;
+  if (not found) {
+    zwarnf("%s: function definition file not found", name.c_str());
+    return false;
+  }
+  ProgRef prog = s::move(found->prog);
+  // A file that is just `name() { … }` defines the function when run, as
+  // does any file in ksh style; any other file is the function's body.
+  const auto& code = prog->prog;
+  // KSH_AUTOLOAD as the call will have it: under the sticky emulation
+  // the function was marked in, if that is another (zsh's loadautofn runs
+  // inside the call).
+  bool ksh_autoload = mCtx.opts.get(OPT_KSH_AUTOLOAD);
+  if (stub_sticky and (not mCtx.sticky or *mCtx.sticky != *stub_sticky)) {
+    OptionState o = mCtx.opts;
+    o.apply_sticky(*stub_sticky);
+    ksh_autoload = o.get(OPT_KSH_AUTOLOAD);
+  }
+  // The style zcompile -k / -z recorded comes before autoload's.
+  bool ksh_style = found->ksh == 1 ? has('k') or (ksh_autoload and not has('z'))
+                                   : found->ksh == 2;
+  if (not ksh_style and code.size() > 5 and wc_code(code[3]) == WC_FUNCDEF
+      and wc_cmd_type(code[3]) == WC_FUNCDEF_NAMED and wc_code(code[4]) == WC_WORDS
+      and wc_code(code[5]) == WC_STRING) {
+    s::size_t after = 4 + wc_cmd_skip(code[3]);
+    bool only = after + 1 == code.size() and wc_code(code[after]) == WC_END
+            and wc_data(code[4]) == 1
+            and prog->strs[wc_data(code[5])] == name;
+    ksh_style = only;
+  }
+  // Ksh style: the file is the body, run in the call's frame, which then
+  // runs what it defined (call_function); the autoload stays until it
+  // has (zsh's execautofn).
+  // It keeps the sticky emulation it was marked in.
+  prog->sticky = stub_sticky;
+  prog->keeps_patterns = true;
+  prog->fresh_autoload = true;
+  prog->trace = static_cast<s::uint8_t>((has('t') ? FN_TRACED : 0)
+                                        | (has('T') ? FN_TRACED_LOCAL : 0));
+  mCtx.functions[name] = prog;
+  if (ksh_style) {
+    prog->run_after = true;
+  } else {
+    mCtx.autoloads.erase(name);
+    mCtx.function_files[name] = found->path;
+  }
+  return true;
 }
 
 // Under FUNCTION_ARGZERO zsh's doshfunc names $0 after the function before

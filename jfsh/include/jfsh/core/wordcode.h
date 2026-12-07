@@ -7,6 +7,10 @@
 // The parser emits a linear array of WordCode instructions rather than a tree
 // AST.  Each 32-bit word encodes both an opcode (low 5 bits) and an immediate
 // operand (high 27 bits).  String literals live in a parallel string table.
+//
+// zcompile writes programs to `.zwc` files in this form (exec/zwc.h): raise
+// ZWC_FORMAT there with any change to the opcodes or the layout below, so
+// that files written before are refused.
 
 #include <cstdint>
 
@@ -271,8 +275,9 @@ constexpr WordCode make_wc_pipe(WordCode n, WordCode stderr_mask) noexcept {
 constexpr WordCode wc_pipe_count(WordCode w) noexcept {
   return wc_data(w) & ((1u << WC_PIPE_COUNT_BITS) - 1u);
 }
+// (Only the first WC_DATA - WC_PIPE_COUNT_BITS pipes can be `|&`.)
 constexpr bool wc_pipe_stderr(WordCode w, s::uint32_t i) noexcept {
-  return ((wc_data(w) >> WC_PIPE_COUNT_BITS) >> i) & 1u;
+  return i < WC_DATA - WC_PIPE_COUNT_BITS and ((wc_data(w) >> WC_PIPE_COUNT_BITS) >> i) & 1u;
 }
 
 inline constexpr int      WC_CMD_TYPE_BITS = 3;

@@ -541,9 +541,10 @@ TEST(CompatRc, CorpusParsesAndPassesTheCheck) {
   }
 }
 
-// What jfsh lacks: coproc and its I/O, named references, zcompile and
-// .zwc files, options with no effect yet, unknown options and modules, and
-// what doesn't parse.  Comments are skipped.
+// What jfsh lacks: coproc and its I/O, named references, zsh's .zwc files
+// (and zcompile, which writes jfsh's over them), options with no effect
+// yet, unknown options and modules, and what doesn't parse.  Comments are
+// skipped.
 TEST(CompatRc, CompatCheckFindings) {
   TempDir dir;
   auto file = dir.file("rc", "# coproc in a comment\n"
@@ -573,17 +574,18 @@ TEST(CompatRc, CompatCheckFindings) {
           + f + ":6: unsupported: print -p: coprocess I/O needs coproc\n"
           + f + ":7: unsupported: read -p: coprocess I/O needs coproc\n"
           + f + ":8: unsupported: typeset -n: named references are not supported yet\n"
-          + f + ":9: unsupported: zcompile: there are no compiled (.zwc) files; the sources are "
-                "read\n"
-          + f + ":10: unsupported: .zwc: compiled files are not read\n"
+          + f + ":9: no effect: zcompile: jfsh writes its own .zwc format, replacing zsh's file "
+                "of that name (zsh reads the source until it compiles again)\n"
+          + f + ":10: no effect: .zwc: only jfsh's own zcompile's files are read, zsh's are "
+                "passed over\n"
           + f + ":11: unsupported: zmodload zsh/nosuchmod: no such module\n"
           + f + ":12: no effect: POSIX_JOBS: not done yet\n"
           + f + ":13: no effect: AUTO_RESUME: not done yet\n"
           + f + ":5: unsupported: parse error near `coproc'\n"
-            "zsh-compat-check: 1 file(s): 14 finding(s), 9 unsupported, 5 with no effect\n");
+            "zsh-compat-check: 1 file(s): 14 finding(s), 7 unsupported, 7 with no effect\n");
   EXPECT_EQ(p.rc, 1);
   p = compat_check({"-q", f});
-  EXPECT_EQ(p.out, "zsh-compat-check: 1 file(s): 14 finding(s), 9 unsupported, 5 with no effect\n");
+  EXPECT_EQ(p.out, "zsh-compat-check: 1 file(s): 14 finding(s), 7 unsupported, 7 with no effect\n");
 }
 
 // With no file, the zsh startup files in $ZDOTDIR; a file that can't be

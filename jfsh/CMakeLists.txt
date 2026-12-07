@@ -159,6 +159,7 @@ add_library(jfsh_exec STATIC
   src/exec/context.cpp
   src/exec/invocation.cpp
   src/exec/spell.cpp
+  src/exec/zwc.cpp
   src/builtins/builtins.cpp
   src/builtins/complete.cpp
   src/builtins/dirs.cpp
@@ -175,6 +176,26 @@ add_library(jfsh_exec STATIC
   src/modules/shipped.cpp
 )
 target_include_directories(jfsh_exec PUBLIC include)
+# The version .zwc files record (exec/zwc.cpp): jfsh's version, ZWC_FORMAT
+# and a hash of the files that define the wordcode and its serialization,
+# so that a build which changes them refuses older files even when
+# ZWC_FORMAT wasn't raised.  Only zwc.cpp is compiled with it.
+set(JFSH_ZWC_LAYOUT_FILES
+  include/jfsh/core/wordcode.h
+  include/jfsh/parser/parser.h
+  src/parser/parser.cpp
+  include/jfsh/exec/zwc.h
+  src/exec/zwc.cpp)
+set(_zwc_hashes "")
+foreach(_f IN LISTS JFSH_ZWC_LAYOUT_FILES)
+  file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/${_f}" _h)
+  string(APPEND _zwc_hashes "${_h}")
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_f}")
+endforeach()
+string(SHA256 _zwc_hash "${_zwc_hashes}")
+string(SUBSTRING "${_zwc_hash}" 0 8 JFSH_ZWC_HASH)
+set_source_files_properties(src/exec/zwc.cpp PROPERTIES COMPILE_DEFINITIONS
+  "JFSH_VERSION=\"${PROJECT_VERSION}\";JFSH_ZWC_HASH=\"${JFSH_ZWC_HASH}\"")
 # Where the system-wide startup files (jfshenv, jfshrc, …) are read from.
 set(JFSH_SYSCONFDIR "/etc" CACHE PATH "Directory of jfsh's system-wide startup files")
 # Where zsh's system-wide startup files (zshenv, zprofile, zshrc, zlogin,

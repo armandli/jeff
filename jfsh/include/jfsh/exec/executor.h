@@ -502,6 +502,15 @@ struct SavedFds {
   bool fail = false;
 };
 
+// A function's file found along $fpath (zsh's getfpfunc): the program read
+// from a .zwc file or parsed from the file, the file's path, and the style
+// a .zwc file recorded for it (ZwcProgram::ksh: 2 ksh, 0 zsh, 1 neither).
+struct FpathFunction {
+  ProgRef prog;
+  str     path;
+  int     ksh = 1;
+};
+
 struct Executor {
   explicit Executor(ExecContext& ctx);
   ~Executor();
@@ -553,7 +562,9 @@ struct Executor {
   // any) as the positional parameters meanwhile.  `name` is what errors
   // and $0 call it.  A `startup` file (zsh's source() without bin_dot)
   // leaves $0 alone and is skipped silently when it can't be read; for
-  // `.` that gives SOURCE_NOT_FOUND, with errno set.
+  // `.` that gives SOURCE_NOT_FOUND, with errno set.  A `path.zwc` that
+  // zcompile made, at least as new as the file, is run instead (zsh's
+  // try_source_file), as a whole, in eval context "filecode".
   static constexpr int SOURCE_NOT_FOUND = -1;
   int source_file(const str& path, const vec<str>& args, const str& name,
                   bool startup = false);
@@ -562,6 +573,13 @@ struct Executor {
   // file becomes a body that, once run, calls what it defined
   // (CompiledProgram::run_after, zsh's EF_RUN).
   bool load_autoload(const str& name);
+  // What load_autoload finds for `name` (zsh's getfpfunc), with `aliases`
+  // expanded in a file it parses.  Nullopt when there is none, or
+  // (`failed` set) when the file has a parse error, which is reported.
+  opt<FpathFunction> find_fpath_function(const str& name, bool aliases, bool& failed);
+  // Parses the text of a function's file or a file zcompile compiles
+  // (zsh's parse_string), aliases expanded when `aliases` and ALIASES.
+  Result<ProgRef> parse_file(strv text, bool aliases);
   // load_autoload for a call: under FUNCTION_ARGZERO with $0 the name.
   bool load_autoload_as_call(const str& name);
   // The body of TRAPxxx function `name`, loaded first when it is marked
