@@ -87,8 +87,7 @@ inline bool set_iparam(ExecContext& ctx, const str& name, s::int64_t v) {
 // reported as zsh's zerr does, and ends the command line.
 inline bool set_aparam(ExecContext& ctx, const str& name, vec<str> value) {
   if (auto r = ctx.params.set_array(name, s::move(value)); not r) {
-    zwarn(r.error().message);
-    ctx.aborting = ctx.abort_line = true;
+    ctx.assign_failed(r.error(), true);
     return false;
   }
   return true;

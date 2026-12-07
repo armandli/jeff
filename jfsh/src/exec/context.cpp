@@ -26,6 +26,13 @@
 
 namespace jfsh {
 
+void ExecContext::assign_failed(const ShellError& e, bool line) {
+  if (not e.message.empty()) zwarn(e.message);
+  if (e.kind == ErrorKind::Warning) return;
+  aborting = true;
+  abort_line = abort_line or line;
+}
+
 AliasTable default_aliases() {
   AliasTable t;
   t.regular["run-help"]      = AliasDef{"man", false};

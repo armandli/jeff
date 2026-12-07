@@ -129,6 +129,7 @@ struct Expander {
   Executor&    exec() noexcept { return mExec; }
   ExecContext& ctx()  noexcept { return mCtx; }
   void         note_subst_status(int rc) noexcept { mSubstStatus = rc; }
+  void         clear_subst_status() noexcept { mSubstStatus.reset(); }
   bool         process_substitution() const noexcept { return mProcSubst; }
   bool         process_substitution_no_job() const noexcept { return mProcSubstNoJob; }
   // SH_FILE_EXPANSION's `~` and `=cmd` in a word as written (zsh's filesub
@@ -160,6 +161,10 @@ private:
 // database (the last two kept as named directories in an interactive
 // shell).  None when there is none.
 opt<str> named_dir(const str& name, ExecContext& ctx);
+
+// Whether `name` is one of zsh's special parameters (some of which jfsh
+// keeps as plain ones, or answers in the expander: $IFS, $status, $argv).
+bool zsh_special(strv name) noexcept;
 
 // Removes one level of shell quoting ('…', "…", $'…', backslash) from `w`
 // without expanding anything; used by ${(Q)x}.

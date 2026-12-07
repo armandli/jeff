@@ -154,6 +154,12 @@ struct ExecContext {
   void raise_lookup_error() noexcept { aborting = abort_line = lookup_error = true; }
   // Whether the line is ending for that error.
   bool lookup_failing() const noexcept { return aborting and lookup_error; }
+  // An assignment that failed: its message, when it has one, and the end
+  // of the command line (with `line` the line being edited's too), but
+  // for a failure zsh only warns of (ErrorKind::Warning: a named
+  // reference's).
+  void assign_failed(const ShellError& e, bool line = false);
+
   // Takes it back where zsh clears errflag: `(( ))`, `let`, a subscript, a
   // forked command's own expansions.  True when there was one.
   bool take_lookup_error() noexcept {
@@ -984,11 +990,18 @@ protected:
   // (in front of a command) the current scope, which the caller pushed and
   // pops, optionally exported.
   enum class AssignTo : int { Shell, Prefix, Exported };
+  // What apply_assigns did: `rc` 1 when an assignment failed; `warned`
+  // when each failure was one zsh only warns of (a named reference's),
+  // after which the command runs and the line goes on.
+  struct AssignResult {
+    int  rc     = 0;
+    bool warned = false;
+  };
   // Expands each assignment and makes it before expanding the next, so a
   // later one sees the earlier ones (`a=1 b=$a`), as zsh's addvars does.
-  // Prints the error and returns 1 on a failed expansion or a readonly
-  // name.  `subst_status` receives the last command substitution's status.
-  int  apply_assigns(vec<Assignment>& assigns, AssignTo to, opt<int>& subst_status);
+  // Prints the error and fails on a failed expansion or a readonly name.
+  // `subst_status` receives the last command substitution's status.
+  AssignResult apply_assigns(vec<Assignment>& assigns, AssignTo to, opt<int>& subst_status);
   // An error in a special builtin or `exec` (`special`): fatal under
   // POSIX_BUILTINS in a shell that isn't interactive.  Returns 1.
   int  exec_failed(bool special);
@@ -1001,6 +1014,9 @@ public:
   // (an integer parameter evaluates the value, `2` sets $2).  A failure is
   // reported and, as in zsh, ends the command line.
   bool assign_var(str name, str value);
+  // A `for` loop's variable (zsh's setloopvar): assign_var, but a named
+  // reference is made to refer to each value in turn.
+  bool loop_var(const str& name, str value);
 
 protected:
   // The expanded PS4 that starts each xtrace line ("" when PS4 is unset).

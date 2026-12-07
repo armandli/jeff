@@ -762,6 +762,7 @@ struct ParamFlags {
   bool sort_signed = false;   // (-)
   bool sort_index  = false;   // (a): in array order
   bool unique = false, indirect = false, type = false, split_words = false;
+  bool noref   = false;        // (!): a named reference itself, not what it refers to
   bool unquote = false, escapes = false;
   bool join = false, split = false;
   bool visible = false;        // (V): escape unprintables; empty elems as ''
@@ -1964,11 +1965,22 @@ struct Scan {
     }
     if (not name.empty() and s::isdigit(static_cast<unsigned char>(name[0]))) {
       s::size_t n = s::strtoul(str(name).c_str(), nullptr, 10);
-      if (n >= 1 and n <= c.positional.size()) scalar(c.positional[n - 1]);
+      // ($00 is $0.)
+      if (n == 0) scalar(c.arg0);
+      else if (n <= c.positional.size()) scalar(c.positional[n - 1]);
       return v;
     }
     auto p = c.params.lookup(name);
-    if (not p or not p->get().is_set()) return v;
+    // A named reference to one of the shell's own ($?, $1, $argv …), not
+    // in the table, reads that.
+    if (not p) {
+      if (auto r = c.params.lookup_ref(name); r and r->get().is_nameref()) {
+        auto t = c.params.assign_target(name);
+        if (not t.param and not t.name.empty() and t.name != name) return get_param(t.name, fl);
+      }
+      return v;
+    }
+    if (not p->get().is_set()) return v;
     const Param& param = p->get();
     v.set = true;
     if (param.is_hash()) {
@@ -2124,6 +2136,7 @@ struct Scan {
         break; case 'a': fl.sort_index = true;
         break; case 'u': fl.unique = true;
         break; case 'P': fl.indirect = true;
+        break; case '!': fl.noref = true;
         break; case 't': fl.type = true;
         break; case 'z': fl.split_words = true;
         break; case 'Q': --quotemod;
@@ -3744,25 +3757,57 @@ struct Scan {
     else         v.scalar = fn(v.scalar);
   }
 
+  // An assignment's failure zsh only warns of (a named reference's): its
+  // message, and the expansion goes on.
+  static Result<void> warned(Result<void> r) {
+    if (r or r.error().kind != ErrorKind::Warning) return r;
+    if (not r.error().message.empty()) zwarn(r.error().message);
+    return {};
+  }
+
   // ${(A)name=…}: `name` becomes an array, or (hash) an association of
   // the words taken as key/value pairs.
   Result<void> assign_array(const str& name, vec<str> words, bool hash) {
     auto& params = ctx().params;
-    if (not hash) {
-      auto p = params.lookup(name);
-      if (p and p->get().is_hash()) (void)params.unset(name);
-      return params.set_array(name, s::move(words));
-    }
+    // (A): as an assignment `name=(…)`, through a named reference; an
+    // association takes the words as key/value pairs (zsh's setaparam).
+    if (not hash) return warned(params.set_array(name, s::move(words)));
     if (words.size() % 2)
       return s::unexpected(subst_error("bad set of key/value pairs for associative array"));
     umap<str, str> h;
     for (s::size_t k = 0; k + 1 < words.size(); k += 2) h[words[k]] = words[k + 1];
-    auto p = params.lookup(name);
-    if (p and p->get().is_readonly())
-      return s::unexpected(subst_error("read-only variable: " + name));
-    if (not p) {
-      (void)params.set_array(name, {});
+    // (AA): what a named reference stands for (a -u one that finds nothing
+    // fails quietly).  A parameter of another type is made an association
+    // anew (zsh's sethparam and resetparam): not a special one, nor one a
+    // local hides; a placeholder reference too.
+    optref<Param> p;
+    str target = name;
+    if (auto ref = params.lookup_ref(name); ref and ref->get().is_nameref()) {
+      auto t = params.assign_target(name);
+      if (t.lost) return {};
+      target = t.name;
+      if (t.param) p = *t.param;
+    } else {
       p = params.lookup(name);
+    }
+    if (p and p->get().is_readonly())
+      return s::unexpected(subst_error("read-only variable: " + p->get().name));
+    if (p and not p->get().is_hash() and p->get().is_set()) {
+      Param& q = p->get();
+      if ((q.flags & PM_SPECIAL) or (not (q.flags & PM_HIDE) and zsh_special(q.name)))
+        return s::unexpected(subst_error(q.name + ": can't change type of a special parameter"));
+      auto seen = params.lookup_ref(q.name);
+      if (not seen or &seen->get() != &q)
+        return s::unexpected(subst_error("can't change type of hidden variable: " + q.name));
+      q.flags = PM_HASH | (q.flags & PM_LOCAL);
+      q.base  = 0;
+      q.width = 0;
+      q.handlers.reset();
+    }
+    if (not p) {
+      if (auto r = warned(params.set_array(target, {})); not r) return r;
+      p = params.lookup(target);
+      if (not p) return {};
     }
     p->get().set(s::move(h));
     return {};
@@ -4584,6 +4629,9 @@ struct Scan {
       bool  saved;
     } eglob_scope{eglob, eglob};
     if (fl.eglob) eglob = true;
+    // (!): the name's named reference is read and assigned itself.
+    opt<ParamTable::NoRefs> no_refs;
+    if (fl.noref) no_refs.emplace(ctx().params);
     bool length = false, plus = false;
     bool eq_split = (opts().get(OPT_SHWORDSPLIT) and not no_shwordsplit) or force_split;
     bool eq_given = false;   // ${=x}: splits even in double quotes
@@ -4974,6 +5022,7 @@ struct Scan {
                         r = ctx().params.set_scalar(name, w->scalar);
                       }
                     }
+                    r = warned(s::move(r));
                     if (not r) return s::unexpected(r.error());
                     v = *w;
                     return {};
@@ -6828,13 +6877,31 @@ vec<str> ifs_split(strv s, strv ifs, bool multibyte) {
   return out;
 }
 
+bool zsh_special(strv name) noexcept {
+  // (A module's, which a local may hide — $funcstack, $dirstack — isn't.)
+  for (const auto& e : SPECIAL_TYPES)
+    if (e.name == name) return not e.hide;
+  // zsh's others (params.c's special_params, zle's): those ${(t)…} shows
+  // no differently.
+  static constexpr strv MORE[] = {
+    "ERRNO", "FUNCNEST", "KEYBOARD_HACK", "LANG", "LC_ALL", "LC_COLLATE", "LC_CTYPE",
+    "LC_MESSAGES", "LC_NUMERIC", "LC_TIME", "TERMINFO", "TERMINFO_DIRS", "TRY_BLOCK_ERROR",
+    "TRY_BLOCK_INTERRUPT", "SPROMPT", "prompt", "PROMPT2", "PROMPT3", "PROMPT4", "FIGNORE",
+    "fignore", "MAILPATH", "mailpath", "POSTEDIT", "ZLE_RPROMPT_INDENT",
+  };
+  return s::find(s::begin(MORE), s::end(MORE), name) != s::end(MORE);
+}
+
 opt<str> named_dir(const str& name, ExecContext& ctx) {
   auto& named = ctx.params.named_dirs();
   if (auto dir = named.dir(name)) return dir;
   // The last two become named directories in an interactive shell.
   bool keep = ctx.opts.interactive();
-  if (auto var = ctx.params.lookup(name); var and var->get().is_set() and var->get().is_scalar()
-                                          and var->get().scalar().starts_with('/')) {
+  // (A named reference is none, nor is what it refers to.)
+  auto raw = ctx.params.lookup_ref(name);
+  auto var = raw and raw->get().is_nameref() ? optref<Param>{} : ctx.params.lookup(name);
+  if (var and var->get().is_set() and var->get().is_scalar()
+      and var->get().scalar().starts_with('/')) {
     str dir = var->get().scalar();
     if (keep) {
       var->get().flags |= PM_NAMEDDIR;

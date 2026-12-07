@@ -92,6 +92,7 @@ local -A no_effect_opts
 no_effect_opts=(
   correct      'CORRECT: commands are not spelling-corrected yet'
   correctall   'CORRECT_ALL: arguments are not spelling-corrected yet'
+  typesettounset 'TYPESET_TO_UNSET: typeset leaves new parameters set (empty)'
 )
 
 local -i n_unsupported=0 n_no_effect=0 n_files=0 bad_file=0
@@ -141,9 +142,6 @@ for file in $files; do
     line=${(j: :)${(Z+C+)line}}
     [[ -z ${line//[[:space:]]/} ]] && continue
 
-    if [[ $line == (#b)(|*[\;\&\|\(\{[:space:]])(typeset|local|declare)[[:space:]]##(-[[:alnum:]]#n[[:alnum:]]#)([[:space:]]*|) ]]; then
-      report $file $lineno unsupported "$match[2] -n: named references are not supported yet"
-    fi
     # jfsh's zcompile writes its own wordcode, over zsh's file of the same
     # name; a .zwc file zsh wrote is passed over for its source (or not
     # read, with none).

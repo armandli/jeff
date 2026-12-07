@@ -318,8 +318,7 @@ int cond_regex(const str& l, const str& re, ExecContext& ctx,
   if (rc != 0) return 1;
   auto set_int = [&](const char* name, s::int64_t v) {
     if (auto r = ctx.params.set_scalar(name, {}); not r) {
-      zwarn(r.error().message);
-      ctx.aborting = ctx.abort_line = true;
+      ctx.assign_failed(r.error(), true);
       return;
     }
     if (auto q = ctx.params.lookup(name)) q->get().set(v);

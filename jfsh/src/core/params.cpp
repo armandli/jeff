@@ -10,6 +10,7 @@
 #include <jfsh/core/options.h>
 #include <jfsh/core/param.h>
 #include <jfsh/core/utf8.h>
+#include <jfsh/core/warn.h>
 
 namespace jfsh {
 
@@ -173,7 +174,7 @@ static ShellError private_error(strv name) {
   return ShellError{ErrorKind::ExecError, str(name) + ": can't change parameter attribute"};
 }
 
-optref<Param> ParamTable::lookup_raw(strv name) noexcept {
+optref<Param> ParamTable::lookup_ref(strv name) noexcept {
   str key(name);   // made once: find() wants a str
   for (int i = static_cast<int>(mScopes.size()) - 1; i >= 0; --i) {
     auto it = mScopes[static_cast<s::size_t>(i)].find(key);
@@ -185,6 +186,138 @@ optref<Param> ParamTable::lookup_raw(strv name) noexcept {
   return s::nullopt;
 }
 
+int ParamTable::scope_of(const Param& p) const noexcept {
+  for (int i = static_cast<int>(mScopes.size()) - 1; i >= 0; --i) {
+    const auto& sc = mScopes[static_cast<s::size_t>(i)];
+    if (auto it = sc.find(p.name); it != sc.end() and &it->second == &p) return i;
+  }
+  return -1;
+}
+
+ParamTable::Found ParamTable::upscope(const str& name, const Param& ref) noexcept {
+  // The parameters of that name, innermost first (zsh's pm->old chain):
+  // with -u the first below the reference's scope; else the outermost
+  // that is still in the scope it was bound to, or further in.
+  Found found;
+  for (int i = static_cast<int>(mScopes.size()) - 1; i >= 0; --i) {
+    auto& sc = mScopes[static_cast<s::size_t>(i)];
+    auto it = sc.find(name);
+    if (it == sc.end() or hidden_private(it->second, i, local_scope())) continue;
+    Param& p = it->second;
+    found.any = true;
+    if (ref.flags & PM_UPPER) {
+      if (p.scope < ref.scope) {
+        found.param = p;
+        return found;
+      }
+    } else if (not found.param or p.scope >= ref.base) {
+      found.param = p;
+    } else {
+      break;
+    }
+  }
+  return found;
+}
+
+optref<Param> ParamTable::resolve_ref(Param& ref, const Param* stop, bool keep_last) noexcept {
+  // A chain longer than this has come back on itself (bind_ref refuses
+  // that, but a scope's end may make one): it ends there.
+  constexpr int MAX_CHAIN = 256;
+  Param* pm = &ref;
+  for (int n = 0; (pm->flags & PM_NAMEREF) and not (pm->flags & PM_UNSET); ++n) {
+    const str& name = pm->refname();
+    if (name.empty() or n == MAX_CHAIN) break;
+    auto found = upscope(name, *pm);
+    if (not found.any) return keep_last ? optref<Param>{*pm} : s::nullopt;
+    if (not found.param) return s::nullopt;
+    Param& t = found.param->get();
+    if (&t == stop or (t.flags & PM_UNSET)) return t;
+    pm = &t;
+  }
+  return *pm;
+}
+
+ParamTable::Target ParamTable::assign_target(strv name) noexcept {
+  auto p = lookup_ref(name);
+  if (not p) return {nullptr, str(name), false};
+  Param* ref = &p->get();
+  if (not (ref->flags & PM_NAMEREF) or (ref->flags & PM_UNSET) or mNoRefs > 0)
+    return {ref, str(name), false};
+  auto r = resolve_ref(*ref, nullptr, true);
+  if (not r) return {nullptr, {}, true};
+  Param* t = &r->get();
+  // A reference to a name not defined: the assignment creates it.
+  if ((t->flags & PM_NAMEREF) and not (t->flags & PM_UNSET) and not t->refname().empty())
+    return {nullptr, t->refname(), false};
+  return {t, t->name, false};
+}
+
+bool ParamTable::valid_ref_name(strv name, bool upper) noexcept {
+  if (name.empty()) return false;
+  auto digit = [](char c) { return s::isdigit(static_cast<unsigned char>(c)) != 0; };
+  // A reference made with -u looks in the caller, whose positional
+  // parameters it can't reach.
+  if (upper and (digit(name[0]) or name == "argv" or name == "ARGC")) return false;
+  if (strv("!?$-").find(name[0]) != strv::npos) return name.size() == 1;
+  if (digit(name[0])) return s::all_of(name.begin(), name.end(), digit);
+  return s::all_of(name.begin(), name.end(), [](char c) {
+    return s::isalnum(static_cast<unsigned char>(c)) or c == '_'
+        or static_cast<unsigned char>(c) >= 0x80;
+  });
+}
+
+Result<void> ParamTable::bind_ref(Param& pm) {
+  if (not (pm.flags & PM_NAMEREF)) return {};
+  str name = pm.refname();
+  Param* basepm = nullptr;
+  // The scope of the parameter the name finds now (past the reference
+  // itself, when it has the name).
+  if (not (pm.flags & PM_UPPER) and not name.empty()) {
+    if (auto b = lookup_ref(name); b and (b->get().flags & PM_AUTOLOAD)) (void)lookup_noget(name);
+    if (auto b = lookup_ref(name)) {
+      basepm = &b->get();
+      for (int i = basepm == &pm ? scope_of(pm) - 1 : -1; i >= 0; --i) {
+        auto& sc = mScopes[static_cast<s::size_t>(i)];
+        auto it = sc.find(name);
+        if (it != sc.end() and not hidden_private(it->second, i, local_scope())) {
+          basepm = &it->second;
+          break;
+        }
+      }
+      set_ref_base(pm, basepm->scope);
+    }
+  }
+  if (pm.base > pm.scope) {
+    if (opts and opts->emulation() == OptionState::Emulation::KSH) {
+      str msg = pm.name + ": global reference cannot refer to local variable";
+      (void)unset_param(pm);
+      return s::unexpected(ShellError{ErrorKind::ExecError, s::move(msg)});
+    }
+    if (opts and opts->get(OPT_WARNNESTEDVAR))
+      zwarn("reference " + pm.name + " in enclosing scope set to local variable " + name);
+  }
+  if (not name.empty() and basepm != &pm) {
+    auto r = resolve_ref(pm, &pm);
+    basepm = r ? &r->get() : nullptr;
+  }
+  if (basepm == &pm) {
+    (void)unset_param(pm);
+    return s::unexpected(ShellError{ErrorKind::ExecError, name + ": invalid self reference"});
+  }
+  return {};
+}
+
+Result<void> ParamTable::set_ref(Param& ref, str name) {
+  if (ref.is_readonly())
+    return s::unexpected(ShellError{ErrorKind::ExecError, "read-only variable: " + ref.name});
+  if (not name.empty() and not valid_ref_name(name, ref.flags & PM_UPPER))
+    return s::unexpected(ShellError{ErrorKind::ExecError, "invalid variable name: " + name});
+  ref.value = s::move(name);
+  ref.flags = (ref.flags & ~(PM_UNSET | PM_SCALAR | PM_INTEGER | PM_FLOAT | PM_ARRAY | PM_HASH))
+            | PM_NAMEREF;
+  return bind_ref(ref);
+}
+
 optref<Param> ParamTable::lookup(strv name) noexcept {
   auto p = lookup_noget(name);
   if (p) refresh(p->get());
@@ -194,9 +327,12 @@ optref<Param> ParamTable::lookup(strv name) noexcept {
 optref<Param> ParamTable::lookup_noget(strv name) noexcept {
   auto p = lookup_raw(name);
   if (p and (p->get().flags & PM_AUTOLOAD) and autoload_hook) {
-    // zsh's getparamnode: the module comes in, then the parameter it made.
+    // zsh's getparamnode: the module comes in, then the parameter it made
+    // (named as the mark is, for a named reference to it: a copy, as
+    // loading the module replaces the mark).
     str module = p->get().scalar();
-    autoload_hook(str(name), module, p->get().flags & PM_AUTOALL);
+    str pname  = p->get().name;
+    autoload_hook(pname, module, p->get().flags & PM_AUTOALL);
     // A module that didn't load leaves the mark, which reads as its
     // module's name; one that came and took it away is an error (the
     // hook reports it).
@@ -255,12 +391,46 @@ Param& ParamTable::assign(
   return p;
 }
 
+// A failure zsh reports with zwarn, or not at all: the assignment fails
+// but the command line goes on.
+static ShellError quiet_error(str msg = {}) {
+  return ShellError{ErrorKind::Warning, s::move(msg)};
+}
+
+Result<ParamTable::Assigned> ParamTable::assign_lookup(strv name) {
+  auto ref = lookup_ref(name);
+  if (ref and (ref->get().flags & PM_NAMEREF) and mNoRefs == 0) {
+    Target t = assign_target(name);
+    if (t.lost) return s::unexpected(quiet_error());
+    if (t.param) refresh(*t.param);
+    return Assigned{t.param ? optref<Param>{*t.param} : s::nullopt, s::move(t.name)};
+  }
+  // Not a reference: as lookup() (a module's mark brings its module in).
+  if (ref and (ref->get().flags & PM_AUTOLOAD)) return Assigned{lookup(name), str(name)};
+  if (ref) refresh(ref->get());
+  return Assigned{ref, str(name)};
+}
+
+static ShellError hidden_error(const Param& p) {
+  return ShellError{ErrorKind::ExecError, "can't change type of hidden variable: " + p.name};
+}
+
 Result<void> ParamTable::set_scalar(
-    strv name, str value, bool append) {
+    strv as_named, str value, bool append) {
+  auto found = assign_lookup(as_named);
+  if (not found) return s::unexpected(found.error());
+  str name = s::move(found->name);
   note_assigned(name);
   if (private_blocks(name)) return s::unexpected(private_error(name));
-  if (auto existing = lookup(name)) {
+  if (auto existing = found->param) {
     Param& p = existing->get();
+    // A placeholder reference (or, under NoRefs, any) refers to the name.
+    if (p.flags & PM_NAMEREF) return set_ref(p, append ? p.refname() + value : s::move(value));
+    // An array or association a named reference reaches past a local
+    // that hides it can't become a scalar (zsh's resetparam).
+    if ((p.is_array() or p.is_hash()) and not append and not (p.flags & (PM_SPECIAL | PM_TIED))
+        and not p.handlers and hidden(p))
+      return s::unexpected(hidden_error(p));
     if (p.is_readonly())
       return s::unexpected(ShellError{ErrorKind::ExecError,
           "read-only variable: " + str(name)});
@@ -316,13 +486,20 @@ Result<void> ParamTable::set_scalar(
 Result<void> ParamTable::set_slice(
     strv name, s::int64_t first, s::int64_t last, vec<str> value, bool append,
     bool array, bool multibyte) {
-  if (private_blocks(name)) return s::unexpected(private_error(name));
-  auto p = lookup(name);
+  // Through a named reference: its parameter, named as it is in the
+  // messages.  (The assignments below go through the reference again.)
+  auto found = assign_lookup(name);
+  if (not found) return s::unexpected(found.error());
+  str  tname = s::move(found->name);
+  auto p = found->param;
+  if (p and (p->get().flags & PM_NAMEREF))
+    return s::unexpected(quiet_error(str(name) + ": can't change type of a named reference"));
+  if (private_blocks(tname)) return s::unexpected(private_error(tname));
   auto error = [](str msg) {
     return s::unexpected(ShellError{ErrorKind::ExecError, s::move(msg)});
   };
-  if (p and p->get().is_readonly()) return error("read-only variable: " + str(name));
-  auto bad_range = [&] { return error(str(name) + ": assignment to invalid subscript range"); };
+  if (p and p->get().is_readonly()) return error("read-only variable: " + tname);
+  auto bad_range = [&] { return error(tname + ": assignment to invalid subscript range"); };
   // zsh keeps subscripts in an int, so larger ones wrap around.
   auto wrap32 = [](s::int64_t i) {
     return static_cast<s::int64_t>(static_cast<s::int32_t>(static_cast<s::uint32_t>(i)));
@@ -336,7 +513,7 @@ Result<void> ParamTable::set_slice(
   // string, empty or its getter's value: the subscript picks characters.
   bool scalar = p and (p->get().is_set() or p->get().scalar_special())
             and not p->get().is_array() and not p->get().is_hash();
-  if (scalar and array) return error(str(name) + ": attempt to assign array value to non-array");
+  if (scalar and array) return error(tname + ": attempt to assign array value to non-array");
   str text;
   vec<str> arr;
   if (scalar) {
@@ -410,12 +587,34 @@ Result<void> ParamTable::set_slice(
 }
 
 Result<void> ParamTable::set_array(
-    strv name, vec<str> words, bool append) {
+    strv as_named, vec<str> words, bool append) {
+  str name(as_named);
+  // Through a named reference: the parameter it stands for (one a local
+  // hides keeps its type), or the name to create.  A placeholder takes no
+  // array.
+  bool via_ref = false;
+  optref<Param> target;
+  auto ref = lookup_ref(name);
+  if (ref and (ref->get().flags & PM_NAMEREF)) {
+    auto found = assign_lookup(name);
+    if (not found) return s::unexpected(found.error());
+    name   = s::move(found->name);
+    target = found->param;
+    if (target and (target->get().flags & PM_NAMEREF))
+      return s::unexpected(quiet_error(str(as_named) + ": can't change type of a named reference"));
+    const Param* t = target ? &target->get() : nullptr;
+    if (t and t->is_set() and not t->is_array() and not t->is_hash()
+        and not (t->flags & (PM_SPECIAL | PM_TIED)) and hidden(*t))
+      return s::unexpected(hidden_error(*t));
+    via_ref = true;
+  }
+  auto existing_param = [&] { return via_ref ? target : lookup_noget(name); };
   if (private_blocks(name)) return s::unexpected(private_error(name));
   // A module's mark: the module comes in once.  One that came without the
   // parameter is the error, and nothing is assigned; a mark whose module
-  // didn't load is replaced by the array, as zsh's.
-  if (auto raw = lookup_raw(name); raw and (raw->get().flags & PM_AUTOLOAD)) {
+  // didn't load is replaced by the array, as zsh's.  (What lookup_raw
+  // finds: `ref`, no reference.)
+  if (auto raw = via_ref ? optref<Param>{} : ref; raw and (raw->get().flags & PM_AUTOLOAD)) {
     auto failures = lookup_failures;
     (void)lookup_noget(name);
     if (lookup_failures != failures) return {};
@@ -426,7 +625,7 @@ Result<void> ParamTable::set_array(
   // As setarrvalue: read-only first, then the type.  The value isn't
   // made (a special's getter: $commands would fill the whole hash) unless
   // `+=` needs it.
-  if (auto existing = lookup_noget(name)) {
+  if (auto existing = existing_param()) {
     if (existing->get().is_readonly())
       return s::unexpected(ShellError{ErrorKind::ExecError,
           "read-only variable: " + str(name)});
@@ -435,7 +634,7 @@ Result<void> ParamTable::set_array(
           str(name) + ": attempt to assign array value to non-array"});
   }
   note_assigned(name);
-  if (auto existing = lookup_noget(name)) {
+  if (auto existing = existing_param()) {
     Param& p = existing->get();
     if (append) refresh(p);
     // A module's parameter that isn't special and can't take an array is
@@ -544,79 +743,102 @@ Result<void> ParamTable::unset_element(strv name, const str& key) {
   return {};
 }
 
-Result<void> ParamTable::unset(strv name) {
+Result<void> ParamTable::unset(strv name, bool ref) {
+  // A named reference unsets the parameter it stands for, wherever it is
+  // (nothing for a placeholder or a name not defined); -n the reference.
+  if (auto r = lookup_ref(name); r and (r->get().flags & PM_NAMEREF) and not ref
+                                 and mNoRefs == 0) {
+    auto t = resolve_ref(r->get());
+    if (not t or (t->get().flags & PM_NAMEREF)) return {};
+    return unset_param(t->get());
+  }
   note_assigned(name);
   for (int i = static_cast<int>(mScopes.size()) - 1; i >= 0; --i) {
     auto& scope = mScopes[static_cast<s::size_t>(i)];
     auto it = scope.find(str(name));
     if (it == scope.end()) continue;
     if (hidden_private(it->second, i, local_scope())) continue;
-    if (it->second.is_readonly())
-      return s::unexpected(ShellError{ErrorKind::ExecError,
-          "read-only variable: " + str(name)});
-    // One side of a tie: a read-only other side refuses it (zsh unsets
-    // both).  A special's pair stays, unset; a user's tie (typeset -T)
-    // ends, both names gone, as zsh's.
-    if (it->second.flags & PM_TIED) {
-      auto partner = mTies.find(str(name));
-      auto other = partner != mTies.end() ? lookup_raw(partner->second) : s::nullopt;
-      if (other and (other->get().flags & PM_TIED)) {
-        // (PermissionDenied: zsh's error comes from the other side's
-        // unset, which leaves unset's status 0.)
-        if (other->get().is_readonly())
-          return s::unexpected(ShellError{ErrorKind::PermissionDenied,
-              "read-only variable: " + partner->second});
-        if (not (it->second.flags & PM_SPECIAL) and not (other->get().flags & PM_SPECIAL)) {
-          str pname = partner->second;
-          mTies.erase(pname);
-          mTies.erase(str(name));
-          note_assigned(pname);
-          for (auto& sc : mScopes)
-            if (auto o = sc.find(pname); o != sc.end() and &o->second == &other->get()) {
-              sc.erase(o);
-              break;
-            }
-          scope.erase(str(name));
-          return {};
-        }
-      }
-    }
-    // A special parameter that stays set ($PREFIX in a completion
-    // function) says what unsetting it means.
-    if (it->second.handlers and it->second.handlers->unset_fn) {
-      it->second.handlers->unset_fn();
-      return {};
-    }
-    if (it->second.is_scalar() and not it->second.handlers and tracks_named_dir(it->second))
-      named_dir_hook(it->second, nullptr);
-    // A special stored as a plain value (the prompt strings) stays one,
-    // unset (zsh keeps the node of a special that isn't PM_REMOVABLE).
-    bool keep = (it->second.flags & PM_SPECIAL) and not it->second.handlers;
-    if (i == 0 and not keep) {
-      // A module's array (zsh/parameter's $dirstack) is emptied through its
-      // setter first, as zsh's stdunsetfn does.
-      if ((it->second.flags & PM_HIDE) and it->second.handlers and it->second.handlers->set_array)
-        it->second.handlers->set_array({});
-      scope.erase(it);
-    } else if (i == 0) {
-      // Unsetting it again changes nothing (the string it may share).
-      if (not it->second.is_set()) return {};
-      // The array of a tie stays an array (its scalar follows it unset),
-      // so assigning it makes the pair again.
-      if (it->second.flags & PM_TIED) {
-        it->second.value = vec<str>{};
-        it->second.flags |= PM_UNSET;
+    return unset_at(i, it);
+  }
+  return {};
+}
+
+Result<void> ParamTable::unset_param(Param& p) {
+  int i = scope_of(p);
+  if (i < 0) return {};
+  note_assigned(p.name);
+  auto& scope = mScopes[static_cast<s::size_t>(i)];
+  return unset_at(i, scope.find(p.name));
+}
+
+Result<void> ParamTable::unset_at(int i, HashTable<Param>::iterator it) {
+  auto& scope = mScopes[static_cast<s::size_t>(i)];
+  str name = it->first;
+  if (it->second.is_readonly())
+    return s::unexpected(ShellError{ErrorKind::ExecError,
+        ((it->second.flags & PM_NAMEREF) ? "read-only reference: " : "read-only variable: ")
+            + name});
+  // One side of a tie: a read-only other side refuses it (zsh unsets
+  // both).  A special's pair stays, unset; a user's tie (typeset -T)
+  // ends, both names gone, as zsh's.
+  if (it->second.flags & PM_TIED) {
+    auto partner = mTies.find(name);
+    auto other = partner != mTies.end() ? lookup_raw(partner->second) : s::nullopt;
+    if (other and (other->get().flags & PM_TIED)) {
+      // (PermissionDenied: zsh's error comes from the other side's
+      // unset, which leaves unset's status 0.)
+      if (other->get().is_readonly())
+        return s::unexpected(ShellError{ErrorKind::PermissionDenied,
+            "read-only variable: " + partner->second});
+      if (not (it->second.flags & PM_SPECIAL) and not (other->get().flags & PM_SPECIAL)) {
+        str pname = partner->second;
+        mTies.erase(pname);
+        mTies.erase(name);
+        note_assigned(pname);
+        for (auto& sc : mScopes)
+          if (auto o = sc.find(pname); o != sc.end() and &o->second == &other->get()) {
+            sc.erase(o);
+            break;
+          }
+        scope.erase(name);
         return {};
       }
-      it->second.value = str{};
-      it->second.flags = (it->second.flags & ~(PM_ARRAY | PM_HASH)) | PM_UNSET;
-    } else {
-      // A local stays local, so the outer parameter doesn't show through.
-      it->second.value = str{};
-      it->second.flags = PM_SCALAR | PM_UNSET
-                       | (it->second.flags & (PM_LOCAL | PM_PRIVATE | PM_HIDE));
     }
+  }
+  // A special parameter that stays set ($PREFIX in a completion
+  // function) says what unsetting it means.
+  if (it->second.handlers and it->second.handlers->unset_fn) {
+    it->second.handlers->unset_fn();
     return {};
+  }
+  if (it->second.is_scalar() and not it->second.handlers and tracks_named_dir(it->second))
+    named_dir_hook(it->second, nullptr);
+  // A special stored as a plain value (the prompt strings) stays one,
+  // unset (zsh keeps the node of a special that isn't PM_REMOVABLE).
+  bool keep = (it->second.flags & PM_SPECIAL) and not it->second.handlers;
+  if (i == 0 and not keep) {
+    // A module's array (zsh/parameter's $dirstack) is emptied through its
+    // setter first, as zsh's stdunsetfn does.
+    if ((it->second.flags & PM_HIDE) and it->second.handlers and it->second.handlers->set_array)
+      it->second.handlers->set_array({});
+    scope.erase(it);
+  } else if (i == 0) {
+    // Unsetting it again changes nothing (the string it may share).
+    if (not it->second.is_set()) return {};
+    // The array of a tie stays an array (its scalar follows it unset),
+    // so assigning it makes the pair again.
+    if (it->second.flags & PM_TIED) {
+      it->second.value = vec<str>{};
+      it->second.flags |= PM_UNSET;
+      return {};
+    }
+    it->second.value = str{};
+    it->second.flags = (it->second.flags & ~(PM_ARRAY | PM_HASH)) | PM_UNSET;
+  } else {
+    // A local stays local, so the outer parameter doesn't show through.
+    it->second.value = str{};
+    it->second.flags = PM_SCALAR | PM_UNSET
+                     | (it->second.flags & (PM_LOCAL | PM_PRIVATE | PM_HIDE));
   }
   return {};
 }
@@ -777,6 +999,35 @@ void ParamTable::pop_scope() {
     if (auto outer = lookup_noget(name); outer and (outer->get().flags & PM_NAMEDDIR)
                                          and outer->get().is_set() and outer->get().is_scalar())
       named_dir_hook(outer->get(), &s::get<str>(outer->get().value));
+  if (not mScopeRefs.empty()) rebind_refs();
+}
+
+void ParamTable::rebind_refs() {
+  // A reference bound to a parameter of a scope that is gone is bound
+  // again to what its name finds now (zsh's endparamscope).
+  int level = current_scope();
+  vec<s::tuple<int, int, str>> again;
+  for (auto it = mScopeRefs.begin(); it != mScopeRefs.end();) {
+    if (s::get<0>(*it) <= level) {
+      ++it;
+      continue;
+    }
+    if (s::get<1>(*it) <= level) again.push_back(s::move(*it));
+    it = mScopeRefs.erase(it);
+  }
+  for (const auto& [base, at, name] : again) {
+    auto& sc = mScopes[static_cast<s::size_t>(at)];
+    auto it = sc.find(name);
+    if (it == sc.end()) continue;
+    Param& pm = it->second;
+    if (not (pm.flags & PM_NAMEREF) or (pm.flags & (PM_UNSET | PM_UPPER)) or pm.base <= level)
+      continue;
+    pm.base = 0;
+    if (auto r = bind_ref(pm); not r) {
+      zwarn(r.error().message);
+      ++ref_errors;
+    }
+  }
 }
 
 void ParamTable::note_assigned(strv name) {
@@ -837,7 +1088,7 @@ void ParamTable::for_each(func<void(const Param&)> fn,
 }
 
 str param_type_text(const Param& p) {
-  str t = p.is_hash() ? "association" : p.is_array() ? "array"
+  str t = p.is_nameref() ? "nameref" : p.is_hash() ? "association" : p.is_array() ? "array"
         : p.is_integer() ? "integer" : p.is_float() ? "float" : "scalar";
   if (p.flags & PM_LOCAL)    t += "-local";
   if (p.flags & PM_LEFT)     t += "-left";
