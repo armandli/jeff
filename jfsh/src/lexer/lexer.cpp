@@ -375,13 +375,16 @@ static bool read_assign_subscript(LexInput& src, str& text) {
   return false;
 }
 
-// `{name}` in front of a redirection operator.
+// `{name}` in front of a redirection operator: identifier characters
+// (zsh's IIDENT), a leading digit too (`{9}` sets $9; `{1a}` is "not an
+// identifier" when it runs).
 static bool is_varid(strv w) noexcept {
   if (w.size() < 3 or w.front() != '{' or w.back() != '}') return false;
   w = w.substr(1, w.size() - 2);
-  if (s::isdigit(static_cast<unsigned char>(w[0]))) return false;
   for (char c : w)
-    if (not s::isalnum(static_cast<unsigned char>(c)) and c != '_') return false;
+    if (not s::isalnum(static_cast<unsigned char>(c)) and c != '_'
+        and static_cast<unsigned char>(c) < 0x80)
+      return false;
   return true;
 }
 
@@ -720,7 +723,7 @@ const LexToken& Lexer::peek() {
   return *mPeeked;
 }
 
-void Lexer::consume() { (void)next_token(); }
+void Lexer::consume() { mConsumed = next_token().type; }
 
 vec<str> Lexer::take_heredocs() {
   // Input that ends before the bodies (`cat <<EOF` alone) gets empty ones.
@@ -1098,6 +1101,38 @@ LexToken Lexer::read_word(int first_char, str prefix) {
         LexToken redir = read_redir(c);
         redir.text = text + redir.text;
         return redir;
+      }
+      // Blanks may come between (zsh's par_simple takes a `{name}` word
+      // before a redirection with no fd); `{name} <(cmd)` is a word and a
+      // process substitution.
+      if ((c == ' ' or c == '\t') and not (mFlags & LEX_COND) and is_varid(text)) {
+        str ahead(1, static_cast<char>(c));
+        int n = mSrc.next_char();
+        while (n == ' ' or n == '\t') {
+          ahead += static_cast<char>(n);
+          n = mSrc.next_char();
+        }
+        int after = (n == '<' or n == '>' or n == '&') ? mSrc.next_char() : -1;
+        bool redir = ((n == '<' or n == '>') and after != '(') or (n == '&' and after == '>');
+        if (after != -1) mSrc.unget(after);
+        if (redir) {
+          LexToken r = read_redir(n);
+          r.text = text + r.text;
+          return r;
+        }
+        if (n != -1) ahead += static_cast<char>(n);
+        mSrc.push_back_text(s::move(ahead));
+        break;
+      }
+      // (`{name}&>file` too.)
+      if (c == '&' and not (mFlags & LEX_COND) and is_varid(text)) {
+        int n = mSrc.next_char();
+        mSrc.unget(n);
+        if (n == '>') {
+          LexToken redir = read_redir(c);
+          redir.text = text + redir.text;
+          return redir;
+        }
       }
       // `=(` at the start of a word is zsh's =(cmd) substitution: a token
       // of its own, unless more of the word follows (`=(cmd)x`).

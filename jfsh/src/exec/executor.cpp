@@ -335,9 +335,9 @@ static Redirection fetch_redir(ExecState& es) {
     auto [name, target] = split_redir_varid(r.target);
     r.varid  = str(name);
     r.target = str(target);
-  } else if (r.type == REDIR_HEREDOC or r.type == REDIR_HEREDOCD) {
-    r.target = str(split_heredoc(r.target).second);
   }
+  if (r.type == REDIR_HEREDOC or r.type == REDIR_HEREDOCD)
+    r.target = str(split_heredoc(r.target).second);
   return r;
 }
 
@@ -451,14 +451,66 @@ static Result<str> search_path(strv name, const vec<str>& dirs, HashTable<str>* 
 // else no longer counts: `>&N` refuses them, as zsh refuses its own.
 static umap<int, s::pair<dev_t, ino_t>> ShellFds;
 
+// The fds `{name}>file` (or a module's sysopen) opened for the user (zsh's
+// FDT_EXTERNAL): under NO_CLOBBER a parameter holding one isn't given
+// another.
+static uset<int> ExternalFds;
+
 static void note_shell_fd(int fd) {
   struct stat st{};
   if (fd >= 10 and ::fstat(fd, &st) == 0) ShellFds[fd] = {st.st_dev, st.st_ino};
+  ExternalFds.erase(fd);
 }
 
 static void forget_shell_fd(int fd) { ShellFds.erase(fd); }
 
-void Executor::note_user_fd(int fd) { forget_shell_fd(fd); }
+void Executor::note_user_fd(int fd) {
+  forget_shell_fd(fd);
+  ExternalFds.insert(fd);
+}
+
+// The fd in a `{name}>&-` parameter, as zsh reads it: zstrtol in base 0
+// (blanks, a sign, 0x…), or `base#number`.  No fd when it isn't one;
+// `bad_base` is a base outside 2..36, which zsh's zstrtol reports.
+struct VaridFd {
+  opt<s::int64_t> fd;
+  int             bad_base = 0;
+};
+
+static VaridFd varid_fd(strv v) {
+  auto digits_to = [&](s::size_t from, s::size_t end) {
+    return end > from and s::isalnum(static_cast<unsigned char>(v[end - 1]));
+  };
+  ParsedLong r = zstrtol(v, 0, 0);
+  if (not digits_to(0, r.end)) return {};
+  if (r.end == v.size()) return {r.value};
+  if (v[r.end] != '#' or v[0] == '0') return {};
+  ParsedLong n = zstrtol(v, r.end + 1, static_cast<int>(r.value));
+  if (n.bad_base) return {s::nullopt, n.base};
+  if (not digits_to(r.end + 1, n.end) or n.end != v.size()) return {};
+  return {n.value};
+}
+
+static int move_high(int fd);
+
+int Executor::open_shell_input(const char* path) {
+  return keep_shell_input(::open(path, O_RDONLY | O_NOCTTY | O_CLOEXEC));
+}
+
+int Executor::keep_shell_input(int fd) {
+  int saved = errno;
+  fd = move_high(fd);
+  errno = saved;
+  return fd;
+}
+
+void Executor::close_shell_input(int fd) {
+  if (fd < 0) return;
+  forget_shell_fd(fd);
+  ::close(fd);
+}
+
+void Executor::keep_shell_fd(int fd) { note_shell_fd(fd); }
 
 static bool is_shell_fd(int fd) {
   auto it = ShellFds.find(fd);
@@ -478,6 +530,12 @@ static int move_high(int fd) {
     return fd;
   }
   int high = ::fcntl(fd, F_DUPFD_CLOEXEC, 10);
+  // Under a low open-file limit an fd from 3 up stays where it is (one
+  // below 3 would be lost to a stage's dup2 onto it).
+  if (high < 0 and (errno == EMFILE or errno == EINVAL) and fd >= 3) {
+    ::fcntl(fd, F_SETFD, FD_CLOEXEC);
+    return fd;
+  }
   int err  = errno;
   ::close(fd);
   note_shell_fd(high);
@@ -918,6 +976,9 @@ int Executor::exec_simple_command(vec<str>&         args,
                       and not via_command);
   };
   SavedFds saved;
+  // In a forked child the command ends (EF_NOFORK): nothing to put back,
+  // as zsh's forked child saves nothing.
+  saved.permanent = flags & EF_NOFORK;
   if (not redirs.empty()) {
     // Push pending buffered output through the ORIGINAL fds before we
     // rewire them; otherwise the output lands in the wrong place after
@@ -1116,6 +1177,24 @@ int Executor::exec_list(ExecState& es, ExecFlags flags) {
       bool        lone = (wc_sublist_flags(sl) & (WC_SUBLIST_TYPE | WC_SUBLIST_NOT
                                                   | WC_SUBLIST_TIMED | WC_SUBLIST_TIMED_NOT))
                          == WC_SUBLIST_END;
+      // A && / || chain runs in the shell, only its last pipeline in the
+      // background (zsh's execlist gives just that one Z_ASYNC): `cd /tmp
+      // && cmd &` changes the shell's directory.  So does `coproc cmd &`
+      // (whose coprocess is the shell's; `&|` doesn't disown it, as zsh's
+      // coproc doesn't heed it); `time coproc cmd &` is a timed job forked
+      // whole, as zsh's WC_TIMED command.  `! cmd &` drops the `!`.
+      WordCode slf = wc_sublist_flags(sl);
+      bool chain  = (slf & WC_SUBLIST_TYPE) != WC_SUBLIST_END;
+      bool coproc = (slf & WC_SUBLIST_COPROC) and not (slf & WC_SUBLIST_TIMED);
+      bool negated = (slf & WC_SUBLIST_NOT) and not (slf & WC_SUBLIST_COPROC);
+      if (chain or coproc or negated) {
+        rc = mCtx.last_exit = exec_sublist(es, static_cast<ExecFlags>(
+                                                 (flags & ~EF_EXITING) | EF_ASYNC
+                                                 | (disown ? +EF_DISOWN : 0)));
+        es.pc = end;
+        if (mCtx.exiting) return mCtx.exit_val;
+        continue;
+      }
       // A lone pipeline's stages are forked straight from the shell, so
       // $! is the last one, as in zsh.
       if (lone and wc_pipe_count(es.prog->prog[es.pc + 1]) > 1) {
@@ -1276,7 +1355,16 @@ int Executor::exec_sublist(ExecState& es, ExecFlags flags) {
     WordCode  f    = wc_sublist_flags(w);
     s::size_t end  = es.pc + wc_sublist_skip(w);
     WordCode  type = f & WC_SUBLIST_TYPE;
-    if (not skip) {
+    // In the background (exec_list's EF_ASYNC) only the last pipeline is,
+    // without its `!` (zsh's execlist); the others run here.
+    bool async = (flags & EF_ASYNC) and type == WC_SUBLIST_END;
+    if (not skip and (f & WC_SUBLIST_COPROC)) {
+      mCtx.last_exit = rc = exec_coproc(es, f & WC_SUBLIST_TIMED);
+    } else if (not skip and async) {
+      mTimeNext = f & WC_SUBLIST_TIMED;
+      exec_pline(es, static_cast<ExecFlags>(EF_ASYNC | (flags & EF_DISOWN)));
+      mCtx.last_exit = rc = 0;
+    } else if (not skip) {
       // Only the last pipeline of a && / || chain, not negated, can set
       // off ZERR and ERR_EXIT; everything the others run is exempt.
       // (`time ! cmd` negates inside the timed command: no exemption.)
@@ -1291,7 +1379,8 @@ int Executor::exec_sublist(ExecState& es, ExecFlags flags) {
       // run in place of the shell (zsh's execpline with last1).
       bool exiting = (flags & EF_EXITING) and type == WC_SUBLIST_END
                      and not (f & (WC_SUBLIST_NOT | WC_SUBLIST_TIMED | WC_SUBLIST_TIMED_NOT));
-      rc = exec_pline(es, static_cast<ExecFlags>((flags & ~(EF_NOERRCHECK | EF_EXITING))
+      rc = exec_pline(es, static_cast<ExecFlags>((flags & ~(EF_NOERRCHECK | EF_EXITING
+                                                            | EF_ASYNC | EF_DISOWN))
                                                  | (exiting ? +EF_EXITING : 0)));
       if (exempt) { --mCtx.noerrexit; --mCtx.noerrreturn; }
       // `time ! pipeline`, inside the `time`.
@@ -1365,6 +1454,41 @@ int Executor::exec_pline(ExecState& es, ExecFlags flags) {
   mJobTimings.pop_back();
   report_job_times(t);
   return rc;
+}
+
+int Executor::exec_coproc(ExecState& es, bool timed) {
+  // `coproc` alone runs nothing.
+  if (wc_pipe_count(es.peek()) == 0) {
+    es.fetch();
+    return 0;
+  }
+  // The previous coprocess's pipes go first, so it sees the end of its
+  // input (a command it runs closed its copies on exec).
+  mCtx.close_coproc();
+  mTimeNext = timed;
+  int from[2], to[2];   // the coprocess's output, and its input
+  bool made = pipe_high(from);
+  if (made and not pipe_high(to)) {
+    ::close(from[0]);
+    ::close(from[1]);
+    made = false;
+  }
+  // Without its pipes it is an ordinary background job (zsh's mpipe
+  // failing clears WC_SUBLIST_COPROC).
+  if (not made) {
+    zwarnf("pipe failed: %s", errno_text(errno).c_str());
+    exec_pline(es, EF_ASYNC);
+    return 0;
+  }
+  // Not the shell's own fds: `{fd}>&-` may close them (zsh's FDT_UNUSED),
+  // though `>&fd` still refuses them.
+  for (int fd : {from[0], from[1], to[0], to[1]}) forget_shell_fd(fd);
+  mCtx.coproc_in  = from[0];
+  mCtx.coproc_out = to[1];
+  mAsyncIn  = to[0];
+  mAsyncOut = from[1];
+  exec_pline(es, EF_ASYNC);
+  return 0;
 }
 
 bool Executor::reporting() const {
@@ -1493,8 +1617,12 @@ int Executor::exec_pline_stages(ExecState& es, ExecFlags flags) {
                       redirected});
   }
 
-  // Build n-1 pipes.
+  // Build n-1 pipes; in the background the ends may be a coprocess's.
   vec<int> rfds(n, -1), wfds(n, -1);
+  if (async) {
+    rfds[0]     = s::exchange(mAsyncIn, -1);
+    wfds[n - 1] = s::exchange(mAsyncOut, -1);
+  }
   auto close_pipes = [&] {
     for (int& fd : rfds) if (fd >= 0) { ::close(fd); fd = -1; }
     for (int& fd : wfds) if (fd >= 0) { ::close(fd); fd = -1; }
@@ -1735,6 +1863,7 @@ int Executor::exec_cmd(ExecState& es, ExecFlags flags) {
   // its module didn't define): the command doesn't run, status 1.
   if (mCtx.aborting) return mCtx.last_exit = 1;
   SavedFds saved;
+  saved.permanent = flags & EF_NOFORK;   // (as above)
   s::fflush(nullptr);
   if (not apply_redirects(redirs, saved, flags)) return 1;
   int rc = exec_compound(es, flags, simple);
@@ -2862,29 +2991,23 @@ int Executor::exec_always(ExecState& es, WordCode head, bool exiting) {
 // ---------------------------------------------------------------------------
 // SavedFds: RAII restore of fds overwritten by builtin redirections.
 // ---------------------------------------------------------------------------
-SavedFds& SavedFds::operator=(SavedFds&& other) noexcept {
-  if (this != &other) {
-    restore();
-    entries    = s::move(other.entries);
-    tees       = s::move(other.tees);
-    fail       = other.fail;
-    other.entries.clear();
-    other.tees.clear();
+bool SavedFds::save(int dst) {
+  Signals.vacate(dst);
+  for (const auto& e : entries) if (e.dst == dst) return true;
+  if (permanent) {
+    entries.push_back({dst, -1});
+    return true;
   }
-  return *this;
-}
-
-void SavedFds::save(int dst) {
-  for (const auto& e : entries) if (e.dst == dst) return;
   int backup = fcntl(dst, F_DUPFD_CLOEXEC, 10);
   if (backup < 0 and errno == EBADF) {
     // dst is not currently open; remember so we can close it on restore.
     entries.push_back({dst, -1});
-    return;
+    return true;
   }
-  if (backup < 0) { fail = true; return; }
+  if (backup < 0) return false;
   note_shell_fd(backup);
   entries.push_back({dst, backup});
+  return true;
 }
 
 void SavedFds::commit() noexcept {
@@ -2907,9 +3030,13 @@ void SavedFds::restore() noexcept {
     s::clearerr(stdout);
   }
   for (auto it = entries.rbegin(); it != entries.rend(); ++it) {
+    // A signal pipe moved there meanwhile (below 10 under a low limit)
+    // stays: the user's fd of that number counts as closed.  Under a
+    // backup it moves out of the way.
     if (it->backup < 0) {
-      ::close(it->dst);
+      if (not Signals.is_self_pipe(it->dst)) ::close(it->dst);
     } else {
+      Signals.vacate(it->dst);
       ::dup2(it->backup, it->dst);
       ::close(it->backup);
     }
@@ -3148,6 +3275,9 @@ static int open_output(const OptionState& opts, const str& path, bool append,
 // to the new target, and later ones add targets.  The tee is forked once
 // the redirections are done, or before another redirection reads from
 // the fd (`>a 2>&1 >b`: the error output goes to a only).
+static Result<vec<Redirection>> expand_redirection(Expander& ex, const OptionState& opts,
+                                                   Redirection r);
+
 bool Executor::apply_redirects(const vec<Redirection>& redirs,
                                SavedFds& saved, ExecFlags flags) {
   bool multios = mCtx.opts.get(OPT_MULTIOS);
@@ -3159,7 +3289,7 @@ bool Executor::apply_redirects(const vec<Redirection>& redirs,
   // `2>&1` after the command's own redirections.
   if ((flags & EF_STAGEOUT) and multios) streams[1];
   vec<Redirection> stage_err;
-  if (flags & EF_STAGEERR) stage_err.push_back({REDIR_MERGE, 2, "1", false, {}});
+  if (flags & EF_STAGEERR) stage_err.push_back({REDIR_MERGE, 2, "1"});
 
   // Forks the tee of fd's stream, if it was split.
   auto finish = [&](int fd) {
@@ -3210,12 +3340,23 @@ bool Executor::apply_redirects(const vec<Redirection>& redirs,
   auto failed_open = [&](const str& what) {
     return interrupted ? abandon() : report(what);
   };
+  // dst couldn't be copied to put it back after: left alone (zsh's
+  // addfd's zerr).
+  auto cant_save = [&](int dst) {
+    zwarnf("cannot duplicate fd %d: %s", dst, errno_text(errno).c_str());
+    mCtx.aborting = true;
+    return abandon();
+  };
   // Makes the new `fd` the command's `dst`; an output joins dst's stream.
+  // As zsh's addfd: dst is copied away first and `fd` (opened wherever)
+  // then put on it, so no fd above 9 goes to it in between; only one
+  // kept for a MULTIOS stream moves above 9.
   auto place = [&](int fd, int dst, bool output) {
-    fd = move_high(fd);
     if (fd < 0) return report("dup");
     auto it = streams.find(dst);
     if (output and it != streams.end()) {
+      fd = move_high(fd);
+      if (fd < 0) return report("dup");
       Stream& m = it->second;
       if (m.in < 0) {
         int p[2];
@@ -3223,10 +3364,13 @@ bool Executor::apply_redirects(const vec<Redirection>& redirs,
           ::close(fd);
           return report("pipe");
         }
-        int cur = ::fcntl(dst, F_DUPFD_CLOEXEC, 10);
+        if (not saved.save(dst)) {
+          for (int e : {fd, p[0], p[1]}) ::close(e);
+          return cant_save(dst);
+        }
+        int cur = move_high(::dup(dst));   // (kept below 10 under a low limit)
         if (cur >= 0) m.outs.push_back(cur);
         m.in = p[0];
-        saved.save(dst);
         ::dup2(p[1], dst);
         ::close(p[1]);
       }
@@ -3238,10 +3382,19 @@ bool Executor::apply_redirects(const vec<Redirection>& redirs,
       return abandon();
     }
     streams.erase(dst);
-    saved.save(dst);
-    int rc = ::dup2(fd, dst);
-    ::close(fd);
-    if (rc < 0) return report("dup2");
+    if (fd == dst) {
+      // dst was closed: the open took its number.
+      saved.mark_closed(dst);
+      ::fcntl(dst, F_SETFD, 0);
+    } else {
+      if (not saved.save(dst)) {
+        ::close(fd);
+        return cant_save(dst);
+      }
+      int rc = ::dup2(fd, dst);
+      ::close(fd);
+      if (rc < 0) return report("dup2");
+    }
     if (output and multios) streams[dst];
     return true;
   };
@@ -3254,9 +3407,11 @@ bool Executor::apply_redirects(const vec<Redirection>& redirs,
     return is_shell_fd(fd) or fd == sig.wake_fd() or fd == sig.self_pipe_write_fd()
         or fd == sig.tty_fd() or (mCtx.zle and fd == mCtx.zle->tty_out);
   };
+  // (Nor may it be the coprocess's: zsh's execcmd_exec.)
   auto dup_fd = [&](int src, int dst, bool output) {
     if (not finish(src)) return abandon();
-    bool user = src >= 0 and not internal(src);
+    bool user = src >= 0 and not internal(src) and src != mCtx.coproc_in
+                and src != mCtx.coproc_out;
     errno = EBADF;
     int fd = user ? ::fcntl(src, F_DUPFD_CLOEXEC, 10) : -1;
     if (fd < 0) {
@@ -3270,10 +3425,23 @@ bool Executor::apply_redirects(const vec<Redirection>& redirs,
   auto close_fd = [&](int dst) {
     if (not finish(dst)) return abandon();
     streams.erase(dst);
-    saved.save(dst);
+    // (One that can't be copied is closed all the same, for good: zsh's
+    // REDIR_CLOSE.)
+    (void)saved.save(dst);
     ::close(dst);
     s::erase(mCtx.flock_fds, dst);
+    mCtx.coproc_fd_closed(dst);
     return true;
+  };
+  // `>&p` and `<&p`: a copy of the coprocess's input or output pipe.
+  auto coproc_dup = [&](bool output) {
+    int src = output ? mCtx.coproc_out : mCtx.coproc_in;
+    int fd  = src >= 0 ? ::fcntl(src, F_DUPFD_CLOEXEC, 10) : -1;
+    if (fd < 0) {
+      if (src < 0) errno = EBADF;
+      zwarnf("coprocess: %s", errno_text(errno).c_str());
+    }
+    return fd;
   };
   // `&>file`, `>&file`, `N>&file`: the file goes to N (1 by default) and
   // to 2.
@@ -3297,27 +3465,69 @@ bool Executor::apply_redirects(const vec<Redirection>& redirs,
   auto with_varid = [&](const Redirection& r) {
     bool closing = r.type == REDIR_CLOSE
                 or ((r.type == REDIR_MERGE or r.type == REDIR_IN_DUP) and r.target == "-");
+    auto p = mCtx.params.lookup(r.varid);
+    bool readonly = p and (p->get().flags & PM_READONLY);
     if (closing) {
-      auto p = mCtx.params.lookup(r.varid);
+      if (readonly) {
+        zwarnf("can't close file descriptor from readonly parameter %s", r.varid.c_str());
+        return abandon();
+      }
       str v = p and p->get().is_set() ? p->get().scalar() : str{};
-      auto fd = parse_fd_target(v);
-      if (not fd) {
+      VaridFd big = varid_fd(v);
+      if (big.bad_base) {
+        zwarnf("invalid base (must be 2 to 36 inclusive): %d", big.bad_base);
+        mCtx.aborting = true;
+        return abandon();
+      }
+      if (not big.fd) {
         zwarnf("parameter %s does not contain a file descriptor",
                r.varid.c_str());
         return abandon();
       }
-      if (*fd >= 10 and internal(*fd)) {
-        zwarnf("file descriptor %d used by shell, not closed", *fd);
+      int fd = static_cast<int>(*big.fd);
+      if (fd >= 10 and internal(fd)) {
+        zwarnf("file descriptor %d used by shell, not closed", fd);
         return abandon();
       }
-      // A close that fails is only reported (zsh's "failed to close").
-      if (::close(*fd) != 0)
-        zwarnf("failed to close file descriptor %d: %s", *fd,
+      // A close that fails is only reported (zsh's "failed to close").  (An
+      // end of the signal pipe there, below 10 under a low limit, moves
+      // first: the user's fd of that number is closed, i.e. none.)
+      Signals.vacate(fd);
+      if (::close(fd) != 0)
+        zwarnf("failed to close file descriptor %d: %s", fd,
                errno_text(errno).c_str());
-      s::erase(mCtx.flock_fds, *fd);
+      s::erase(mCtx.flock_fds, fd);
+      ExternalFds.erase(fd);
+      mCtx.coproc_fd_closed(fd);
       return true;
     }
-    int fd = -1;
+    // zsh's checkclobberparam: not a read-only parameter, nor under
+    // NO_CLOBBER one holding an fd an earlier `{name}` opened.  (A file
+    // read or opened read-write is then also told of with errno 0, as
+    // zsh's message for a failed open.)
+    auto refused = [&](const str& why) {
+      zwarn(why);
+      if (r.type == REDIR_READ or r.type == REDIR_READWRITE)
+        zwarnf("%s: %s", errno_text(0).c_str(), r.target.c_str());
+      return abandon();
+    };
+    if (readonly)
+      return refused("can't allocate file descriptor to readonly parameter " + r.varid);
+    if (not mCtx.opts.get(OPT_CLOBBER) and p and p->get().is_set()) {
+      str v = p->get().scalar();
+      ParsedLong n = zstrtol(v, 0, 10);
+      if (n.end == v.size() and not v.empty() and s::isdigit(static_cast<unsigned char>(v.back()))
+          and n.value >= 0 and ExternalFds.contains(static_cast<int>(n.value)))
+        return refused("can't clobber parameter " + r.varid + " containing file descriptor "
+                       + s::to_string(n.value));
+    }
+    int fd  = -1;
+    // `{name}&>file`: fd 2 gets a copy, made first (zsh's dfil).
+    int err = -1;
+    auto open_both = [&](bool append, bool force) {
+      fd = retry([&] { return open_output(mCtx.opts, r.target, append, force); });
+      if (fd >= 0) err = ::fcntl(fd, F_DUPFD_CLOEXEC, 10);
+    };
     switch (r.type) {
       case REDIR_READ:
         fd = retry([&] { return ::open(r.target.c_str(), O_RDONLY | O_NOCTTY); });
@@ -3329,24 +3539,37 @@ bool Executor::apply_redirects(const vec<Redirection>& redirs,
         fd = retry([&] { return open_output(mCtx.opts, r.target, append, force); });
       }
       break; case REDIR_MERGE: case REDIR_IN_DUP: {
-        // `>&p`/`<&p` name the coprocess, and there is none (no coproc).
         if (r.target == "p") {
-          zwarnf("coprocess: bad file descriptor");
-          return abandon();
+          fd = coproc_dup(r.type == REDIR_MERGE);
+          if (fd < 0) return abandon();
+          break;
         }
         auto src = parse_fd_target(r.target);
+        // `{name}>&file` is `{name}&>file`.
+        if (not src and r.type == REDIR_MERGE) {
+          open_both(false, false);
+          break;
+        }
         if (not src) {
           zwarnf("file number expected");
+          mCtx.aborting = true;
           return abandon();
         }
-        fd = ::fcntl(*src, F_DUPFD, 10);
+        errno = EBADF;
+        bool user = not internal(*src) and *src != mCtx.coproc_in and *src != mCtx.coproc_out;
+        fd = user ? ::fcntl(*src, F_DUPFD, 10) : -1;
         if (fd < 0) {
           zwarnf("%d: %s", *src, errno_text(errno).c_str());
           return abandon();
         }
       }
-      break; case REDIR_HERESTR:
-        fd = heredoc_body_fd(r.target + '\n', tmp_prefix(mCtx));
+      break; case REDIR_MERGEOUT: case REDIR_MERGEOUT_CLOBBER:
+      case REDIR_APPEND_ERR: case REDIR_APPEND_ERR_CLOBBER:
+        open_both(r.type == REDIR_APPEND_ERR or r.type == REDIR_APPEND_ERR_CLOBBER,
+                  r.type == REDIR_MERGEOUT_CLOBBER or r.type == REDIR_APPEND_ERR_CLOBBER);
+      break; case REDIR_HERESTR: case REDIR_HEREDOC: case REDIR_HEREDOCD:
+        fd = heredoc_body_fd(r.type == REDIR_HERESTR ? r.target + '\n' : r.target,
+                             tmp_prefix(mCtx));
         if (fd < 0) {
           zwarnf("can't create temp file for here document: %s", errno_text(errno).c_str());
           return abandon();
@@ -3365,16 +3588,32 @@ bool Executor::apply_redirects(const vec<Redirection>& redirs,
     }
     if (fd < 0) return failed_open(r.target);
     int high = fd >= 10 ? fd : ::fcntl(fd, F_DUPFD, 10);
+    int moved_errno = errno;
     if (high != fd) ::close(fd);
-    if (high < 0) return report("dup");
-    ::fcntl(high, F_SETFD, 0);
-    forget_shell_fd(high);   // the user's now
-    if (auto rr = mCtx.params.set_scalar(r.varid, s::to_string(high)); not rr) {
-      ::close(high);
-      zwarn(rr.error().message);
+    errno = moved_errno;
+    if (high < 0) {
+      // zsh's addfd: a zerr, which ends the line.
+      zwarnf("cannot moved fd %d: %s", fd, errno_text(errno).c_str());
+      mCtx.aborting = true;
+      if (err >= 0) ::close(err);
       return abandon();
     }
-    return true;
+    ::fcntl(high, F_SETFD, 0);
+    note_user_fd(high);   // the user's now
+    // (zsh's setiparam: an integer when the parameter is new, or was an
+    // array or association.)
+    auto old   = mCtx.params.lookup_raw(r.varid);
+    bool fresh = not old or old->get().is_array() or old->get().is_hash();
+    bool set   = assign_var(r.varid, s::to_string(high));
+    if (set and fresh)
+      if (auto np = mCtx.params.lookup_raw(r.varid)) np->get().set(static_cast<s::int64_t>(high));
+    if (not set) {
+      ::close(high);
+      if (err >= 0) ::close(err);
+      ExternalFds.erase(high);
+      return abandon();
+    }
+    return err < 0 or place(err, 2, true);
   };
 
   auto apply = [&](const Redirection& r) {
@@ -3419,10 +3658,10 @@ bool Executor::apply_redirects(const vec<Redirection>& redirs,
       break; case REDIR_MERGE: case REDIR_IN_DUP: {
         bool output = r.type == REDIR_MERGE;
         if (r.target == "-") return close_fd(dst);
-        // `>&p`/`<&p` name the coprocess; jfsh has no coproc yet.
         if (r.target == "p") {
-          zwarnf("coprocess: bad file descriptor");
-          return abandon();
+          int fd = coproc_dup(output);
+          if (fd < 0) return abandon();
+          return place(fd, dst, output);
         }
         if (auto src = parse_fd_target(r.target)) return dup_fd(*src, dst, output);
         // `>&file` writes the file, as `&>file`.
@@ -3472,13 +3711,31 @@ bool Executor::apply_redirects(const vec<Redirection>& redirs,
     }
     return false;
   };
-  for (const auto& r : redirs)
-    if (not apply(r)) return false;
+  for (const auto& r : redirs) {
+    if (not r.expand_late) {
+      if (not apply(r)) return false;
+      continue;
+    }
+    Expander ex{*this, mCtx};
+    Redirection copy = r;
+    copy.expand_late = false;
+    auto expanded = expand_redirection(ex, mCtx.opts, s::move(copy));
+    if (not expanded) {
+      // As an error expanding it beforehand: the line ends, but for a
+      // here-document's (expand_command's `fatal`).
+      zwarn(expanded.error().message);
+      if (r.type != REDIR_HEREDOC and r.type != REDIR_HEREDOCD and r.type != REDIR_HERESTR)
+        mCtx.aborting = mCtx.abort_line = true;
+      return abandon();
+    }
+    for (const auto& e : *expanded)
+      if (not apply(e)) return false;
+  }
   for (const auto& r : stage_err)
     if (not apply(r)) return false;
   for (auto& [fd, m] : streams)
     if (not finish(fd)) return abandon();
-  return not saved.fail;
+  return true;
 }
 
 str Executor::procsubst(char kind, strv body) {
@@ -3510,6 +3767,59 @@ void Executor::procsubst_release(ProcSubstResources& res) noexcept {
   res.wait_pids.clear();
 }
 
+
+// A redirection's target expanded (a here-document's body unless quoted):
+// one redirection, or several of the same kind for a target that expands
+// to several words under MULTIOS, which then fans them out.
+static Result<vec<Redirection>> expand_redirection(Expander& ex, const OptionState& opts,
+                                                   Redirection r) {
+  vec<Redirection> out;
+  switch (r.type) {
+    case REDIR_HEREDOC: case REDIR_HEREDOCD:
+      if (not r.literal) {
+        auto body = ex.heredoc(r.target);
+        if (not body) return s::unexpected(body.error());
+        r.target = s::move(*body);
+      }
+      out.push_back(s::move(r));
+    break; case REDIR_HERESTR: case REDIR_MERGE: case REDIR_IN_DUP: {
+      auto v = ex.scalar(r.target);
+      if (not v) return s::unexpected(v.error());
+      r.target = s::move(*v);
+      out.push_back(s::move(r));
+    }
+    break; case REDIR_CLOSE: case REDIR_PROC_IN: case REDIR_PROC_OUT:
+      out.push_back(s::move(r));
+    break; default: {
+      // `< <(cmd)x`: the pipe zsh's getpipe can't make of it.
+      if ((r.type == REDIR_READ or r.type == REDIR_WRITE or r.type == REDIR_CLOBBER
+           or r.type == REDIR_READWRITE)
+          and (r.target.starts_with("<(") or r.target.starts_with(">(")))
+        return s::unexpected(ShellError{ErrorKind::ExecError,
+                                        "invalid syntax for process substitution in redirection"});
+      // Without MULTIOS the target is one word, as for a scalar: no
+      // splitting, braces or globbing (`> a*` writes `a*`).
+      if (not opts.get(OPT_MULTIOS)) {
+        auto v = ex.scalar(r.target);
+        if (not v) return s::unexpected(v.error());
+        r.target = s::move(*v);
+        out.push_back(s::move(r));
+        break;
+      }
+      auto targets = ex.words(s::span<const str>(&r.target, 1));
+      if (not targets) return s::unexpected(targets.error());
+      // No words at all is a file with an empty name, which fails to
+      // open as zsh's does: the command fails, the line goes on.
+      if (targets->empty()) targets->emplace_back();
+      for (auto& t : *targets) {
+        Redirection copy = r;
+        copy.target = s::move(t);
+        out.push_back(s::move(copy));
+      }
+    }
+  }
+  return out;
+}
 
 // Word expansion for one simple command (see include/jfsh/exec/subst.h).
 // A redirection target that expands to several words becomes several
@@ -3606,51 +3916,24 @@ bool Executor::expand_command(vec<str>& args,
   bool failing_before = mCtx.lookup_failing();
   vec<Redirection> out;
   out.reserve(redirs.size());
+  // After a `{name}` redirection the rest are expanded as they are applied,
+  // so they see the fd it puts in $name (`exec {fd}>f 2>&$fd`), as zsh
+  // expands each as it applies it.
+  bool late = false;
   for (auto& r : redirs) {
-    switch (r.type) {
-      case REDIR_HEREDOC: case REDIR_HEREDOCD:
-        if (not r.literal) {
-          auto body = ex.heredoc(r.target);
-          if (not body) { fatal = false; return fail(body.error()); }
-          r.target = s::move(*body);
-        }
-        out.push_back(s::move(r));
-      break; case REDIR_HERESTR: case REDIR_MERGE: case REDIR_IN_DUP: {
-        auto v = ex.scalar(r.target);
-        if (not v) { fatal = r.type != REDIR_HERESTR; return fail(v.error()); }
-        r.target = s::move(*v);
-        out.push_back(s::move(r));
-      }
-      break; case REDIR_CLOSE: case REDIR_PROC_IN: case REDIR_PROC_OUT:
-        out.push_back(s::move(r));
-      break; default: {
-        // `< <(cmd)x`: the pipe zsh's getpipe can't make of it.
-        if ((r.type == REDIR_READ or r.type == REDIR_WRITE or r.type == REDIR_CLOBBER
-             or r.type == REDIR_READWRITE)
-            and (r.target.starts_with("<(") or r.target.starts_with(">(")))
-          return fail(ShellError{ErrorKind::ExecError,
-                                 "invalid syntax for process substitution in redirection"});
-        // Without MULTIOS the target is one word, as for a scalar: no
-        // splitting, braces or globbing (`> a*` writes `a*`).
-        if (not mCtx.opts.get(OPT_MULTIOS)) {
-          auto v = ex.scalar(r.target);
-          if (not v) return fail(v.error());
-          r.target = s::move(*v);
-          out.push_back(s::move(r));
-          break;
-        }
-        auto targets = ex.words(s::span<const str>(&r.target, 1));
-        if (not targets) return fail(targets.error());
-        // No words at all is a file with an empty name, which fails to
-        // open as zsh's does: the command fails, the line goes on.
-        if (targets->empty()) targets->emplace_back();
-        for (auto& t : *targets) {
-          Redirection copy = r;
-          copy.target = s::move(t);
-          out.push_back(s::move(copy));
-        }
-      }
+    if (late and r.type != REDIR_CLOSE and r.type != REDIR_PROC_IN and r.type != REDIR_PROC_OUT) {
+      r.expand_late = true;
+      out.push_back(s::move(r));
+      continue;
     }
+    late = late or not r.varid.empty();
+    bool heredoc = r.type == REDIR_HEREDOC or r.type == REDIR_HEREDOCD or r.type == REDIR_HERESTR;
+    auto expanded = expand_redirection(ex, mCtx.opts, s::move(r));
+    if (not expanded) {
+      if (heredoc) fatal = false;
+      return fail(expanded.error());
+    }
+    for (auto& e : *expanded) out.push_back(s::move(e));
   }
   redirs = s::move(out);
   subst_status = ex.subst_status();
@@ -5046,6 +5329,7 @@ void Executor::exec_external_child(const vec<str>&         args,
                                    const str*              traced,
                                    ExecFlags               flags) {
   SavedFds saved;
+  saved.permanent = true;
   if (not redirs.empty() and not apply_redirects(redirs, saved, flags)) _exit(1);
   // Run in place of the shell itself: one level fewer (after the
   // redirections, whose `<(…)` still sees the shell's level).
@@ -5131,8 +5415,17 @@ int Executor::source_file(const str& path, const vec<str>& args, const str& name
   // What zcompile made of it, when that is as new (zsh's try_source_file).
   ProgRef compiled = try_source_file(path);
   opt<str> text;
+  // zsh's source() reads the file from an fd it keeps open meanwhile (the
+  // one it read, so a fifo is opened once).
+  struct Input {
+    ~Input() { close_shell_input(fd); }
+    int fd = -1;
+  } input;
   if (not compiled) {
-    text = read_file(path);
+    if (auto f = read_file_keep(path)) {
+      text     = s::move(f->text);
+      input.fd = keep_shell_input(f->fd);
+    }
     // A directory reads as nothing, as zsh's source() finds it.
     if (not text and errno == EISDIR) text = str{};
     // One that can't be opened is zsh's SOURCE_NOT_FOUND: a startup file

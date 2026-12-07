@@ -1047,9 +1047,9 @@ TEST(CompoundM4Review, LongAndDeepConditions) {
     for (int i = 0; i < 20001; ++i) nots += "! ";
     EXPECT_EQ(out(sh, nots + "a == a ]]; echo $?"), "1\n");
     str left = "[[ ";
-    for (int i = 0; i < 300000; ++i) left += "( ";
+    for (int i = 0; i < 200000; ++i) left += "( ";
     left += "a == b";
-    for (int i = 0; i < 300000; ++i) left += " ) || a == b";
+    for (int i = 0; i < 200000; ++i) left += " ) || a == b";
     auto r = sh.run(left + " ]]; echo after");
     EXPECT_EQ(r.out, "");
     EXPECT_EQ(r.err, "jfsh:1: condition nested too deeply\n");

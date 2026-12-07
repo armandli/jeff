@@ -560,7 +560,8 @@ int Editor::read_byte(int timeout_ms) {
     // The terminal, the wake descriptor (when there is none, -1, which
     // poll leaves alone) and the zle -F ones, if any (only then on the
     // heap).
-    struct pollfd base[2] = {{mIn, POLLIN, 0}, {mWake ? mWakeFd : -1, POLLIN, 0}};
+    int wake = mWake and mWakeFd ? mWakeFd() : -1;
+    struct pollfd base[2] = {{mIn, POLLIN, 0}, {wake, POLLIN, 0}};
     vec<struct pollfd> with_watches;
     struct pollfd* fds = base;
     s::size_t nfds = 2;

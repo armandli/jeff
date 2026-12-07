@@ -49,7 +49,7 @@ namespace {
 // zsh's redup: `x` moved onto `y`; -1 when dup2 fails.
 int redup(int x, int y) {
   if (x == y) return y;
-  int ret = ::dup2(x, y) == -1 ? -1 : y;
+  int ret = dup_onto(x, y) == -1 ? -1 : y;
   ::close(x);
   return ret;
 }

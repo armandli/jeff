@@ -178,6 +178,8 @@ struct Lexer {
   LexToken         next_token();
   const LexToken&  peek();
   void             consume();
+  // The type of the token consume() took last.
+  TokType          consumed() const noexcept { return mConsumed; }
   int              line() const noexcept { return mSrc.line(); }
   // Where in the source the next character is read, less what was read
   // ahead and put back.
@@ -301,6 +303,7 @@ private:
   vec<str>             mHeredocBodies;
   int                  mFuncLine = -1;
   LexFlags             mFlags    = LEX_NORMAL;
+  TokType              mConsumed      = TokType::TK_NULL;
   bool                 mTokAfterBlank = false;
   bool                 mHadHeredoc    = false;
   bool                 mTokInAlias    = false;   // (spans) it began in alias text

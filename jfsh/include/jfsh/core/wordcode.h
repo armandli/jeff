@@ -80,7 +80,7 @@ enum WCOpcode : WordCode {
 //                 flags: connector to the NEXT element (WC_SUBLIST_END, _AND,
 //                        _OR) | WC_SUBLIST_NOT (negate this pipeline)
 //                        | WC_SUBLIST_TIMED (`time`), WC_SUBLIST_TIMED_NOT
-//                        (`time !`)
+//                        (`time !`) | WC_SUBLIST_COPROC (`coproc`)
 //                 skip:  words in this element's pipeline
 //                 The chain continues while the connector is AND or OR.
 //   pipeline := WC_PIPE(count|stderr_mask)  command{n}
@@ -174,7 +174,14 @@ inline constexpr WordCode WC_SUBLIST_TIMED = 16u;
 // `time ! pipeline`: negated inside the `time` (WC_SUBLIST_NOT is a `!`
 // in front of it).
 inline constexpr WordCode WC_SUBLIST_TIMED_NOT = 32u;
-inline constexpr int      WC_SUBLIST_FLAG_BITS = 6;
+// `coproc pipeline`: run in the background, its standard input and output
+// the coprocess's pipes (zsh's WC_SUBLIST_COPROC).
+inline constexpr WordCode WC_SUBLIST_COPROC = 64u;
+// With WC_SUBLIST_COPROC and _TIMED: written `time coproc …` rather than
+// `coproc time …` (the same thing run).  `!` never comes with `coproc`, so
+// its bit is free there.
+inline constexpr WordCode WC_SUBLIST_TIME_COPROC = WC_SUBLIST_NOT;
+inline constexpr int      WC_SUBLIST_FLAG_BITS = 7;
 
 inline constexpr WordCode WC_ASSIGN_APPEND = 1u;   // name+=value
 inline constexpr WordCode WC_ASSIGN_ARRAY  = 2u;   // name=(…)

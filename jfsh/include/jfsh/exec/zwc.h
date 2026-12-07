@@ -48,7 +48,7 @@ inline constexpr strv ZWC_EXT = ".zwc";
 // wordcode or to how zwc.cpp writes it.  (The version string also carries
 // a hash of the files that define them, so a change is refused even when
 // this isn't raised.)
-inline constexpr int ZWC_FORMAT = 1;
+inline constexpr int ZWC_FORMAT = 2;
 
 // A function's autoload style as zcompile -k / -z recorded it.
 inline constexpr s::uint32_t FDHF_KSHLOAD = 1;

@@ -541,10 +541,10 @@ TEST(CompatRc, CorpusParsesAndPassesTheCheck) {
   }
 }
 
-// What jfsh lacks: coproc and its I/O, named references, zsh's .zwc files
-// (and zcompile, which writes jfsh's over them), options with no effect
-// yet, unknown options and modules, and what doesn't parse.  Comments are
-// skipped.
+// What jfsh lacks: named references, zsh's .zwc files (and zcompile,
+// which writes jfsh's over them), options with no effect yet, unknown
+// options and modules, and what doesn't parse.  Comments are skipped;
+// coproc and its I/O are no longer findings (M19a).
 TEST(CompatRc, CompatCheckFindings) {
   TempDir dir;
   auto file = dir.file("rc", "# coproc in a comment\n"
@@ -561,7 +561,8 @@ TEST(CompatRc, CompatCheckFindings) {
                              // A `#` in quotes is no comment; each command
                              // counts; turning an option off is fine.
                              "echo \"a # b\"; unsetopt correct; setopt posixjobs\n"
-                             "setopt no_auto_resume; set +o correct; unsetopt noautoresume\n",
+                             "setopt no_auto_resume; set +o correct; unsetopt noautoresume\n"
+                             "echo )\n",
                        sf::perms::owner_read | sf::perms::owner_write);
   str f = file.string();
   auto p = compat_check({f});
@@ -570,9 +571,6 @@ TEST(CompatRc, CompatCheckFindings) {
           + f + ":2: unsupported: setopt no_such_thing: no such option\n"
           + f + ":3: no effect: CORRECT_ALL: arguments are not spelling-corrected yet\n"
           + f + ":4: no effect: TRAPS_ASYNC: traps still run after the foreground command\n"
-          + f + ":5: unsupported: coproc: coprocesses are not supported yet\n"
-          + f + ":6: unsupported: print -p: coprocess I/O needs coproc\n"
-          + f + ":7: unsupported: read -p: coprocess I/O needs coproc\n"
           + f + ":8: unsupported: typeset -n: named references are not supported yet\n"
           + f + ":9: no effect: zcompile: jfsh writes its own .zwc format, replacing zsh's file "
                 "of that name (zsh reads the source until it compiles again)\n"
@@ -581,18 +579,18 @@ TEST(CompatRc, CompatCheckFindings) {
           + f + ":11: unsupported: zmodload zsh/nosuchmod: no such module\n"
           + f + ":12: no effect: POSIX_JOBS: not done yet\n"
           + f + ":13: no effect: AUTO_RESUME: not done yet\n"
-          + f + ":5: unsupported: parse error near `coproc'\n"
-            "zsh-compat-check: 1 file(s): 14 finding(s), 7 unsupported, 7 with no effect\n");
+          + f + ":14: unsupported: parse error near `)'\n"
+            "zsh-compat-check: 1 file(s): 11 finding(s), 4 unsupported, 7 with no effect\n");
   EXPECT_EQ(p.rc, 1);
   p = compat_check({"-q", f});
-  EXPECT_EQ(p.out, "zsh-compat-check: 1 file(s): 14 finding(s), 7 unsupported, 7 with no effect\n");
+  EXPECT_EQ(p.out, "zsh-compat-check: 1 file(s): 11 finding(s), 4 unsupported, 7 with no effect\n");
 }
 
 // With no file, the zsh startup files in $ZDOTDIR; a file that can't be
 // read is status 2; -h and a bad option.
 TEST(CompatRc, CompatCheckUsage) {
   TempDir dir;
-  dir.file(".zshrc", "coproc cat\n", sf::perms::owner_read | sf::perms::owner_write);
+  dir.file(".zshrc", "typeset -n r=x\necho )\n", sf::perms::owner_read | sf::perms::owner_write);
   dir.file(".zshenv", "export X=1\n", sf::perms::owner_read | sf::perms::owner_write);
   str d = dir.path.string();
   auto p = compat_check({"-q"}, {"ZDOTDIR=" + d});

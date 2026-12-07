@@ -15,9 +15,17 @@
 
 namespace jfsh {
 
-// What `path` holds, up to the first read error; nothing, with errno set,
-// when it can't be opened or is a directory (EISDIR).
-inline opt<str> read_file(const str& path) {
+// A file's text and the fd it was read from, still open (close-on-exec)
+// for the caller to keep or close.
+struct ReadFile {
+  str text;
+  int fd = -1;
+};
+
+// What `path` holds, up to the first read error, with its fd left open;
+// nothing, with errno set, when it can't be opened or is a directory
+// (EISDIR).  The path is opened once: a fifo has no second writer.
+inline opt<ReadFile> read_file_keep(const str& path) {
   int fd = ::open(path.c_str(), O_RDONLY | O_NOCTTY | O_CLOEXEC);
   if (fd < 0) return s::nullopt;
   struct stat st{};
@@ -26,18 +34,25 @@ inline opt<str> read_file(const str& path) {
     errno = EISDIR;
     return s::nullopt;
   }
-  str text;
+  ReadFile f{{}, fd};
   char buf[65536];
   for (;;) {
     ssize_t n = ::read(fd, buf, sizeof buf);
     if (n < 0 and errno == EINTR) continue;
     if (n <= 0) break;
-    text.append(buf, static_cast<s::size_t>(n));
+    f.text.append(buf, static_cast<s::size_t>(n));
   }
+  return f;
+}
+
+// What `path` holds, as read_file_keep, its fd closed.
+inline opt<str> read_file(const str& path) {
+  auto f = read_file_keep(path);
+  if (not f) return s::nullopt;
   int saved = errno;
-  ::close(fd);
+  ::close(f->fd);
   errno = saved;
-  return text;
+  return s::move(f->text);
 }
 
 }  // namespace jfsh

@@ -10,6 +10,7 @@ add_executable(jfsh_tests
   compsys_test.cpp
   computil_test.cpp
   compound_test.cpp
+  coproc_test.cpp
   cond_test.cpp
   curses_m11_review_test.cpp
   editor_test.cpp
@@ -17,6 +18,7 @@ add_executable(jfsh_tests
   emulate_m12_review_test.cpp
   followups_m12_test.cpp
   exec_test.cpp
+  fdalloc_test.cpp
   glob_test.cpp
   history_test.cpp
   privileged_test.cpp

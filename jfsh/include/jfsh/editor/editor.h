@@ -131,14 +131,19 @@ struct Editor {
   EditorMode mode() const;
   void redraw() { refresh(); }
 
-  // While a line is being read, `fd` (the shell's signal self-pipe) is
-  // watched too; when it becomes readable the editor leaves raw mode and
+  // While a line is being read, the fd `fd` gives (the shell's signal
+  // self-pipe's read end, asked again before each wait since the shell may
+  // move it, -1 for none) is watched too; when it becomes readable the
+  // editor leaves raw mode and
   // calls `hook`, which handles the signals (traps, job notices).  The
   // hook returns whether it printed anything, so the prompt and line are
   // redrawn, and sets `quit` to end the read as at EOF (SIGHUP).  A hook
   // about to print calls trash() first.
   using WakeFn = func<bool(bool& quit)>;
-  void set_wake(int fd, WakeFn hook) { mWakeFd = fd; mWake = s::move(hook); }
+  void set_wake(func<int()> fd, WakeFn hook) {
+    mWakeFd = s::move(fd);
+    mWake   = s::move(hook);
+  }
   // zsh's trashzle: leaves the prompt and line on the screen and moves
   // below them, so other output can go there; the next refresh draws
   // them again after it.
@@ -703,7 +708,6 @@ private:
   // History navigation: index into mHist.entries(), size() for the line
   // being typed.  Edits to history lines are kept until the line is done.
   int                      mHistIndex    = 0;
-  int                      mWakeFd       = -1;   // set_wake's descriptor
   umap<int, str>           mHistEdits;
   str                      mSearchPrefix;     // history-search-*
   // insert-last-word's last word (zsh's lastinsert, lastpos; lasthist is
@@ -828,6 +832,7 @@ private:
   bool                     mQuit          = false;  // a trap's exit ended the read
   bool                     mTrashed       = false;  // trash() left the line
   WakeFn                   mWake;
+  func<int()>              mWakeFd;   // set_wake's descriptor
 };
 
 }  // namespace jfsh

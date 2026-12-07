@@ -83,9 +83,12 @@ str disassemble(const CompiledProgram& prog) {
         WordCode type = f & WC_SUBLIST_TYPE;
         out += ' ' + flag_names({{type == WC_SUBLIST_AND, "and"},
                                  {type == WC_SUBLIST_OR,  "or"},
-                                 {f & WC_SUBLIST_NOT,     "not"},
+                                 {(f & WC_SUBLIST_NOT) and not (f & WC_SUBLIST_COPROC), "not"},
                                  {f & WC_SUBLIST_TIMED,   "timed"},
-                                 {f & WC_SUBLIST_TIMED_NOT, "timed-not"}});
+                                 {f & WC_SUBLIST_TIMED_NOT, "timed-not"},
+                                 {f & WC_SUBLIST_COPROC,  "coproc"},
+                                 {(f & WC_SUBLIST_COPROC) and (f & WC_SUBLIST_TIME_COPROC),
+                                  "time-first"}});
         out += " skip=" + s::to_string(wc_sublist_skip(w));
       }
       break; case WC_ASSIGN:
@@ -147,6 +150,15 @@ namespace {
 // `time ` (`time ! ` for WC_SUBLIST_TIMED_NOT) before a timed pipeline.
 str timed_prefix(WordCode flags) {
   return (flags & WC_SUBLIST_TIMED_NOT) ? "time ! " : "time ";
+}
+
+// What a sublist element is written with before its pipeline: `!`,
+// `coproc`, `time` (`time coproc` as it was written).
+str sublist_prefix(WordCode f) {
+  if (f & WC_SUBLIST_COPROC) return (f & WC_SUBLIST_TIME_COPROC) ? "time coproc " : "coproc ";
+  str out = (f & WC_SUBLIST_NOT) ? "! " : "";
+  if (f & WC_SUBLIST_TIMED) out += timed_prefix(f);
+  return out;
 }
 
 // A redirection's fd as zsh prints it: not when it is the operator's
@@ -233,9 +245,10 @@ struct Reader {
     str       target = next_str();
     RedirType t      = wc_redir_type(w);
     str       fd     = fd_text(w);
+    str       varid;   // (`{name}&>file` too)
     if (wc_redir_varid(w)) {
       auto [name, rest] = split_redir_varid(target);
-      fd = "{" + str(name) + "}";
+      fd = varid = "{" + str(name) + "}";
       target = str(rest);
     }
     switch (t) {
@@ -257,15 +270,15 @@ struct Reader {
       case REDIR_READWRITE:  return fd + "<> " + target;
       case REDIR_CLOBBER:    return fd + ">| " + target;
       case REDIR_MERGE:      return fd + ">&" + target;
-      case REDIR_MERGEOUT:   return "&> " + target;
+      case REDIR_MERGEOUT:   return varid + "&> " + target;
       case REDIR_PROC_IN:    return fd + "< <(" + target + ")";
       case REDIR_PROC_OUT:   return fd + "> >(" + target + ")";
       case REDIR_CLOSE:      return close_text(fd, target);
       case REDIR_IN_DUP:     return fd + "<&" + target;
-      case REDIR_APPEND_ERR: return "&>> " + target;
+      case REDIR_APPEND_ERR: return varid + "&>> " + target;
       case REDIR_APPEND_CLOBBER:     return fd + ">>| " + target;
-      case REDIR_MERGEOUT_CLOBBER:   return "&>| " + target;
-      case REDIR_APPEND_ERR_CLOBBER: return "&>>| " + target;
+      case REDIR_MERGEOUT_CLOBBER:   return varid + "&>| " + target;
+      case REDIR_APPEND_ERR_CLOBBER: return varid + "&>>| " + target;
       default:               return target;
     }
   }
@@ -395,10 +408,9 @@ struct Decompiler : Reader {
       WordCode  w   = fetch();  // WC_SUBLIST
       WordCode  f   = wc_sublist_flags(w);
       s::size_t end = pc + wc_sublist_skip(w);
-      if (f & WC_SUBLIST_NOT) out += "! ";
-      if (f & WC_SUBLIST_TIMED) out += timed_prefix(f);
+      out += sublist_prefix(f);
       out += pipeline();
-      if (out.ends_with("time ")) out.pop_back();
+      if (out.ends_with("time ") or out.ends_with("coproc ")) out.pop_back();
       // `! nocorrect` (an empty command negated) shows as `!`, as in zsh.
       if (out.ends_with("! ")) out.pop_back();
       pc = end;
@@ -597,10 +609,9 @@ struct Pretty : Reader {
       WordCode  w   = fetch();
       WordCode  f   = wc_sublist_flags(w);
       s::size_t end = pc + wc_sublist_skip(w);
-      if (f & WC_SUBLIST_NOT) out += "! ";
-      if (f & WC_SUBLIST_TIMED) out += timed_prefix(f);
+      out += sublist_prefix(f);
       pipeline(ind);
-      if (out.ends_with("time ")) out.pop_back();
+      if (out.ends_with("time ") or out.ends_with("coproc ")) out.pop_back();
       // `! nocorrect` (an empty command negated) shows as `!`, as in zsh.
       if (out.ends_with("! ")) out.pop_back();
       pc = end;
@@ -827,7 +838,8 @@ str sublist_text(const CompiledProgram& prog, s::size_t pc) {
     WordCode  f   = wc_sublist_flags(w);
     if ((f & WC_SUBLIST_TYPE) == WC_SUBLIST_END or end >= prog.prog.size()) {
       if (not (f & WC_SUBLIST_TIMED)) return d.pipeline();
-      str text = timed_prefix(f) + d.pipeline();
+      // (`time coproc cmd &` keeps its `coproc`.)
+      str text = ((f & WC_SUBLIST_COPROC) ? sublist_prefix(f) : timed_prefix(f)) + d.pipeline();
       if (text.ends_with(' ')) text.pop_back();
       return text;
     }

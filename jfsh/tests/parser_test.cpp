@@ -180,8 +180,33 @@ TEST(Parser, RejectsLeftoverAndMisplacedTokens) {
   EXPECT_EQ(listing("a &&"),    "error: parse error near `&&'");
 }
 
-TEST(Parser, UnimplementedConstructsFailClearly) {
-  EXPECT_EQ(listing("coproc a"), "error: parse error near `coproc'");
+// `coproc` (M19a) marks its sublist, as `!` does, and not with `!`; with
+// nothing after it the pipeline has no stages.  `time coproc` is timed and
+// remembers which came first; `coproc time` is the coprocess's own `time`.
+TEST(Parser, CoprocMarksTheSublist) {
+  EXPECT_EQ(listing("coproc a"),
+            "LIST end skip=4\nSUBLIST coproc skip=3\nPIPE 1\nSIMPLE 1\nSTRING \"a\"\nEND\n");
+  EXPECT_EQ(listing("time coproc a"),
+            "LIST end skip=4\nSUBLIST timed|coproc|time-first skip=3\nPIPE 1\nSIMPLE 1\n"
+            "STRING \"a\"\nEND\n");
+  EXPECT_EQ(listing("coproc"), "LIST end skip=2\nSUBLIST coproc skip=1\nPIPE 0\nEND\n");
+  EXPECT_NE(listing("coproc time a").find("\nSUBLIST coproc skip"), str::npos);
+  EXPECT_NE(listing("coproc time a").find("TIMED"), str::npos);
+  EXPECT_EQ(listing("coproc ! a"), "error: parse error near `!'");
+  EXPECT_EQ(listing("! coproc a"), "error: parse error near `coproc'");
+  EXPECT_EQ(listing("a | coproc b"), "error: parse error near `coproc'");
+}
+
+// A construct longer than a skip can say (a sublist's 2^20 - 1 words) is
+// refused rather than miscompiled; one just under it parses.
+TEST(Parser, ProgramTooLarge) {
+  auto body = [](int n) {
+    str src = "false && {\n";
+    for (int i = 0; i < n; ++i) src += i % 2 ? "(( x++ ))\n" : "y=$x\n";
+    return src + "} || echo skipped\n";
+  };
+  EXPECT_EQ(listing(body(200000)), "error: program too large");
+  EXPECT_EQ(listing(body(150000)).find("error"), str::npos);
 }
 
 // `time` (M17a) marks its sublist; with nothing after it the pipeline has

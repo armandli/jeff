@@ -1162,7 +1162,8 @@ int builtin_vared(vec<str>& args, ExecContext& ctx) {
   prompt.set_hooks(ctx.executor->prompt_hooks());
   Editor ed(ctx.opts, hist, prompt, zle);
   if (zle.on_wake)
-    ed.set_wake(Signals.wake_fd(), [&zle, &ed](bool& quit) { return zle.on_wake(ed, quit); });
+    ed.set_wake([] { return Signals.wake_fd_now(); },
+                [&zle, &ed](bool& quit) { return zle.on_wake(ed, quit); });
   ed.set_vared_name(name);
   // zsh's savekeymap: -M links `main`, -m `vicmd`, to the keymap named
   // for the edit (a warning, and nothing, for one that doesn't exist);

@@ -30,6 +30,7 @@
 // maintenance, support, updates, enhancements, or modifications.
 
 #include <cerrno>
+#include <climits>
 #include <cmath>
 #include <csignal>
 #include <cstdio>
@@ -236,6 +237,8 @@ int builtin_read(vec<str>& args, ExecContext& ctx) {
   double timeout = -1;
   int    fd      = STDIN_FILENO;
   bool   fd_given = false;
+  bool   coproc   = false;   // -p: the coprocess's output, before any -u
+  opt<str> u_value;
   s::size_t i = 1;
   for (; i < args.size(); ++i) {
     const str& a = args[i];
@@ -273,14 +276,7 @@ int builtin_read(vec<str>& args, ExecContext& ctx) {
           if (c == 'd') {
             delim = value.empty() ? '\0' : value[0];
           } else {
-            // `-u p` is the coprocess's, which there never is.
-            if (value == "p") return builtin_error(cmd, "-p: no coprocess");
-            char* end = nullptr;
-            long n = s::strtol(value.c_str(), &end, 10);
-            if (value.empty() or *end != '\0' or n < 0)
-              return builtin_error(cmd, "number expected after -u: " + value);
-            fd = static_cast<int>(n);
-            fd_given = true;
+            u_value = s::move(value);   // the last one counts, read below
           }
           k = a.size();
           break;
@@ -289,13 +285,28 @@ int builtin_read(vec<str>& args, ExecContext& ctx) {
         case 'c': words = true; break;
         case 'l': line_of = true; break;
         case 'n': number = true; break;
-        // jfsh has no coprocesses (M19).
-        case 'p': return builtin_error(cmd, "-p: no coprocess");
+        case 'p': coproc = true; break;
         default:
           zwarnnamf("read", "bad option: -%c", c);
           return 1;
       }
     }
+  }
+  // -p beats -u; `-u p` is -p (zsh's bin_read).
+  if (coproc or u_value == "p") {
+    if (ctx.coproc_in < 0) return builtin_error(cmd, "-p: no coprocess");
+    fd       = ctx.coproc_in;
+    fd_given = true;
+  } else if (u_value) {
+    char* end = nullptr;
+    long n = s::strtol(u_value->c_str(), &end, 10);
+    if (u_value->empty() or *end != '\0' or n < 0)
+      return builtin_error(cmd, "number expected after -u: " + *u_value);
+    fd = static_cast<int>(n);
+    fd_given = true;
+    // An end of the shell's signal pipe reads as a closed fd would (a
+    // number no fd has).
+    if (ctx.signals.is_self_pipe(fd)) fd = INT_MAX;
   }
   vec<str> names(args.begin() + static_cast<s::ptrdiff_t>(i), args.end());
   if (array and names.size() > 1) return builtin_error(cmd, "only one array argument allowed");
@@ -415,6 +426,9 @@ int builtin_read(vec<str>& args, ExecContext& ctx) {
   }
   // (-z: the end of the buffer is no failure, an empty one is.)
   if (stacked) eof = stacked->empty();
+  // The end of the coprocess's output ends the coprocess, as zsh's
+  // bin_read closes its pipes.
+  else if (eof and fd == ctx.coproc_in) ctx.close_coproc();
   // -e and -E echo each word as it is taken (bin_read), -e without
   // assigning it.
   auto echo = [&](const str& w) {

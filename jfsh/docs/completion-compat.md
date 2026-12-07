@@ -96,8 +96,6 @@ zsh's screens as the expected values.
   - `_growisofs`
   - `compinstall`
 - **Other gaps.** The library sometimes reaches these:
-  - No coprocesses: `>&p` fails as it does in zsh when no coprocess is
-    running.
   - Many parameters that zsh always defines are unset in jfsh's `-c` mode
     (`IFS`, `PS1`, `LINES`, `HISTSIZE`, …). `$parameters` lists the ones
     jfsh has.

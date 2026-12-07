@@ -294,7 +294,21 @@ struct SignalManager {
   // Read end of the self-pipe: readable while a signal waits to be
   // handled.  The line editor polls it.
   int  wake_fd()            const noexcept { return mSelfPipe[0]; }
+  // wake_fd, the pipe made again first if vacate dropped it for want of
+  // an fd (-1 while there is still none): what the line editor watches.
+  int  wake_fd_now() noexcept {
+    open_self_pipe();
+    return mSelfPipe[0];
+  }
   int  self_pipe_write_fd() const noexcept { return mSelfPipe[1]; }
+  // A redirection is about to put something else on `fd`: an end of the
+  // self-pipe there (kept below 10 under a low open-file limit) moves to
+  // another fd first.
+  void vacate(int fd) noexcept;
+  // `fd` is an end of the self-pipe: to the user it is no open fd.
+  bool is_self_pipe(int fd) const noexcept {
+    return fd >= 0 and (fd == mSelfPipe[0] or fd == mSelfPipe[1]);
+  }
 
   // Signals process group `pgid`.  Refuses pgid <= 1, which would signal
   // init or the caller's own group.

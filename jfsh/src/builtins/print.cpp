@@ -591,16 +591,19 @@ int builtin_print(vec<str>& args, ExecContext& ctx) {
     return builtin_error(cmd, "-c or -C not allowed with -s, -S, or -z");
   if ((to_text or o.arg('v')) and (o.has('p') or o.arg('u')))
     return builtin_error(cmd, "-p or -u not allowed with -s, -S, -v, or -z");
-  // There are no coprocesses yet (M19); `-u p` is the coprocess too.
-  if (o.has('p') or (o.arg('u') and *o.arg('u') == "p"))
-    return builtin_error(cmd, "-p: no coprocess");
+  // -p (and `-u p`) write to the coprocess.
   int fd = STDOUT_FILENO;
-  if (auto* u = o.arg('u')) {
+  if (o.has('p') or (o.arg('u') and *o.arg('u') == "p")) {
+    if (ctx.coproc_out < 0) return builtin_error(cmd, "-p: no coprocess");
+    fd = ctx.coproc_out;
+  } else if (auto* u = o.arg('u')) {
     char* end = nullptr;
     long n = s::strtol(u->c_str(), &end, 10);
     if (u->empty() or *end != '\0' or n < 0) return builtin_error(cmd, "number expected after -u: " + *u);
     fd = static_cast<int>(n);
-    if (::fcntl(fd, F_GETFD) < 0) return builtin_error(cmd, "bad file number: " + *u);
+    // (An end of the shell's signal pipe is no fd of the user's.)
+    if (::fcntl(fd, F_GETFD) < 0 or ctx.signals.is_self_pipe(fd))
+      return builtin_error(cmd, "bad file number: " + *u);
   }
   s::size_t cols = 0;
   if (auto* c = o.arg('C')) {

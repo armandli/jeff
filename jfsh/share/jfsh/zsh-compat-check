@@ -146,12 +146,6 @@ for file in $files; do
     line=${(j: :)${(Z+C+)line}}
     [[ -z ${line//[[:space:]]/} ]] && continue
 
-    if [[ $line == (|*[\;\&\|\(\{[:space:]])coproc([[:space:]]*|) ]]; then
-      report $file $lineno unsupported 'coproc: coprocesses are not supported yet'
-    fi
-    if [[ $line == (#b)(|*[\;\&\|\(\{[:space:]])(print|read)[[:space:]]##(-[[:alnum:]]#p[[:alnum:]]#|-u[[:space:]]#p)([[:space:]]*|) ]]; then
-      report $file $lineno unsupported "$match[2] -p: coprocess I/O needs coproc"
-    fi
     if [[ $line == (#b)(|*[\;\&\|\(\{[:space:]])(typeset|local|declare)[[:space:]]##(-[[:alnum:]]#n[[:alnum:]]#)([[:space:]]*|) ]]; then
       report $file $lineno unsupported "$match[2] -n: named references are not supported yet"
     fi
