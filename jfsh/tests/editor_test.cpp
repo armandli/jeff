@@ -1224,9 +1224,14 @@ TEST(EditorM16, RegionHighlightColorsTheLine) {
   t.sh.run("hl() { region_highlight=(\"1 3 fg=red,bold\" \"2 4 underline\" \"0 1 bg=blue\" "
            "\"4 5 fg=green\" \"3 5 standout,fg=1\") }; zle -N hl; bindkey '^T' hl");
   t.type("abcdef\x14");
-  // (Only what changed is written: not the `f`.)
-  EXPECT_NE(t.raw.find("\x1b[44ma\x1b[49m\x1b[1m\x1b[31mb\x1b[4mc\x1b[0m\x1b[7m\x1b[31mde"
-                       "\x1b[27m\x1b[39m"),
+  // (Only what changed is written: not the `f`.  What a highlight turned
+  // on goes after its last character, as zsh's TXT_ATTR_OFF bits: bold
+  // and red after `c`, the underline after `d`.  These bytes are jfsh's:
+  // zsh's zwcputc writes every attribute again on each change
+  // (`\e[1m\e[4m\e[31mc`, `\e[24m\e[7m\e[31md`); see "Left after 20d" in
+  // TODO.md.  The screen is the same.)
+  EXPECT_NE(t.raw.find("\x1b[44ma\x1b[49m\x1b[1m\x1b[31mb\x1b[4mc\x1b[0m\x1b[39m"
+                       "\x1b[7m\x1b[31md\x1b[24me\x1b[27m\x1b[39m"),
             str::npos) << t.raw;
   t.send("\r");
   EXPECT_EQ(t.finish(), "abcdef");
@@ -1256,7 +1261,9 @@ TEST(EditorM16, RegionHighlightColorsTheLine) {
   t.hist.add("echo abc");
   t.type("\x12" "ab");
   EXPECT_NE(t.raw.find("echo \x1b[4ma\x1b[24mbc"), str::npos) << t.raw;
-  EXPECT_NE(t.raw.find("\x1b[4mb\x1b[24m"), str::npos) << t.raw;
+  // (The `a` again: it is no longer the highlight's last character.  jfsh's
+  // bytes; zsh's are `\e[4ma\e[4mb\e[24m`, as above.)
+  EXPECT_NE(t.raw.find("\x1b[4mab\x1b[24m"), str::npos) << t.raw;
   t.send("\x07\r");
   t.finish();
 }
@@ -1313,7 +1320,9 @@ TEST(EditorM16, TcTransformation) {
   Rig t;
   t.sh.run("tcf() { REPLY=\"<$1${2:+:$2}>\" }; zle -T tc tcf");
   t.type("ab\x01\x06");
-  EXPECT_NE(t.raw.find("\r<cd>> "), str::npos) << t.raw;
+  // (PROMPT_CR's return, then zrefresh's attributes off, which tsetcap
+  // writes untransformed, and the clear.)
+  EXPECT_NE(t.raw.find("\r\x1b[0m\x1b[27m\x1b[24m<cd>> "), str::npos) << t.raw;
   EXPECT_NE(t.raw.find("ab<le><le><RI:1>"), str::npos) << t.raw;
   t.send("\r");
   t.finish();
@@ -2023,7 +2032,7 @@ TEST(EditorM16d, WidthChangeRedrawsFromThePromptsFirstRow) {
   ::ioctl(t.slave, TIOCSWINSZ, &ws);
   t.raw.clear();
   t.type("d");
-  EXPECT_EQ(t.raw.find("\x1b[A\r\x1b[J"), 0u) << t.raw;
+  EXPECT_EQ(t.raw.find("\x1b[A\r\x1b[0m\x1b[27m\x1b[24m\x1b[J"), 0u) << t.raw;
   auto row1 = t.raw.find("a-rather-long-first-line-\r");
   EXPECT_NE(row1, str::npos) << t.raw;
   EXPECT_NE(t.raw.find("\nof-the-prompt\r", row1), str::npos) << t.raw;
@@ -2044,7 +2053,7 @@ TEST(EditorM16d, HeightChangeRedrawsTheWindow) {
   ::ioctl(t.slave, TIOCSWINSZ, &ws);
   t.raw.clear();
   t.type("Q");
-  EXPECT_EQ(t.raw.find("\x1b[4A\r\x1b[J"), 0u) << t.raw;
+  EXPECT_EQ(t.raw.find("\x1b[4A\r\x1b[0m\x1b[27m\x1b[24m\x1b[J"), 0u) << t.raw;
   t.type("\x01");
   // (The rig's screen keeps its 10 rows: the redraw starts on row 3.)
   text += "Q";
@@ -2852,6 +2861,98 @@ TEST(EditorM16e, AutosuggestWidgetLists) {
   // (accept-line still executes the suggestion.)
   t.send("\r");
   EXPECT_EQ(t.finish(), "git status --short");
+}
+
+// ---- M20d: vi mode as zsh's X02zlevi has it --------------------------------------
+// (Expected values from zsh 5.9 running X02zlevi.ztst; where a test looks
+// at the cursor, an `i` insert shows where it was.)
+
+// zsh's vi word motions: a newline is a word character of its own class,
+// so an empty line is a word (zle_word.c's wordclass).
+TEST(ViModeM20d, WordMotionsStopAtEmptyLines) {
+  ViRig t;
+  const str text = " --ww  ww--\x1bo\x1boww\x1bo\x1bo--\x1bo\x1bo  ww\x1b";
+  str back;
+  for (char c = 'a'; c <= 'k'; ++c) back += str("bi") + c + "\x1b";
+  EXPECT_EQ(t.line(text + back + "\r"), "k j--iww  hwwg--\nf\neww\nd\nc--\nb\n  aww");
+  str ends = "gei";
+  for (char c : str("a=bcd=ef=g")) ends += str(1, c) + "\x1bgei";
+  ends.resize(ends.size() - 3);
+  EXPECT_EQ(t.line(text + ends + "\r"), "g -=-wfw  wew-=-\nd\nwcw\nb\n-=-\na\n  ww");
+  str fwd;
+  for (char c : str("=ab=cde=fg")) fwd += str("wi") + c + "\x1b";
+  EXPECT_EQ(t.line("  ww\x1bO\x1bO--\x1bO\x1bOww\x1bO\x1bO --ww  ww--\x1b" "0" + fwd + "\r"),
+            " =--aww  bww=--\nc\ndww\ne\n=--\nf\n  gww");
+}
+
+// aw and iw as zsh's selectword: blanks on either side, counts, and in
+// visual mode the next object each time.
+TEST(ViModeM20d, WordObjects) {
+  ViRig t;
+  EXPECT_EQ(t.line("    ----word    ----    word    word----    ----\x1b"
+                   "42|daw30|daw22|daw14|daw2|daw\r"),
+            "word");
+  EXPECT_EQ(t.line("    word----word    word----word    word    \x1b"
+                   "38|daw30|daw22|daw14|daw6|daw\r"),
+            "    --------");
+  EXPECT_EQ(t.line("- word word\x1b" "4|2daw\r"), "-");
+  EXPECT_EQ(t.line("----    word    word----\x1b" "0lvlawmaawmbawmcawvrd`ara`brb`crc\r"),
+            "----   aword   bworc---d");
+}
+
+// J with a count joins that many lines, the next line's blanks (a tab
+// too) going.
+TEST(ViModeM20d, JoinWithACount) {
+  ViRig t;
+  EXPECT_EQ(t.line(" four\x1bO\x16\tthree\x1bO  two\x1bOone\x1b" "3J\r"),
+            "one two three\n four");
+}
+
+// A line-wise yank leaves the cursor in the column its range started at
+// (zsh's lastcol), then forgets it; a line-wise delete forgets it too.
+TEST(ViModeM20d, LineYanksKeepTheColumn) {
+  ViRig t;
+  EXPECT_EQ(t.line("short\x1boand longer\x1bykiX\x1b\r"), "shorXt\nand longer");
+  EXPECT_EQ(t.line("one\x1botwo\x1bkyjiX\x1b\r"), "onXe\ntwo");
+  EXPECT_EQ(t.line("long\x1bo  s\x1bolong\x1bkjy-kiX\x1b\r"), "loXng\n  s\nlong");
+  EXPECT_EQ(t.line("long\x1bos\x1bklljykiX\x1b\r"), "loXng\ns");
+  EXPECT_EQ(t.line("long\x1bolong\x1bo  s\x1bolong\x1bkjd-kiX\x1b\r"), "Xlong\nlong");
+}
+
+// v and V after an operator take its range character-wise or line-wise.
+TEST(ViModeM20d, ForcedMotions) {
+  ViRig t;
+  EXPECT_EQ(t.line("keepnot\x1bo  unwanted\x1bkhhcvj \x1b\r"), "keep wanted");
+  EXPECT_EQ(t.line("}\x1bOkeep{del\x1b" "F{dvj\r"), "keep\n}");
+  EXPECT_EQ(t.line("keep\x1bOdel\x1b" "dVh\r"), "keep");
+  EXPECT_EQ(t.line("one two three\x1b" "FwdVawaX\x1b\r"), "X");
+}
+
+// `` and '' go back to where the last jump to a mark came from.
+TEST(ViModeM20d, BackToThePreviousMark) {
+  ViRig t;
+  EXPECT_EQ(t.line("one two\x1b" "bmt3|`tx``iZ\x1b\r"), "onZe wo");
+}
+
+// In a vi insert each change is a step for undo until the insert ends
+// (zsh's mergeundo); split-undo ends one there.
+TEST(ViModeM20d, UndoInAnInsert) {
+  ViRig t;
+  t.sh.run("bindkey -M viins '^_' undo; bindkey -M viins '^Gu' split-undo");
+  EXPECT_EQ(t.line("undoc\x1f" "e\r"), "undoe");
+  EXPECT_EQ(t.line("one\x07utwo\x1bu\r"), "one");
+}
+
+// A put from the black hole register is a change that puts nothing: `.`
+// repeats it.  C in visual mode changes the selection's whole lines.
+// `cia` in command position takes a `{` alone (zsh's lexer, incmdpos).
+TEST(ViModeM20d, PutsVisualChangeAndShellWords) {
+  ViRig t;
+  EXPECT_EQ(t.line("foo\x1b" "ddabar\x1b\"_p..\r"), "bar");
+  EXPECT_EQ(t.line("four\x1bOthree\x1bOtwo\x1bOone\x1bvjjhCnew\x1b\r"), "new\nfour");
+  str keys = "{ls `echo x`  $((3+4)) \"a b\" $'\\t\\n' ${d%/}\x1b";
+  for (char c = '6'; c >= '1'; --c) keys += str("cia") + c + "\x1b" "BB";
+  EXPECT_EQ(t.line(keys + "\r"), "1ls `2`  $(3) \"4\" $'5' ${6}");
 }
 
 }  // namespace

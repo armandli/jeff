@@ -1165,8 +1165,10 @@ TEST(InteractiveM16d, SchedRunsWhileTheEditorWaits) {
   ASSERT_TRUE(sh.expect("% ")) << sh.out;
   sh.send("abc");
   ASSERT_TRUE(sh.expect("abc")) << sh.out;
-  EXPECT_TRUE(sh.expect("\x1b[Jfired-o\r\n", 4000ms)) << sh.out;
-  EXPECT_TRUE(sh.expect("\r\x1b[J% abc")) << sh.out;
+  // (Below the line, nothing cleared where nothing was drawn; then all
+  // drawn again from there, as zsh's trashzle and zrefresh.)
+  EXPECT_TRUE(sh.expect("\r\r\nfired-o\r\n", 4000ms)) << sh.out;
+  EXPECT_TRUE(sh.expect("\x1b[0m\x1b[27m\x1b[24m\x1b[J% abc")) << sh.out;
   sh.send("\x15" "echo done\r");
   EXPECT_TRUE(sh.expect("done\r\n")) << sh.out;
   sh.line("sched");
@@ -2074,7 +2076,8 @@ TEST(InteractiveM19e, TrapOutputAtThePromptGoesWhereTheCursorIs) {
   ASSERT_TRUE(sh.expect("CHLD\r\n")) << sh.out;
   sh.line("echo next");
   EXPECT_TRUE(sh.expect("\nnext\r\n")) << sh.out;
-  EXPECT_NE(sh.out.find("done       sleep 0\r\n\r\x1b[J% CHLD\r\necho next"), std::string::npos)
+  EXPECT_NE(sh.out.find("done       sleep 0\r\n\x1b[0m\x1b[27m\x1b[24m\x1b[J% CHLD\r\necho next"),
+            std::string::npos)
       << sh.out;
   ASSERT_TRUE(sh.expect("% ")) << sh.out;
   sh.line("trap - CHLD; trap 'print -n TR' USR1");

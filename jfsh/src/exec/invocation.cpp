@@ -115,12 +115,14 @@ Result<Invocation> parse_invocation(const vec<str>& argv) {
   // reads it: the last element of argv[0] without a login `-`; `su` stands
   // for $SHELL (the shell su ran).  A name starting with `r` (after that
   // `-`) makes the shell restricted (zsh's init_misc).
+  str own_name;   // what the shell calls itself (zsh's "zsh")
   {
     str  name = inv.arg0;
     bool took_shell = false;   // $SHELL is taken once (zsh's arg0 != sh)
     for (;;) {
       if (auto slash = name.rfind('/'); slash != str::npos) name.erase(0, slash + 1);
       if (not name.empty() and name[0] == '-') name.erase(0, 1);
+      if (not took_shell) own_name = name;
       if (name != "su" or took_shell) break;
       const char* shell = s::getenv("SHELL");
       if (not shell or not *shell) break;
@@ -135,8 +137,8 @@ Result<Invocation> parse_invocation(const vec<str>& argv) {
   // scriptname "zsh").
   opt<str> cmd_flag;   // the cluster from its `c` on, for the message
   auto fail = [&](str msg) {
-    return s::unexpected(ShellError{ErrorKind::ExecError,
-                                    (cmd_flag ? str("jfsh") : inv.arg0) + ": " + msg});
+    str who = not cmd_flag ? inv.arg0 : own_name == "zsh" ? own_name : str("jfsh");
+    return s::unexpected(ShellError{ErrorKind::ExecError, who + ": " + msg});
   };
 
   // Single letters are those of the emulation (zsh's parseopts_setemulate

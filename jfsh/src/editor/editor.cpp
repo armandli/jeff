@@ -168,9 +168,12 @@ struct termios raw_modes(const struct termios& orig, bool flow_control) {
 void Editor::enter_raw_mode() {
   tcgetattr(mIn, &OrigTermios);
   struct termios raw = raw_modes(OrigTermios, mOpts.get(OPT_FLOWCONTROL));
-  // TCSADRAIN, not TCSAFLUSH: input typed or pasted ahead (the next lines
-  // of a multi-line command) must survive the switch.
-  tcsetattr(mIn, TCSADRAIN, &raw);
+  // TCSANOW, not TCSAFLUSH: input typed or pasted ahead (the next lines
+  // of a multi-line command) must survive the switch; and not TCSADRAIN,
+  // which on a pty waits for the other side to read what was written,
+  // keys arriving meanwhile echoed by the terminal (zsh's ZLE has them
+  // read as keys).
+  tcsetattr(mIn, TCSANOW, &raw);
   mRawModeActive = true;
 }
 
@@ -210,11 +213,8 @@ void Editor::prompt_sp() {
   // mark the spot (PROMPT_EOL_MARK) and start the prompt on a new line.
   mSpDone = true;
   // (Without a terminal, none: zsh's preprompt writes to shout.)
-  if (not mOpts.get(OPT_PROMPTCR) or not ::isatty(mIn)) return;
-  if (not mOpts.get(OPT_PROMPTSP)) {
-    write_out("\r");
-    return;
-  }
+  // (PROMPT_CR's own carriage return is the read's: read_line.)
+  if (not mOpts.get(OPT_PROMPTCR) or not mOpts.get(OPT_PROMPTSP) or not ::isatty(mIn)) return;
   auto p = mZle.params ? mZle.params->lookup("PROMPT_EOL_MARK") : s::nullopt;
   str mark = mPrompt.expand(p and p->get().is_set() ? p->get().scalar() : str("%B%S%#%s%b"));
   int w = PromptRenderer::visual_width(mark);
@@ -300,6 +300,7 @@ opt<str> Editor::run(str initial) {
   mYankFrom     = -2;
   mInterrupted  = false;
   mEofIgnored   = false;
+  mPlainEof     = false;
   mSentBreak    = false;
   mEof          = false;
   mDone         = false;
@@ -310,6 +311,7 @@ opt<str> Editor::run(str initial) {
   mLastWidget = mZle.last_widget;
   mKeys       = mZle.last_keys;   // $KEYS likewise (zsh's keybuf)
   mLastCompleting = false;
+  mLastAmbig      = 0;
   mLocalKeymap.reset();
   mViRegister   = 0;
   mViRecord     = false;
@@ -347,7 +349,10 @@ opt<str> Editor::run(str initial) {
   }
   rprompt_cell_text();
 
-  if (not ::isatty(mIn)) {
+  // With ZLE unset (`+Z`) the shell's lines are read the same way, from
+  // the terminal as it is set (zsh's inputline without zle: shingetline,
+  // the prompt to fd 2): see set_use_zle.
+  if (not ::isatty(mIn) or (not mVared and not mUseZle)) {
     // B54: without a terminal the prompt goes to stderr, as zsh's does
     // when it has no tty, and the line is read unbuffered, so a command
     // reading the rest of the input gets all of it.
@@ -355,7 +360,28 @@ opt<str> Editor::run(str initial) {
     if (::write(STDERR_FILENO, p.data(), p.size()) < 0) {}
     str line;
     bool any = false;
+    // (Only a terminal waits for a person: a pipe or file is read without
+    // a poll before each byte.)
+    const bool tty = ::isatty(mIn);
+    mPlainRead = true;
     for (;;) {
+      // Signals that come meanwhile are acted on at once (traps, job
+      // notices under NOTIFY), as zsh's handlers run while it reads.
+      int wake = tty and mWake and mWakeFd ? mWakeFd() : -1;
+      struct pollfd fds[2] = {{mIn, POLLIN, 0}, {wake, POLLIN, 0}};
+      if (tty and ::poll(fds, 2, -1) < 0) {
+        if (errno == EINTR) continue;
+        break;
+      }
+      if (tty and (fds[1].revents & POLLIN)) {
+        bool quit = false;
+        mWake(quit);
+        if (quit) {
+          mPlainRead = false;
+          return s::nullopt;
+        }
+        continue;
+      }
       char c;
       ssize_t n = ::read(mIn, &c, 1);
       if (n < 0 and errno == EINTR) continue;
@@ -364,7 +390,13 @@ opt<str> Editor::run(str initial) {
       if (c == '\n') break;
       line += c;
     }
-    if (not any) return s::nullopt;
+    mPlainRead = false;
+    if (not any) {
+      // IGNORE_EOF: the read ends all the same; the shell counts the EOFs
+      // and says why it stays (zsh's loop, for any interactive input).
+      mEofIgnored = mPlainEof = not mContinuation and mOpts.get(OPT_IGNOREEOF);
+      return s::nullopt;
+    }
     // Without the line editor nothing uses the buffer stack or a line
     // HIST_VERIFY put back: they are dropped, as zsh never sees them.
     return line;
@@ -386,6 +418,8 @@ opt<str> Editor::run(str initial) {
   enter_raw_mode();
 
   if (not mContinuation and not mVared and not s::exchange(mSpDone, false)) prompt_sp();
+  // PROMPT_CR: every read starts at the start of the row (zsh's zleread).
+  if (mOpts.get(OPT_PROMPTCR)) write_out("\r");
   refresh();
   // zleread: zle-line-init once the line is drawn (with $KEYMAP as the
   // read starts), then zle-line-pre-redraw when the line isn't empty.
@@ -465,8 +499,11 @@ opt<str> Editor::run(str initial) {
         str ran = b ? mZle.resolve_widget(b->widget) : str{};
         if (ran.starts_with('.')) ran.erase(0, 1);
         // (A yank is a change too, as its startvichange makes it.)
+        // (A put too, from the black hole register as well: zsh's
+        // viputafter and viputbefore start a change.)
         bool yank = ok and (ran == "vi-yank" or ran == "vi-yank-eol"
-                            or ran == "vi-yank-whole-line");
+                            or ran == "vi-yank-whole-line" or ran == "vi-put-after"
+                            or ran == "vi-put-before");
         if ((mBuf.text != text_before or yank) and ran != "undo" and ran != "redo"
             and ran != "vi-repeat-change")
           mViLastChange = mViRecording;
@@ -534,8 +571,8 @@ opt<str> Editor::run(str initial) {
   mRegionHighlights.clear();
   mZle.active = outer;
   if (mEofIgnored) {
-    s::fprintf(stderr, "\a%s\n", mOpts.login() ? "jfsh: use 'logout' to logout."
-                                                 : "jfsh: use 'exit' to exit.");
+    s::fprintf(stderr, "\a%s: use '%s' to %s.\n", shell_name().c_str(),
+               mOpts.login() ? "logout" : "exit", mOpts.login() ? "logout" : "exit");
     s::fflush(stderr);
   }
   if (eof_key) return s::nullopt;
@@ -790,9 +827,17 @@ bool Editor::run_widget(const str& name) {
   s::size_t nested_before = mNestedCalls;
   mArgSet   = false;
   // zsh's ZLE_LASTCOL widgets keep the column a run of line moves keeps to.
+  // (zsh's iwidgets.list.)
   static const uset<str> lastcol_widgets = {
-    "up-line", "down-line", "up-line-or-history", "down-line-or-history",
-    "up-line-or-search", "down-line-or-search"};
+    "argument-base", "clear-screen", "describe-key-briefly", "digit-argument", "down-line",
+    "down-line-or-history", "down-line-or-search", "end-of-list", "list-choices",
+    "list-expand", "neg-argument", "recursive-edit", "redisplay", "reset-prompt", "run-help",
+    "set-mark-command", "split-undo", "set-local-history", "universal-argument", "up-line",
+    "up-line-or-history", "up-line-or-search", "vi-caps-lock-panic", "vi-change",
+    "vi-delete", "vi-down-case", "vi-end-of-line", "vi-indent", "vi-oper-swap-case",
+    "vi-set-buffer", "vi-set-mark", "vi-swap-case", "vi-unindent", "vi-up-case", "vi-yank",
+    "visual-line-mode", "visual-mode", "what-cursor-position", "where-is",
+    "which-command"};
   if (not lastcol_widgets.contains(w.starts_with('.') ? w.substr(1) : w)) mLastCol = -1;
   s::uint8_t outer_flags = s::exchange(mWidgetFlags, 0);
   bool ok = dispatch(w);
@@ -806,7 +851,8 @@ bool Editor::run_widget(const str& name) {
   // don't; the widgets it calls with `zle` come through here first).
   if (s::exchange(mBuf.spaced, false)) mRegionActive = false;
   // Each widget that changes the line is one step for undo (zsh's
-  // handleundo after each command); a vi insert is one in all.
+  // handleundo after each command); a vi insert's are made one as it
+  // ends (merge_undo).
   // A move to another history line is none: zsh's zle_setline takes the
   // new line as it is (setlastline), and each change keeps its line; a
   // first key that went to another line leaves what zle-line-init did as
@@ -817,27 +863,23 @@ bool Editor::run_widget(const str& name) {
     mRedo.clear();
     init_spot.reset();
   }
-  // A vi insert's changes are one step until vi-cmd-mode ends it (zsh's
-  // mergeundo); a command run in vicmd after the insert was left another
-  // way (`zle -K vicmd`) is a step of its own, as in zsh, which merges
-  // only in vi-cmd-mode.
+  // A vi insert's changes are made one step as vi-cmd-mode ends it (zsh's
+  // mergeundo); left another way (`zle -K vicmd`) they stay steps of their
+  // own, as in zsh, which merges only in vi-cmd-mode.
   if (mUndoGroup != 0 and in_vicmd()) mUndoGroup = 0;
   const UndoSpot& from = init_spot ? *init_spot : before;
   if (base != "undo" and base != "redo" and from.text != mBuf.text
       and mHistIndex == hist_before) {
-    if (mUndoGroup == 2 and not mUndo.empty()) {
-      mUndo.back() = diff_change(mUndoBase, mBuf.text, mUndoBaseCursor, mBuf.cursor);
-      mUndo.back().hist = mHistIndex;
-    } else {
-      mUndo.push_back(diff_change(from.text, mBuf.text, from.cursor, mBuf.cursor));
-      mUndo.back().hist = mHistIndex;
-      if (mUndoGroup == 1) {
-        // (`before` is looked at again below: only the spot is moved.)
-        mUndoBase       = init_spot ? s::move(init_spot->text) : before.text;
-        mUndoBaseCursor = from.cursor;
-        mUndoGroup      = 2;
-      }
+    // (Each a step of its own while the insert goes on, so undo there
+    // takes back the last: merge_undo joins them.)
+    if (mUndoGroup == 1) {
+      mUndoBase       = from.text;
+      mUndoBaseCursor = from.cursor;
+      mUndoStart      = mUndo.size();
+      mUndoGroup      = 2;
     }
+    mUndo.push_back(diff_change(from.text, mBuf.text, from.cursor, mBuf.cursor));
+    mUndo.back().hist = mHistIndex;
     mRedo.clear();
   }
   // zsh's handleprefixes: a prefix's count takes effect; anything else
@@ -868,14 +910,20 @@ bool Editor::run_widget(const str& name) {
   }
   // A user widget that leaves the line alone doesn't end the menu, nor
   // the run of completions automenu counts; one that ran widgets with
-  // `zle name` leaves them as those did.
-  bool passive = mZle.user_widgets.contains(w) and not mZle.comp_widgets.contains(w)
-             and (mNestedCalls != nested_before
-                  or (before.text == mBuf.text and before.cursor == mBuf.cursor));
+  // `zle name` leaves them as those did.  Nor do the builtins that only
+  // show something (ZLE_MENUCMP in zsh's iwidgets.list: no invalidatelist).
+  static const uset<str> display_only = {
+    "clear-screen", "describe-key-briefly", "end-of-list", "redisplay", "reset-prompt",
+    "what-cursor-position", "where-is"};
+  bool passive = (mZle.user_widgets.contains(w) and not mZle.comp_widgets.contains(w)
+                  and (mNestedCalls != nested_before
+                       or (before.text == mBuf.text and before.cursor == mBuf.cursor)))
+              or (not mZle.user_widgets.contains(w) and display_only.contains(base));
   if (not passive) mLastCompleting = is_completion_widget(base);
   if (not mLastCompleting) {
     mMenuActive = false;
     mListed     = false;
+    mListValid  = false;
   }
   // zsh's lbindk; after `.` the widgets it repeated ran last (from keys
   // pushed back), after execute-named-cmd the widget it ran.
@@ -1860,8 +1908,23 @@ bool Editor::w_undo() {
   mBuf.replace(ch.at, ch.ins.size(), ch.del);
   mBuf.cursor = s::min(ch.cursor, mBuf.text.size());
   mRedo.push_back(s::move(ch));
-  mUndoGroup = 0;
+  // In a vi insert the group goes on (from here, when its first step
+  // went too).
+  if (in_vicmd() or mUndoGroup == 0) mUndoGroup = 0;
+  else if (mUndo.size() <= mUndoStart) mUndoGroup = 1;
   return true;
+}
+
+// zsh's mergeundo: the steps of a vi insert, up to `text`, are one.
+void Editor::merge_undo(const str& text) {
+  if (mUndoGroup == 2 and mUndo.size() > mUndoStart + 1) {
+    const Change& last = mUndo.back();
+    Change m = diff_change(mUndoBase, text, mUndoBaseCursor, last.cursor_after);
+    m.hist = last.hist;
+    mUndo.resize(mUndoStart);
+    mUndo.push_back(s::move(m));
+  }
+  mUndoGroup = 0;
 }
 
 bool Editor::w_redo() {
@@ -1886,6 +1949,15 @@ bool Editor::is_yank_widget(strv name) {
 
 bool Editor::w_clear_screen() {
   write_out(tc("cl"));
+  // A completion list shown below the line is drawn again (zsh's
+  // resetvideo turns showinglist back to -2) while it is valid: no widget
+  // but completion and display-only ones ran since (else zsh's
+  // invalidatelist set showinglist to 0).  Under NO_ALWAYS_LAST_PROMPT,
+  // where zsh printed it above the prompt and keeps no count of it, it
+  // goes with the screen too; one still to be shown is drawn either way.
+  if (mListingShown and (not mListValid or not mOpts.get(OPT_ALWAYSLASTPROMPT)))
+    mListing.clear();
+  mListingLeft = false;
   mDrawn = false;
   mCursorRow = 0;
   return true;
@@ -2919,8 +2991,8 @@ bool Editor::w_vi_cmd_mode() {
   // mode left it (zsh's vicmdmode).
   if (in_vicmd() or not select_keymap("vicmd")) return false;
   // Leaving insert mode: the cursor steps back onto the last character.
+  merge_undo(mBuf.text);
   if (mBuf.cursor > line_start(mBuf.cursor)) mBuf.cursor = prev_char(mBuf.text, mBuf.cursor);
-  mUndoGroup = 0;
   mBuf.overwrite = mOpts.get(OPT_OVERSTRIKE);
   if (mViRecord and not mViReplaying) {
     mViLastChange = mViRecording;
@@ -2977,13 +3049,33 @@ bool Editor::w_vi_find_next_char() {
   return vi_find(mViFindChar, 1, false, count());
 }
 
+// zsh's vijoin: a count joins that many lines (two at least), a visual
+// selection the lines it covers; the next line's leading blanks go, and a
+// space joins them unless a blank ends the line already.
 bool Editor::w_vi_join() {
-  s::size_t end = line_end(mBuf.cursor);
-  if (end >= mBuf.text.size()) return false;
-  s::size_t next = end + 1;
-  while (next < mBuf.text.size() and (mBuf.text[next] == ' ' or mBuf.text[next] == '\t')) ++next;
-  mBuf.replace(end, next - end, " ");
-  mBuf.cursor = end;
+  int n = count();
+  if (n < 1) return false;
+  bool visual = mRegionActive and mMark;
+  auto& t = mBuf.text;
+  s::size_t mark = visual ? *mMark : 0;
+  if (visual and mBuf.cursor > mark) s::swap(mBuf.cursor, mark);
+  s::size_t x = line_end(mBuf.cursor);
+  if (x == t.size() or (visual and x >= mark)) return false;
+  if (visual) mMark = mark;
+  auto blank = [](char c) { return c == ' ' or c == '\t'; };
+  do {
+    s::size_t pos = x + 1, cs = pos;
+    while (cs != t.size() and blank(t[cs])) ++cs;
+    mBuf.erase(x, cs - x);
+    mBuf.cursor = x;
+    if (x and blank(t[x - 1])) {
+      mBuf.cursor = x - 1;
+      continue;
+    }
+    mBuf.insert_at(x, " ");
+    mBuf.cursor = x;
+  } while (not ((not visual and --n < 2) or (x = line_end(mBuf.cursor)) == t.size()
+                or (visual and x >= *mMark)));
   return true;
 }
 
@@ -3228,7 +3320,15 @@ bool Editor::w_set_local_history() {
   return true;
 }
 
-bool Editor::w_split_undo() { return true; }
+// zsh's splitundo: in a vi insert, what was typed so far is one step,
+// and what comes next another.
+bool Editor::w_split_undo() {
+  if (mUndoGroup == 2) {
+    merge_undo(mBuf.text);
+    mUndoGroup = 1;
+  }
+  return true;
+}
 
 bool Editor::w_recursive_edit() { return false; }
 

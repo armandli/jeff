@@ -1304,6 +1304,7 @@ int Executor::exec_list(ExecState& es, ExecFlags flags) {
         int slot = mCtx.jobs.reserve();
         int jid = mCtx.jobs.alloc(pid, JOB_ASYNC | JOB_NOTIFY | (jc ? +JOB_PGRP : 0),
                                   text, true, slot);
+        note_job_pwd(jid);
         mCtx.jobs.release(slot);
         Process p;
         p.pid    = pid;
@@ -1930,6 +1931,7 @@ int Executor::exec_pline_stages(ExecState& es, ExecFlags flags) {
     mCtx.jobs_copied = false;
     int jid = mCtx.jobs.alloc(pgid, JOB_ASYNC | JOB_NOTIFY | (jc ? +JOB_PGRP : 0),
                               s::move(text), true, held_slot());
+    note_job_pwd(jid);
     for (s::size_t i = 0; i < pids.size(); ++i) add_process(jid, i, pids[i]);
     mCtx.last_bg_pid = pids.back();
     if (job_control() and mCtx.zsh_subshell == 0) {
@@ -1942,6 +1944,7 @@ int Executor::exec_pline_stages(ExecState& es, ExecFlags flags) {
   bool timed = timing_job() and mJobTimings.back().timed;
   int jid = mCtx.jobs.alloc(pgid, (jc ? +JOB_PGRP : 0) | (timed ? +JOB_TIMED : 0), s::move(text),
                             false, held_slot());
+  note_job_pwd(jid);
   for (s::size_t i = 0; i < pids.size(); ++i) add_process(jid, i, pids[i]);
 
   // The last stage, in the shell with its stdin from the last pipe.
@@ -5760,6 +5763,7 @@ int Executor::wait_command(pid_t pid) {
     int jid = mCtx.jobs.alloc(pgid, JOB_PGRP | (timed ? +JOB_TIMED : 0),
                               mCtx.func_depth > 0 ? str{} : current_job_text(), false,
                               held_slot());
+    note_job_pwd(jid);
     Process p;
     p.pid  = pid;
     p.text = mCtx.jobs.get(jid)->get().text;   // ($jobtexts joins these)

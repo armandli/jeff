@@ -133,6 +133,10 @@ struct ParamHandlers {
   func<bool(const str& key)>              readonly_elem;
   // The scalar side of a tie: the character joining the elements.
   char                                    tie_sep = ':';
+  // Made for the widget function about to run, in the scope just outside
+  // it: zsh's makezleparams makes them at locallevel + 1, the function's
+  // own level (`typeset -p` there shows no -g).
+  bool                                    function_level = false;
 };
 
 // `v` written in `base` as zsh's convbase_underscore: `16#FF`, `-2#101`,

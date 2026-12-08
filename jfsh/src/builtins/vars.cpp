@@ -853,7 +853,12 @@ const Param* tie_peer(const Param& p, const ParamTable& params) {
 // function (`locallevel` is the current function scope, 0 outside).
 // `lines` (-p1) puts each element of an array on a line of its own.
 str typeset_line(const Param& p, const ParamTable& params, int locallevel, bool lines = false) {
-  str out = locallevel > 0 and p.scope >= locallevel ? "typeset "
+  // (The specials made for a widget function, in the scope just outside
+  // it, are the function's own: ParamHandlers::function_level.)
+  bool own = locallevel > 0
+         and (p.scope >= locallevel
+              or (p.handlers and p.handlers->function_level and p.scope == locallevel - 1));
+  str out = own ? "typeset "
           : p.is_exported() and not (p.flags & (PM_ARRAY | PM_HASH)) ? "export "
           : locallevel > 0 ? "typeset -g "
                            : "typeset ";

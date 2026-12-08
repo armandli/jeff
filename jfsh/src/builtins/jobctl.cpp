@@ -170,19 +170,21 @@ int builtin_trap(vec<str>& args, ExecContext& ctx) {
 
 // ---- jobs ------------------------------------------------------------------
 
-// jobs [-lprs] [job …]: -l adds pids, -p shows process groups, -r and -s
-// list only running or stopped jobs.  Finished jobs are listed once.
+// jobs [-dlprs] [job …]: -l adds pids, -p shows process groups, -d the
+// directory each started in, -r and -s list only running or stopped jobs.
+// Finished jobs are listed once.
 int builtin_jobs(vec<str>& args, ExecContext& ctx) {
   ctx.loop.stop_msg = 2;   // an exit right after goes ahead (zsh's bin_fg)
   ctx.signals.reap(ctx.jobs);   // list what is true now
   bool long_fmt = ctx.opts.get(OPT_LONGLISTJOBS);
-  bool pgid = false, running = false, stopped = false;
+  bool pgid = false, running = false, stopped = false, dirs = false;
   s::size_t i = 1;
   for (; i < args.size() and args[i].size() > 1 and args[i][0] == '-'; ++i) {
     if (args[i] == "--") { ++i; break; }
     for (char c : strv(args[i]).substr(1)) {
       switch (c) {
         case 'l': long_fmt = true;
+        break; case 'd': dirs    = true;
         break; case 'p': pgid    = true;
         break; case 'r': running = true;
         break; case 's': stopped = true;
@@ -213,6 +215,13 @@ int builtin_jobs(vec<str>& args, ExecContext& ctx) {
     if (stopped and not j.is_stopped()) return;
     if (j.flags & JOB_DISOWNED) return;
     s::printf("%s\n", table.format(j, long_fmt, pgid).c_str());
+    // -d: where it was started (zsh's printjob with lng & 4).
+    if (dirs) {
+      auto pwd = ctx.params.lookup("PWD");
+      str dir = not j.pwd.empty() ? j.pwd : pwd and pwd->get().is_set() ? pwd->get().scalar()
+                                                                       : str{};
+      s::printf("(pwd : %s)\n", tilde_abbrev(ctx.params, dir).c_str());
+    }
     s::fflush(stdout);
     j.flags &= ~(JOB_CHANGED | JOB_BGSUPER);
     if (j.is_done() and not parents) ctx.jobs.remove(id);

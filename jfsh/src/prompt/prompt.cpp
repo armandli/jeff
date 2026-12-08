@@ -574,7 +574,7 @@ struct PromptExpander {
         // function name.
         str name = e == 'x' and r.mHooks.file_name ? r.mHooks.file_name()
                  : r.mHooks.script_name             ? r.mHooks.script_name()
-                                                    : str("jfsh");
+                                                    : shell_name();
         text(out, path_components(name, num));
         break;
       }

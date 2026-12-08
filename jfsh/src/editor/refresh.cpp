@@ -134,8 +134,8 @@ struct Layout {
     rows.back().push_back(s::move(cell));
     if (col >= cols) newline();
   }
-  void put(strv bytes, int width, zattr atr) {
-    put(ScreenCell{str(bytes), atr, static_cast<s::uint16_t>(width), false, false});
+  void put(strv bytes, int width, zattr atr, s::uint8_t off = 0) {
+    put(ScreenCell{str(bytes), atr, static_cast<s::uint16_t>(width), false, false, off});
   }
   void put_opaque(strv bytes, int width) {
     put(ScreenCell{str(bytes), 0, static_cast<s::uint16_t>(width), true, false});
@@ -344,12 +344,16 @@ Editor::Display Editor::lay_out(int cols) {
   // zrefresh: the highlights in order, a later one's colours replacing
   // all an earlier one gave, its other attributes adding to them.  Each
   // is painted over the bytes it covers once.
+  // What a highlight turns on is turned off again after its last
+  // character, or the line's (zsh's base_atr_off).
   vec<zattr> attrs(t.size(), hl.deflt);
-  auto paint = [&attrs](s::size_t from, s::size_t to, zattr atr) {
+  vec<s::uint8_t> offs(t.size(), 0);
+  auto paint = [&](s::size_t from, s::size_t to, zattr atr) {
     to = s::min(to, attrs.size());
     bool colour = atr & (TXTFGCOLOUR | TXTBGCOLOUR);
     for (s::size_t i = from; i < to; ++i)
       attrs[i] = colour ? (attrs[i] & ~TXT_ATTR_ON_VALUES_MASK) | atr : attrs[i] | atr;
+    if (to > from) offs[prev_char(t, to)] |= static_cast<s::uint8_t>(atr & TXT_ATTR_ON_MASK);
   };
   if (region_to > region_from) paint(region_from, region_to, hl.region);
   if (mIsearchMatch) paint(pre + mIsearchMatch->first, pre + mIsearchMatch->second, hl.isearch);
@@ -385,6 +389,7 @@ Editor::Display Editor::lay_out(int cols) {
   };
   for (s::size_t i = 0; i < t.size();) {
     zattr atr = attrs[i];
+    s::uint8_t off = offs[i];
     s::size_t len;
     char32_t c = utf8_decode(t, i, len);
     if (c == '\n') {
@@ -395,7 +400,7 @@ Editor::Display Editor::lay_out(int cols) {
       // when that is the margin or past it (zsh's zrefresh).
       mark_cursor(i, 1);
       if ((lay.col | 7) + 1 >= cols) lay.newline();
-      else for (int n = 8 - lay.col % 8; n > 0; --n) lay.put(" ", 1, atr);
+      else for (int n = 8 - lay.col % 8; n > 0; --n) lay.put(" ", 1, atr, n == 1 ? off : 0);
     } else if (c < 0x20 or c == 0x7f) {
       // A special character: zle_highlight's special, whose colours win.
       zattr sp = hl.special & (TXTFGCOLOUR | TXTBGCOLOUR)
@@ -403,7 +408,9 @@ Editor::Display Editor::lay_out(int cols) {
       mark_cursor(i, 2);
       lay.make_room(2);
       lay.put("^", 1, sp);
-      lay.put(str(1, static_cast<char>(c == 0x7f ? '?' : (c | 0x40))), 1, sp);
+      // (Everything off after it: zsh's all_atr_off.)
+      lay.put(str(1, static_cast<char>(c == 0x7f ? '?' : (c | 0x40))), 1, sp,
+              static_cast<s::uint8_t>(sp & TXT_ATTR_ON_MASK));
     } else {
       int w = char_width(c);
       if (w == 0 and lay.col == 0) w = 1;   // a stray combining mark
@@ -411,8 +418,9 @@ Editor::Display Editor::lay_out(int cols) {
       if (w == 0 and not lay.rows.back().empty()) {
         // A combining mark: part of the character before it.
         lay.rows.back().back().text.append(t, i, len);
+        lay.rows.back().back().off |= off;
       } else {
-        lay.put(strv(t).substr(i, len), w, atr);
+        lay.put(strv(t).substr(i, len), w, atr, off);
       }
     }
     i += len;
@@ -601,6 +609,10 @@ struct Editor::ScreenWriter {
     set_attr(c.opaque ? 0 : c.atr);
     if (c.gap and fresh) out += ed.tc("nd", c.width);
     else                 out += c.text;
+    if (c.off and not c.opaque) {
+      out += attr_off_sgr(c.off, ed.mZle.colour_codes);
+      atr = attr_after_off(atr, c.off);
+    }
     col += c.width;
     if (col >= cols) {
       col     = cols;
@@ -761,11 +773,15 @@ void Editor::refresh() {
     // (A terminal that reflowed the rows at a new width has them
     // elsewhere; going up further would clear output on one that didn't,
     // and zsh too counts the rows as drawn.)
+    // (Else the cursor is where the prompt starts: zleread's PROMPT_CR
+    // or trashzle put it there.)  Then the attributes off and the rest of
+    // the screen cleared, as zsh's zrefresh with resetneeded.
     if (mDrawn) {
       int up = s::min(mCursorRow, lines - 1);
       if (up > 0) w.out += tc("up", up);
+      w.out += "\r";
     }
-    w.out += "\r" + tc("cd");
+    w.out += "\x1b[0m\x1b[27m\x1b[24m" + tc("cd");
     for (s::size_t r = 0; r < d.rows.size(); ++r) {
       if (r > 0) {
         w.out += "\r\n";
@@ -817,6 +833,7 @@ void Editor::refresh() {
     mListingLeft = true;
   }
   mListingOnce = false;
+  if (not mListing.empty() and not mFinalDraw) mListingShown = true;
   mCursorRow  = d.cur_row;
   mCursorCol  = d.cur_col;
   mEndRow     = d.end_row;
@@ -855,7 +872,9 @@ void Editor::trash() {
   if (not mDrawn) return;
   str seq = "\r";
   for (int row = mCursorRow; row <= mEndRow; ++row) seq += '\n';
-  seq += tc("cd");
+  // (Cleared only when something is drawn there, as zsh's trashzle clears
+  // only with clearflag, a list kept below the line.)
+  if (static_cast<int>(mScreen.size()) > mEndRow + 1 or mListingLeft) seq += tc("cd");
   write_out(seq);
   mListingLeft = false;
   mDrawn     = false;

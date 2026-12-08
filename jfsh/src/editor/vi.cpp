@@ -175,104 +175,184 @@ bool Editor::w_vi_backward_char() {
   return true;
 }
 
-s::size_t Editor::vi_word_forward(s::size_t pos, bool big) const {
-  strv t = mBuf.text;
-  if (pos >= t.size()) return pos;
-  int cls = vi_class(char_at(t, pos), big);
-  if (cls != 0)
-    while (pos < t.size() and vi_class(char_at(t, pos), big) == cls) pos = next_char(t, pos);
-  // An operator's motion stops at the end of the line (`dw` on the last
-  // word keeps the newline).
-  while (pos < t.size() and blank(char_at(t, pos))) {
-    if (mViOperating and t[pos] == '\n') break;
-    pos = next_char(t, pos);
-  }
-  return pos;
+// zsh's vi word motions (zle_word.c), each `count()` times.  Their word
+// classes are zsh's wordclass: 0 a blank (a newline isn't one), 1 a
+// letter, digit or _, 2 punctuation, 3 the rest (a newline, so an empty
+// line is a word of its own); the end of the buffer reads as class 3.
+// The blank words' blanks are any white space (inblank).
+namespace {
+
+int word_class(char32_t c) {
+  if (c == ' ' or c == '\t') return 0;
+  if (c == '_' or (c < 0x80 ? s::isalnum(static_cast<int>(c)) != 0
+                            : s::iswalnum(static_cast<wint_t>(c)) != 0))
+    return 1;
+  if (c != 0 and (c < 0x80 ? s::ispunct(static_cast<int>(c)) != 0
+                           : s::iswpunct(static_cast<wint_t>(c)) != 0))
+    return 2;
+  return 3;
 }
 
-s::size_t Editor::vi_word_end(s::size_t pos, bool big) const {
-  strv t = mBuf.text;
-  if (pos >= t.size()) return pos;
-  pos = next_char(t, pos);
-  while (pos < t.size() and blank(char_at(t, pos))) pos = next_char(t, pos);
-  if (pos >= t.size()) return prev_char(t, t.size());
-  int cls = vi_class(char_at(t, pos), big);
-  for (;;) {
-    s::size_t n = next_char(t, pos);
-    if (n >= t.size() or vi_class(char_at(t, n), big) != cls) break;
-    pos = n;
-  }
-  return pos;
+bool any_blank(char32_t c) {
+  return c == ' ' or c == '\t' or c == '\n' or c == '\v' or c == '\f' or c == '\r';
 }
 
-s::size_t Editor::vi_word_backward(s::size_t pos, bool big) const {
-  strv t = mBuf.text;
-  while (pos > 0 and blank(char_at(t, prev_char(t, pos)))) pos = prev_char(t, pos);
-  if (pos == 0) return 0;
-  int cls = vi_class(char_at(t, prev_char(t, pos)), big);
-  while (pos > 0 and vi_class(char_at(t, prev_char(t, pos)), big) == cls) pos = prev_char(t, pos);
-  return pos;
-}
-
-s::size_t Editor::vi_word_end_backward(s::size_t pos, bool big) const {
-  strv t = mBuf.text;
-  if (pos == 0) return 0;
-  int cls = vi_class(char_at(t, pos), big);
-  if (cls != 0)
-    while (pos > 0 and vi_class(char_at(t, pos), big) == cls) pos = prev_char(t, pos);
-  while (pos > 0 and blank(char_at(t, pos))) pos = prev_char(t, pos);
-  return pos;
-}
+}  // namespace
 
 bool Editor::w_vi_forward_word() {
-  s::size_t p = mBuf.cursor;
-  for (int n = count(); n > 0; --n) p = vi_word_forward(p, false);
-  if (p == mBuf.cursor) return false;
-  mBuf.cursor = p;
-  return true;
+  strv t = mBuf.text;
+  s::size_t cs = mBuf.cursor, len = t.size();
+  for (int n = count(); n > 0; --n) {
+    int cc = word_class(char_at(t, cs));
+    while (cs != len and word_class(char_at(t, cs)) == cc) cs = next_char(t, cs);
+    // `cw`: the word (or the blanks) only (zsh's wordflag).
+    if (mViWordFlag and n == 1) break;
+    int nl = char_at(t, cs) == '\n';
+    while (cs != len and nl < 2 and any_blank(char_at(t, cs))) {
+      cs = next_char(t, cs);
+      nl += char_at(t, cs) == '\n';
+    }
+  }
+  bool moved = cs != mBuf.cursor;
+  mBuf.cursor = cs;
+  return moved;
 }
 
 bool Editor::w_vi_forward_blank_word() {
-  s::size_t p = mBuf.cursor;
-  for (int n = count(); n > 0; --n) p = vi_word_forward(p, true);
-  if (p == mBuf.cursor) return false;
-  mBuf.cursor = p;
-  return true;
+  strv t = mBuf.text;
+  s::size_t cs = mBuf.cursor, len = t.size();
+  for (int n = count(); n > 0; --n) {
+    while (cs != len and not any_blank(char_at(t, cs))) cs = next_char(t, cs);
+    if (mViWordFlag and n == 1) break;
+    int nl = char_at(t, cs) == '\n';
+    while (cs != len and nl < 2 and any_blank(char_at(t, cs))) {
+      cs = next_char(t, cs);
+      nl += char_at(t, cs) == '\n';
+    }
+  }
+  bool moved = cs != mBuf.cursor;
+  mBuf.cursor = cs;
+  return moved;
 }
 
 bool Editor::w_vi_forward_word_end() {
-  s::size_t p = mBuf.cursor;
-  for (int n = count(); n > 0; --n) p = vi_word_end(p, false);
-  mBuf.cursor = p;
+  strv t = mBuf.text;
+  s::size_t cs = mBuf.cursor, len = t.size();
+  for (int n = count(); n > 0; --n) {
+    while (cs != len) {
+      s::size_t pos = next_char(t, cs);
+      if (not any_blank(char_at(t, pos))) break;
+      cs = pos;
+    }
+    if (cs != len) {
+      s::size_t pos = next_char(t, cs);
+      int cc = word_class(char_at(t, pos));
+      for (;;) {
+        cs = pos;
+        if (cs == len) break;
+        pos = next_char(t, pos);
+        if (word_class(char_at(t, pos)) != cc) break;
+      }
+    }
+  }
+  mBuf.cursor = cs;
   return true;
 }
 
 bool Editor::w_vi_forward_blank_word_end() {
-  s::size_t p = mBuf.cursor;
-  for (int n = count(); n > 0; --n) p = vi_word_end(p, true);
-  mBuf.cursor = p;
+  strv t = mBuf.text;
+  s::size_t cs = mBuf.cursor, len = t.size();
+  for (int n = count(); n > 0; --n) {
+    while (cs != len) {
+      s::size_t pos = next_char(t, cs);
+      if (not any_blank(char_at(t, pos))) break;
+      cs = pos;
+    }
+    while (cs != len) {
+      s::size_t pos = next_char(t, cs);
+      if (any_blank(char_at(t, pos))) break;
+      cs = pos;
+    }
+  }
+  mBuf.cursor = cs;
   return true;
 }
 
 bool Editor::w_vi_backward_word() {
-  if (mBuf.cursor == 0) return false;
-  for (int n = count(); n > 0; --n) mBuf.cursor = vi_word_backward(mBuf.cursor, false);
-  return true;
+  strv t = mBuf.text;
+  s::size_t cs = mBuf.cursor;
+  for (int n = count(); n > 0; --n) {
+    int nl = 0;
+    while (cs) {
+      cs = prev_char(t, cs);
+      if (not any_blank(char_at(t, cs))) break;
+      nl += t[cs] == '\n';
+      if (nl == 2) {
+        cs = next_char(t, cs);
+        break;
+      }
+    }
+    if (cs) {
+      s::size_t pos = cs;
+      int cc = word_class(char_at(t, pos));
+      for (;;) {
+        cs = pos;
+        if (cs == 0) break;
+        pos = prev_char(t, pos);
+        if (word_class(char_at(t, pos)) != cc or any_blank(char_at(t, pos))) break;
+      }
+    }
+  }
+  bool moved = cs != mBuf.cursor;
+  mBuf.cursor = cs;
+  return moved;
 }
 
 bool Editor::w_vi_backward_blank_word() {
-  if (mBuf.cursor == 0) return false;
-  for (int n = count(); n > 0; --n) mBuf.cursor = vi_word_backward(mBuf.cursor, true);
-  return true;
+  strv t = mBuf.text;
+  s::size_t cs = mBuf.cursor;
+  for (int n = count(); n > 0; --n) {
+    int nl = 0;
+    while (cs) {
+      s::size_t pos = prev_char(t, cs);
+      if (not any_blank(char_at(t, pos))) break;
+      nl += t[pos] == '\n';
+      if (nl == 2) break;
+      cs = pos;
+    }
+    while (cs) {
+      s::size_t pos = prev_char(t, cs);
+      if (any_blank(char_at(t, pos))) break;
+      cs = pos;
+    }
+  }
+  bool moved = cs != mBuf.cursor;
+  mBuf.cursor = cs;
+  return moved;
 }
 
 bool Editor::w_vi_backward_word_end() {
-  for (int n = count(); n > 0; --n) mBuf.cursor = vi_word_end_backward(mBuf.cursor, false);
+  strv t = mBuf.text;
+  s::size_t cs = mBuf.cursor;
+  for (int n = count(); n > 0 and cs > 1; --n) {
+    int cc = word_class(char_at(t, cs));
+    cs = prev_char(t, cs);
+    while (cs and word_class(char_at(t, cs)) == cc and word_class(char_at(t, cs)) != 0)
+      cs = prev_char(t, cs);
+    while (cs and word_class(char_at(t, cs)) == 0) cs = prev_char(t, cs);
+  }
+  mBuf.cursor = cs;
   return true;
 }
 
 bool Editor::w_vi_backward_blank_word_end() {
-  for (int n = count(); n > 0; --n) mBuf.cursor = vi_word_end_backward(mBuf.cursor, true);
+  strv t = mBuf.text;
+  s::size_t cs = mBuf.cursor;
+  for (int n = count(); n > 0; --n) {
+    while (cs and not any_blank(char_at(t, cs))) cs = prev_char(t, cs);
+    while (cs and any_blank(char_at(t, cs))) cs = prev_char(t, cs);
+  }
+  mBuf.cursor = cs;
   return true;
 }
 
@@ -469,6 +549,10 @@ bool Editor::vi_operator(ViOp op) {
   str seq;
   str w;
   opt<int> n2;
+  // v or V before the motion: its range taken character-wise or line-wise
+  // (zsh's visualmode and visuallinemode under virangeflag: MOD_CHAR,
+  // MOD_LINE).
+  char force = 0;
   for (;;) {
     seq = read_binding(b);
     if (not b or b->is_macro) break;
@@ -476,6 +560,10 @@ bool Editor::vi_operator(ViOp op) {
     if (w == "digit-argument" or (w == "vi-digit-or-beginning-of-line" and n2)) {
       char d = seq.back();
       n2 = (n2 ? *n2 * 10 : 0) + (d - '0');
+      continue;
+    }
+    if (w == "visual-mode" or w == "visual-line-mode") {
+      force = w == "visual-mode" ? 'v' : 'V';
       continue;
     }
     break;
@@ -498,9 +586,10 @@ bool Editor::vi_operator(ViOp op) {
   }
 
   // j and k as motions cover lines, without going through the history.
-  bool line_motion = w == "down-line-or-history" or w == "vi-down-line-or-history"
-                  or w == "down-line" or w == "up-line-or-history"
-                  or w == "vi-up-line-or-history" or w == "up-line";
+  bool line_motion = force != 'v'
+                  and (w == "down-line-or-history" or w == "vi-down-line-or-history"
+                       or w == "down-line" or w == "up-line-or-history"
+                       or w == "vi-up-line-or-history" or w == "up-line");
   // zsh's getvirange: a motion that changed the line or went to another
   // history line is no motion; both are put back.
   const int hist1 = mHistIndex;
@@ -539,11 +628,24 @@ bool Editor::vi_operator(ViOp op) {
         ++to;
       }
     }
+    int col = vi_column(start);
     vi_apply(op, from, to, true);
+    vi_line_range_done(op, col);
     return true;
   }
   if (line_motion) {
     bool down = w.find("down") != str::npos;
+    // (Where the move would go: a yank keeps the column the range starts
+    // in.)
+    s::size_t moved_to = start;
+    if (not down) {
+      int col = mLastCol;
+      mArg = n;
+      (void)up_line(n);
+      moved_to = mBuf.cursor;
+      mBuf.cursor = start;
+      mLastCol = col;
+    }
     s::size_t from = line_start(start), to = line_end(start);
     for (int k = 0; k < n; ++k) {
       if (down) {
@@ -554,7 +656,9 @@ bool Editor::vi_operator(ViOp op) {
         from = line_start(from - 1);
       }
     }
+    int col = vi_column(s::min(start, moved_to));
     vi_apply(op, from, to, true);
+    vi_line_range_done(op, col);
     return true;
   }
 
@@ -563,22 +667,13 @@ bool Editor::vi_operator(ViOp op) {
   mViOperating   = true;
   mArg  = n;
   mKeys = seq;
-  // `cw` on a word changes to the end of it, like `ce`.
+  // `cw` changes the word (or the blanks) it is on, as zsh's vichange
+  // runs the motion with wordflag.
   str motion = w;
-  if (op == ViOp::Change and (w == "vi-forward-word" or w == "vi-forward-blank-word")
-      and start < mBuf.text.size() and not blank(char_at(mBuf.text, start))) {
-    bool big = w == "vi-forward-blank-word";
-    s::size_t p = start;
-    for (int k = 0; k < n; ++k) {
-      // On a word's last character already, `cw` changes just that.
-      s::size_t next = next_char(mBuf.text, p);
-      bool at_end = next >= mBuf.text.size()
-                 or vi_class(char_at(mBuf.text, next), big) != vi_class(char_at(mBuf.text, p), big);
-      if (k > 0 or not at_end) p = vi_word_end(p, big);
-    }
-    mBuf.cursor = p;
-    motion = "vi-forward-word-end";
-  } else if (not dispatch(w)) {
+  mViWordFlag = op == ViOp::Change;
+  bool moved = dispatch(w);
+  mViWordFlag = false;
+  if (not moved) {
     mViOperating = false;
     changed();
     mBuf.cursor = start;
@@ -591,6 +686,7 @@ bool Editor::vi_operator(ViOp op) {
   }
   s::size_t from, to;
   bool lines = false;
+  s::size_t range_start = s::min(start, mBuf.cursor);
   if (mViObject) {
     from  = mViObject->first;
     to    = mViObject->second;
@@ -603,10 +699,11 @@ bool Editor::vi_operator(ViOp op) {
     if (is_inclusive_motion(motion) and to < mBuf.text.size() and mBuf.text[to] != '\n')
       to = next_char(mBuf.text, to);
     lines = is_line_motion(motion);
-    if (lines) {
-      from = line_start(from);
-      to   = line_end(to);
-    }
+  }
+  if (force) lines = force == 'V';
+  if (lines) {
+    from = line_start(from);
+    to   = line_end(to);
   }
   // zsh's getvirange: a character-wise range leaves out a newline it ends
   // with (`daa` just after a newline deletes nothing).
@@ -616,8 +713,38 @@ bool Editor::vi_operator(ViOp op) {
     mBuf.cursor = start;
     return false;
   }
+  int col = vi_column(range_start);
   vi_apply(op, from, to, lines);
+  if (lines) vi_line_range_done(op, col);
   return true;
+}
+
+// The column (in characters) of `pos` in its line.
+int Editor::vi_column(s::size_t pos) const {
+  pos = s::min(pos, mBuf.text.size());
+  s::size_t ls = line_start(pos);
+  return static_cast<int>(char_count(strv(mBuf.text).substr(ls, pos - ls)));
+}
+
+// After a line-wise range: zsh's getvirange keeps the column it started
+// in, `col`, as lastcol (the next line move's); viyank takes the cursor
+// back to it (from the range's first line, where it is), no further than
+// the line's last character, and forgets it, as videlete does.
+void Editor::vi_line_range_done(ViOp op, int col) {
+  if (op != ViOp::Yank) {
+    mLastCol = op == ViOp::Delete ? -1 : col;
+    return;
+  }
+  const str& t = mBuf.text;
+  s::size_t ls = line_start(mBuf.cursor), x = line_end(ls);
+  s::size_t pos = ls;
+  for (int i = 0; i < col and pos < x; ++i) pos = next_char(t, pos);
+  if (pos >= x) {
+    pos = x;
+    if (pos > ls and in_vicmd()) pos = prev_char(t, pos);
+  }
+  mBuf.cursor = pos;
+  mLastCol = -1;
 }
 
 void Editor::vi_apply(ViOp op, s::size_t from, s::size_t to, bool linewise) {
@@ -738,7 +865,18 @@ bool Editor::w_vi_kill_eol() {
   return true;
 }
 
+// zsh's vichangeeol: to the end of the line, or in visual mode the
+// selection's whole lines.
 bool Editor::w_vi_change_eol() {
+  if (mRegionActive and mMark) {
+    s::size_t a = line_start(s::min(*mMark, mBuf.cursor));
+    s::size_t b = line_end(s::max(*mMark, mBuf.cursor));
+    mRegionActive = false;
+    mRegionLines  = false;
+    mLocalKeymap.reset();
+    vi_apply(ViOp::Change, a, b, false);
+    return true;
+  }
   vi_apply(ViOp::Change, mBuf.cursor, line_end(mBuf.cursor), false);
   return true;
 }
@@ -898,9 +1036,11 @@ bool Editor::w_vi_set_buffer() {
   return true;
 }
 
+// zsh's visetmark and vigotomark: marks a to z; ` and ' name where the
+// cursor was before the last jump to a mark (vimarkcs[26]).
 bool Editor::w_vi_set_mark() {
   str ch = vi_read_char();
-  if (ch.size() != 1 or not s::isalpha(static_cast<unsigned char>(ch[0]))) return false;
+  if (ch.size() != 1 or ch[0] < 'a' or ch[0] > 'z') return false;
   mViMarks[ch[0]] = mBuf.cursor;
   return true;
 }
@@ -908,9 +1048,13 @@ bool Editor::w_vi_set_mark() {
 bool Editor::w_vi_goto_mark() {
   str ch = vi_read_char();
   if (ch.size() != 1) return false;
-  auto it = mViMarks.find(ch[0]);
+  char m = ch[0] == '\'' ? '`' : ch[0];
+  if (m != '`' and (m < 'a' or m > 'z')) return false;
+  auto it = mViMarks.find(m);
   if (it == mViMarks.end()) return false;
+  s::size_t old = mBuf.cursor;
   mBuf.cursor = s::min(it->second, mBuf.text.size());
+  mViMarks['`'] = old;
   return true;
 }
 
@@ -1098,36 +1242,147 @@ namespace {
 // works on; in visual mode, the region.
 }  // namespace
 
-bool Editor::vi_select_word(bool around, bool big) {
+// zsh's selectword (textobjects.c): aw, iw, aW, iW.  The selection runs
+// from the mark to the cursor; in visual mode with a selection already
+// made, each one goes on from it (or back, the cursor before the mark).
+bool Editor::vi_select_word(bool all, bool big) {
   strv t = mBuf.text;
-  if (t.empty()) return false;
-  s::size_t pos = s::min(mBuf.cursor, t.size() - 1);
-  s::size_t ls = line_start(pos), le = line_end(pos);
-  int cls = vi_class(char_at(t, pos), big);
-  s::size_t from = pos, to = next_char(t, pos);
-  while (from > ls and vi_class(char_at(t, prev_char(t, from)), big) == cls) from = prev_char(t, from);
-  while (to < le and vi_class(char_at(t, to), big) == cls) to = next_char(t, to);
-  if (around) {
-    s::size_t b = to;
-    while (b < le and (t[b] == ' ' or t[b] == '\t')) ++b;
-    if (b > to and cls != 0) {
-      to = b;
-    } else {
-      while (from > ls and (t[from - 1] == ' ' or t[from - 1] == '\t')) --from;
+  const s::size_t len = t.size();
+  auto viclass = [&](s::size_t p) {
+    char32_t c = char_at(t, p);
+    return big ? (c == ' ' or c == '\t' ? 0 : 1) : word_class(c);
+  };
+  auto nl = [&](s::size_t p) { return p < len and t[p] == '\n'; };
+  auto inc = [&](s::size_t p) { return p < len ? next_char(t, p) : p; };
+  auto dec = [&](s::size_t p) { return p > 0 ? prev_char(t, p) : p; };
+  int n = count();
+  s::size_t cs = mBuf.cursor;
+  int sclass = viclass(cs);
+  bool doblanks = all and sclass;
+  bool extend = not mViOperating and mRegionActive and mMark and *mMark != cs;
+  s::size_t mark = extend ? *mMark : cs;
+  if (not extend) {
+    // Back to the first character of the class, not past the line's
+    // start, and on over the characters of the class.
+    while (mark) {
+      s::size_t pos = dec(mark);
+      if (nl(pos) or viclass(pos) != sclass) break;
+      mark = pos;
+    }
+    while (cs < len) {
+      cs = inc(cs);
+      s::size_t pos = cs;
+      // (A single newline in blanks is taken in.)
+      if (all and not sclass and nl(pos)) pos = inc(pos);
+      if (nl(pos) or viclass(pos) != sclass) break;
+    }
+    if (all) {
+      // From or to blanks: on over the next run as well.
+      int nclass = viclass(cs);
+      if (not nclass or not sclass) {
+        while (cs < len) {
+          cs = inc(cs);
+          if (nl(cs) or viclass(cs) != nclass) break;
+        }
+        if (n < 2) doblanks = false;
+      }
+    }
+  } else {
+    // A selection made already: one character on, so the next object is
+    // taken.
+    if (cs > mark) {
+      if (cs < len) cs = inc(cs);
+    } else if (cs) {
+      cs = dec(cs);
+    }
+    if (cs < mark) {
+      // The cursor before the mark: back over objects.
+      while (n-- > 0) {
+        s::size_t pos = cs;
+        if (all and (not viclass(pos) or nl(pos))) {
+          all = false;
+          while (pos) {
+            pos = dec(pos);
+            if (nl(pos)) break;
+            cs = pos;
+            if (viclass(pos)) break;
+          }
+        } else if (cs and nl(cs)) {
+          pos = dec(pos);
+          if (not nl(pos)) cs = pos;
+        }
+        pos = cs;
+        sclass = viclass(cs);
+        while (not nl(pos) and viclass(pos) == sclass) {
+          cs = pos;
+          if (not pos) break;
+          pos = dec(pos);
+        }
+        if (all and cs) {
+          pos = dec(cs);
+          if (not viclass(pos)) {
+            while (pos) {
+              pos = dec(pos);
+              if (nl(pos) or viclass(pos)) break;
+              cs = pos;
+            }
+          }
+        }
+      }
+      mBuf.cursor = cs;
+      mRegionLines = false;
+      return true;
+    }
+    ++n;
+    doblanks = false;
+  }
+  mRegionLines = false;   // (character-wise)
+
+  // A count: further runs of one class each (and blanks with `a`).
+  while (--n > 0) {
+    if (nl(cs)) cs = inc(cs);
+    sclass = viclass(cs);
+    while (cs < len) {
+      cs = inc(cs);
+      if (nl(cs) or viclass(cs) != sclass) break;
+    }
+    if (all) {
+      if (nl(cs)) cs = inc(cs);
+      if (not sclass or not viclass(cs)) {
+        sclass = viclass(cs);
+        if (n == 1 and not sclass) doblanks = false;
+        while (cs < len) {
+          cs = inc(cs);
+          if (nl(cs) or viclass(cs) != sclass) break;
+        }
+      }
     }
   }
-  for (int n = count(); n > 1 and to < le; --n) {   // aw/iw with a count
-    int c2 = vi_class(char_at(t, to), big);
-    while (to < le and vi_class(char_at(t, to), big) == c2) to = next_char(t, to);
+  // No blanks taken at either end: those before it go (not a line's
+  // indentation).
+  if (doblanks) {
+    s::size_t pos = mark;
+    while (pos) {
+      pos = dec(pos);
+      if (nl(pos)) break;
+      if (word_class(char_at(t, pos)) != 0) {
+        mark = inc(pos);
+        break;
+      }
+    }
   }
   if (mViOperating) {
-    mViObject = s::make_pair(from, to);
+    if (cs == mark) return false;
+    mViObject = s::make_pair(s::min(mark, cs), s::max(mark, cs));
     mViObjectLines = false;
-  } else {
-    mMark = from;
-    mBuf.cursor = to > from ? prev_char(t, to) : from;
-    mRegionActive = true;
+    return true;
   }
+  // Visual mode takes in the cursor's character; elsewhere the region
+  // doesn't, and is made active.
+  if (not in_vicmd()) mRegionActive = true;
+  else if (cs and cs > mark) cs = dec(cs);
+  mMark = mark;
+  mBuf.cursor = cs;
   return true;
 }
 
@@ -1249,6 +1504,20 @@ bool Editor::vi_select_shell_word(bool in) {
       if (sub != strv::npos and raw.substr(0, sub).find_first_of("'\"") == strv::npos) break;
     }
     wend = end;
+    // In command position a `{` is a word of its own (zsh's gettokstr
+    // with incmdpos, without IGNORE_BRACES): `{ls` is `{` and `ls`.
+    if (not argpos and not target and tok.is_word() and tok.text.size() > 1
+        and tok.text[0] == '{' and not mOpts.get(OPT_IGNOREBRACES)) {
+      s::size_t b = at;
+      while (b < t.size() and (t[b] == ' ' or t[b] == '\t')) ++b;
+      if (b < t.size() and t[b] == '{') {
+        wend = b + 1;
+        input.seek(wend);
+        lex.emplace(input);
+        if (wend > cs) break;
+        continue;
+      }
+    }
     if (tok.type == TokType::TK_REDIR) {
       target = true;
     } else if (tok.is_word()) {

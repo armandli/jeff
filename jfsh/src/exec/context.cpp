@@ -145,7 +145,7 @@ FuncFrame::FuncFrame(ExecContext& c, str name, Frame::Kind kind, str file, s::ui
   // A file sourced at the top is called from the file being read, else
   // from the shell, named as zsh names itself (zsh's source()).
   if (kind == Frame::Source and not prev)
-    caller = ctx.source_name.empty() ? str("jfsh") : ctx.source_name;
+    caller = ctx.source_name.empty() ? shell_name() : ctx.source_name;
   if (kind == Frame::Eval) {
     // As zsh's bin_eval: an eval is like a function written in where it is.
     if (not prev or prev->kind == Frame::Source) {
@@ -461,6 +461,7 @@ void install_special_params(ExecContext& ctx) {
     str name = ctx.arg0.substr(ctx.arg0.rfind('/') == str::npos ? 0 : ctx.arg0.rfind('/') + 1);
     if (not name.empty() and name[0] == '-') name.erase(0, 1);
     params.assign("ZSH_NAME", name.empty() ? str("jfsh") : name);
+    set_shell_name(name);
   }
   char host[256] = {};
   if (::gethostname(host, sizeof host - 1) == 0) params.assign("HOST", str(host));
@@ -520,7 +521,7 @@ void install_special_params(ExecContext& ctx) {
   // select's prompt and the spelling correction's, as zsh's setupvals.
   if (not params.lookup("PS3"))     params.assign("PS3", str("?# "));
   if (not params.lookup("SPROMPT"))
-    params.assign("SPROMPT", str("jfsh: correct '%R' to '%r' [nyae]? "));
+    params.assign("SPROMPT", shell_name() + ": correct '%R' to '%r' [nyae]? ");
   // zsh's prompt strings are special parameters ($parameters says so);
   // the right prompts exist from the start, unset.
   for (const char* name : {"RPS1", "RPS2"})

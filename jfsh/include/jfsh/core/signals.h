@@ -214,6 +214,8 @@ struct SignalManager {
 
   // The terminal modes the shell keeps between jobs.
   void save_shell_modes() noexcept;
+  // ZLE's read: echo and canonical input back in the kept modes.
+  void sanitize_shell_modes() noexcept;
   void restore_shell_modes() noexcept;
   bool read_modes(struct termios& t) const noexcept {
     return mTtyFd >= 0 and ::tcgetattr(mTtyFd, &t) == 0;

@@ -84,6 +84,9 @@ struct ScreenCell {
   s::uint16_t width = 0;
   bool       opaque = false;   // the prompt's, a message's or a listing's
   bool       gap    = false;   // blank columns before RPROMPT
+  // The attributes (TXT_ATTR_ON_MASK bits) turned off once the character
+  // is written: the end of a highlight (zsh's TXT_ATTR_OFF_MASK part).
+  s::uint8_t off    = 0;
 
   bool operator==(const ScreenCell&) const = default;
 };
@@ -158,12 +161,21 @@ struct Editor {
   void forget_display() { mDrawn = mTrashed = false; mCursorRow = 0; }
   // An `exit` in such a trap: the read ends without drawing the line again.
   void quit() { mQuit = true; }
+  // The line is read without ZLE (no terminal, or `+Z`): nothing is
+  // drawn, and a trap sees no editor parameters.
+  bool plain_read() const noexcept { return mPlainRead; }
+  // Whether the shell's lines (not vared's) go through ZLE: the REPL says
+  // so from the ZLE option before each read (zsh's inputline).
+  void set_use_zle(bool on) noexcept { mUseZle = on; }
 
   // The last read_line ended with Ctrl-C: the line (and, for a PS2 line,
   // the whole command) is to be dropped.
   bool interrupted() const noexcept { return mInterrupted; }
   // The last read_line ended with Ctrl-D under IGNORE_EOF.
   bool eof_ignored() const noexcept { return mEofIgnored; }
+  // That EOF was read without ZLE, which says nothing itself: the shell
+  // gives zsh's loop's message.
+  bool plain_eof() const noexcept { return mPlainEof; }
   // The interrupted read was ended by send-break (^G), not by VINTR.
   bool sent_break() const noexcept { return mSentBreak; }
 
@@ -358,7 +370,11 @@ protected:
   int  terminal_width() const noexcept;
   int  terminal_height() const noexcept;
   // Shows `rows` below the line until the next listing or accept.
-  void show_listing(str rows) { mListing = s::move(rows); }
+  void show_listing(str rows) {
+    mListing      = s::move(rows);
+    mListingShown = false;
+    mListValid    = true;
+  }
 
   // ---- Helpers for widgets ------------------------------------------------
   int  count() const noexcept { return mArg ? *mArg : 1; }
@@ -662,11 +678,9 @@ protected:
   bool vi_operator(ViOp op);
   void vi_apply(ViOp op, s::size_t from, s::size_t to, bool linewise);
   bool vi_find(char32_t c, int dir, bool skip, int n, bool repeat = false);
-  s::size_t vi_word_forward(s::size_t pos, bool blank) const;
-  s::size_t vi_word_end(s::size_t pos, bool blank) const;
-  s::size_t vi_word_backward(s::size_t pos, bool blank) const;
-  s::size_t vi_word_end_backward(s::size_t pos, bool blank) const;
   bool vi_select_word(bool around, bool blank);
+  int  vi_column(s::size_t pos) const;
+  void vi_line_range_done(ViOp op, int col);
   bool vi_select_shell_word(bool in);
   bool vi_select_quoted(bool around);
   bool vi_select_bracketed(bool around);
@@ -742,9 +756,12 @@ private:
     long      hist = 0;   // the history line it was made in (zsh's ch->hist)
   };
   static Change diff_change(strv before, strv after, s::size_t cursor, s::size_t cursor_after);
+  // zsh's mergeundo: a vi insert's steps, up to `text`, made one.
+  void merge_undo(const str& text);
   vec<Change>              mUndo, mRedo;
   str                      mUndoBase;           // the text a group started from
   s::size_t                mUndoBaseCursor = 0;
+  s::size_t                mUndoStart    = 0;   // mUndo's first step of the group
   // Undo grouping: 0 none, 1 a group (vi insert) waiting for its first
   // change, 2 a group whose snapshot is taken.
   int                      mUndoGroup    = 0;
@@ -762,12 +779,17 @@ private:
   bool                     mFinalDraw    = false;   // accept: cursor to the end
   bool                     mMenuActive   = false;
   bool                     mListed       = false;   // the last Tab listed
+  bool                     mListingShown = false;   // mListing drawn since set
+  // No widget but completion and display-only ones ran since the list was
+  // made (zsh's showinglist not reset by invalidatelist).
+  bool                     mListValid    = false;
   int                      mCursorRow    = 0;   // cursor row, from the prompt's first row
   int                      mCursorCol    = 0;
   int                      mEndRow       = 0;   // the buffer's last row, likewise
   int                      mCols         = 0;   // the width and height drawn for
   int                      mLines        = 0;
   int                      mNumScrolls   = 0;   // zsh's onumscrolls
+  int                      mLastAmbig    = 0;   // zsh's lastambig (BASH_AUTO_LIST)
   vec<ScreenRow>           mScreen;             // as drawn, from the prompt's first row
   str                      mLastIsearch;
   str                      mMessage;            // zle -M, isearch, …
@@ -809,6 +831,7 @@ private:
   s::size_t                mViInsBegin   = 0;   // zsh's viinsbegin
   char                     mViRegister   = 0;
   bool                     mViOperating  = false;   // a motion is an operator's
+  bool                     mViWordFlag   = false;   // `cw`'s motion (zsh's wordflag)
   char32_t                 mViFindChar   = 0;
   int                      mViFindDir    = 0;
   bool                     mViFindSkip   = false;
@@ -839,10 +862,13 @@ private:
   bool                     mInterrupted   = false;  // Ctrl-C ended the read
   bool                     mEof           = false;  // input closed or hung up
   bool                     mEofIgnored    = false;  // Ctrl-D under IGNORE_EOF
+  bool                     mPlainEof      = false;  // see plain_eof()
   bool                     mSentBreak     = false;  // send-break ended the read
   bool                     mQuit          = false;  // a trap's exit ended the read
   bool                     mTrashed       = false;  // trash() left the line
   bool                     mSpDone        = false;  // prompt_sp ran for the next line
+  bool                     mPlainRead     = false;  // see plain_read()
+  bool                     mUseZle        = true;   // see set_use_zle()
   WakeFn                   mWake;
   func<int()>              mWakeFd;   // set_wake's descriptor
 };

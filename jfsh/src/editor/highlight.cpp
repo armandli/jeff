@@ -99,6 +99,13 @@ MatchedHighlight match_colour(strv spec, bool fg) {
       zattr r = (col >> 8) & 0xf, g = (col >> 4) & 0xf, b = col & 0xf;
       rgb = (r << 20 | r << 16) | (g << 12 | g << 8) | (b << 4 | b);
     }
+    if (NearestColour) {
+      int c = NearestColour(static_cast<unsigned>(rgb >> 16 & 0xff),
+                             static_cast<unsigned>(rgb >> 8 & 0xff),
+                             static_cast<unsigned>(rgb & 0xff));
+      if (c < 0) return {TXT_ERROR, spec.substr(n)};
+      return {on | static_cast<zattr>(c) << shift, spec.substr(n)};
+    }
     return {on | (fg ? TXT_ATTR_FG_24BIT : TXT_ATTR_BG_24BIT) | rgb << shift, spec.substr(n)};
   }
   if (not spec.empty() and is_alpha(spec[0])) {
@@ -235,6 +242,23 @@ str attr_sgr(zattr from, zattr to, const ColourCodes& codes) {
   return out;
 }
 
+str attr_off_sgr(zattr off, const ColourCodes& codes) {
+  str out;
+  if (off & TXTBOLDFACE)  out += "\x1b[0m";
+  if (off & TXTSTANDOUT)  out += "\x1b[27m";
+  if (off & TXTUNDERLINE) out += "\x1b[24m";
+  if (off & TXTFGCOLOUR)  out += colour_reset(true, codes);
+  if (off & TXTBGCOLOUR)  out += colour_reset(false, codes);
+  return out;
+}
+
+zattr attr_after_off(zattr atr, zattr off) {
+  if (off & TXTBOLDFACE) return 0;
+  if (off & TXTFGCOLOUR) atr &= ~(TXTFGCOLOUR | TXT_ATTR_FG_COL_MASK | TXT_ATTR_FG_24BIT);
+  if (off & TXTBGCOLOUR) atr &= ~(TXTBGCOLOUR | TXT_ATTR_BG_COL_MASK | TXT_ATTR_BG_24BIT);
+  return atr & ~(off & (TXTSTANDOUT | TXTUNDERLINE));
+}
+
 str colour_code(const ColourCodes& codes, int colour, bool fg) {
   if (colour < 0) return colour_reset(fg, codes);
   return (fg ? codes.fg_start : codes.bg_start) + s::to_string(colour)
@@ -284,11 +308,12 @@ RegionHighlight RegionHighlight::parse(strv text) {
   rh.atr = atr;
   text   = rest;
   while (not text.empty() and is_blank(text[0])) text.remove_prefix(1);
-  // The memo ends at a comma or a blank, for fields that may come after.
+  // The memo ends at a comma or a blank, for fields that may come after
+  // (or at a NUL, where zsh's C string does).
   if (text.starts_with("memo=")) {
     text.remove_prefix(5);
     s::size_t n = 0;
-    while (n < text.size() and text[n] != ',' and not is_blank(text[n])) ++n;
+    while (n < text.size() and text[n] != ',' and text[n] != '\0' and not is_blank(text[n])) ++n;
     rh.memo = str(text.substr(0, n));
   }
   return rh;

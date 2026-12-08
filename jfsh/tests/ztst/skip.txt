@@ -27,8 +27,6 @@ A01grammar.ztst | exclamation marks without following commands | M20: grammar �
 A01grammar.ztst | `-' precommand modifier | M20: grammar — exit status differs
 A01grammar.ztst | rationalisation of arguments to exec -a | M20: grammar — output differs
 A01grammar.ztst | `select' loop | M20: grammar — error output differs
-A01grammar.ztst | Parse error on standard input causes non-zero exit status | M20: grammar — error output differs
-A01grammar.ztst | Parse error on inline command causes non-zero exit status | M20: grammar — error output differs
 A01grammar.ztst | comments within $(...) | M20: grammar — output differs
 A01grammar.ztst |  case with no opening parentheses and empty string  | M20: grammar — exit status differs
 A01grammar.ztst | semicolon is equivalent to newline | M20: grammar — exit status differs
@@ -51,15 +49,7 @@ A04redirect.ztst | '>&-' redirection | M20: redirection and here-documents — e
 A04redirect.ztst | '>&-' with attempt to use closed fd | M20: redirection and here-documents — exit status differs
 A04redirect.ztst | read multio input | M20: redirection and here-documents — output differs
 A04redirect.ztst | read multio input with pipe | M20: redirection and here-documents — output differs
-A04redirect.ztst | failed exec redir, no POSIX_BUILTINS | M20: redirection and here-documents — error output differs
-A04redirect.ztst | failed exec redir, POSIX_BUILTINS | M20: redirection and here-documents — error output differs
-A04redirect.ztst | failed special builtin redir, POSIX_BUILTINS | M20: redirection and here-documents — error output differs
-A04redirect.ztst | failed special builtin redir with command prefix, POSIX_BUILTINS | M20: redirection and here-documents — error output differs
-A04redirect.ztst | failed unspecial builtin redir, POSIX_BUILTINS | M20: redirection and here-documents — error output differs
-A04redirect.ztst | failed dot, POSIX_BUILTINS | M20: redirection and here-documents — error output differs
-A04redirect.ztst | failed dot, NO_POSIX_BUILTINS | M20: redirection and here-documents — error output differs
 A04redirect.ztst | failed assignment on posix special, CONTINUE_ON_ERROR | M20: redirection and here-documents — exit status differs
-A04redirect.ztst | failed assignment on posix special, NO_CONTINUE_ON_ERROR | M20: redirection and here-documents — error output differs
 A04redirect.ztst | failed assignment on non-posix-special, CONTINUE_ON_ERROR | M20: redirection and here-documents — exit status differs
 A04redirect.ztst | Assignment with exec used for redirection: POSIX_BUILTINS | M20: redirection and here-documents — output differs
 A04redirect.ztst | Two here-documents in a line are shown correctly. | M20: redirection and here-documents — output differs
@@ -232,156 +222,10 @@ V11db_gdbm.ztst | zgdbm_tied parameter | M20: zsh/db/gdbm — output differs
 V11db_gdbm.ztst | unset of read-only zgdbm_tied parameter | M20: zsh/db/gdbm — exit status differs
 V11db_gdbm.ztst | Test store in forked Zsh | M20: zsh/db/gdbm — output differs
 V14system.ztst | zsystem flock successful wait test, integral seconds | M20: zsh/system — error output differs
-W02jobs.ztst | job notification with no_long_list_jobs | M20: an interactive jfsh -fiV +Z in a zpty still runs ZLE (bracketed paste, redraws)
-W02jobs.ztst | job notification with long_list_jobs | M20: an interactive jfsh -fiV +Z in a zpty still runs ZLE (bracketed paste, redraws)
-W02jobs.ztst | running job with no_hup + no_check_jobs | M20: an interactive jfsh -fiV +Z in a zpty still runs ZLE (bracketed paste, redraws)
-W02jobs.ztst | running job with no_check_jobs | M20: an interactive jfsh -fiV +Z in a zpty still runs ZLE (bracketed paste, redraws)
-W02jobs.ztst | running job with check_jobs + no_check_running_jobs | M20: an interactive jfsh -fiV +Z in a zpty still runs ZLE (bracketed paste, redraws)
-W02jobs.ztst | running job with check_jobs + check_running_jobs | M20: an interactive jfsh -fiV +Z in a zpty still runs ZLE (bracketed paste, redraws)
-W02jobs.ztst | `jobs` (misc.) with multiple running jobs | M20: an interactive jfsh -fiV +Z in a zpty still runs ZLE (bracketed paste, redraws)
-W02jobs.ztst | `jobs -l` and `jobs -p` with running job | M20: an interactive jfsh -fiV +Z in a zpty still runs ZLE (bracketed paste, redraws)
-W02jobs.ztst | `jobs -d` with running job | M20: an interactive jfsh -fiV +Z in a zpty still runs ZLE (bracketed paste, redraws)
-W02jobs.ztst | `jobs -r` and `jobs -s` with running job | M20: an interactive jfsh -fiV +Z in a zpty still runs ZLE (bracketed paste, redraws)
-W02jobs.ztst | various `kill` signals with multiple running jobs | M20: an interactive jfsh -fiV +Z in a zpty still runs ZLE (bracketed paste, redraws)
-W03jobparameters.ztst | $jobstate for running job in main shell and subshell | M20: an interactive jfsh -fiV +Z in a zpty still runs ZLE (bracketed paste, redraws)
-W03jobparameters.ztst | $jobstate shows one job started in main shell or one started in subshell | M20: an interactive jfsh -fiV +Z in a zpty still runs ZLE (bracketed paste, redraws)
-W03jobparameters.ztst | $jobstate shows no job started in main shell but one started in subshell | M20: an interactive jfsh -fiV +Z in a zpty still runs ZLE (bracketed paste, redraws)
-X02zlevi.ztst | join lines with line count | M20: vi mode (comptest under zpty) — output differs
-X02zlevi.ztst | yank up line moves cursor up but not to buffer start | M20: vi mode (comptest under zpty) — output differs
-X02zlevi.ztst | yank down line leaves the cursor | M20: vi mode (comptest under zpty) — output differs
-X02zlevi.ztst | yank up clears lastcol | M20: vi mode (comptest under zpty) — output differs
-X02zlevi.ztst | yank up honours lastcol | M20: vi mode (comptest under zpty) — output differs
-X02zlevi.ztst | paste from black hole register and repeat | M20: vi mode (comptest under zpty) — output differs
-X02zlevi.ztst | use of undo in vi insert mode | M20: vi mode (comptest under zpty) — output differs
-X02zlevi.ztst | undo in insert mode, redo in command | M20: vi mode (comptest under zpty) — dependent — fails once the listed tests before it are skipped
-X02zlevi.ztst | split the undo sequence | M20: vi mode (comptest under zpty) — output differs
-X02zlevi.ztst | setting mark and returning to original position | M20: vi mode (comptest under zpty) — output differs
-X02zlevi.ztst | force character-wise change to join lines | M20: vi mode (comptest under zpty) — output differs
-X02zlevi.ztst | character-wise delete to beginning of line leaves the newline' | M20: vi mode (comptest under zpty) — output differs
-X02zlevi.ztst | force line-wise delete of line | M20: vi mode (comptest under zpty) — output differs
-X02zlevi.ztst | line-wise force of a text object | M20: vi mode (comptest under zpty) — output differs
-X02zlevi.ztst | change character wise selection with C acts linewise | M20: vi mode (comptest under zpty) — output differs
-X02zlevi.ztst | yank linewise and put over character-wise selection in middle of buffer | M20: vi mode (comptest under zpty) — output differs
-X02zlevi.ztst | yank linewise and put over character-wise selection at end of buffer | M20: vi mode (comptest under zpty) — output differs
-X02zlevi.ztst | backward word | M20: vi mode (comptest under zpty) — output differs
-X02zlevi.ztst | backword blank word | M20: vi mode (comptest under zpty) — output differs
-X02zlevi.ztst | backward word end | M20: vi mode (comptest under zpty) — output differs
-X02zlevi.ztst | forward word | M20: vi mode (comptest under zpty) — output differs
-X02zlevi.ztst | forward blank word | M20: vi mode (comptest under zpty) — output differs
-X02zlevi.ztst | delete all word on blanks | M20: vi mode (comptest under zpty) — output differs
-X02zlevi.ztst | delete all word on alphanumerics | M20: vi mode (comptest under zpty) — output differs
-X02zlevi.ztst | delete all word on other characters | M20: vi mode (comptest under zpty) — output differs
-X02zlevi.ztst | delete all word with numeric argument | M20: vi mode (comptest under zpty) — output differs
-X02zlevi.ztst | all word with existing selection and cursor before mark | M20: vi mode (comptest under zpty) — output differs
-X02zlevi.ztst | all word with existing selection and mark before cursor | M20: vi mode (comptest under zpty) — output differs
-X02zlevi.ztst | in word with existing selection and cursor before mark | M20: vi mode (comptest under zpty) — output differs
-X02zlevi.ztst | in word with existing selection and mark before cursor | M20: vi mode (comptest under zpty) — output differs
-X02zlevi.ztst | in argument for different arguments | M20: vi mode (comptest under zpty) — output differs
-X04zlehighlight.ztst | region highlight - standout overlapping on other region_highlight entry | M20: region_highlight under zpty — jfsh -fiV +Z draws ZLE output from the start
-X04zlehighlight.ztst | basic region_highlight with 8 colors | M20: region_highlight under zpty — jfsh -fiV +Z draws ZLE output from the start
-X04zlehighlight.ztst | region_highlight memo information round trips | M20: region_highlight under zpty — jfsh -fiV +Z draws ZLE output from the start
-X04zlehighlight.ztst | region_highlight memo information forward compatibility, #1 | M20: region_highlight under zpty — jfsh -fiV +Z draws ZLE output from the start
-X04zlehighlight.ztst | region_highlight memo information forward compatibility, #2 | M20: region_highlight under zpty — jfsh -fiV +Z draws ZLE output from the start
-X04zlehighlight.ztst | region_highlight memo information forward compatibility, #3: NULs | M20: region_highlight under zpty — jfsh -fiV +Z draws ZLE output from the start
-X04zlehighlight.ztst | basic region_highlight with true-color (hex-triplets) | M20: region_highlight under zpty — jfsh -fiV +Z draws ZLE output from the start
-X04zlehighlight.ztst | basic region_highlight with near-color (hex-triplets at input) | M20: region_highlight under zpty — jfsh -fiV +Z draws ZLE output from the start
-X04zlehighlight.ztst | overlapping region_highlight with 8 colors | M20: region_highlight under zpty — jfsh -fiV +Z draws ZLE output from the start
-X04zlehighlight.ztst | overlapping region_highlight with true-color | M20: region_highlight under zpty — jfsh -fiV +Z draws ZLE output from the start
-X04zlehighlight.ztst | overlapping region_highlight with near-color (hex-triplets at input) | M20: region_highlight under zpty — jfsh -fiV +Z draws ZLE output from the start
-X04zlehighlight.ztst | zle $widgetname -f nolast | M20: region_highlight under zpty — jfsh -fiV +Z draws ZLE output from the start
-Y01completion.ztst | directories and files | M20: completion (comptest under zpty) — output differs
-Y01completion.ztst | _expand shows file types | M20: completion (comptest under zpty) — output differs
-Y01completion.ztst | _expand preserves array form | M20: completion (comptest under zpty) — output differs
-Y01completion.ztst | tilde | M20: completion (comptest under zpty) — output differs
-Y01completion.ztst | directories and files before separator | M20: completion (comptest under zpty) — output differs
-Y01completion.ztst | custom description with formatting sequences | M20: completion (comptest under zpty) — output differs
-Y01completion.ztst | redirection after "for ...; do" | M20: completion (comptest under zpty) — output differs
-Y01completion.ztst | directory name is not a glob qualifier | M20: completion (comptest under zpty) — output differs
-Y01completion.ztst | allow for suffixes when moving cursor to end of match (with ignored suffix) | M20: completion (comptest under zpty) — output differs
-Y01completion.ztst | ignore backslashes when sorting completion matches | M20: completion (comptest under zpty) — output differs
-Y01completion.ztst | reverse numeric sorting of matches | M20: completion (comptest under zpty) — output differs
-Y01completion.ztst | reverse numeric sorting of matches via a style | M20: completion (comptest under zpty) — output differs
-Y01completion.ztst | sort in match rather than display name order | M20: completion (comptest under zpty) — output differs
-Y01completion.ztst | sorting disabled via the sort style | M20: completion (comptest under zpty) — output differs
-Y01completion.ztst | -F does not break _sequence | M20: completion (comptest under zpty) — output differs
-Y01completion.ztst | multiple envarrays | M20: completion (comptest under zpty) — output differs
-Y01completion.ztst | extra-verbose shows parameter values | M20: completion (comptest under zpty) — output differs
-Y01completion.ztst | extra-verbose doesn't show special or hidden parameter values | M20: completion (comptest under zpty) — output differs
-Y01completion.ztst | parameter values not shown without extra-verbose | M20: completion (comptest under zpty) — output differs
-Y01completion.ztst |  menu select=long-list starts menu selection for list widgets | M20: completion (comptest under zpty) — output differs
-Y02compmatch.ztst | Match Error for "z:" | M20: completion matching (comptest under zpty) — output differs
-Y02compmatch.ztst | Match Error for "m:" | M20: completion matching (comptest under zpty) — output differs
-Y02compmatch.ztst | Match Error for "M:" | M20: completion matching (comptest under zpty) — output differs
-Y02compmatch.ztst | #4 | M20: completion matching (comptest under zpty) — output differs
-Y02compmatch.ztst | Match Error "R:" | M20: completion matching (comptest under zpty) — output differs
-Y02compmatch.ztst | Match Error for "l:" | M20: completion matching (comptest under zpty) — output differs
-Y02compmatch.ztst | Match Error for "L:" | M20: completion matching (comptest under zpty) — output differs
-Y02compmatch.ztst | Match Error for "m:{0-9" | M20: completion matching (comptest under zpty) — output differs
-Y02compmatch.ztst | Match Error for "m:{0-9}" | M20: completion matching (comptest under zpty) — output differs
-Y02compmatch.ztst | Match Error for "m:{0-9}={" | M20: completion matching (comptest under zpty) — output differs
-Y02compmatch.ztst | Match Error for "m:{0-9}={0-" | M20: completion matching (comptest under zpty) — output differs
-Y02compmatch.ztst | Match Error for "m:{0-9}={-" | M20: completion matching (comptest under zpty) — output differs
-Y02compmatch.ztst | #13 | M20: completion matching (comptest under zpty) — output differs
-Y02compmatch.ztst | Documentation example for options, input "NOList" | M20: completion matching (comptest under zpty) — output differs
-Y02compmatch.ztst | Documentation example for options, input "NO_List\t__\tB\t" | M20: completion matching (comptest under zpty) — output differs
-Y02compmatch.ztst | Documentation example for options, input "__\tN\t__o\t___\tlist_\tbeep__\t"  | M20: completion matching (comptest under zpty) — output differs
-Y02compmatch.ztst | Documentation example for options, input "__\tNo\t___\tlist_\tbeep__\t"  | M20: completion matching (comptest under zpty) — output differs
-Y02compmatch.ztst | Documentation example for options, input "___\tlist_\tbeep__\t"  | M20: completion matching (comptest under zpty) — output differs
-Y02compmatch.ztst | Documentation example for lowercase insenitive M, input "ab\tC\t" | M20: completion matching (comptest under zpty) — output differs
-Y02compmatch.ztst | Documentation example for lowercase insenitive m, input "A\t\t"  | M20: completion matching (comptest under zpty) — output differs
-Y02compmatch.ztst | Documentation example for case insenitive M, input "aB\t\t" | M20: completion matching (comptest under zpty) — output differs
-Y02compmatch.ztst | Documentation example for case insenitive m, input "aB\t\t" | M20: completion matching (comptest under zpty) — output differs
-Y02compmatch.ztst | r:|.=* should complete .g. | M20: completion matching (comptest under zpty) — output differs
-Y02compmatch.ztst | Documentation example using "r:|[A-Z0-9]=** r:|=*", input H | M20: completion matching (comptest under zpty) — output differs
-Y02compmatch.ztst | Documentation example using "r:|[A-Z0-9]=** r:|=*", input 2 | M20: completion matching (comptest under zpty) — output differs
-Y02compmatch.ztst | Bug from workers_7311  | M20: completion matching (comptest under zpty) — output differs
-Y02compmatch.ztst | Erratic completion bug from workers 11081: bui > build.out[] > build[.]out > build.out[] > build.out1[] > build.out2[] | M20: completion matching (comptest under zpty) — output differs
-Y02compmatch.ztst | Disappearing characters bug from workers 11586: c00\t -> c0[], c00\t -> c0.abc[], c00.\t -> c0.abc[] | M20: completion matching (comptest under zpty) — output differs
-Y02compmatch.ztst | First test from workers 13345 | M20: completion matching (comptest under zpty) — output differs
-Y02compmatch.ztst | Test for insert positions | M20: completion matching (comptest under zpty) — output differs
-Y03arguments.ztst | a and b | M20: _arguments (comptest under zpty) — output differs
-Y03arguments.ztst | a and b with descriptions | M20: _arguments (comptest under zpty) — output differs
-Y03arguments.ztst | three arguments | M20: _arguments (comptest under zpty) — output differs
-Y03arguments.ztst | second argument but no first argument | M20: _arguments (comptest under zpty) — output differs
-Y03arguments.ztst | -+ | M20: _arguments (comptest under zpty) — output differs
-Y03arguments.ztst | option beginning with + and -. | M20: _arguments (comptest under zpty) — output differs
-Y03arguments.ztst | option beginning with + and -, specified the other way around | M20: _arguments (comptest under zpty) — output differs
-Y03arguments.ztst | #11 | M20: _arguments (comptest under zpty) — output differs
-Y03arguments.ztst | argument beginning with minus | M20: _arguments (comptest under zpty) — output differs
-Y03arguments.ztst | optional option argument | M20: _arguments (comptest under zpty) — output differs
-Y03arguments.ztst | option completion with rest arguments on the line but not in the specs | M20: _arguments (comptest under zpty) — output differs
-Y03arguments.ztst | rest arguments with single colon | M20: _arguments (comptest under zpty) — output differs
-Y03arguments.ztst | rest arguments with two colons | M20: _arguments (comptest under zpty) — output differs
-Y03arguments.ztst | rest arguments with three colons | M20: _arguments (comptest under zpty) — output differs
-Y03arguments.ztst | options and words (zsh-workers:12257) | M20: _arguments (comptest under zpty) — output differs
-Y03arguments.ztst | option before a word that doesn't match -A pattern, separate -A from pattern | M20: _arguments (comptest under zpty) — output differs
-Y03arguments.ztst | word matching -A pattern doesn't exclude options | M20: _arguments (comptest under zpty) — output differs
-Y03arguments.ztst | rest arguments from another set not completed after option from first set | M20: _arguments (comptest under zpty) — output differs
-Y03arguments.ztst | foreign option disables whole set (without -A) | M20: _arguments (comptest under zpty) — output differs
-Y03arguments.ztst | foreign option disables whole set (with -A) | M20: _arguments (comptest under zpty) — output differs
-Y03arguments.ztst | exclude option common to two sets and from one common option | M20: _arguments (comptest under zpty) — output differs
-Y03arguments.ztst | rest argument rule in two sets | M20: _arguments (comptest under zpty) — output differs
-Y03arguments.ztst | exclusion lists | M20: _arguments (comptest under zpty) — output differs
-Y03arguments.ztst | exclude option from normal argument to the right of the cursor | M20: _arguments (comptest under zpty) — output differs
-Y03arguments.ztst | exclude later set from an option common to both | M20: _arguments (comptest under zpty) — output differs
-Y03arguments.ztst | exclude earlier set from an option common to both | M20: _arguments (comptest under zpty) — output differs
-Y03arguments.ztst | excluding a set doesn't exclude common options as part of the set | M20: _arguments (comptest under zpty) — output differs
-Y03arguments.ztst | exclusion only applies to later words | M20: _arguments (comptest under zpty) — output differs
-Y03arguments.ztst | exclusion with clumped options, in, after and before | M20: _arguments (comptest under zpty) — output differs
-Y03arguments.ztst | don't prematurely exclude option that current word is a prefix of | M20: _arguments (comptest under zpty) — output differs
-Y03arguments.ztst | option clumping mixed with real option that looks like clump | M20: _arguments (comptest under zpty) — output differs
-Y03arguments.ztst | option clumping mixed with direct argument | M20: _arguments (comptest under zpty) — output differs
-Y03arguments.ztst | exclude group options | M20: _arguments (comptest under zpty) — output differs
-Y03arguments.ztst | single option groups are not mutually exclusive | M20: _arguments (comptest under zpty) — output differs
-Y03arguments.ztst | two forms of same option in different groups | M20: _arguments (comptest under zpty) — output differs
-Y03arguments.ztst | mix sets, groups and option stacking | M20: _arguments (comptest under zpty) — output differs
-Y03arguments.ztst | sets and groups with - in their name | M20: _arguments (comptest under zpty) — output differs
-Y03arguments.ztst | with message and bashautolist, a third tab will get menu completion | M20: _arguments (comptest under zpty) — output differs
-Y03arguments.ztst | with message and bashautolist, a third tab is needed to display the list | M20: _arguments (comptest under zpty) — output differs
-Y03arguments.ztst | with message and noautomenu second tab redisplays the list | M20: _arguments (comptest under zpty) — output differs
-Y03arguments.ztst | with message two tabs will start menu completion | M20: _arguments (comptest under zpty) — output differs
-Y03arguments.ztst | with message and _oldlist, two tabs will start menu completion | M20: _arguments (comptest under zpty) — output differs
-Y03arguments.ztst | with -W options mixed with arguments | M20: _arguments (comptest under zpty) — output differs
+Y01completion.ztst | extra-verbose shows parameter values | M20: _parameters' extra-verbose values from `typeset -m': the association's elements come out in jfsh's order, not zsh's hash table order, and its control characters as $'\C-@' where zsh's show '^@'; a listing line cut at the width loses its list-colors end code (<EC>)
+Y01completion.ztst | parameter values not shown without extra-verbose | M20: dependent — fails once the listed tests before it are skipped (test 24 makes bar, bat and bay)
+Y02compmatch.ztst | Documentation example for case insenitive m, input "aB\t\t" | M20: matcher m:{a-zA-Z}={A-Za-z}, completing in the word (tst a|BC): the second Tab's $compstate[insert_positions] is 4 where zsh keeps 5:7 (the unambiguous string from the matcher's cline merge)
+Y02compmatch.ztst | Documentation example using "r:|[A-Z0-9]=** r:|=*", input 2 | M20: matcher r:|[A-Z0-9]=** r:|=* with the cursor in the word (tst 5|23): the second Tab inserts 1 (5123) and lists nothing where zsh keeps 5|23 at insert_positions 5:7 and lists 5bar234 5foo123
 Z03run-help.ztst | btrfs with option flag, no subcmd | M20: run-help — `shift` fails in it (shift count must be <= $#)
 Z03run-help.ztst | btrfs with subcmd | M20: run-help — `shift` fails in it (shift count must be <= $#)
 Z03run-help.ztst | sudo btrfs with subcmd | M20: run-help — `shift` fails in it (shift count must be <= $#)
