@@ -44,6 +44,7 @@ add_executable(jfsh_tests
   locale_options_m20c_test.cpp
   zpty_m20d_test.cpp
   heredoc_runhelp_m20e_test.cpp
+  print_alias_m20f_test.cpp
   signals_test.cpp
   startup_test.cpp
   subst_m13_test.cpp

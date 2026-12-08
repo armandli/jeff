@@ -118,14 +118,44 @@ Result<ProgRef> Parser::parse_line() {
   return prog;
 }
 
-bool Parser::expand_alias(bool cmdpos) {
+namespace {
+
+// A suffix alias among a token's aliases: its suffix after a NUL, which no
+// regular alias's name holds (zsh's names are C strings).
+constexpr char SUFFIX_KEY_MARK = '\0';
+str suffix_alias_key(const str& suffix) { return str(1, SUFFIX_KEY_MARK) + suffix; }
+
+}  // namespace
+
+bool Parser::expand_alias(bool cmdpos, bool after_blank) {
   if (not mAliases or not mLex.alias_expansion()) return false;
   const LexToken& tok = mLex.peek();
-  if (not (tok.type == TokType::TK_WORD or is_reserved_word(tok.type)
-           or tok.type == TokType::TK_LBRACE or tok.type == TokType::TK_RBRACE))
-    return false;
-  const str& name = tok.text;
+  // A word (a reserved one or `!` too) is looked up in command position;
+  // a separator or pipe, which zsh's lexer looks up by its text, only as a
+  // global alias or after an alias ending in a space (zsh's exalias).
+  bool word = tok.type == TokType::TK_WORD or is_reserved_word(tok.type)
+           or tok.type == TokType::TK_LBRACE or tok.type == TokType::TK_RBRACE
+           or tok.type == TokType::TK_BANG;
+  bool op = (tok.type >= TokType::TK_SEMI and tok.type <= TokType::TK_PIPEAMP)
+         or tok.type == TokType::TK_LPAREN or tok.type == TokType::TK_RPAREN;
+  if (not word and not op) return false;
+  if (op) {
+    cmdpos = false;
+    after_blank = tok.after_alias_blank;
+  }
+  // A `()` (zsh's INOUTPAR, a `(` with its `)` straight after) is one
+  // token, looked up as `()`.
+  bool inout = tok.type == TokType::TK_LPAREN and tok.inout;
+  strv name = inout ? strv("()") : strv(tok.text);
   if (name.empty()) return false;
+  // In command position zsh's lexer reads a `{` starting a word as a word
+  // of its own (gettokstr), so an alias for `{` applies to `{cmd`.
+  str brace_rest;
+  if (cmdpos and tok.type == TokType::TK_WORD and name.size() > 1 and name[0] == '{'
+      and not mLex.option(OPT_IGNOREBRACES) and mAliases->regular.contains("{")) {
+    brace_rest = name.substr(1);
+    name = "{";
+  }
   // Under POSIX_ALIASES only a plain, unquoted word that isn't a reserved
   // word is looked up (zsh's checkalias and its reswdtab).
   if (mLex.option(OPT_POSIXALIASES)) {
@@ -134,50 +164,58 @@ bool Parser::expand_alias(bool cmdpos) {
       "esac", "export", "fi", "float", "for", "foreach", "function", "if", "integer", "local",
       "nocorrect", "readonly", "repeat", "select", "then", "time", "typeset", "until", "while",
     };
-    if (tok.type != TokType::TK_WORD or name.find_first_of("'\"\\$`") != str::npos
+    if (not word or tok.type != TokType::TK_WORD or name.find_first_of("'\"\\$`") != strv::npos
         or s::find(s::begin(RESERVED), s::end(RESERVED), name) != s::end(RESERVED))
       return false;
   }
-  auto in_use = [&](const str& n) {
+  auto in_use = [&](strv n) {
     return tok.aliases and s::find(tok.aliases->begin(), tok.aliases->end(), n)
                            != tok.aliases->end();
   };
   str key;
   str text;
-  if (auto it = mAliases->regular.find(name);
-      it != mAliases->regular.end() and (cmdpos or it->second.global)
+  bool blank_end = false;   // the alias's own text ends in a space
+  if (auto it = mAliases->regular.find(str(name));
+      it != mAliases->regular.end() and (cmdpos or after_blank or it->second.global)
       and not in_use(name)) {
-    key  = name;
-    text = it->second.text;
+    key       = name;
+    text      = it->second.text;
+    blank_end = text.ends_with(' ');
   } else if (cmdpos and not mAliases->suffix.empty()) {
     // `file.ext` runs as `text file.ext`.
     s::size_t slash = name.rfind('/');
     s::size_t dot   = name.rfind('.');
-    if (dot == str::npos or dot == 0 or (slash != str::npos and dot < slash + 2)
+    if (dot == strv::npos or dot == 0 or (slash != strv::npos and dot < slash + 2)
         or dot + 1 == name.size())
       return false;
-    auto sfx = mAliases->suffix.find(name.substr(dot + 1));
-    if (sfx == mAliases->suffix.end() or in_use("." + sfx->first)) return false;
-    key  = "." + sfx->first;
-    text = sfx->second + " " + name;
+    auto sfx = mAliases->suffix.find(str(name.substr(dot + 1)));
+    if (sfx == mAliases->suffix.end() or in_use(suffix_alias_key(sfx->first))) return false;
+    key       = suffix_alias_key(sfx->first);
+    text      = sfx->second + " " + str(name);
+    blank_end = sfx->second.ends_with(' ');
   } else {
     return false;
   }
   auto names = s::make_shared<vec<str>>(tok.aliases ? *tok.aliases : vec<str>{});
   names->push_back(s::move(key));
-  // A space after the text keeps the alias's last word apart from what
-  // follows it, as zsh's input stack does.
-  bool blank_end = not text.empty() and (text.back() == ' ' or text.back() == '\t');
+  // (A word expanded after an alias ending in a space passes that on to
+  // its text's first word.)
+  bool keep_blank = after_blank or (cmdpos and tok.after_alias_blank);
   mLex.consume();
-  mLex.push_alias(blank_end ? text : text + " ", s::move(names));
+  if (inout) mLex.consume();   // the `)`
+  mLex.push_back_text(s::move(brace_rest));
+  mLex.push_alias(s::move(text), s::move(names), blank_end, keep_blank);
   return true;
 }
 
-bool is_incomplete(strv src, bool comments) {
+bool is_incomplete(strv src, bool comments, const AliasTable* aliases,
+                   const OptionState* opts) {
   StringInputSource in{str(src)};
   Lexer lex{in};
+  if (opts) lex.set_options(opts);
   if (comments) lex.push_state(LEX_SKIPCOMMENTS);
   Parser parser{lex, PARSE_MORE};
+  parser.set_aliases(aliases);
   auto prog = parser.parse();
   return lex.incomplete() or (not prog and parser.incomplete());
 }
@@ -393,6 +431,8 @@ bool Parser::par_sublist() {
     // Each element's own cmplx (zsh's par_sublist2), passed on to what
     // encloses it.
     bool outer_cmplx = s::exchange(mCmplx, false);
+    // (An alias for `!`, `coproc` or `time` is expanded before they are.)
+    while (expand_alias(true)) {}
     // `coproc` or `!` (zsh's par_sublist2), not both.
     WordCode flags = eat(TokType::TK_COPROC) ? WC_SUBLIST_COPROC
                    : eat(TokType::TK_BANG)   ? WC_SUBLIST_NOT : 0;
@@ -824,12 +864,18 @@ bool Parser::par_simple() {
   bool nocorrect = false;   // a `nocorrect` was taken
   int  nassign = 0;
   int  nredir  = 0;
+  // The alias the command's words were first read from (zsh's hasalias).
+  auto innermost = [](const LexToken& t) {
+    return t.aliases and not t.aliases->empty() ? t.aliases->back() : str{};
+  };
+  str hasalias;
   for (;;) {
     // After the command word `(` starts a glob group word.
     bool argpos = not words.empty() and not typeset;
     if (argpos) mLex.push_state(static_cast<LexFlags>(mLex.state() | LEX_ARGPAREN));
     const auto& tok = mLex.peek();
     if (argpos) mLex.pop_state();
+    if (hasalias.empty()) hasalias = innermost(tok);
     // Redirections may come before a compound command (zsh's par_cmd):
     // `>f { cmd }`, `2>/dev/null if …`; they stay in front of it.
     if (words.empty() and not typeset and nassign == 0 and not nocorrect and nredir > 0) {
@@ -866,7 +912,7 @@ bool Parser::par_simple() {
     }
     // Aliases: the command word (after any assignments), a word after an
     // alias ending in a blank, and global aliases anywhere.
-    bool cmdpos = words.empty() or (tok.after_alias_blank and not typeset);
+    bool after_blank = tok.after_alias_blank and not typeset;
     // `nocorrect` is a reserved word before the command word, any number
     // of times and among the assignments, as zsh's par_simple takes it.
     if (words.empty() and not typeset and tok.type == TokType::TK_WORD
@@ -876,7 +922,7 @@ bool Parser::par_simple() {
       mCmplx = true;
       continue;
     }
-    if (expand_alias(cmdpos)) continue;
+    if (expand_alias(words.empty(), after_blank)) continue;
     // `always` is no reserved word in zsh (par_subsh looks for the
     // string): a command word too.
     // Nor is `time` inside a `time` (mInTime).
@@ -931,6 +977,16 @@ bool Parser::par_simple() {
   // emitted so far: the words come at the end).
   if (at(TokType::TK_LPAREN) and not words.empty() and not typeset and nassign == 0
       and (mLex.peek().inout or not mLex.option(OPT_SHGLOB))) {
+    // Without ALIAS_FUNC_DEF a name from an alias can't be defined unless
+    // the `()` is the alias's too (zsh's par_simple).
+    if (not hasalias.empty() and mLex.option(OPT_EXEC) and not mLex.option(OPT_ALIASFUNCDEF)
+        and hasalias != innermost(mLex.peek())) {
+      // (A suffix alias is named by its suffix.)
+      strv shown = hasalias;
+      if (shown.starts_with(SUFFIX_KEY_MARK)) shown.remove_prefix(1);
+      error("defining function based on alias `" + str(shown) + "'\nparse error near `()'");
+      return false;
+    }
     mLex.consume();
     if (not expect(TokType::TK_RPAREN)) return false;
     mCmplx = entry_cmplx or nocorrect or nredir > 0;   // zsh's par_simple: *cmplx = c

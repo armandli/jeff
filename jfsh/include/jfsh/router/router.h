@@ -66,7 +66,9 @@ struct JevConfig {
 struct Router {
   Router() : mModel(s::make_unique<HeuristicRouter>()) {}
 
-  RouterDecision classify(strv line);
+  // `parses`: the shell's own parser read the line, with its aliases
+  // (which the heuristic's `zsh -n` lacks): for the heuristic, shell.
+  RouterDecision classify(strv line, bool parses = false);
 
   void set_bypass(bool on)  noexcept { mBypass = on; }
   bool is_bypass()    const noexcept { return mBypass; }

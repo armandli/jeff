@@ -33,6 +33,7 @@
 #endif
 
 #include <jfsh/core/aliases.h>
+#include <jfsh/core/locale.h>
 #include <jfsh/exec/executor.h>
 
 // zsh/langinfo: `$langinfo`, nl_langinfo(3) by item name, as zsh's
@@ -61,29 +62,13 @@ constexpr Item ITEMS[] = {
 #undef X
 };
 
-str param_text(const ParamTable& params, const char* name) {
-  auto p = params.lookup(name);
-  return p and p->get().is_set() ? p->get().scalar() : str{};
-}
-
-// One item.  RADIXCHAR and THOUSEP come from the LC_NUMERIC locale the
-// parameters give (zsh's own LC_NUMERIC), through a locale object, since
-// jfsh keeps the global one at C for its number formatting.
-const char* item_text(const ParamTable& params, nl_item code) {
+// One item.  RADIXCHAR and THOUSEP come from zsh's own LC_NUMERIC,
+// through a locale object, since jfsh keeps the global one at C for its
+// number formatting.
+const char* item_text(nl_item code) {
   if (code != RADIXCHAR and code != THOUSEP) return ::nl_langinfo(code);
-  str want = param_text(params, "LC_ALL");
-  if (want.empty()) want = param_text(params, "LC_NUMERIC");
-  if (want.empty()) want = param_text(params, "LANG");
-  static str cached_name;
-  static locale_t cached = nullptr;
-  if (not cached or want != cached_name) {
-    locale_t loc = ::newlocale(LC_NUMERIC_MASK, want.c_str(), nullptr);
-    if (not loc) return ::nl_langinfo(code);
-    if (cached) ::freelocale(cached);
-    cached = loc;
-    cached_name = want;
-  }
-  return ::nl_langinfo_l(code, cached);
+  locale_t loc = numeric_locale();
+  return loc ? ::nl_langinfo_l(code, loc) : ::nl_langinfo(code);
 }
 
 }  // namespace
@@ -95,17 +80,16 @@ void register_langinfo_module(ModuleManager& mm) {
     Param& p = ctx.params.assign("langinfo", umap<str, str>{},
                                  PM_HASH | PM_SPECIAL | PM_HIDE | PM_HIDEVAL);
     p.handlers = s::make_unique<ParamHandlers>();
-    ParamTable* params = &ctx.params;
-    p.handlers->get_hash = [params] {
+    p.handlers->get_hash = [] {
       umap<str, str> h;
       for (const auto& e : ITEMS)
-        if (const char* v = item_text(*params, e.code)) h[e.name] = v;
+        if (const char* v = item_text(e.code)) h[e.name] = v;
       return h;
     };
-    p.handlers->get_elem = [params](const str& key) -> opt<str> {
+    p.handlers->get_elem = [](const str& key) -> opt<str> {
       for (const auto& e : ITEMS)
         if (key == e.name)
-          if (const char* v = item_text(*params, e.code)) return str(v);
+          if (const char* v = item_text(e.code)) return str(v);
       return s::nullopt;
     };
     p.handlers->set_hash      = [](umap<str, str>) {};

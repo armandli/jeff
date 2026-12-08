@@ -114,7 +114,8 @@ struct LexInput : InputSource {
   // not read again (alias text has no position of its own).
   s::size_t pos() const noexcept override;
 
-  void push(str text, sptr<const vec<str>> names);
+  // `blank_end`: once read past, the next word is an alias candidate.
+  void push(str text, sptr<const vec<str>> names, bool alias = true, bool blank_end = false);
   // Puts back text the lexer read ahead; unlike an alias's text, a blank
   // at its end doesn't make the next word an alias candidate.
   void push_back_text(str text);
@@ -122,6 +123,8 @@ struct LexInput : InputSource {
   const sptr<const vec<str>>& current_aliases() const noexcept;
   // An alias text ending in a blank was read past since the last call.
   bool take_blank_flag() noexcept { return s::exchange(mBlankDone, false); }
+  // The next word read is an alias candidate, as after such a text.
+  void set_blank_flag() noexcept { mBlankDone = true; }
   // The last character read came from an alias's text, not the source.
   bool in_alias() const noexcept { return mInAlias; }
 
@@ -131,6 +134,9 @@ private:
     s::size_t            pos = 0;
     sptr<const vec<str>> names;
     bool                 alias = true;
+    // Read past, it makes the next word an alias candidate (zsh's
+    // inpoptop: the alias's own text ends in a space).
+    bool                 blank_end = false;
   };
   // Where recent characters came from (input or alias text), for unget:
   // a ring of the last SIZE.  Text read ahead further than a character or
@@ -220,9 +226,20 @@ struct Lexer {
 
   // Reads `text` before the rest of the input: the expansion of alias
   // `names.back()`, with `names` the aliases being expanded, which don't
-  // expand again inside it.  Nothing may be peeked.
-  void push_alias(str text, sptr<const vec<str>> names) {
-    mSrc.push(s::move(text), s::move(names));
+  // expand again inside it.  Nothing may be peeked.  Unless a blank
+  // follows in the input, a space after the text keeps its last word apart
+  // from what follows; that space, unlike one ending the text, doesn't
+  // make the next word an alias candidate (zsh's checkalias and inpoptop);
+  // `blank_end` (the alias's text ends in a space) does.  `keep_blank`:
+  // the word expanded was a candidate for following such a text, and so
+  // is the text's first word (zsh resets inalmore only for a word not
+  // expanded).
+  void push_alias(str text, sptr<const vec<str>> names, bool blank_end, bool keep_blank) {
+    int c = mSrc.next_char();
+    mSrc.unget(c);
+    if (c != -1 and c != ' ' and c != '\t') mSrc.push(" ", names, false);
+    mSrc.push(s::move(text), s::move(names), true, blank_end);
+    if (keep_blank) mSrc.set_blank_flag();
   }
 
   // After a `((` token (and with nothing peeked past it): the raw text up

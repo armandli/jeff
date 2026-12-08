@@ -33,6 +33,7 @@
 #include <cctype>
 #include <cerrno>
 #include <cinttypes>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -45,6 +46,7 @@
 #include <jfsh/builtins/math.h>
 #include <jfsh/builtins/util.h>
 #include <jfsh/core/aliases.h>
+#include <jfsh/core/locale.h>
 #include <jfsh/core/utf8.h>
 #include <jfsh/core/warn.h>
 #include <jfsh/editor/zle.h>
@@ -86,6 +88,9 @@ enum EscFlags : unsigned {
   ESC_OCTAL = 1,   // GETKEY_OCTAL_ESC: \NNN (and \0NN) without a leading 0
   ESC_C     = 2,   // GETKEY_BACKSLASH_C: \c ends the output
   ESC_EMACS = 4,   // GETKEY_EMACS: \E, \M-, \C-; other escapes drop the `\`
+  // GETKEY_PRINTF_PERCENT: a `%` from an octal or hex escape is doubled
+  // (a printf format's literal one).
+  ESC_PERCENT = 8,
 };
 constexpr unsigned ESC_ECHO       = ESC_C;
 constexpr unsigned ESC_PRINT      = ESC_OCTAL | ESC_C | ESC_EMACS;
@@ -158,6 +163,7 @@ str unescape(strv s, unsigned how, bool& stop) {
               v = v * (hex ? 16 : 8) + d;
             }
             out += static_cast<char>(v & 0xff);
+            if ((how & ESC_PERCENT) and out.back() == '%') out += '%';
             i = k - 1;
           } else {
             if (not emacs and e != '\\') out += '\\';
@@ -223,23 +229,6 @@ int emit(strv cmd, int fd, strv data, ExecContext& ctx) {
 
 // ---- printf -----------------------------------------------------------------
 
-namespace {
-
-// `v` formatted by the printf directive `spec`, added to `out`, as long as
-// it comes (zsh prints with the C library's own printf: no width is too
-// large but one it refuses, which prints nothing).
-template <typename T>
-void append_formatted(str& out, const str& spec, T v) {
-  int n = s::snprintf(nullptr, 0, spec.c_str(), v);
-  if (n <= 0) return;
-  s::size_t at = out.size();
-  out.resize(at + static_cast<s::size_t>(n) + 1);
-  s::snprintf(out.data() + at, static_cast<s::size_t>(n) + 1, spec.c_str(), v);
-  out.resize(at + static_cast<s::size_t>(n));
-}
-
-}  // namespace
-
 // zsh's addunprintable: the bytes of a character that can't be shown,
 // as $'…' escapes.
 void add_unprintable(str& out, strv bytes, strv rest) {
@@ -301,35 +290,75 @@ str backslash_quote(strv s, const OptionState& opts) {
   return out;
 }
 
-struct Printf {
-  strv              cmd;
-  const vec<str>&   args;
-  s::size_t         next;          // next argument to take
-  s::size_t         max_used = 0;  // for %N$ arguments
-  ExecContext&      ctx;
-  int               rc = 0;
-  bool              stop = false;  // \c in %b
-
-  opt<str> take(opt<s::size_t> pos) {
-    s::size_t at = pos ? next_base + *pos - 1 : next++;
-    if (pos) max_used = s::max(max_used, *pos);
-    if (at < args.size()) return args[at];
-    return s::nullopt;
+// zsh's zstrtoul_underscore: an unsigned constant, `0x`, `0b` (and under
+// OCTAL_ZEROES `0`) giving the base, with `_` anywhere among the digits.
+opt<unsigned long long> unsigned_constant(strv s, bool octal_zeroes) {
+  s::size_t i = 0;
+  if (i < s.size() and s[i] == '+') ++i;
+  unsigned base = 10;
+  if (i < s.size() and s[i] == '0') {
+    ++i;
+    char b = i < s.size() ? s[i] : '\0';
+    if (b == 'x' or b == 'X')      base = 16, ++i;
+    else if (b == 'b' or b == 'B') base = 2, ++i;
+    else if (octal_zeroes)         base = 8;
   }
-  s::size_t next_base = 0;
+  unsigned long long calc = 0;
+  for (; i < s.size(); ++i) {
+    char c = s[i];
+    if (c == '_') continue;
+    int d = hex_value(c);
+    if (d < 0 or static_cast<unsigned>(d) >= base) break;
+    unsigned long long next = calc * base + static_cast<unsigned>(d);
+    if (next < calc) return s::nullopt;
+    calc = next;
+  }
+  if (i < s.size()) return s::nullopt;
+  return calc;
+}
 
-  // A numeric argument: `'c` gives the character's code, anything else is
-  // an arithmetic expression.
-  MathNum number(const opt<str>& a) {
-    if (not a or a->empty()) return MathNum::of(s::int64_t{0});
-    if ((*a)[0] == '\'' or (*a)[0] == '"') {
-      if (a->size() < 2) return MathNum::of(s::int64_t{0});
-      return MathNum::of(static_cast<s::int64_t>(static_cast<unsigned char>((*a)[1])));
-    }
-    auto v = math_eval(*a, ctx.params, math_options(ctx),
-                       &ctx.modules.math_funcs());
+// zsh's LC_NUMERIC in force for this thread while it lives (read each
+// time: a math function an argument calls may assign it).
+struct NumericLocale {
+  NumericLocale() {
+    if (locale_t loc = numeric_locale()) mOld = ::uselocale(loc);
+  }
+  ~NumericLocale() {
+    if (mOld) ::uselocale(mOld);
+  }
+  NumericLocale(const NumericLocale&) = delete;
+  NumericLocale& operator=(const NumericLocale&) = delete;
+
+private:
+  locale_t mOld = nullptr;
+};
+
+// A number read from a printf format, and where reading stopped.
+struct FormatNumber {
+  unsigned long value;
+  s::size_t     next;
+};
+
+// The printf engine, ported from bin_print's printf-style output: the
+// format (its escapes read already) runs over the arguments, and again
+// while any are left.  `%N$` takes argument N of those its pass started
+// at, `*` and `*N$` a width or precision; a pass after a `%N$` starts
+// past the highest argument used.
+struct Printf {
+  strv            cmd;
+  const vec<str>& args;
+  ExecContext&    ctx;
+  str&            out;
+  s::size_t       out_base;   // where this printf's output starts in out
+  int             rc = 0;
+
+  s::size_t count() const noexcept { return out.size() - out_base; }
+
+  // zsh's mathevali or matheval: an error is the shell's (zerr), the
+  // value 0 and the status 1.
+  MathNum math(const str& a) {
+    auto v = math_eval(a, ctx.params, math_options(ctx), &ctx.modules.math_funcs());
     if (not v) {
-      // zsh's matheval reports it as a shell error, not printf's.
       zwarn(v.error().message);
       rc = 1;
       return MathNum::of(s::int64_t{0});
@@ -337,159 +366,312 @@ struct Printf {
     return *v;
   }
 
-  // One pass over the format; returns the output.
-  str run(strv fmt, bool& used_args) {
-    str out;
-    s::size_t start_next = next;
-    for (s::size_t i = 0; i < fmt.size() and not stop; ++i) {
-      char c = fmt[i];
-      if (c == '\\') {
-        s::size_t j = i + 1;
-        // Gather the escape and pass it to unescape.
-        if (j < fmt.size()) {
-          s::size_t end = j + 1;
-          if (fmt[j] == 'x') { while (end < fmt.size() and end < j + 3 and hex_value(fmt[end]) >= 0) ++end; }
-          else if (fmt[j] == 'u') { while (end < fmt.size() and end < j + 5 and hex_value(fmt[end]) >= 0) ++end; }
-          else if (fmt[j] == 'U') { while (end < fmt.size() and end < j + 9 and hex_value(fmt[end]) >= 0) ++end; }
-          else if (fmt[j] >= '0' and fmt[j] <= '7') {
-            while (end < fmt.size() and end < j + 3 and fmt[end] >= '0' and fmt[end] <= '7') ++end;
-          }
-          bool st = false;
-          out += unescape(fmt.substr(i, end - i), ESC_PRINTF_FMT, st);
-          if (st) { stop = true; break; }
-          i = end - 1;
-        } else {
-          out += '\\';
-        }
-        continue;
-      }
-      if (c != '%') { out += c; continue; }
-      if (i + 1 < fmt.size() and fmt[i + 1] == '%') { out += '%'; ++i; continue; }
-      // %[N$][flags][width][.prec]conv
-      s::size_t j = i + 1;
-      opt<s::size_t> pos;
-      {
-        s::size_t k = j;
-        while (k < fmt.size() and s::isdigit(static_cast<unsigned char>(fmt[k]))) ++k;
-        if (k > j and fmt[j] != '0' and k < fmt.size() and fmt[k] == '$') {
-          pos = s::strtoul(str(fmt.substr(j, k - j)).c_str(), nullptr, 10);
-          j = k + 1;
-          if (*pos == 0 or *pos > args.size() - next_base) {
-            builtin_error(cmd, s::to_string(*pos) + ": argument specifier out of range");
-            rc = 1;
-            return out;
-          }
-        }
-      }
-      str spec = "%";
-      while (j < fmt.size() and strv("-+ #0").find(fmt[j]) != strv::npos) spec += fmt[j++];
-      auto star = [&]() {
-        auto v = number(take(s::nullopt));
-        spec += s::to_string(v.as_int());
-      };
-      if (j < fmt.size() and fmt[j] == '*') { star(); ++j; }
-      else while (j < fmt.size() and s::isdigit(static_cast<unsigned char>(fmt[j]))) spec += fmt[j++];
-      if (j < fmt.size() and fmt[j] == '.') {
-        spec += fmt[j++];
-        if (j < fmt.size() and fmt[j] == '*') { star(); ++j; }
-        else while (j < fmt.size() and s::isdigit(static_cast<unsigned char>(fmt[j]))) spec += fmt[j++];
-      }
-      // One length modifier means nothing here (a second is invalid).
-      if (j < fmt.size() and strv("hlL").find(fmt[j]) != strv::npos) ++j;
-      // The directive as zsh's message shows it: up to the bad character.
-      s::size_t start = i;
-      auto invalid = [&] {
-        builtin_error(cmd, str(fmt.substr(start, j < fmt.size() ? j - start + 1 : str::npos))
-                               + ": invalid directive");
-        rc = 1;
-        return out;
-      };
-      if (j >= fmt.size()) return invalid();
-      char conv = fmt[j];
-      i = j;
-      switch (conv) {
-        case 's': case 'b': case 'q': {
-          auto a = take(pos);
-          str v = a ? *a : str{};
-          if (conv == 'b') {
-            bool st = false;
-            v = unescape(v, ESC_PRINTF_ARG, st);
-            if (st) stop = true;
-          } else if (conv == 'q' and a) {
-            // (No argument left: nothing, not `''`; zsh's quotestring of
-            // a null curarg.)
-            v = backslash_quote(v, ctx.opts);
-          }
-          // Width and precision by hand, in characters, as zsh counts
-          // them (mbrlen): values may be any length.
-          bool left = spec.find('-') != str::npos;
-          s::size_t dot = spec.find('.');
-          str width_text = spec.substr(1, dot == str::npos ? str::npos : dot - 1);
-          width_text.erase(0, width_text.find_first_not_of("-+ #0"));
-          long width = width_text.empty() ? 0 : s::strtol(width_text.c_str(), nullptr, 10);
-          if (width < 0) { left = true; width = -width; }
-          long prec = dot == str::npos ? -1 : s::strtol(spec.c_str() + dot + 1, nullptr, 10);
-          s::size_t chars = 0, at = 0;
-          while (at < v.size() and static_cast<long>(chars) != prec) {
-            s::size_t len;
-            utf8_decode(v, at, len);
-            at += len;
-            ++chars;
-          }
-          v.resize(at);
-          s::size_t pad = static_cast<s::size_t>(width) > chars
-                        ? static_cast<s::size_t>(width) - chars : 0;
-          if (left) out += v + str(pad, ' ');
-          else      out += str(pad, ' ') + v;
-          break;
-        }
-        case 'c': {
-          // The first byte, or NUL without one, as zsh's print_val.
-          auto a = take(pos);
-          spec += 'c';
-          append_formatted(out, spec, a and not a->empty() ? (*a)[0] : '\0');
-          break;
-        }
-        case 'd': case 'i': {
-          spec += "lld";
-          append_formatted(out, spec, static_cast<long long>(number(take(pos)).as_int()));
-          break;
-        }
-        case 'o': case 'u': case 'x': case 'X': {
-          spec += "ll";
-          spec += conv;
-          append_formatted(out, spec, static_cast<unsigned long long>(number(take(pos)).as_int()));
-          break;
-        }
-        case 'e': case 'E': case 'f': case 'g': case 'G': {
-          spec += conv;
-          append_formatted(out, spec, number(take(pos)).as_float());
-          break;
-        }
-        default:
-          return invalid();
-      }
+  // C's printf with `spec` (a `*` width, and a `.*` precision when `prec`
+  // is one); a conversion it refuses prints nothing.
+  // (In zsh's LC_NUMERIC: the radix and `'`'s grouping are the locale's.)
+  template <typename T>
+  void put(const str& spec, int width, int prec, T v) {
+    NumericLocale in;
+    auto print = [&](char* buf, s::size_t size) {
+      return prec >= 0 ? s::snprintf(buf, size, spec.c_str(), width, prec, v)
+                       : s::snprintf(buf, size, spec.c_str(), width, v);
+    };
+    // (Most fit a small buffer: one call.)
+    char small[64];
+    int n = print(small, sizeof small);
+    if (n <= 0) return;
+    if (static_cast<s::size_t>(n) < sizeof small) {
+      out.append(small, static_cast<s::size_t>(n));
+      return;
     }
-    used_args = next > start_next or max_used > 0;
-    return out;
+    s::size_t at = out.size();
+    out.resize(at + static_cast<s::size_t>(n) + 1);
+    print(out.data() + at, static_cast<s::size_t>(n) + 1);
+    out.resize(at + static_cast<s::size_t>(n));
+  }
+
+  // %n's setiparam: a new name becomes an integer, an existing one is
+  // assigned the number.
+  void set_count(const str& name, s::int64_t v) {
+    bool exists = ctx.params.lookup(name).has_value();
+    if (not ctx.executor->assign_var(name, s::to_string(v)) or exists) return;
+    if (auto p = ctx.params.lookup(name)) p->get().set(v);
+  }
+
+  // Runs `fmt` (`trunc`: it ended at a \c, so it runs once, as without
+  // `reuse`).  `splits` gets where each pass after the first starts in the
+  // output (print -v into an array).
+  // False when an error stopped it.
+  bool run(const str& fmt, bool trunc, bool reuse, vec<s::size_t>* splits) {
+    s::size_t flen = fmt.size();
+    // (zsh reads the format as a C string: a NUL after a `%` ends it.)
+    auto ch = [&](s::size_t k) { return k < fmt.size() ? fmt[k] : '\0'; };
+    auto digit = [&](s::size_t k) { return s::isdigit(static_cast<unsigned char>(ch(k))) != 0; };
+    // The number at k as zsh's strtoul(…, 0) reads it (`010` is octal).
+    auto number_at = [&](s::size_t k) {
+      char* end = nullptr;
+      unsigned long n = s::strtoul(fmt.c_str() + k, &end, 0);
+      return FormatNumber{n, static_cast<s::size_t>(end - fmt.c_str())};
+    };
+    s::size_t first = 0, argp = 0, maxarg = 0, argc = args.size();
+    // `N$` at k: N, `next` past the `$`; nullopt without one.
+    auto arg_number = [&](s::size_t k) -> opt<FormatNumber> {
+      FormatNumber n = number_at(k);
+      if (ch(n.next) != '$') return s::nullopt;
+      return FormatNumber{n.value, n.next + 1};
+    };
+    auto in_range = [&](unsigned long n) {
+      if (n == 0 or n > argc) {
+        builtin_error(cmd, s::to_string(n) + ": argument specifier out of range");
+        rc = 1;
+        return false;
+      }
+      maxarg = s::max<s::size_t>(maxarg, n);
+      return true;
+    };
+    do {
+      s::size_t rcount = count();
+      if (argp > 0 and splits) splits->push_back(count());
+      if (maxarg) {
+        first += maxarg;
+        argc -= maxarg;
+        maxarg = 0;
+      }
+      for (s::size_t c = 0; c < flen; ++c) {
+        if (fmt[c] != '%') {
+          out += fmt[c];
+          continue;
+        }
+        s::size_t start = c++;
+        if (ch(c) == '%') {
+          out += '%';
+          continue;
+        }
+        int type = 0, prec = -1, width = 0;
+        const str* curarg = nullptr;
+        if (ch(c) >= '1' and ch(c) <= '9') {
+          if (auto n = arg_number(c)) {
+            if (not in_range(n->value)) return false;
+            curarg = &args[first + n->value - 1];
+            c = n->next;
+          }
+        }
+        // One of each flag (zsh's spec has room for no more).
+        str spec = "%";
+        for (char f = ch(c); f and strv("'0+- #").find(f) != strv::npos; f = ch(++c))
+          if (spec.find(f) == str::npos) spec += f;
+        // After a `*`, `N$` or nothing: a width or precision from argument
+        // N or the next one (`none` without one), after which arguments
+        // are taken from there; nullopt for N out of range.
+        auto star = [&](int none) -> opt<int> {
+          if (digit(c))
+            if (auto n = arg_number(c)) {
+              if (not in_range(n->value)) return s::nullopt;
+              argp = first + n->value - 1;
+              c = n->next;
+            }
+          if (argp >= args.size()) return none;
+          return static_cast<int>(math(args[argp++]).as_int());
+        };
+        if (digit(c)) {
+          FormatNumber n = number_at(c);
+          width = static_cast<int>(n.value);
+          c = n.next;
+        } else if (ch(c) == '*') {
+          ++c;
+          auto v = star(width);
+          if (not v) return false;
+          width = *v;
+        }
+        spec += '*';
+        if (ch(c) == '.') {
+          ++c;
+          if (ch(c) == '*') {
+            ++c;
+            auto v = star(prec);
+            if (not v) return false;
+            prec = *v;
+          } else if (digit(c)) {
+            FormatNumber n = number_at(c);
+            prec = static_cast<int>(n.value);
+            c = n.next;
+          } else {
+            prec = 0;
+          }
+          if (prec >= 0) spec += ".*";
+        }
+        // A size modifier means nothing.
+        if (ch(c) == 'l' or ch(c) == 'L' or ch(c) == 'h') ++c;
+        if (not curarg and argp < args.size()) curarg = &args[argp++];
+        char conv = ch(c);
+        int first_byte = curarg and not curarg->empty() ? (*curarg)[0] : '\0';
+        switch (conv) {
+          case 'c':
+            spec += 'c';
+            put(spec, width, prec, first_byte);
+
+          break; case 's': case 'b':
+            if (curarg) {
+              bool stop = false;
+              str b = conv == 'b' ? unescape(*curarg, ESC_PRINTF_ARG, stop) : *curarg;
+              put_string(b, width, prec, spec.find('-') != str::npos);
+              // A \c in %b's argument ends the format after it.
+              if (stop) {
+                flen = c + 1;
+                trunc = true;
+              }
+            } else if (width) {
+              out.append(static_cast<s::size_t>(s::abs(width)), ' ');
+            }
+
+          break; case 'q': {
+            // (No argument: nothing, not `''`.)
+            str q = curarg ? backslash_quote(*curarg, ctx.opts) : str{};
+            spec += 's';
+            put(spec, width, prec, q.c_str());
+          }
+
+          break; case 'd': case 'i':                               type = 1;
+          break; case 'e': case 'E': case 'f': case 'g': case 'G': type = 2;
+          break; case 'o': case 'u': case 'x': case 'X':           type = 3;
+
+          break; case 'n':
+            if (curarg) set_count(*curarg, static_cast<s::int64_t>(count() - rcount));
+
+          break; default: {
+            // The directive up to the bad character (a NUL ends it).
+            str d(fmt.substr(start, c - start + (conv ? 1 : 0)));
+            d.resize(s::min(d.size(), d.find('\0')));
+            builtin_error(cmd, d + ": invalid directive");
+            rc = 1;
+            return false;
+          }
+        }
+        if (type) put_number(type, conv, spec, width, prec, curarg);
+        if (maxarg and argp - first > maxarg) maxarg = argp - first;
+      }
+      if (maxarg) argp = first + maxarg;
+    } while (argp < args.size() and argp != first and not trunc and reuse);
+    return true;
+  }
+
+  // %s and %b: the width and precision count characters (zsh's mbrlen),
+  // and from an invalid one on each byte is one.
+  void put_string(strv b, int width, int prec, bool left) {
+    s::size_t bytes = b.size(), chars = 0;
+    bool mb = ctx.opts.multibyte();
+    for (s::size_t at = 0; at < b.size(); ++chars) {
+      if (static_cast<long>(chars) == prec) {
+        bytes = at;
+        break;
+      }
+      s::size_t len = 1;
+      if (mb) {
+        utf8_decode(b, at, len);
+        if (len == 1 and static_cast<unsigned char>(b[at]) >= 0x80) {
+          chars += b.size() - at;
+          break;
+        }
+      }
+      at += len;
+    }
+    long w = width > 0 and left ? -width : width;
+    long n = static_cast<long>(chars);
+    if (w > 0 and n < w) out.append(static_cast<s::size_t>(w - n), ' ');
+    out.append(b.substr(0, bytes));
+    if (w < 0 and n < -w) out.append(static_cast<s::size_t>(-w - n), ' ');
+  }
+
+  // %d and %i (type 1), the floating-point conversions (2) and the
+  // unsigned ones (3).
+  void put_number(int type, char conv, str spec, int width, int prec, const str* arg) {
+    if (arg and not arg->empty() and ((*arg)[0] == '\'' or (*arg)[0] == '"')) {
+      // A quote: the code of the character after it, as an int.
+      long cc = 0;
+      if (arg->size() > 1) {
+        s::size_t len = 1;
+        cc = ctx.opts.multibyte() ? static_cast<long>(utf8_decode(*arg, 1, len))
+                                  : static_cast<unsigned char>((*arg)[1]);
+      }
+      spec += conv;
+      if (type == 2) put(spec, width, prec, static_cast<double>(cc));
+      else           put(spec, width, prec, static_cast<int>(cc));
+      return;
+    }
+    if (type == 2) {
+      // A floating-point constant as strtod reads it (`inf`, `NaN`), else
+      // an expression; Inf and NaN in one form, without the width.
+      double d = 0;
+      if (arg) {
+        char* end = nullptr;
+        bool constant;
+        {
+          NumericLocale in;
+          d = s::strtod(arg->c_str(), &end);
+          constant = *end == '\0';
+        }
+        if (not constant) d = math(*arg).as_float();
+      }
+      if (s::isnan(d))      out += "nan";
+      else if (s::isinf(d)) out += d < 0 ? "-inf" : "inf";
+      else                  put(spec + conv, width, prec, d);
+      return;
+    }
+    spec += "ll";
+    spec += conv;
+    if (type == 1) {
+      put(spec, width, prec, static_cast<long long>(arg ? math(*arg).as_int() : 0));
+      return;
+    }
+    unsigned long long u = 0;
+    if (arg) {
+      auto v = unsigned_constant(*arg, ctx.opts.get(OPT_OCTALZEROES));
+      u = v ? *v : static_cast<unsigned long long>(math(*arg).as_int());
+    }
+    put(spec, width, prec, u);
   }
 };
 
-// Runs printf's format over `args[first…]`, reusing it while arguments
-// remain.
-int do_printf(strv cmd, strv fmt, const vec<str>& args, s::size_t first,
-              ExecContext& ctx, str& out) {
-  Printf p{cmd, args, first, 0, ctx};
-  for (;;) {
-    p.next_base = p.next;
-    p.max_used = 0;
-    bool used = false;
-    out += p.run(fmt, used);
-    if (p.stop or p.rc) break;
-    if (p.max_used) p.next = s::max(p.next, p.next_base + p.max_used);
-    if (not used or p.next >= args.size()) break;
+// Runs printf's format over `args` into `out` (see Printf): its status,
+// and whether it stopped at an error, which keeps print -v, -s and -z from
+// storing the output.  The format's escapes are read first (a \c ends it,
+// and it runs once); an octal or hex escape making a `%` makes a literal
+// one.
+struct PrintfResult {
+  int  rc      = 0;
+  bool stopped = false;
+};
+PrintfResult do_printf(strv cmd, strv fmt, const vec<str>& args, ExecContext& ctx, str& out,
+                       bool reuse = true, vec<s::size_t>* splits = nullptr) {
+  bool trunc = false;
+  str f = unescape(fmt, ESC_PRINTF_FMT | ESC_PERCENT, trunc);
+  Printf p{cmd, args, ctx, out, out.size()};
+  bool done = p.run(f, trunc, reuse, splits);
+  return {p.rc, not done};
+}
+
+// printf's output for -v: into an array `name` (one element a pass of
+// the format, at `splits`), else as a scalar.  A name that isn't one ends
+// the command line, the status kept, as zsh's setsparam.
+void assign_output(ExecContext& ctx, const str& name, str out, const vec<s::size_t>& splits) {
+  if (splits.empty()) {
+    (void)ctx.executor->assign_var(name, s::move(out));
+    return;
   }
-  return p.rc;
+  vec<str> elems;
+  s::size_t at = 0;
+  for (s::size_t end : splits) {
+    elems.push_back(out.substr(at, end - at));
+    at = end;
+  }
+  elems.push_back(out.substr(at));
+  (void)ctx.executor->assign_array_var(name, s::move(elems));
+}
+
+// Whether -v's `name` is an array now (zsh's visarr).
+bool names_array(ExecContext& ctx, const str& name) {
+  auto p = ctx.params.lookup(name);
+  return p and p->get().is_array();
 }
 
 // ---- print columns ------------------------------------------------------------
@@ -646,33 +828,22 @@ int builtin_print(vec<str>& args, ExecContext& ctx) {
     (void)ctx.executor->assign_var(name, s::move(value));
     return 0;
   };
-  if (o.has('m') and not words.empty()) {
+  // -m: the first argument a pattern the others must match.
+  if (o.has('m')) {
+    if (words.empty()) return builtin_error(cmd, "no pattern specified");
     auto pat = CompiledPattern::compile(words[0]);
     vec<str> kept;
     for (s::size_t k = 1; k < words.size(); ++k)
       if (pat.matches(words[k])) kept.push_back(words[k]);
     words = s::move(kept);
   }
-  // -e wins over -r and -R, as in bin_print.
-  bool raw = o.has('r') and not o.has('e');
+  const str* fmt = o.arg('f');
+  // With a format and no arguments left, nothing (bin_print).
+  if (fmt and o.has('m') and words.empty()) return 0;
+  // -e wins over -r and -R, as in bin_print; a format's arguments keep
+  // their escapes.
+  bool raw = fmt or (o.has('r') and not o.has('e'));
   bool stop = false;
-  if (auto* f = o.arg('f')) {
-    str fmt = *f;
-    vec<str> pargs{str(cmd)};
-    pargs.insert(pargs.end(), words.begin(), words.end());
-    str out;
-    int rc = do_printf(cmd, fmt, pargs, 1, ctx, out);
-    if (o.has('z')) {
-      if (ctx.zle) ctx.zle->buffer_stack.push_back(s::move(out));
-      return rc;
-    }
-    if (auto* v = o.arg('v')) {
-      assign(*v, s::move(out));
-      return rc;
-    }
-    int wrc = emit(cmd, fd, out, ctx);
-    return rc ? rc : wrc;
-  }
   for (s::size_t k = 0; k < words.size(); ++k) {
     str& w = words[k];
     if (not raw) w = unescape(w, ESC_PRINT, stop);
@@ -684,6 +855,7 @@ int builtin_print(vec<str>& args, ExecContext& ctx) {
       break;
     }
   }
+  if (fmt and words.empty() and (o.has('o') or o.has('O'))) return 0;
   if (o.has('o') or o.has('O')) {
     bool fold = o.has('i');
     auto less = [fold](const str& a, const str& b) {
@@ -694,6 +866,24 @@ int builtin_print(vec<str>& args, ExecContext& ctx) {
     };
     s::stable_sort(words.begin(), words.end(), less);
     if (o.has('O')) s::reverse(words.begin(), words.end());
+  }
+  if (fmt) {
+    // -r: the format once.
+    str out;
+    vec<s::size_t> splits;
+    const str* var = o.arg('v');
+    bool to_array = var and names_array(ctx, *var);
+    auto r = do_printf(cmd, *fmt, words, ctx, out, not o.has('r'), to_array ? &splits : nullptr);
+    // (-S takes no format: the output goes out, as in zsh.)
+    if (o.has('z') or o.has('s') or var) {
+      if (r.stopped) return r.rc;
+      if (var) assign_output(ctx, *var, s::move(out), splits);
+      else if (o.has('z')) { if (ctx.zle) ctx.zle->buffer_stack.push_back(s::move(out)); }
+      else if (ctx.history) ctx.history->add(out);
+      return r.rc;
+    }
+    int wrc = emit(cmd, fd, out, ctx);
+    return r.rc ? r.rc : wrc;
   }
   // -s/-S: onto the history list instead of output.
   if (o.has('s') or o.has('S')) {
@@ -752,13 +942,16 @@ int builtin_printf(vec<str>& args, ExecContext& ctx) {
   if (i < args.size() and args[i] == "--") ++i;
   if (i >= args.size()) return builtin_error(cmd, "not enough arguments");
   str out;
-  int rc = do_printf(cmd, args[i], args, i + 1, ctx, out);
+  vec<s::size_t> splits;
+  bool to_array = var and names_array(ctx, *var);
+  vec<str> rest(args.begin() + static_cast<s::ptrdiff_t>(i + 1), args.end());
+  auto r = do_printf(cmd, args[i], rest, ctx, out, true, to_array ? &splits : nullptr);
   if (var) {
-    (void)ctx.executor->assign_var(*var, s::move(out));
-    return rc;
+    if (not r.stopped) assign_output(ctx, *var, s::move(out), splits);
+    return r.rc;
   }
   int wrc = emit(cmd, STDOUT_FILENO, out, ctx);
-  return rc ? rc : wrc;
+  return r.rc ? r.rc : wrc;
 }
 
 int builtin_pushln(vec<str>& args, ExecContext& ctx) {

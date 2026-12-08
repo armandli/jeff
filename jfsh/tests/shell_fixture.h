@@ -20,6 +20,7 @@
 
 #include <jfsh/core/aliases.h>
 #include <jfsh/core/jobs.h>
+#include <jfsh/core/locale.h>
 #include <jfsh/core/options.h>
 #include <jfsh/core/param.h>
 #include <jfsh/core/signals.h>
@@ -82,6 +83,7 @@ struct Shell {
   ~Shell() {
     Signals.reset_traps();
     s::setlocale(LC_ALL, saved_locale.c_str());
+    reset_numeric_locale();
   }
 
   // Runs src with fds 1 and 2 captured.  Child processes inherit the

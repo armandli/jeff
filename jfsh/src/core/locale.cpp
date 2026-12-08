@@ -1,6 +1,7 @@
 #include <jfsh/core/locale.h>
 
 #include <clocale>
+#include <cstdlib>
 #include <iterator>
 
 #include <jfsh/core/aliases.h>
@@ -19,12 +20,35 @@ constexpr LocaleName LC_NAMES[] = {
   {"LC_COLLATE", LC_COLLATE}, {"LC_CTYPE", LC_CTYPE}, {"LC_MESSAGES", LC_MESSAGES},
   {"LC_NUMERIC", LC_NUMERIC}, {"LC_TIME", LC_TIME},
 };
-// The categories setlocale(LC_ALL, "") takes from the environment, but
-// LC_NUMERIC (see locale.h).
+// The categories setlocale(LC_ALL, "") takes from the environment
+// (LC_NUMERIC into `numeric`, see locale.h).
 constexpr LocaleName ENV_CATEGORIES[] = {
   {"LC_COLLATE", LC_COLLATE}, {"LC_CTYPE", LC_CTYPE}, {"LC_MESSAGES", LC_MESSAGES},
-  {"LC_MONETARY", LC_MONETARY}, {"LC_TIME", LC_TIME},
+  {"LC_MONETARY", LC_MONETARY}, {"LC_NUMERIC", LC_NUMERIC}, {"LC_TIME", LC_TIME},
 };
+
+// zsh's LC_NUMERIC, kept out of the global locale: made from the process
+// environment ("") at first, then from each name the setters give it.
+struct NumericState {
+  locale_t loc  = nullptr;
+  bool     made = false;
+};
+NumericState& numeric() {
+  static NumericState n;
+  return n;
+}
+
+// setlocale(LC_NUMERIC, name): a name the system doesn't know changes
+// nothing.
+bool set_numeric(const str& name) {
+  locale_t loc = ::newlocale(LC_NUMERIC_MASK, name.c_str(), nullptr);
+  if (not loc) return false;
+  NumericState& n = numeric();
+  if (n.loc) ::freelocale(n.loc);
+  n.loc  = loc;
+  n.made = true;
+  return true;
+}
 
 // zsh's getsparam: the value, or null for an unset parameter.
 opt<str> value_of(ParamTable& params, strv name) {
@@ -53,8 +77,8 @@ str env_value(const ParamTable& params, strv name) {
 }
 
 void set_category(int category, const str& value) {
-  if (category == LC_NUMERIC) return;
-  (void)s::setlocale(category, value.c_str());
+  if (category == LC_NUMERIC) (void)set_numeric(value);
+  else                        (void)s::setlocale(category, value.c_str());
 }
 
 // setlocale(LC_ALL, x).  An empty `x` takes each category from the
@@ -66,6 +90,7 @@ void set_all(ParamTable& params, const str& x) {
     // A name the system doesn't know changes nothing, as setlocale().
     if (not s::setlocale(LC_ALL, x.c_str())) return;
     (void)s::setlocale(LC_NUMERIC, "C");
+    (void)set_numeric(x);
     return;
   }
   str all = env_value(params, "LC_ALL"), lang = env_value(params, "LANG");
@@ -133,6 +158,34 @@ void locale_scope_ended(ParamTable& params) {
   if (str lang = text_of(params, "LANG"); not lang.empty()) setlang(params, lang);
   for (const auto& [name, category] : LC_NAMES)
     if (str v = text_of(params, name); not v.empty()) set_category(category, v);
+}
+
+void reset_numeric_locale() {
+  NumericState& n = numeric();
+  if (n.loc) ::freelocale(n.loc);
+  n = {};
+}
+
+locale_t numeric_locale() {
+  NumericState& n = numeric();
+  if (not n.made) {
+    n.made = true;
+    n.loc  = ::newlocale(LC_NUMERIC_MASK, "", nullptr);
+    // With a name in the environment the system doesn't know: a valid
+    // LC_NUMERIC, else LANG unless LC_ALL is set, else C.  An
+    // approximation: zsh passes each variable through its setter in
+    // environment order, so the order can change its result.
+    auto env = [](const char* var) {
+      const char* v = s::getenv(var);
+      return v ? str(v) : str{};
+    };
+    str numeric = env("LC_NUMERIC"), lang = env("LANG");
+    if (not n.loc and not numeric.empty())
+      n.loc = ::newlocale(LC_NUMERIC_MASK, numeric.c_str(), nullptr);
+    if (not n.loc and env("LC_ALL").empty() and not lang.empty())
+      n.loc = ::newlocale(LC_NUMERIC_MASK, lang.c_str(), nullptr);
+  }
+  return n.loc;
 }
 
 }  // namespace jfsh

@@ -12,6 +12,10 @@
 // stays the C locale jfsh formats and reads numbers in.
 
 #include <cstddef>
+#include <locale.h>
+#if __has_include(<xlocale.h>)
+#include <xlocale.h>
+#endif
 #include <span>
 
 #include <jfsh/core/aliases.h>
@@ -34,6 +38,15 @@ void locale_assigned(ParamTable& params, strv name);
 
 // endparamscope's last step, once a scope with a local of one has ended.
 void locale_scope_ended(ParamTable& params);
+
+// zsh's LC_NUMERIC, which jfsh keeps out of the global locale: the
+// environment's at first, then as LANG, LC_ALL and LC_NUMERIC set it (an
+// empty or unknown name changing nothing, as zsh's setters).  Null when
+// the system has none.
+locale_t numeric_locale();
+// Back to the environment's, as a new shell starts (the in-process test
+// shells, which also restore the global locale).
+void reset_numeric_locale();
 
 }  // namespace jfsh
 

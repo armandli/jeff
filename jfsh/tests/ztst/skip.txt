@@ -30,16 +30,6 @@ A01grammar.ztst | `select' loop | M20: grammar — error output differs
 A01grammar.ztst | comments within $(...) | M20: grammar — output differs
 A01grammar.ztst |  case with no opening parentheses and empty string  | M20: grammar — exit status differs
 A01grammar.ztst | semicolon is equivalent to newline | M20: grammar — exit status differs
-A02alias.ztst | Basic aliasing | M20: aliases — output differs
-A02alias.ztst | Aliasing with a backslash | M20: aliases — output differs
-A02alias.ztst | POSIX_ALIASES option | M20: aliases — output differs
-A02alias.ztst | We can now alias special tokens.  Woo hoo. | M20: aliases — exit status differs
-A02alias.ztst | Aliasing reserved tokens | M20: aliases — output differs
-A02alias.ztst | Global aliasing quotes | M20: aliases — exit status differs
-A02alias.ztst | unalias -as | M20: aliases — output differs
-A02alias.ztst | printing invalid aliases warns | M20: aliases — output differs
-A02alias.ztst | ALIAS_FUNC_DEF off by default. | M20: aliases — exit status differs
-A02alias.ztst | type -w of alias -g | M20: aliases — output differs
 A05execution.ztst | path (3) | M20: execution — exit status differs
 A05execution.ztst | path (4) | M20: execution — exit status differs
 A05execution.ztst | 'wait' exit status and warning for unknown ID | M20: execution — error output differs
@@ -67,20 +57,6 @@ B02typeset.ztst | Make sure +x is honoured when tying a parameter | M20: typeset
 B02typeset.ztst |  readonly/export output for exported+readonly+special when started as sh | M20: typeset — output differs
 B02typeset.ztst |  readonly/export output for exported+readonly+tied+special after switching to sh emulation | M20: typeset — output differs
 B02typeset.ztst |  no array/hash in POSIX export/readonly -p | M20: typeset — exit status differs
-B03print.ztst | reverse argument sorting | M20: print and printf — output differs
-B03print.ztst | test n format specifier | M20: print and printf — output differs
-B03print.ztst | check count of width-specified %b | M20: print and printf — output differs
-B03print.ztst | infinity constants | M20: print and printf — output differs
-B03print.ztst | out of range argument specifier on width | M20: print and printf — error output differs
-B03print.ztst | format not printed if no arguments left after -m removal | M20: print and printf — output differs
-B03print.ztst | %n count zeroed on format reuse | M20: print and printf — output differs
-B03print.ztst | maximal length format specification | M20: print and printf — exit status differs
-B03print.ztst | specify output and precision arguments explicitly | M20: print and printf — exit status differs
-B03print.ztst | reuse of specified arguments  | M20: print and printf — output differs
-B03print.ztst | argument specified for width only | M20: print and printf — exit status differs
-B03print.ztst | argument specified for precision only | M20: print and printf — exit status differs
-B03print.ztst | explicit null after % in format specifier | M20: print and printf — error output differs
-B03print.ztst | printf into an array variable | M20: print and printf — output differs
 C01arith.ztst | Overflow to infinity | M20: arithmetic — output differs
 C01arith.ztst | Non-arithmetic subst with command substitution parse from hell | M20: arithmetic — exit status differs
 C01arith.ztst | Would-be math expansion with extra parenthesis making it a cmd subst | M20: arithmetic — exit status differs
@@ -104,7 +80,6 @@ C04funcdef.ztst | autoload -dX with path | M20: functions and autoload — depen
 C04funcdef.ztst | #45 | M20: functions and autoload — error output differs
 C04funcdef.ztst | functions -c preserves file information | M20: functions and autoload — output differs
 D01prompt.ztst | `%_' prompt escape | M20: prompt expansion — error output differs
-D01prompt.ztst | Dates produced by prompt escapes | M20: prompt expansion — output differs
 D01prompt.ztst | Equivalence of terminal colour settings (foreground colour) | self-skip: zsh 5.9 skips it here too (TERM=dumb has no colours)
 D01prompt.ztst | Equivalence of terminal colour settings (background colour) | self-skip: zsh 5.9 skips it here too (TERM=dumb has no colours)
 D03procsubst.ztst |  Graceful handling of bad substitution in enclosed context | M20: process substitution — error output differs
@@ -120,7 +95,6 @@ D04parameter.ztst | More bourne-shell-compatible nested word-splitting with wild
 D04parameter.ztst | Unsetting and recreation of tied normal parameters | M20: parameter expansion — output differs
 D04parameter.ztst | Bash-style offsets, scalar | M20: parameter expansion — exit status differs
 D04parameter.ztst | Bash-style offsets, quoted array | M20: parameter expansion — output differs
-D04parameter.ztst | Regression test for identifier test | M20: parameter expansion — error output differs
 D04parameter.ztst | Regression test for missing length after offset | M20: parameter expansion — exit status differs
 D04parameter.ztst | Nularg removed from split empty string | M20: parameter expansion — output differs
 D04parameter.ztst | SHLVL appears sensible when about to exit shell | M20: parameter expansion — output differs

@@ -79,8 +79,7 @@ int LexInput::next_char() {
       mFromRaw.push(false);
       return static_cast<unsigned char>(top.text[top.pos++]);
     }
-    char last = top.text.empty() ? '\0' : top.text.back();
-    if (top.alias and (last == ' ' or last == '\t')) mBlankDone = true;
+    if (top.blank_end) mBlankDone = true;
     mPushed.pop_back();
   }
   mInAlias = false;
@@ -112,8 +111,8 @@ s::size_t LexInput::pos() const noexcept {
   return raw >= unread ? raw - unread : 0;
 }
 
-void LexInput::push(str text, sptr<const vec<str>> names) {
-  mPushed.push_back({s::move(text), 0, s::move(names)});
+void LexInput::push(str text, sptr<const vec<str>> names, bool alias, bool blank_end) {
+  mPushed.push_back({s::move(text), 0, s::move(names), alias, blank_end});
 }
 
 void LexInput::push_back_text(str text) {
