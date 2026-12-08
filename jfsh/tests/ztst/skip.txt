@@ -40,20 +40,6 @@ A02alias.ztst | unalias -as | M20: aliases — output differs
 A02alias.ztst | printing invalid aliases warns | M20: aliases — output differs
 A02alias.ztst | ALIAS_FUNC_DEF off by default. | M20: aliases — exit status differs
 A02alias.ztst | type -w of alias -g | M20: aliases — output differs
-A04redirect.ztst | Here-documents don't perform shell expansion on the initial word | M20: redirection and here-documents — output differs
-A04redirect.ztst | Here-documents do perform $'...' expansion on the initial word | M20: redirection and here-documents — output differs
-A04redirect.ztst | Line continuation in here-document with unquoted delimiter | M20: redirection and here-documents — output differs
-A04redirect.ztst | No line continuation in here-document on escaped backslash | M20: redirection and here-documents — output differs
-A04redirect.ztst | Regression test for off-by-one in varid check | M20: redirection and here-documents — output differs
-A04redirect.ztst | '>&-' redirection | M20: redirection and here-documents — exit status differs
-A04redirect.ztst | '>&-' with attempt to use closed fd | M20: redirection and here-documents — exit status differs
-A04redirect.ztst | read multio input | M20: redirection and here-documents — output differs
-A04redirect.ztst | read multio input with pipe | M20: redirection and here-documents — output differs
-A04redirect.ztst | failed assignment on posix special, CONTINUE_ON_ERROR | M20: redirection and here-documents — exit status differs
-A04redirect.ztst | failed assignment on non-posix-special, CONTINUE_ON_ERROR | M20: redirection and here-documents — exit status differs
-A04redirect.ztst | Assignment with exec used for redirection: POSIX_BUILTINS | M20: redirection and here-documents — output differs
-A04redirect.ztst | Two here-documents in a line are shown correctly. | M20: redirection and here-documents — output differs
-A04redirect.ztst | Here-{string,document}s succeed with restrictive umask | M20: redirection and here-documents — exit status differs
 A05execution.ztst | path (3) | M20: execution — exit status differs
 A05execution.ztst | path (4) | M20: execution — exit status differs
 A05execution.ztst | 'wait' exit status and warning for unknown ID | M20: execution — error output differs
@@ -73,7 +59,6 @@ B02typeset.ztst | Upper case conversion, does not apply to values used internall
 B02typeset.ztst | Lower case conversion, does not apply to values used internally | M20: typeset — output differs
 B02typeset.ztst | readonly with POSIX_BUILTINS | M20: typeset — exit status differs
 B02typeset.ztst | reserved word and builtin interfaces | M20: typeset — output differs
-B02typeset.ztst | text output from typeset | M20: typeset — exit status differs
 B02typeset.ztst | typeset output for some special tied parameters | M20: typeset — output differs
 B02typeset.ztst | redeclare a tied variable with different attributes | M20: typeset — output differs
 B02typeset.ztst | colonarray re-split when changing the join character | M20: typeset — output differs
@@ -102,14 +87,12 @@ C01arith.ztst | Would-be math expansion with extra parenthesis making it a cmd s
 C01arith.ztst | type of variable when created in arithmetic context | M20: arithmetic — output differs
 C01arith.ztst |  Unary minus doesn't apply to base but to number as a whole. | M20: arithmetic — exit status differs
 C02cond.ztst | -v cond with array | M20: conditions — exit status differs
-C02cond.ztst |  = and == appear as input | M20: conditions — exit status differs
 C04funcdef.ztst | Command not found handler, success | M20: functions and autoload — exit status differs
 C04funcdef.ztst | Command not found handler, failure | M20: functions and autoload — exit status differs
 C04funcdef.ztst | Process substitution with anonymous functions | M20: functions and autoload — exit status differs
 C04funcdef.ztst | Anonymous function arguments and command arguments | M20: functions and autoload — exit status differs
 C04funcdef.ztst | sticky emulation applies to autoloads and autoloaded function execution | M20: functions and autoload — output differs
 C04funcdef.ztst | No alias expansion after "function" keyword | M20: functions and autoload — dependent — fails once the listed tests before it are skipped
-C04funcdef.ztst | autoload containing eval | M20: functions and autoload — exit status differs
 C04funcdef.ztst | whence -v of zsh-style autoload | M20: functions and autoload — output differs
 C04funcdef.ztst | autoload with explicit path with function in normal path, no -d | M20: functions and autoload — exit status differs
 C04funcdef.ztst | autoload with explicit path with function in normal path, with -d | M20: functions and autoload — dependent — fails once the listed tests before it are skipped
@@ -171,8 +154,6 @@ E01options.ztst | BRACE_CCL option starting from NUL | M20: options — output d
 E01options.ztst | NO_EXEC does recognize bad substitution syntax | M20: options — exit status differs
 E01options.ztst | KSH_TYPESET option | M20: options — output differs
 E01options.ztst | MAGIC_EQUAL_SUBST option | M20: options — output differs
-E01options.ztst | MULTIOS option | M20: options — output differs
-E01options.ztst | Fix for race with input multios | M20: options — output differs
 E01options.ztst | PATH_DIRS option | M20: options — output differs
 E01options.ztst | PRINT_EXIT_VALUE option | M20: options — error output differs
 E01options.ztst | PRINT_EXIT_VALUE option for anonymous function | M20: options — error output differs
@@ -226,15 +207,3 @@ Y01completion.ztst | extra-verbose shows parameter values | M20: _parameters' ex
 Y01completion.ztst | parameter values not shown without extra-verbose | M20: dependent — fails once the listed tests before it are skipped (test 24 makes bar, bat and bay)
 Y02compmatch.ztst | Documentation example for case insenitive m, input "aB\t\t" | M20: matcher m:{a-zA-Z}={A-Za-z}, completing in the word (tst a|BC): the second Tab's $compstate[insert_positions] is 4 where zsh keeps 5:7 (the unambiguous string from the matcher's cline merge)
 Y02compmatch.ztst | Documentation example using "r:|[A-Z0-9]=** r:|=*", input 2 | M20: matcher r:|[A-Z0-9]=** r:|=* with the cursor in the word (tst 5|23): the second Tab inserts 1 (5123) and lists nothing where zsh keeps 5|23 at insert_positions 5:7 and lists 5bar234 5foo123
-Z03run-help.ztst | btrfs with option flag, no subcmd | M20: run-help — `shift` fails in it (shift count must be <= $#)
-Z03run-help.ztst | btrfs with subcmd | M20: run-help — `shift` fails in it (shift count must be <= $#)
-Z03run-help.ztst | sudo btrfs with subcmd | M20: run-help — `shift` fails in it (shift count must be <= $#)
-Z03run-help.ztst | ip with subcmd | M20: run-help — `shift` fails in it (shift count must be <= $#)
-Z03run-help.ztst | ip with subcmd, but no subcmd manuals | M20: run-help — output differs
-Z03run-help.ztst | ip with options and subcmd | M20: run-help — `shift` fails in it (shift count must be <= $#)
-Z03run-help.ztst | sudo ip with options and subcmd | M20: run-help — `shift` fails in it (shift count must be <= $#)
-Z03run-help.ztst | svn with options | M20: run-help — `shift` fails in it (shift count must be <= $#)
-Z03run-help.ztst | svn with options and subcmd | M20: run-help — `shift` fails in it (shift count must be <= $#)
-Z03run-help.ztst | git with option | M20: run-help — `shift` fails in it (shift count must be <= $#)
-Z03run-help.ztst | git with option, file & subcmd | M20: run-help — `shift` fails in it (shift count must be <= $#)
-Z03run-help.ztst | git with option, assignment & subcmd | M20: run-help — `shift` fails in it (shift count must be <= $#)

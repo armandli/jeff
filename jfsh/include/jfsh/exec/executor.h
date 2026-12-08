@@ -41,9 +41,11 @@ enum ExecFlags : s::uint32_t {
   EF_PIPELAST = 1 << 5,
   // A pipeline stage's own redirections: fd 1 already goes to the pipe,
   // so under MULTIOS a `>file` adds to it (EF_STAGEOUT); `|&` adds a
-  // `2>&1` after them (EF_STAGEERR).
+  // `2>&1` after them (EF_STAGEERR); fd 0 already comes from the pipe,
+  // so a `<file` adds to it (EF_STAGEIN).
   EF_STAGEOUT = 1 << 6,
   EF_STAGEERR = 1 << 7,
+  EF_STAGEIN  = 1 << 11,
   // With EF_ASYNC: `&|` / `&!`, not made a job.
   EF_DISOWN   = 1 << 8,
   // The sublist a background job's child runs: its own failure doesn't
@@ -78,8 +80,10 @@ struct LoopState {
   s::time_t       last_mailcheck = 0; // when the mail files were last checked
   // Saves the interactive shell's history, before `exec` replaces it.
   func<void()>    save_history{};
-  // -t ended the script or standard input: only the EXIT trap runs.
-  bool            single_done = false;
+  // -t ended the script or standard input (only the EXIT trap runs), or
+  // a fatal POSIX_BUILTINS error did (zsh's exit(1): neither runs): no
+  // zshexit hook.
+  bool            skip_zshexit = false;
   // A trap's `exit` came while the line editor was reading (zsh's zexit
   // from the signal handler): the history is saved and the EXIT trap
   // runs, but no logout files and no zshexit hook.
@@ -266,6 +270,19 @@ struct ExecContext {
   // The builtin running took a signal itself: `kill` sent one to the
   // shell, or `wait` was cut short by one.
   bool signal_in_builtin = false;
+  // Output that couldn't be written to stdout (print's write, or what
+  // stdio held after a builtin): its errno, told of after each builtin
+  // not given its own fd 1 while fd 1 is what failed (still closed, or
+  // the same file), as zsh's execcmd_exec checks ferror(stdout), the
+  // output left in its buffer failing again at each flush.
+  struct StdoutError {
+    int        err = 0;
+    s::int64_t dev = -1;   // fd 1's file when it failed; -1: closed
+    s::int64_t ino = -1;
+  } stdout_error;
+  void note_stdout_error(int err);
+  // Whether fd 1 is still the one the noted error came from.
+  bool stdout_still_failing() const;
   // Under job control, the process group of a pipeline whose last stage
   // runs in the shell: it keeps the terminal while that stage runs, so a
   // foreground job started there gives the terminal back to it.
@@ -1016,6 +1033,8 @@ protected:
     bool via_command = false; // run through `command`: no longer special
   };
   Precommands parse_precommands(const vec<str>& args, bool noglob) const;
+  // Whether `w` is a precommand modifier the shell reads as one.
+  bool is_precommand(const str& w, bool functions) const;
   // What the words so far of a command name (see name_command).
   // (ExecNoCommand, ExecNoParameter: exec's option words are followed by
   // one that gave nothing, zsh's errors.)
@@ -1197,6 +1216,10 @@ private:
   // In a forked foreground pipeline stage, until its command starts: a
   // `( … )` there is reset as a subshell (exec_subsh).
   bool           mStageChild = false;
+  // In a job's or pipeline stage's child forked for a simple command:
+  // that command (exec_simple_command takes it) has no fds of its own to
+  // put back, as zsh's forked execcmd_exec.
+  bool           mForkedSimple = false;
   // The child fork_command makes next is a `( … )` that keeps job control
   // (POSIX_JOBS); enter_child takes it.
   bool           mKeepJobControl = false;

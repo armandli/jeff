@@ -258,8 +258,9 @@ str      sublist_text(const CompiledProgram& prog, s::size_t pc);
 str      job_text(const CompiledProgram& prog);
 
 // A function definition as `functions` prints it (src/parser/text.cpp):
-// `names () {`, the body one command per line indented by tabs, `}`.
-str function_text(strv names, const CompiledProgram& body);
+// `names () {`, the body one command per line indented by tabs (or
+// `indent` for each level: functions -x, whence -x), `}`.
+str function_text(strv names, const CompiledProgram& body, strv indent = "\t");
 // A whole program as zsh's getpermtext gives it (`trap` lists a trap's
 // command so): one command per line, compound commands spread out as in a
 // function body, without indentation at the top.

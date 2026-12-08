@@ -21,6 +21,12 @@ char32_t utf8_decode(strv s, s::size_t pos, s::size_t& len) noexcept;
 // Appends `c` encoded as UTF-8.
 void utf8_append(str& out, char32_t c);
 
+// Decodes the body of $'…' (and the (p) flag's separators): C escapes,
+// with zsh's \C-x (control) and \M-x (meta) applying to the next
+// character.  With `nul_ends` (POSIX_STRINGS) a NUL ends it, but for one
+// written \u or \U (zsh's getkeystring).
+str c_escapes(strv s, bool nul_ends = false);
+
 // Columns `c` takes: 2 for wide (East Asian) characters, 0 for combining
 // marks and other zero-width characters, 1 otherwise.  wcwidth() decides
 // when the locale knows the character; otherwise a built-in table does.

@@ -121,6 +121,7 @@ struct WhenceOpts {
   bool  func_body = false;    // -f, or -c/-v for functions in csh style
   bool  symlinks = false;     // -s / -S
   bool  link_steps = false;   // -S
+  str   indent = "\t";        // -x N: a function's indentation, N spaces
 };
 
 // Describes `name`; false when it is nothing at all.
@@ -156,9 +157,10 @@ bool whence_one(const str& name, const WhenceOpts& w, ExecContext& ctx) {
         and (fn != ctx.functions.end() or ctx.autoloads.contains(name))) {
       str file;
       if (auto f = ctx.function_files.find(name); f != ctx.function_files.end()) file = f->second;
-      str def = fn != ctx.functions.end() ? function_text(name, *fn->second)
-                                          : name + " () {\n\t# undefined\n\t"
-                                                + autoload_stub_body(ctx, name) + "\n}";
+      str def = fn != ctx.functions.end() ? function_text(name, *fn->second, w.indent)
+                                          : name + " () {\n" + w.indent + "# undefined\n"
+                                                + w.indent + autoload_stub_body(ctx, name)
+                                                + "\n}";
       str verbose = fn != ctx.functions.end()
                   ? name + " is a shell function" + (file.empty() ? str{} : " from " + file)
                   : name + " is an autoload shell function";
@@ -191,9 +193,18 @@ bool whence_one(const str& name, const WhenceOpts& w, ExecContext& ctx) {
   return found;
 }
 
-int whence_common(vec<str>& args, ExecContext& ctx, WhenceOpts w) {
+// (`type` takes no -x.)
+int whence_common(vec<str>& args, ExecContext& ctx, WhenceOpts w, bool takes_x = true) {
   OptParse o;
-  if (not parse_options(args, "acfmpsSvwxM", "", o)) return 1;
+  if (not parse_options(args, "acfmpsSvwM", takes_x ? "x" : "", o)) return 1;
+  // -x N: N spaces for each level of a function's indentation (0 or
+  // less: none), as zsh's printshfuncexpand.
+  if (auto* x = o.arg('x')) {
+    char* end = nullptr;
+    long n = s::strtol(x->c_str(), &end, 10);
+    if (*end != '\0') return builtin_error(args[0], "number expected after -x");
+    w.indent = str(static_cast<s::size_t>(s::max(n, 0L)), ' ');
+  }
   if (o.has('v')) w.style = Style::Verbose;
   if (o.has('c')) { w.style = Style::Csh; w.func_body = true; }
   if (o.has('w')) w.style = Style::Word;
@@ -275,7 +286,7 @@ int builtin_ttyctl(vec<str>& args, ExecContext& ctx) {
 int builtin_type(vec<str>& args, ExecContext& ctx) {
   WhenceOpts w;
   w.style = Style::Verbose;
-  return whence_common(args, ctx, w);
+  return whence_common(args, ctx, w, false);
 }
 
 int builtin_which(vec<str>& args, ExecContext& ctx) {

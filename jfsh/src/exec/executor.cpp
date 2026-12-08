@@ -225,6 +225,15 @@ int Executor::exec_string(strv src, bool by_line, int first_line, bool shell_inp
       if (mCtx.exiting) break;
     }
     if (ran) rc = exec(**prog);
+    // CONTINUE_ON_ERROR: an error in a script (not a -c string, nor a file
+    // it sources) ends only its command line, as zsh's main loop goes on
+    // where it would have exited; `${x?}` and an interrupt still end it.
+    if (mCtx.aborting and mStringDepth == 1 and mCtx.func_depth == 0
+        and not mCtx.opts.interactive() and mCtx.opts.get(OPT_CONTINUEONERROR)
+        and not mCtx.exiting and not mCtx.hard_error and not mCtx.interrupt) {
+      mCtx.aborting = mCtx.abort_line = false;
+      mCtx.end_trap_abort();
+    }
     // Between commands $LINENO is where reading has got to, as zsh's
     // lexer counts it (an EXIT trap at the end sees the line after).
     if (not (mCtx.exiting and mCtx.exit_now)) mCtx.lineno = static_cast<s::uint32_t>(in.line());
@@ -237,7 +246,7 @@ int Executor::exec_string(strv src, bool by_line, int first_line, bool shell_inp
     if (ran and mStringDepth == 1 and mCtx.opts.get(OPT_SINGLECOMMAND) and not mCtx.exiting) {
       mCtx.exiting  = true;
       mCtx.exit_val = rc;
-      mCtx.loop.single_done = true;
+      mCtx.loop.skip_zshexit = true;
     }
     if (parser.at_eof() or interrupted()) break;
   }
@@ -586,6 +595,20 @@ static bool posix_special(const BuiltinDef& def) {
   return def.flags & (BINF_SPECIAL | BINF_TYPESET);
 }
 
+// Flushes stdout; what can't be written is dropped, not written to
+// another fd later.  The errno of the failure, or 0.
+static int flush_stdout() noexcept {
+  if (s::fflush(stdout) == 0) return 0;
+  int err = errno;
+#if defined(__APPLE__) or defined(__FreeBSD__)
+  ::fpurge(stdout);
+#else
+  ::__fpurge(stdout);
+#endif
+  s::clearerr(stdout);
+  return err;
+}
+
 // Under POSIX_BUILTINS an error in a special builtin or `exec`, or in their
 // redirections, not run through `command` (`special`), exits a shell that
 // isn't interactive, with 1 (zsh's execcmd_exec, its `fatal`).  Returns 1.
@@ -593,6 +616,9 @@ int Executor::exec_failed(bool special) {
   if (special and mCtx.opts.get(OPT_POSIXBUILTINS) and not mCtx.opts.interactive()) {
     mCtx.exiting  = mCtx.exit_now = true;
     mCtx.exit_val = mCtx.last_exit = 1;
+    // (zsh's exit(1) there: no EXIT trap, no zshexit.)
+    mExitTrapRan = true;
+    mCtx.loop.skip_zshexit = true;
   }
   return 1;
 }
@@ -633,16 +659,24 @@ int Executor::exec_simple_command(vec<str>&         args,
                                   vec<Assignment>&  typeset_args,
                                   bool              simple) {
   bool typeset_cmd = s::exchange(mTypesetCmd, false);
+  // The command is a job's or a pipeline stage's forked for it alone.
+  bool forked_self = s::exchange(mForkedSimple, false);
   opt<int> subst_status;
   // `noglob cmd`: the words are not globbed; also after `exec` (and its
   // options) or `builtin`, as zsh's execcmd_getargs reads the precommand
   // modifiers before it globs.
+  // A modifier's name taken by a function (but after `builtin`) or a
+  // disabled builtin is the command's name.
   bool noglob = false;
+  bool functions = true;              // a function may take a modifier's name
+  s::size_t builtins = str::npos;     // where the `builtin`s before this word start
   for (s::size_t k = 0; k < args.size();) {
+    if (not is_precommand(args[k], functions)) break;
+    functions = args[k] != "builtin";
+    s::size_t from = builtins == str::npos ? k : builtins;
+    builtins = args[k] != "builtin" ? str::npos : from;
     if (args[k] == "noglob") {
       // (As zsh's, it clears what a `builtin` before it chose.)
-      s::size_t from = k;
-      while (from > 0 and args[from - 1] == "builtin") --from;
       args.erase(args.begin() + static_cast<s::ptrdiff_t>(from),
                  args.begin() + static_cast<s::ptrdiff_t>(k + 1));
       noglob = true;
@@ -888,8 +922,10 @@ int Executor::exec_simple_command(vec<str>&         args,
     // PS4 is expanded before the assignments, which may change it.
     str ps4 = tracing ? trace_prompt() : str{};
     // In front of `exec` with redirections they last only for it, as zsh
-    // has them; alone, or with just redirections, they stay.
-    bool temporary = replace and not redirs.empty() and not assigns.empty();
+    // has them (but under POSIX_BUILTINS); alone, or with just
+    // redirections, they stay.
+    bool temporary = replace and not redirs.empty() and not assigns.empty()
+                 and not mCtx.opts.get(OPT_POSIXBUILTINS);
     if (temporary) mCtx.params.push_scope(/*prefix=*/true);
     opt<int> assign_status;
     auto assigned = apply_assigns(assigns, temporary ? AssignTo::Prefix : AssignTo::Shell,
@@ -1046,6 +1082,9 @@ int Executor::exec_simple_command(vec<str>&         args,
     if (rc != 0) {
       if (tracing) write_trace(ps4 + trace_assigns(assigns), trace_fd(saved));
       mCtx.aborting = true;
+      // (In front of a special builtin under POSIX_BUILTINS, fatal: zsh's
+      // execcmd_exec at `done`.)
+      posix_fatal();
       return rc;
     }
     if (auto stop = trap_stops()) return *stop;
@@ -1087,6 +1126,22 @@ int Executor::exec_simple_command(vec<str>&         args,
       auto outer_arrays = s::exchange(mCtx.typeset_arrays, s::move(arrays));
       rc = mod_def ? BuiltinFn(defp->fn)(args, mCtx) : defp->fn(args, mCtx);
       mCtx.typeset_arrays = s::move(outer_arrays);
+      // Output that couldn't be written to stdout (print's to a closed
+      // one, or what stdio holds): as zsh's execcmd_exec, warned after
+      // each builtin not given its own fd 1 (a builtin forked as a job or
+      // a pipeline stage has none: zsh saves no fds there), until fd 1
+      // can be written again; its status is kept.
+      bool own_fd1 = not forked_self
+                 and s::any_of(saved.entries.begin(), saved.entries.end(),
+                               [](const SavedFds::Entry& x) { return x.dst == STDOUT_FILENO; });
+      if (own_fd1) {
+        mCtx.stdout_error = {};
+      } else {
+        if (int e = flush_stdout()) mCtx.note_stdout_error(e);
+        if (not mCtx.stdout_still_failing()) mCtx.stdout_error = {};
+        if (mCtx.stdout_error.err)
+          zwarnf("write error: %s", errno_text(mCtx.stdout_error.err).c_str());
+      }
       // A failed autoload of a parameter it set (`read exnosuch`): the
       // assignment failed, so the builtin did (zsh's setsparam returns NULL).
       if (rc == 0 and mCtx.params.lookup_failures != failures and mCtx.lookup_failing()) rc = 1;
@@ -1287,6 +1342,18 @@ int Executor::exec_list(ExecState& es, ExecFlags flags) {
         // The job's own failure doesn't set off ZERR or ERR_EXIT, as in
         // zsh (`false &`); what it runs inside still does.
         ExecState se{es.prog, es.pc};
+        // A simple command alone is forked for itself, as zsh's.
+        if (lone) {
+          s::size_t pc = es.pc + 2;   // past WC_SUBLIST and WC_PIPE
+          const auto& code = es.prog->prog;
+          while (pc < code.size() and wc_code(code[pc]) != WC_SIMPLE
+                 and wc_code(code[pc]) != WC_TYPESET)
+            if (wc_code(code[pc]) == WC_ASSIGN)     pc += 3;
+            else if (wc_code(code[pc]) == WC_REDIR) pc += 2;
+            else                                    break;
+          mForkedSimple = pc < code.size() and (wc_code(code[pc]) == WC_SIMPLE
+                                                or wc_code(code[pc]) == WC_TYPESET);
+        }
         exit_child(exec_sublist(se, static_cast<ExecFlags>(
                                       EF_NOERRCHECK | EF_EXITING | (lone ? +EF_NOFORK : 0))));
       } else if (disown) {
@@ -1773,7 +1840,7 @@ int Executor::exec_pline_stages(ExecState& es, ExecFlags flags) {
   bool async  = flags & EF_ASYNC;
   bool disown = flags & EF_DISOWN;
   flags = static_cast<ExecFlags>(flags & ~(EF_ASYNC | EF_DISOWN | EF_PIPELAST | EF_STAGEOUT
-                                           | EF_STAGEERR));
+                                           | EF_STAGEERR | EF_STAGEIN));
   if (n == 1 and not async) {
     // A simple sublist runs as zsh's execsimple, which sets no
     // $pipestatus; anything else runs as a job, whose status it is.
@@ -1789,12 +1856,19 @@ int Executor::exec_pline_stages(ExecState& es, ExecFlags flags) {
   // parent without re-entering the parser.  Each stage knows its own
   // start and end pc in the compiled program, and whether it has
   // redirections of its own.
-  struct Stage { s::size_t start; s::size_t end; bool stderr_too; bool redirected; };
+  struct Stage {
+    s::size_t start;
+    s::size_t end;
+    bool stderr_too;
+    bool redirected;
+    bool simple;   // a simple command (or typeset), not a compound one
+  };
   vec<Stage> stages;
   stages.reserve(n);
   for (s::uint32_t i = 0; i < n; ++i) {
     s::size_t start = es.pc;
     bool redirected = false;
+    bool simple = false;
     // Walk this stage: redirections and assignments, then WC_SIMPLE or
     // WC_TYPESET and its words, or a compound command, which its header's
     // skip jumps over.
@@ -1805,8 +1879,10 @@ int Executor::exec_pline_stages(ExecState& es, ExecFlags flags) {
       else if (op == WC_SIMPLE) {
         WordCode argc = wc_data(es.fetch());
         es.pc += argc;
+        simple = true;
         break;
       } else if (op == WC_TYPESET) {
+        simple = true;
         WordCode nitems = wc_data(es.fetch());
         for (WordCode a = 0; a < nitems; ++a)
           es.pc += wc_code(es.peek()) == WC_ASSIGN ? 3u : 1u;
@@ -1818,7 +1894,7 @@ int Executor::exec_pline_stages(ExecState& es, ExecFlags flags) {
       }
     }
     stages.push_back({start, es.pc, i + 1 < n ? wc_pipe_stderr(w, i) : false,
-                      redirected});
+                      redirected, simple});
   }
 
   // Build n-1 pipes; in the background the ends may be a coprocess's.
@@ -1871,7 +1947,11 @@ int Executor::exec_pline_stages(ExecState& es, ExecFlags flags) {
         mCtx.signals.set_trap(SIGINT,  TrapAction::Ignore);
         mCtx.signals.set_trap(SIGQUIT, TrapAction::Ignore);
       }
-      if (rfds[i] >= 0) ::dup2(rfds[i], 0);
+      if (rfds[i] >= 0) {
+        ::dup2(rfds[i], 0);
+        // (Under MULTIOS `<file` adds to the pipe.)
+        if (stages[i].redirected) stage_flags = static_cast<ExecFlags>(stage_flags | EF_STAGEIN);
+      }
       if (wfds[i] >= 0) {
         ::dup2(wfds[i], 1);
         // The pipe takes part in the stage's own redirections (MULTIOS:
@@ -1886,6 +1966,7 @@ int Executor::exec_pline_stages(ExecState& es, ExecFlags flags) {
       close_pipes();
       ExecState se{es.prog, stages[i].start};
       mStageChild = not async;
+      mForkedSimple = stages[i].simple;
       exit_child(exec_cmd(se, stage_flags));
     }
     if (i == 0) pgid = jc ? mChildPgid : pid;
@@ -1965,7 +2046,8 @@ int Executor::exec_pline_stages(ExecState& es, ExecFlags flags) {
     if (auto j = mCtx.jobs.get(jid)) j->get().flags |= JOB_CURSH;
     ExecState se{es.prog, stages[n - 1].start};
     last_rc = exec_cmd(se, static_cast<ExecFlags>((flags & ~(EF_NOFORK | EF_EXITING))
-                                                  | EF_PIPELAST));
+                                                  | EF_PIPELAST
+                                                  | (stages[n - 1].redirected ? +EF_STAGEIN : 0)));
     s::fflush(nullptr);
     mPipeLast          = outer;
     mCtx.pipeline_pgid = outer_pgid;
@@ -3267,14 +3349,7 @@ void SavedFds::restore() noexcept {
   // Output a builtin left in stdio goes where it was redirected; when that
   // fails (`type echo >&-`) it is dropped, not written to the restored fd
   // later.
-  if (not entries.empty() and s::fflush(stdout) != 0) {
-#if defined(__APPLE__) or defined(__FreeBSD__)
-    ::fpurge(stdout);
-#else
-    ::__fpurge(stdout);
-#endif
-    s::clearerr(stdout);
-  }
+  if (not entries.empty()) (void)flush_stdout();
   for (auto it = entries.rbegin(); it != entries.rend(); ++it) {
     // A signal pipe moved there meanwhile (below 10 under a low limit)
     // stays: the user's fd of that number counts as closed.  Under a
@@ -3352,6 +3427,8 @@ static int heredoc_body_fd(strv body, const str& prefix) {
   str tmpl = prefix + "XXXXXX";
   int fd = ::mkstemp(tmpl.data());
   if (fd < 0) return -1;
+  // Readable by the shell whatever the umask (zsh's gettempfile).
+  ::fchmod(fd, S_IRUSR | S_IWUSR);
   bool ok = write_all(fd, body.data(), body.size());
   int err = errno;
   ::close(fd);
@@ -3464,10 +3541,12 @@ str Executor::procsubst_eq(strv src) {
   return tmpl;
 }
 
-// Forks the MULTIOS helper: copies what arrives on `in` to every fd of
-// `outs` until no writer of `in` is left.  Every other fd is closed in
-// it, so it keeps no pipe open.  Returns the pid, or -1.
-static pid_t spawn_tee(int in, const vec<int>& outs) {
+// Forks the MULTIOS helper, as zsh's closemn: for an output (`input`
+// false) a tee, copying what arrives on `pipe` to every fd of `fds` until
+// no writer of `pipe` is left; for an input a cat, copying each of `fds`
+// in turn to `pipe`.  Every other fd is closed in it, so it keeps no pipe
+// open.  Returns the pid, or -1.
+static pid_t spawn_multio(int pipe, const vec<int>& fds, bool input) {
   s::fflush(nullptr);
   pid_t pid = ::fork();
   if (pid != 0) return pid;
@@ -3475,13 +3554,20 @@ static pid_t spawn_tee(int in, const vec<int>& outs) {
   long top = ::sysconf(_SC_OPEN_MAX);
   if (top < 0 or top > 4096) top = 4096;
   for (int fd = 0; fd < top; ++fd)
-    if (fd != in and s::find(outs.begin(), outs.end(), fd) == outs.end()) ::close(fd);
+    if (fd != pipe and s::find(fds.begin(), fds.end(), fd) == fds.end()) ::close(fd);
   char buf[4096];
-  for (;;) {
-    ssize_t n = ::read(in, buf, sizeof buf);
-    if (n < 0 and errno == EINTR) continue;
-    if (n <= 0) break;
-    for (int fd : outs) write_all(fd, buf, static_cast<s::size_t>(n));
+  auto copy = [&](int from, auto&& write) {
+    for (;;) {
+      ssize_t n = ::read(from, buf, sizeof buf);
+      if (n < 0 and errno == EINTR) continue;
+      if (n <= 0) break;
+      write(static_cast<s::size_t>(n));
+    }
+  };
+  if (input) {
+    for (int fd : fds) copy(fd, [&](s::size_t n) { write_all(pipe, buf, n); });
+  } else {
+    copy(pipe, [&](s::size_t n) { for (int fd : fds) write_all(fd, buf, n); });
   }
   _exit(0);
 }
@@ -3520,32 +3606,36 @@ static int open_output(const OptionState& opts, const str& path, bool append,
 // becomes a pipe to a tee that writes to what the fd went to before and
 // to the new target, and later ones add targets.  The tee is forked once
 // the redirections are done, or before another redirection reads from
-// the fd (`>a 2>&1 >b`: the error output goes to a only).
+// the fd (`>a 2>&1 >b`: the error output goes to a only).  The second
+// input redirection splits it the same way, the fd then a pipe from a cat
+// of the sources in order; an input after an output to the fd (or the
+// other way round) is zsh's "file mode mismatch".
 static Result<vec<Redirection>> expand_redirection(Expander& ex, const OptionState& opts,
                                                    Redirection r);
 
 bool Executor::apply_redirects(const vec<Redirection>& redirs,
                                SavedFds& saved, ExecFlags flags) {
   bool multios = mCtx.opts.get(OPT_MULTIOS);
-  // fds with an output redirection: once split, the tee's targets and the
-  // read end of its pipe.
-  struct Stream { vec<int> outs; int in = -1; };
+  // fds redirected (zsh's mfds): once split, the tee's targets or the
+  // cat's sources, and the helper's end of the pipe.
+  struct Stream { vec<int> fds; int pipe = -1; bool input = false; };
   s::map<int, Stream> streams;
-  // In a pipeline stage, the pipe is fd 1's first output, and `|&` is a
-  // `2>&1` after the command's own redirections.
+  // In a pipeline stage, the pipe is fd 1's first output (or fd 0's first
+  // input), and `|&` is a `2>&1` after the command's own redirections.
   if ((flags & EF_STAGEOUT) and multios) streams[1];
+  if ((flags & EF_STAGEIN) and multios) streams[0].input = true;
   vec<Redirection> stage_err;
   if (flags & EF_STAGEERR) stage_err.push_back({REDIR_MERGE, 2, "1"});
 
-  // Forks the tee of fd's stream, if it was split.
+  // Forks the tee or cat of fd's stream, if it was split.
   auto finish = [&](int fd) {
     auto it = streams.find(fd);
-    if (it == streams.end() or it->second.in < 0) return true;
+    if (it == streams.end() or it->second.pipe < 0) return true;
     Stream& m = it->second;
-    pid_t pid = spawn_tee(m.in, m.outs);
-    ::close(m.in);
-    for (int o : m.outs) ::close(o);
-    m = Stream{};
+    pid_t pid = spawn_multio(m.pipe, m.fds, m.input);
+    ::close(m.pipe);
+    for (int o : m.fds) ::close(o);
+    m = Stream{{}, -1, m.input};
     if (pid < 0) {
       zwarnf("fork failed: %s", errno_text(errno).c_str());
       return false;
@@ -3556,8 +3646,8 @@ bool Executor::apply_redirects(const vec<Redirection>& redirs,
   // A failed redirection drops the streams not yet handed to a tee.
   auto abandon = [&] {
     for (auto& [fd, m] : streams) {
-      if (m.in >= 0) ::close(m.in);
-      for (int o : m.outs) ::close(o);
+      if (m.pipe >= 0) ::close(m.pipe);
+      for (int o : m.fds) ::close(o);
     }
     return false;
   };
@@ -3593,18 +3683,24 @@ bool Executor::apply_redirects(const vec<Redirection>& redirs,
     mCtx.aborting = true;
     return abandon();
   };
-  // Makes the new `fd` the command's `dst`; an output joins dst's stream.
-  // As zsh's addfd: dst is copied away first and `fd` (opened wherever)
-  // then put on it, so no fd above 9 goes to it in between; only one
-  // kept for a MULTIOS stream moves above 9.
+  // Makes the new `fd` the command's `dst`; under MULTIOS it joins dst's
+  // stream.  As zsh's addfd: dst is copied away first and `fd` (opened
+  // wherever) then put on it, so no fd above 9 goes to it in between;
+  // only one kept for a MULTIOS stream moves above 9.
   auto place = [&](int fd, int dst, bool output) {
     if (fd < 0) return report("dup");
     auto it = streams.find(dst);
-    if (output and it != streams.end()) {
+    if (it != streams.end()) {
+      Stream& m = it->second;
+      if (m.input == output) {
+        ::close(fd);
+        zwarnf("file mode mismatch on fd %d", dst);
+        mCtx.aborting = true;
+        return abandon();
+      }
       fd = move_high(fd);
       if (fd < 0) return report("dup");
-      Stream& m = it->second;
-      if (m.in < 0) {
+      if (m.pipe < 0) {
         int p[2];
         if (not pipe_high(p)) {
           ::close(fd);
@@ -3615,12 +3711,14 @@ bool Executor::apply_redirects(const vec<Redirection>& redirs,
           return cant_save(dst);
         }
         int cur = move_high(::dup(dst));   // (kept below 10 under a low limit)
-        if (cur >= 0) m.outs.push_back(cur);
-        m.in = p[0];
-        ::dup2(p[1], dst);
-        ::close(p[1]);
+        if (cur >= 0) m.fds.push_back(cur);
+        // The command's end: the read end for an input.
+        int mine = p[output ? 1 : 0];
+        m.pipe = p[output ? 0 : 1];
+        ::dup2(mine, dst);
+        ::close(mine);
       }
-      m.outs.push_back(fd);
+      m.fds.push_back(fd);
       return true;
     }
     if (not finish(dst)) {
@@ -3641,7 +3739,7 @@ bool Executor::apply_redirects(const vec<Redirection>& redirs,
       ::close(fd);
       if (rc < 0) return report("dup2");
     }
-    if (output and multios) streams[dst];
+    if (multios) streams[dst].input = not output;
     return true;
   };
   // `N>&M` and `N<&M`: M, which must not be one of the shell's own fds,
@@ -3965,6 +4063,7 @@ bool Executor::apply_redirects(const vec<Redirection>& redirs,
     }
     return false;
   };
+  vec<Redirection> tail;   // as expand_command's
   for (const auto& r : redirs) {
     if (not r.expand_late) {
       if (not apply(r)) return false;
@@ -3982,9 +4081,15 @@ bool Executor::apply_redirects(const vec<Redirection>& redirs,
         mCtx.aborting = mCtx.abort_line = true;
       return abandon();
     }
+    if (expanded->size() > 1) {
+      tail.insert(tail.end(), expanded->begin(), expanded->end());
+      continue;
+    }
     for (const auto& e : *expanded)
       if (not apply(e)) return false;
   }
+  for (const auto& r : tail)
+    if (not apply(r)) return false;
   for (const auto& r : stage_err)
     if (not apply(r)) return false;
   for (auto& [fd, m] : streams)
@@ -4170,6 +4275,9 @@ bool Executor::expand_command(vec<str>& args,
   bool failing_before = mCtx.lookup_failing();
   vec<Redirection> out;
   out.reserve(redirs.size());
+  // A target that gave several words (MULTIOS) has its redirections put
+  // after all the others, as zsh's xpandredir appends them to the list.
+  vec<Redirection> tail;
   // After a `{name}` redirection the rest are expanded as they are applied,
   // so they see the fd it puts in $name (`exec {fd}>f 2>&$fd`), as zsh
   // expands each as it applies it.
@@ -4187,8 +4295,9 @@ bool Executor::expand_command(vec<str>& args,
       if (heredoc) fatal = false;
       return fail(expanded.error());
     }
-    for (auto& e : *expanded) out.push_back(s::move(e));
+    for (auto& e : *expanded) (expanded->size() > 1 ? tail : out).push_back(s::move(e));
   }
+  for (auto& e : tail) out.push_back(s::move(e));
   redirs = s::move(out);
   subst_status = ex.subst_status();
   if (forked and mCtx.take_lookup_error()) {
@@ -4267,6 +4376,17 @@ Executor::Naming Executor::name_command(const vec<str>& w, const vec<bool>& toke
   }
 }
 
+// Whether `w` is read as a precommand modifier, as zsh's execcmd_exec
+// finds them: in the builtin table, so not when disabled, and after the
+// shell functions (`functions`: but after `builtin` and `command`).
+bool Executor::is_precommand(const str& w, bool functions) const {
+  if (w != "builtin" and w != "-" and w != "noglob" and w != "exec" and w != "command")
+    return false;
+  if (mCtx.disabled_builtins.contains(w)) return false;
+  return not functions or mCtx.disabled_functions.contains(w)
+      or not (mCtx.functions.contains(w) or mCtx.autoloads.contains(w));
+}
+
 // The precommand modifiers in front of `args` (expanded); `first` is the
 // index of the word after them:
 // `builtin` and `command` pick what the name may be; `exec` replaces the
@@ -4278,8 +4398,11 @@ Executor::Precommands Executor::parse_precommands(const vec<str>& args, bool nog
   pc.prefixed = noglob;
   using Only = Precommands::Only;
   s::size_t& at = pc.first;   // the word being read
+  bool functions = true;   // a function may take a modifier's name
   while (at < args.size()) {
     const str& w = args[at];
+    if (not is_precommand(w, functions)) break;
+    functions = w != "builtin" and w != "command";
     if (w == "builtin" and pc.only == Only::Any) {
       ++at;
       pc.prefixed = true;

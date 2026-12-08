@@ -326,7 +326,7 @@ fails to take it (`type echo >&-`) is dropped when the redirections are undone
 - Errors carry no line number (`jfsh: …` where zsh says `zsh:4: …`), as everywhere
   in jfsh.
 - With MULTIOS, zsh concatenates several input redirections to one fd (`cat <a <b`,
-  `>o <a <a`); jfsh lets the last one win.
+  `>o <a <a`); jfsh lets the last one win.  Done in 20e.
 - Under NO_MULTIOS zsh doesn't glob a redirection target (non-interactive) and writes
   to `*.t` literally; jfsh globs and reports "ambiguous redirect".
 - Job control with the last stage in the shell: a foreground command run there joins
@@ -346,13 +346,13 @@ fails to take it (`type echo >&-`) is dropped when the redirections are undone
   `read` checks FIONREAD (and polls when nothing is waiting) once per `read`, so such
   a `while read` loop is about 15-25% slower than without (still faster than zsh).
 - `echo x >&-` (also `print`, `printf`) is silent with status 0 in zsh; jfsh reports
-  `write error: bad file descriptor` with status 1.
+  `write error: bad file descriptor` with status 1.  Done in 20e.
 - With SIGPIPE ignored when the shell starts, zsh's `( … )` pipeline stage still dies
   of SIGPIPE (`(sleep .3; echo b) | true` gives `$pipestatus` `141 0`); jfsh's keeps
   it ignored, reports `write error: broken pipe` and gives `1 0` (signal setup in
   subshells, M6).
 - With MULTIOS, `cat < =(echo a) <<< b` reads both in zsh; jfsh reads the last one
-  (the input-concatenation item above).
+  (the input-concatenation item above).  Done in 20e.
 - A MULTIOS tee forked for an external command is the command's child, not the
   shell's, so the shell doesn't wait for it (zsh doesn't either).
 - The `wait` builtin's `%jobid`, `-n`, `-f` came with M6. `$(<file)` and `{fd}>file`
@@ -6049,7 +6049,7 @@ sleep .2' CHLD; sleep .1 & sleep .15 & sleep .4 & wait %3` is `c c`),
   (`functions -t/-T`) is M17's.
 - `$ZSH_SUBSHELL` (M17).
 - With MULTIOS zsh concatenates input redirections (`cat < <(a) < <(b)`, `echo
-  a | cat - < <(b)`, `<<< x < <(y)`): the M2 Left item.
+  a | cat - < <(b)`, `<<< x < <(y)`): the M2 Left item.  Done in 20e.
 - `cat <> >(cmd)`: zsh's `cat` reads the write end and fails (EBADF); jfsh's
   gets end of file.
 - PCRE errors that PCRE2 finds at another place than PCRE does (`(?`, `(?<`,
@@ -9206,13 +9206,13 @@ and zsh's own test suite, both run by `make test-jfsh`.
   fail whole; comptest's completion listings differ in Y01 (20), Y02 (30),
   Y03 (43) and vi mode in X02zlevi (31).  Done in 20d (Y01's test 24, its
   dependent 26 and Y02's tests 27 and 40 listed).
-- run-help (Z03, all 12: `shift` errors, `whence` output).
+- run-help (Z03, all 12: `shift` errors, `whence` output).  Done in 20e.
 - Here-documents: `$'…'` and quoted delimiters, line continuation, two
   here-documents shown by `functions` (A04 tests 9, 10, 16, 17, 73), here-strings
   under a restrictive umask (76); POSIX_BUILTINS errors for failed
   redirections and assignments (A04 tests 52-61; done in 20d with the
   shell's name but the two CONTINUE_ON_ERROR exit statuses, 59 and 61);
-  input multios (36-37).
+  input multios (36-37).  Done in 20e.
 - print/printf: `%n`, `%b` widths, infinity, `%N$` argument numbers (B03,
   14); typeset output of tied specials, `-T` re-splitting, POSIX
   `export -p`/`readonly -p` (B02, 20); aliases (A02, 10); parameter
@@ -9651,6 +9651,85 @@ jfsh's: see below).
   typeset, aliases, parameter expansion, V01's module files, the compat
   corpus's leftovers) and 20c's; CI, benchmarks and packaging, as in the
   M20 plan.
+
+**Phase 20e — done** (branch `jfsh-m20e-heredoc-runhelp`): the run-help
+and redirection classes of 20a's skip list.  zsh's Test/ suite: 1880 of
+2110 passing (89%), 218 listed, 12 skipping themselves (1849 before);
+Z03run-help (12) and A04redirect (78) pass whole, and five more entries
+that were `which -x2` (B02 test 53, C02 58, C04 28) or input MULTIOS (E01
+44 and 46) are off the list: 31 fewer.  Tests `…M20e` in
+`tests/heredoc_runhelp_m20e_test.cpp`; Echo.WriteErrors takes zsh's
+silence for `echo x >&-`.
+- A function named after a precommand modifier (`builtin`, `command`,
+  `exec`, `noglob`, `-`) is called in its place, but after `builtin` or
+  `command`; a disabled one is a command's name (zsh's execcmd_exec looks
+  the modifiers up in the builtin table, after the functions:
+  `Executor::is_precommand`, in exec_simple's noglob scan and
+  parse_precommands; an `exec -a builtin` value is no `builtin`).  Z03's %prep defines `builtin`, which run-help's
+  helpers call.  (PrecommandsM20e.FunctionsTakeModifierNames)
+- Here-documents as zsh's gethere: the delimiter's quotes removed and
+  `$'…'` decoded, nothing expanded (`c_escapes` moved to core/utf8 for
+  the parser), `<<-` stripping its tabs too; with an unquoted delimiter a
+  backslash-newline joins the lines (the second keeps its tabs) and an
+  escaped backslash doesn't, so `functions` shows the body joined.
+  (HeredocM20e.DelimiterQuoting, LineContinuation)
+- `whence`/`which`/`where -x N` (`-xN`): a function's indentation N spaces
+  a level, 0 or less none, else "number expected after -x"; `type` takes
+  no -x.  `function_text` takes the indentation, so a here-document's
+  body (or a line in it starting with a tab) is left as it is
+  (`functions -x` too, which also takes `''` and negative numbers as 0);
+  an autoload stub is indented the same way.
+  (HeredocM20e.TwoInALineAndIndentation)
+- Input MULTIOS (zsh's addfd and closemn): a second input redirection to
+  an fd splits it into a pipe from a cat of the sources in order (the
+  first, then each one added), a pipeline stage's pipe first
+  (`EF_STAGEIN`: `cat a | sed … <b`); an input and an output to one fd
+  are "file mode mismatch on fd N" (an error that ends the line).  A
+  target that globs to several words has its redirections put after the
+  others, as xpandredir appends them (`cat <in* <<<x` reads x first).
+  (RedirM20e.InputMultios)
+- print, echo and printf writing to a closed stdout (`>&-`) return 0 with
+  no message of their own (bin_print's CLOSE_CLEANLY).  As zsh's
+  execcmd_exec flushes stdout and checks ferror after each builtin not
+  given its own fd 1, jfsh flushes what stdio holds (`pwd`, `typeset -p`)
+  and warns `write error: …` (no builtin name) for that or for what print
+  couldn't write, again after each builtin while fd 1 is still the
+  closed fd or the same file (a broken pipe), as zsh's buffer keeps
+  failing (`ExecContext::stdout_error`, `note_stdout_error`).  A builtin
+  forked for itself (a job, a pipeline stage: `print x >&- &`) has no fd
+  1 of its own there, as zsh's forked command saves none
+  (`mForkedSimple`).  (RedirM20e.ClosedStdout)
+- CONTINUE_ON_ERROR: an error in a script or standard input ends its
+  command line only (zsh's main loop goes on), not in a -c string or a
+  sourced file, nor for `${x?}`.  A failed assignment in front of a
+  special builtin under POSIX_BUILTINS is fatal there too, and that exit
+  (exec_failed) runs no EXIT trap or zshexit, as zsh's exit(1).
+  (ContinueOnErrorM20e.ScriptGoesOn)
+- Assignments in front of `exec` with redirections stay under
+  POSIX_BUILTINS (zsh's nullexec without save_params).
+  (RedirM20e.ExecAssignmentsUnderPosixBuiltins)
+- Here-document and here-string temp files are made mode 0600 whatever
+  the umask (fchmod; zsh's gettempfile sets umask 0177), so `umask 0777`
+  doesn't make them unreadable.
+  (RedirM20e.HereDocumentsUnderAnyUmask)
+
+**Left after 20e**
+- 20d's leftovers: Y01 tests 24 and 26 (`typeset -m` order and
+  listing), Y02 tests 27 and 40 (cline merging), zwcputc's attribute
+  bytes, C04 27/32/34/39 and D06 34 passing under `--run-skipped` (listed
+  as dependent), `print hi^D` without ZLE, `zle -R` with strings, ^C
+  while reading without ZLE, the vi undo merge, and the 20d review's vi,
+  PROMPT_SP and TERM=dumb items.
+- `nocorrect() { … }`: zsh takes `nocorrect` as the reserved word and
+  `() { … }` as an anonymous function run at once; jfsh's parse error.
+- Under POSIX_BUILTINS, a failed redirection of a special builtin or a
+  missing `.` file inside a function exits the shell (zsh's exit(1), no
+  traps), but jfsh still runs the function's own EXIT trap (`f() { trap
+  "echo FT" EXIT; set x >/nonexist/a; }; f` prints FT).  A failed
+  assignment in front of one runs no trap, as in zsh.
+- The rest of 20a's Left list (print/printf, typeset, aliases, parameter
+  expansion, V01's module files, the compat corpus's leftovers) and 20c's;
+  CI, benchmarks and packaging, as in the M20 plan.
 
 ### R. System 1 router and LLM agent (jfsh-specific track)
 
