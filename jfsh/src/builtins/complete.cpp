@@ -346,11 +346,34 @@ int builtin_compadd(vec<str>& args, ExecContext& ctx) {
     spec.group  = get(group_opt);
     spec.sorted = group_opt == 'J';
   }
-  // -o sorts only a named group.
+  // -o sorts only a named group: zsh's get_comp_order_flags, each word
+  // of the list the start of an order (match when one isn't).
   if (has('o') and not spec.group.empty()) {
     str order = get('o');
-    spec.by_match = order.empty() or order.find("ma") != str::npos;
-    if (order.find("no") != str::npos) spec.sorted = false;
+    bool known = not order.empty();
+    bool nosort = false, match = false, numeric = false, reverse = false;
+    for (s::size_t at = 0; known and at <= order.size();) {
+      auto comma = order.find(',', at);
+      strv item = strv(order).substr(at, comma == str::npos ? strv::npos : comma - at);
+      auto is = [&](strv name, s::size_t abbrev) {
+        return item.size() >= abbrev and name.starts_with(item);
+      };
+      if      (is("nosort", 2))  nosort  = true;
+      else if (is("match", 3))   match   = true;
+      else if (is("numeric", 3)) numeric = true;
+      else if (is("reverse", 3)) reverse = true;
+      else                       known   = false;
+      if (comma == str::npos) break;
+      at = comma + 1;
+    }
+    if (not known) {
+      match = true;
+      nosort = numeric = reverse = false;
+    }
+    spec.by_match = match;
+    spec.numeric  = numeric;
+    spec.reverse  = reverse;
+    if (nosort) spec.sorted = false;
   }
   // -E dummies in a named group go unsorted, duplicates kept, as with -2V
   // (zsh's addmatches): _describe lays its columns out that way.

@@ -24,6 +24,13 @@ struct WarnState {
   bool        in_function = false; // zsh's locallevel
 };
 
+// The name the shell gives itself where zsh writes `zsh` (a message at the
+// top of an interactive shell or a -c string, a job's status line, the
+// SPROMPT default): `zsh` when run as zsh (its $ZSH_NAME, as the ztst
+// runner runs it), else `jfsh`.
+const str& shell_name() noexcept;
+void set_shell_name(str name);
+
 // Gives the shell's state to the messages; null until a shell runs, and
 // the messages then just say `jfsh: `.
 void set_warn_state(WarnState (*fn)()) noexcept;

@@ -346,7 +346,7 @@ int main(int argc, char* argv[]) {
   if (inv.command) {
     ctx.eval_context = {"cmdarg"};
     // %N and the like name the -c string as the shell (zsh's scriptname).
-    ctx.source_name = ctx.script_name = "jfsh";
+    ctx.source_name = ctx.script_name = jfsh::shell_name();
     if (opts.get(jfsh::OPT_VERBOSE)) s::fprintf(stderr, "%s\n", inv.command->c_str());
     // A $ENV that failed to expand leaves zsh's errflag set: the string
     // doesn't run.
@@ -412,8 +412,10 @@ int main(int argc, char* argv[]) {
       // then writes where the cursor is: `P> CHLD`; nothing is drawn
       // again after it, the editor taking the prompt to be where it was.)
       bool printed = jfsh::Signals.pending_trapped() != 0;
-      if (printed and reported) ed.redraw();
-      auto& scope = ctx.zle->hooks.trap_scope;
+      bool plain = ed.plain_read();
+      if (printed and reported and not plain) ed.redraw();
+      static const decltype(ctx.zle->hooks.trap_scope) no_scope;
+      const auto& scope = plain ? no_scope : ctx.zle->hooks.trap_scope;
       if (printed and scope) scope(ed, true);
       executor.handle_signals();
       if (printed and scope) scope(ed, false);
@@ -505,7 +507,10 @@ int main(int argc, char* argv[]) {
       // $LINENO is the next line's between commands, as zsh's lexer has it.
       if (not (ctx.exiting and ctx.exit_now)) ctx.lineno = static_cast<s::uint32_t>(line_no);
       // The terminal as the shell keeps it: what the last command left set
-      // (`stty intr ^X`), with echo and canonical input back.
+      // (`stty intr ^X`), with echo and canonical input back when ZLE
+      // reads the line (as zsh's zsetterm; without it, as they are).
+      editor.set_use_zle(opts.get(jfsh::OPT_ZLE));
+      if (opts.get(jfsh::OPT_ZLE)) jfsh::Signals.sanitize_shell_modes();
       jfsh::Signals.restore_shell_modes();
       // 1–2. Run traps, reap jobs and report the ones that changed.
       executor.handle_signals();
@@ -543,7 +548,16 @@ int main(int argc, char* argv[]) {
       auto line_opt = editor.read_line();
       if (not line_opt) {   // EOF or hangup
         // IGNORE_EOF: the tenth Ctrl-D in a row exits (zsh's noexitct).
-        if (not ctx.exiting and editor.eof_ignored() and ++eofs_ignored < 10) continue;
+        // Read without ZLE, the message is the loop's, not for the tenth
+        // (zerrnam, no bell).
+        if (not ctx.exiting and editor.eof_ignored() and ++eofs_ignored < 10) {
+          if (editor.plain_eof()) {
+            s::fprintf(stderr, "%s: use '%s' to %s.\n", jfsh::shell_name().c_str(),
+                       opts.login() ? "logout" : "exit", opts.login() ? "logout" : "exit");
+            s::fflush(stderr);
+          }
+          continue;
+        }
         if (ctx.exiting or not exit_blocked()) break;
         continue;
       }

@@ -104,6 +104,8 @@ str nice(strv text) {
   return out;
 }
 
+str ShellName = "jfsh";
+
 // See xtrace_pending().
 str PendingTrace;
 
@@ -116,7 +118,7 @@ void put(const str& text) {
 
 // zwarning's name and zerrmsg's line number.
 str prefix(const strv* cmd, s::int64_t line) {
-  if (not StateFn) return cmd ? "jfsh: " + str(*cmd) + ": " : str("jfsh: ");
+  if (not StateFn) return ShellName + ": " + (cmd ? str(*cmd) + ": " : str{});
   WarnState w = StateFn();
   if (line < 0) line = w.lineno;
   bool named = not w.shinstdin or w.in_function;
@@ -126,7 +128,7 @@ str prefix(const strv* cmd, s::int64_t line) {
     out.append(nice(*cmd)).push_back(':');
   } else {
     // zsh's own name at the top of an interactive shell or a stdin script.
-    out.append(named ? nice(w.name) : str("jfsh")).push_back(':');
+    out.append(named ? nice(w.name) : ShellName).push_back(':');
   }
   if (named and line) out += s::to_string(line) + ": ";
   else out.push_back(' ');
@@ -148,6 +150,11 @@ void vwarn(const strv* cmd, const char* fmt, va_list ap) {
 }
 
 }  // namespace
+
+const str& shell_name() noexcept { return ShellName; }
+
+// (zsh's own name is the literal `zsh`; jfsh's `jfsh`, unless run as zsh.)
+void set_shell_name(str name) { ShellName = name == "zsh" ? s::move(name) : str("jfsh"); }
 
 void set_warn_state(WarnState (*fn)()) noexcept { StateFn = fn; }
 

@@ -98,6 +98,8 @@ struct Job {
   // reported when the job is removed: one stopped, or in the background.
   vec<s::pair<Pid, str>> timing;
   str            text;
+  // The directory the job was started in, for `jobs -d` (zsh's jn->pwd).
+  str            pwd;
   double         elapsed = 0.0;
   // Terminal modes saved when the job stopped, put back by `fg`.
   struct termios tmodes{};

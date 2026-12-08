@@ -43,6 +43,7 @@
 #include <jfsh/core/aliases.h>
 #include <jfsh/core/sort.h>
 #include <jfsh/core/utf8.h>
+#include <jfsh/core/warn.h>
 #include <jfsh/editor/editor.h>
 #include <jfsh/glob/glob.h>
 
@@ -1547,10 +1548,12 @@ int CompState::add(const CompAddSpec& spec, const vec<str>& list, vec<bool>* mat
   s::size_t g = 0;
   while (g < groups.size()
          and not (groups[g].name == spec.group and groups[g].sorted == sorted
-                  and groups[g].dups == dups and groups[g].by_match == spec.by_match))
+                  and groups[g].dups == dups and groups[g].by_match == spec.by_match
+                  and groups[g].numeric == spec.numeric and groups[g].reverse == spec.reverse))
     ++g;
   if (g == groups.size() and not matched)
-    groups.push_back(CompGroup{spec.group, sorted, dups, spec.by_match, {}, {}});
+    groups.push_back(CompGroup{spec.group, {}, {}, dups, sorted, spec.by_match, spec.numeric,
+                               spec.reverse});
 
   // The call's matchers apply to its words.
   MatchRun& mr = *run;
@@ -1930,22 +1933,27 @@ CompletionResult CompletionEngine::run_function(const CompContext& ctx, const st
     if (grp.sorted) {
       // zsh's matchcmp: matches with display strings first, those on
       // lines of their own first among them, then by the display string
-      // (by the match without one, or with -o match).
+      // (by the match without one, or with -o match); -o numeric and
+      // reverse change how the strings compare.
+      int dir = grp.reverse ? -1 : 1;
       s::stable_sort(in.begin(), in.end(), [&](const CompCandidate& a, const CompCandidate& b) {
         if (a.all != b.all) return a.all;
         int c = int(not b.display.empty()) - int(not a.display.empty());
         if (grp.by_match or (c == 0 and a.display.empty()))
-          return zstrcmp(a.word, b.word, false, true) < 0;
+          return dir * zstrcmp(a.word, b.word, grp.numeric, true) < 0;
         if (c) return c < 0;
         c = int(b.line) - int(a.line);
         if (c) return c < 0;
-        return zstrcmp(a.display, b.display, false, true) < 0;
+        return dir * zstrcmp(a.display, b.display, grp.numeric, true) < 0;
       });
     }
     vec<CompCandidate> kept;
     for (auto& m : in) {
+      // (zsh's matcheq: the strings as they go into the line; a matcher
+      // that takes the line's characters, `M:`, makes two the same.)
       auto same = [&](const CompCandidate& k) {
-        return k.word == m.word and st.text(k) == st.text(m);
+        return (k.word == m.word or not k.qword.empty() or not m.qword.empty())
+           and st.text(k) == st.text(m);
       };
       bool dup = not m.all
              and (grp.dups == 1 ? not kept.empty() and same(kept.back())
@@ -2076,6 +2084,12 @@ void Editor::insert_match(const CompletionResult& r, s::size_t index, bool final
   }
   mBuf.replace(r.start, end - r.start, text);
   mBuf.cursor = r.start + text.size();
+  // compstate[to_end] set empty: the cursor stays after the match and its
+  // -s and -S suffixes, before the ignored suffix and the space or slash
+  // added (zsh's do_single with movetoend 0).
+  if (auto te = r.keys.find("to_end"); final and not m.all and te != r.keys.end()
+                                       and te->second.empty())
+    mBuf.cursor -= s::min(mBuf.cursor - r.start, m.isuf.size() + m.suffix.size());
   mAutoSuffix = auto_suffix(m, final);
   if (mAutoSuffix and mAutoSuffix->len <= mBuf.cursor) mAutoSuffix->end = mBuf.cursor;
   else                                                  mAutoSuffix.reset();
@@ -2696,7 +2710,7 @@ void Editor::list_matches(const CompletionResult& r, strv mode) {
     // zsh's getzlequery, the cursor after the question: keys typed ahead
     // are a no (`n` is shown, they stay to be read); else Tab is a yes,
     // a control character a no, and the answer is shown; only y lists.
-    mMessage = "jfsh: do you wish to see all " + s::to_string(n) + " possibilities ("
+    mMessage = shell_name() + ": do you wish to see all " + s::to_string(n) + " possibilities ("
              + s::to_string(nrows) + " lines)? ";
     refresh();
     int down = mEndRow + 1 - mCursorRow;
@@ -2847,6 +2861,12 @@ bool Editor::do_complete(bool list_only, bool menu, bool reverse, const str& fn)
     }
     return true;
   }
+  // BASH_AUTO_LIST: a completion that left the matches ambiguous makes
+  // the next one only list them (zsh's completeword with lastambig 1).
+  if (not completing) mLastAmbig = 0;
+  bool bash_list = not list_only and mLastAmbig == 1 and mOpts.get(OPT_BASHAUTOLIST)
+               and not menu and not mOpts.get(OPT_MENUCOMPLETE) and not mMenuActive;
+  if (bash_list) list_only = true;
   s::size_t cursor = mBuf.cursor;
   auto ctx = mZle.completion->build_context(mBuf.text, cursor);
   // Without COMPLETE_IN_WORD the whole word is completed, from its end;
@@ -2860,13 +2880,16 @@ bool Editor::do_complete(bool list_only, bool menu, bool reverse, const str& fn)
   CompRequest req;
   auto& k = req.keys;
   if (not list_only) {
+    // (Under BASH_AUTO_LIST the menu starts only after the Tab that
+    // listed: zsh's before_complete, lastambig 2.)
+    bool automenu = again and (not mOpts.get(OPT_BASHAUTOLIST) or mLastAmbig == 2);
     k["insert"] = menu or mOpts.get(OPT_MENUCOMPLETE) ? "menu"
                 : not mOpts.get(OPT_AUTOMENU)        ? "unambiguous"
-                : again                              ? "automenu"
+                : automenu                           ? "automenu"
                                                      : "automenu-unambiguous";
   }
   str list = list_only ? "list"
-           : not mOpts.get(OPT_AUTOLIST) ? ""
+           : not mOpts.get(OPT_AUTOLIST) or mOpts.get(OPT_BASHAUTOLIST) ? ""
            : mOpts.get(OPT_LISTAMBIGUOUS) ? "ambiguous" : "autolist";
   if (not list.empty() and mOpts.get(OPT_LISTPACKED))   list += " packed";
   if (not list.empty() and mOpts.get(OPT_LISTROWSFIRST)) list += " rows";
@@ -2904,6 +2927,7 @@ bool Editor::do_complete(bool list_only, bool menu, bool reverse, const str& fn)
   // zsh's completecall: the widget's status is the function's when that
   // isn't 0, else the completion's.
   bool ok = apply_completion(r, reverse);
+  if (bash_list) mLastAmbig = 2;
   mWidgetStatus = r.status;
   return ok and r.status == 0;
 }
@@ -3041,6 +3065,11 @@ bool Editor::apply_completion(CompletionResult& r, bool reverse) {
   else if (list.starts_with("autolist"))  show = many and not (unique and inserted);
   else if (list.starts_with("ambiguous")) show = many and not inserted;
   if (unique and inserted and not force) show = false;
+  // compstate[insert] emptied: the list alone, whatever the matches
+  // (zsh's docompletion with !useline && uselist).
+  bool uselist = list.starts_with("list") or list.starts_with("auto")
+              or list.starts_with("ambig");
+  if (ins.empty() and uselist) show = true;
   if (show) list_matches(r, list);
   // zsh's do_ambiguous: matches still ambiguous fail under LIST_BEEP (the
   // bell, a status of 1), a menu started too, unless LIST_AMBIGUOUS lets
@@ -3054,6 +3083,14 @@ bool Editor::apply_completion(CompletionResult& r, bool reverse) {
   // A Tab that left matches ambiguous makes the next one start the menu
   // (zsh's lastambig), unless LIST_AMBIGUOUS took the prefix it added.
   mCompleteLine = inserted and (single or listamb) ? str{} : mBuf.text;
+  // zsh's lastambig as BASH_AUTO_LIST reads it: AUTO_MENU's when the
+  // function emptied compstate[insert] (BASH_AUTO_LIST's when nothing was
+  // to be listed either), 1 for matches left ambiguous, 0 once one went
+  // in or LIST_AMBIGUOUS took a prefix.
+  if (ins.empty())  mLastAmbig = uselist ? mOpts.get(OPT_AUTOMENU)
+                                         : mOpts.get(OPT_BASHAUTOLIST);
+  else if (single)  mLastAmbig = 0;
+  else              mLastAmbig = listamb and inserted ? 0 : 1;
   return not fail;
 }
 

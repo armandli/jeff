@@ -11,6 +11,7 @@
 
 #include <jfsh/core/aliases.h>
 #include <jfsh/core/signals.h>
+#include <jfsh/core/warn.h>
 
 namespace jfsh {
 
@@ -585,7 +586,7 @@ str JobTable::format_foreground(const Job& j) const {
             and s::any_of(j.procs.begin(), j.procs.end(), [&](const Process& p) {
                   return proc_status_text(p) != proc_status_text(j.procs.front());
                 });
-  if (not differ) return "jfsh: " + pad9(j.status_text()) + "  " + j.text;
+  if (not differ) return shell_name() + ": " + pad9(j.status_text()) + "  " + j.text;
   s::size_t width = 9;
   for (const auto& p : j.procs) width = s::max(width, proc_status_text(p).size());
   str out;
@@ -594,7 +595,7 @@ str JobTable::format_foreground(const Job& j) const {
     str st = proc_status_text(p);
     st.append(width - st.size(), ' ');
     if (i > 0) out += '\n';
-    out += "jfsh: " + st + "  " + p.text;
+    out += shell_name() + ": " + st + "  " + p.text;
     if (i + 1 < j.procs.size()) out += " | ";
   }
   return out;

@@ -9204,12 +9204,15 @@ and zsh's own test suite, both run by `make test-jfsh`.
 - An interactive jfsh in a zpty (`-fiV +Z`) draws ZLE (bracketed paste,
   redraws) where zsh doesn't: W02jobs, W03jobparameters, X04zlehighlight
   fail whole; comptest's completion listings differ in Y01 (20), Y02 (30),
-  Y03 (43) and vi mode in X02zlevi (31).
+  Y03 (43) and vi mode in X02zlevi (31).  Done in 20d (Y01's test 24, its
+  dependent 26 and Y02's tests 27 and 40 listed).
 - run-help (Z03, all 12: `shift` errors, `whence` output).
 - Here-documents: `$'…'` and quoted delimiters, line continuation, two
   here-documents shown by `functions` (A04 tests 9, 10, 16, 17, 73), here-strings
   under a restrictive umask (76); POSIX_BUILTINS errors for failed
-  redirections and assignments (A04 tests 52-61); input multios (36-37).
+  redirections and assignments (A04 tests 52-61; done in 20d with the
+  shell's name but the two CONTINUE_ON_ERROR exit statuses, 59 and 61);
+  input multios (36-37).
 - print/printf: `%n`, `%b` widths, infinity, `%N$` argument numbers (B03,
   14); typeset output of tied specials, `-T` re-splitting, POSIX
   `export -p`/`readonly -p` (B02, 20); aliases (A02, 10); parameter
@@ -9513,8 +9516,140 @@ tests 37-38, E01 tests 3 and 67 and E03 test 1 are off the list.  Tests
   no options: its 50-odd callers would pass RC_QUOTES.
 - Y01completion's tests 3, 5, 6, 9, 17, 20-23 and 25-27 and X02zlevi's
   test 49 pass under `--run-skipped` here (their reasons are the zpty
-  ones above); not looked at in this phase.
+  ones above); not looked at in this phase.  Done in 20d.
 - The rest of 20a's Left list; CI, benchmarks and packaging, as in the
+  M20 plan.
+
+**Phase 20d — done** (branch `jfsh-m20d-zpty`): the zpty class of 20a's
+skip list.  zsh's Test/ suite: 1849 of 2110 passing (88%), 249 listed,
+12 skipping themselves (1693 before); W02jobs (11), W03jobparameters (3),
+X04zlehighlight (12), X02zlevi (94) and Y03arguments (97) pass whole,
+Y01completion 25 of 27 and Y02compmatch 56 of 58 (all 150 entries off
+the list, 4 listed again with reasons of their own: 146 fewer), and with
+the shell's name A01 tests 76-77 and A04 tests 52-58 and 60 (`zsh:`
+messages).  Tests `…M20d` in `tests/zpty_m20d_test.cpp`,
+`editor_test.cpp` and `completion_test.cpp`; six older tests of the
+display's bytes take the attributes-off codes and trashzle's clear as
+zsh writes them (RegionHighlightColorsTheLine's highlight bytes are
+jfsh's: see below).
+- Without ZLE (`+Z`, or `unsetopt zle`) the shell's lines are read from
+  the terminal as it is set, as zsh's inputline without zle (shingetline,
+  the prompt to fd 2): nothing drawn, no bracketed paste
+  (`Editor::set_use_zle`, from the REPL before each read; vared still
+  edits).  Signals are acted on while it waits: traps run and, under
+  NOTIFY, a job's notice comes as it ends (on a terminal only: a pipe is
+  read without a poll before each byte, as fast as before).  An EOF
+  under IGNORE_EOF, a terminal's or not, is counted and given zsh's
+  loop's `zsh: use 'exit' to exit.` (no bell) but for the tenth, which
+  exits: nine messages, as zsh's noexitct.
+  Echo and canonical input are
+  put back into the kept terminal modes only for a ZLE read (zsh's
+  zsetterm; `SignalManager::sanitize_shell_modes`), so a zpty's `-echo`
+  lasts.  The kept modes are compared without PENDIN and FLUSHO (macOS
+  sets PENDIN when canonical input comes back with keys typed ahead; the
+  TCSADRAIN that followed waited for the other side, keys typed meanwhile
+  echoed), and ZLE goes into raw mode with TCSANOW.
+  (InteractiveM20d.NoZleReadsTheTerminal, IgnoreEofWithoutZle,
+  IgnoreEofCountsWithoutATerminal)
+- Where zsh writes its literal name `zsh` (a message at the top of an
+  interactive shell or a -c string, `zsh:1: command not found`, a job's
+  status line, "do you wish to see all", SPROMPT's default, "use 'exit'
+  to exit", an option error after -c), jfsh writes `shell_name()`: `zsh`
+  when run as zsh ($ZSH_NAME, as the ztst runner's Src/zsh runs it), else
+  `jfsh` (any other argv[0]: `sh`, `jfsh-x`).  (NameM20d.ZshWhenRunAsZsh)
+- `jobs -d`: `(pwd : DIR)` after each job, the directory it was started in
+  (`Job::pwd`, $PWD when made), `~`-abbreviated as zsh's fprintdir.
+  (JobsM20d.Directory)
+- The display as zsh's zrefresh draws it: a fresh draw writes the
+  attributes off (`\e[0m\e[27m\e[24m`) and clears to the end without a
+  carriage return (PROMPT_CR's `\r` is the read's, zleread's); trashzle
+  clears below the line only when something is drawn there; a
+  highlight's attributes are turned off after its last character (or the
+  line's), so an earlier one under it is set again (zsh's base_atr_off:
+  `CDE|31|rCDE|39|CDE|32|u`); with zsh/nearcolor a `#rrggbb` highlight is
+  read as the nearest palette colour (the get_color_attr hook,
+  `NearestColour`); a memo ends at a NUL; the widget's specials
+  ($BUFFER, $region_highlight …) are its own level, so `typeset -p` in
+  it shows no -g (`ParamHandlers::function_level`, zsh's makezleparams at
+  locallevel + 1).  (InteractiveM20d.ResetAndTrash, RegionHighlightEnds,
+  WidgetSpecialsAndMemos)
+- Completion: a list already shown is drawn again by clear-screen (zsh's
+  resetvideo: showinglist back to -2) while it is valid, no widget but
+  completion and display-only ones having run since (else zsh's
+  invalidatelist set showinglist to 0: `x ^L`, `^B ^L` leave none), and
+  with ALWAYS_LAST_PROMPT (without it zsh printed it above the prompt);
+  one still to be shown is drawn either way;
+  clear-screen, redisplay, reset-prompt and the other display-only
+  builtins leave a menu going (ZLE_MENUCMP); compadd -o takes zsh's order
+  words (match, nosort, numeric, reverse, shortened; numeric and reverse
+  sort); compstate[to_end] emptied leaves the cursor before the ignored
+  suffix (do_single with movetoend 0); compstate[insert] emptied lists the
+  matches, even one (`!useline && uselist`); matches an `M:` matcher puts
+  in as the same string are one (matcheq); BASH_AUTO_LIST's lastambig (a
+  completion that left the matches as they were lists them next time; its
+  menu starts after that).  (CompletionM20d.*,
+  InteractiveM20d.ClearScreenRedrawsTheList)
+- vi mode as zsh's zle_word.c, textobjects.c and zle_vi.c: the word
+  motions with a newline a class of its own (an empty line is a word), aw
+  and iw as selectword (blanks either side, counts, a visual selection
+  going on), J with a count or over a selection, a line-wise yank keeping
+  the column the range started in (lastcol, and the ZLE_LASTCOL widgets
+  that keep it), `v`/`V` after an operator forcing its range
+  character-wise or line-wise, `` ` ``/`'` back to the last jump's
+  start, undo in a vi insert taking back its last change (the insert's
+  steps merged as it ends; split-undo), a put from `"_` a change `.`
+  repeats, visual `C` changing whole lines, `cw` through zsh's wordflag,
+  and `cia` taking a `{` in command position alone.  (ViModeM20d.*)
+- The heuristic router runs a line with a NUL (system() took the command
+  up to the NUL, a quote unclosed, and sent the line to the agent; X04's
+  memo test).  (RouterM20d.NulRuns)
+
+**Left after 20d**
+- Y01completion test 24 (and 26, which needs its parameters):
+  _parameters' extra-verbose values come from `typeset -m`, whose
+  association elements are in jfsh's order, not zsh's hash table's; the
+  values' control characters show as `$'\C-@'` where zsh's listing has
+  `'^@'`; and a listing line cut at the terminal's width loses its
+  list-colors end code (zsh cuts the text before `ec`).
+- Y02compmatch tests 27 and 40: completing in the middle of a word with
+  `m:{a-zA-Z}={A-Za-z}` and with `r:|[A-Z0-9]=** r:|=*`, the second Tab's
+  unambiguous string and insert positions differ (zsh's cline merging).
+- zsh's zwcputc writes a character's attributes as its own state has
+  them: every "on" attribute again when they differ from the last
+  character's (`\e[1m\e[4m\e[31mc` where jfsh writes `\e[4mc`), and an
+  attribute it believes still on (`lastatr`, which `\e[0m` doesn't clear)
+  turned off again; jfsh writes the change from the terminal's actual
+  state.  The screen is the same; X04 passes; the bytes differ with
+  overlapping highlights.
+- Under `--run-skipped` C04 tests 27, 32, 34 and 39 and D06 test 34 pass
+  here too (listed for other classes; not looked at).
+- Without ZLE, `print hi^D` (the EOF key ending a partial line) runs the
+  line at once, and the next ^D exits: the one-byte reads see macOS's ^D
+  terminator as a 0-byte read.  zsh keeps reading: `C> `, and later runs
+  `hiprint alive` with the next line.  (zsh too reads a byte at a time;
+  its lexer takes a line without a newline as unfinished.)
+- `zle -R "status" one two three` in a widget: zsh shows a blank row and
+  the strings listed (`one    three  two`) below the line; jfsh only the
+  status.  As on main.
+- ^C while a line is read without ZLE: zsh's tty echoes `^C`, writes no
+  newline, and drops the next line read (`abc^Cprint after` runs nothing;
+  errflag in its inputline), then prompts; jfsh writes a newline, prompts
+  and runs the next line.
+- vi undo: `abc ESC A x ^_ y ESC u` (undo bound in viins) leaves `` in
+  zsh, `abc` in jfsh: zsh's mergeundo after an undo back to the group's
+  start links the new change with the one before the insert (changeno
+  past vistartchange + 1).  As on main.
+- Found by the 20d review, outside this phase: vicmd `G` doesn't move the
+  cursor to the buffer's end; `d'a` (and `` d` `` motions to a mark) with
+  the mark on the same line deletes the line where zsh does nothing; a
+  second `.` in a row doesn't repeat (`abc ESC Axy ESC . .`: zsh
+  abcxyxyxy, jfsh abcxyxy); PROMPT_SP writes one space fewer than zsh (78
+  against 79 at 80 columns); under TERM=dumb zsh writes no attribute
+  reset or clear while jfsh's hard-coded xterm codes (now also
+  `\e[0m\e[27m\e[24m`) still go out.
+- The rest of 20a's Left list (run-help, here-documents, print/printf,
+  typeset, aliases, parameter expansion, V01's module files, the compat
+  corpus's leftovers) and 20c's; CI, benchmarks and packaging, as in the
   M20 plan.
 
 ### R. System 1 router and LLM agent (jfsh-specific track)

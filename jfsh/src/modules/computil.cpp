@@ -2947,7 +2947,8 @@ int builtin_compgroups(vec<str>& args, ExecContext& ctx) {
       bool have = s::any_of(st->groups.begin(), st->groups.end(), [&](const CompGroup& g) {
         return g.name == args[k] and g.sorted == sorted and g.dups == dups and not g.by_match;
       });
-      if (not have) st->groups.push_back(CompGroup{args[k], sorted, dups, false, {}, {}});
+      if (not have)
+        st->groups.push_back(CompGroup{args[k], {}, {}, dups, sorted, false, false, false});
     }
   }
   return 0;

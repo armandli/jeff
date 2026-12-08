@@ -89,11 +89,13 @@ str comp_unquote(strv w, char quote);
 // A group of matches (compadd -J / -V) and what is listed above it.
 struct CompGroup {
   str      name;
-  bool     sorted   = true;   // -J; -V keeps the order they were added in
-  int      dups     = 0;      // duplicates: 0 all dropped, 1 consecutive ones (-1), 2 kept (-2)
-  bool     by_match = false;  // -o: sorted by the matches, not their display strings
   vec<str> explanations;      // -X, listed when the group has matches
   vec<str> messages;          // -x, listed always
+  int      dups     = 0;      // duplicates: 0 all dropped, 1 consecutive ones (-1), 2 kept (-2)
+  bool     sorted   = true;   // -J; -V keeps the order they were added in
+  bool     by_match = false;  // -o: sorted by the matches, not their display strings
+  bool     numeric  = false;  // -o numeric: numbers in order of value
+  bool     reverse  = false;  // -o reverse: last first
 };
 
 // One compadd call's options, with the prefixes and suffixes as they go
@@ -106,6 +108,8 @@ struct CompAddSpec {
   bool     sorted   = true;
   int      dups     = 0;
   bool     by_match = false;
+  bool     numeric  = false;
+  bool     reverse  = false;
   opt<str> explanation;          // -X
   opt<str> message;              // -x
   vec<str> display;              // -d

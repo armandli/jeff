@@ -42,6 +42,7 @@ add_executable(jfsh_tests
   prompt_themes_test.cpp
   realworld_m20b_test.cpp
   locale_options_m20c_test.cpp
+  zpty_m20d_test.cpp
   signals_test.cpp
   startup_test.cpp
   subst_m13_test.cpp
@@ -54,7 +55,7 @@ target_link_libraries(jfsh_tests PRIVATE
   # jfsh_exec brings jfsh_parser, jfsh_lexer, jfsh_core, jfsh_glob, jfsh_builtins,
   # jfsh_history, jfsh_prompt and jfsh_editor; naming them here too put them on the
   # link line twice, which Apple's ld warns about.
-  jfsh_exec jfsh_agent
+  jfsh_exec jfsh_agent jfsh_router
   GTest::gtest_main
   jfsh_compiler_options
 )

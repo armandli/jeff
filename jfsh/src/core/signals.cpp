@@ -642,18 +642,25 @@ bool SignalManager::acquire_pgrp() noexcept {
 void SignalManager::save_shell_modes() noexcept {
   if (mTtyFd < 0) return;
   mHaveModes = ::tcgetattr(mTtyFd, &mShellModes) == 0;
-  // Canonical input and echo always come back for the next command line,
-  // as in zsh (`stty -echo` lasts only to the end of its line).
+}
+
+void SignalManager::sanitize_shell_modes() noexcept {
+  // Canonical input and echo come back for the next line ZLE reads, as
+  // zsh's zsetterm puts them into its shttyinfo (`stty -echo` lasts only
+  // to the end of its line).  Without ZLE the modes stay as they are.
   if (mHaveModes) mShellModes.c_lflag |= ICANON | ECHO;
 }
 
 void SignalManager::restore_shell_modes() noexcept {
   if (mTtyFd < 0 or not mHaveModes) return;
   // Only when something changed: the REPL calls this before every prompt.
+  // (PENDIN and FLUSHO are the terminal's state, not a mode: macOS sets
+  // PENDIN when canonical input comes back with keys typed ahead.)
+  constexpr tcflag_t lflag_state = PENDIN | FLUSHO;
   struct termios now{};
   if (::tcgetattr(mTtyFd, &now) == 0 and now.c_iflag == mShellModes.c_iflag
       and now.c_oflag == mShellModes.c_oflag and now.c_cflag == mShellModes.c_cflag
-      and now.c_lflag == mShellModes.c_lflag
+      and ((now.c_lflag ^ mShellModes.c_lflag) & ~lflag_state) == 0
       and s::memcmp(now.c_cc, mShellModes.c_cc, sizeof now.c_cc) == 0)
     return;
   ::tcsetattr(mTtyFd, TCSADRAIN, &mShellModes);

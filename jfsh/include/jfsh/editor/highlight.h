@@ -41,6 +41,11 @@ constexpr zattr TXT_ATTR_COLOUR_ON_MASK =
   TXTFGCOLOUR | TXTBGCOLOUR | TXT_ATTR_FG_COL_MASK | TXT_ATTR_BG_COL_MASK
   | TXT_ATTR_FG_24BIT | TXT_ATTR_BG_24BIT;
 
+// zsh's get_color_attr hook, which zsh/nearcolor adds: the palette colour
+// a `#rrggbb` highlight is read as, or -1 when the terminal has neither 256
+// nor 88 colours (the colour is then an error).  Unset, it is 24-bit.
+inline func<int(unsigned r, unsigned g, unsigned b)> NearestColour;
+
 // What match_highlight read: the attributes, and the text after them.
 struct MatchedHighlight {
   zattr atr;
@@ -75,6 +80,12 @@ str   colour_code(const ColourCodes& codes, int colour, bool fg);
 // `to` (only the TXT_ATTR_ON_VALUES_MASK part of each counts), colours
 // through `codes`.
 str   attr_sgr(zattr from, zattr to, const ColourCodes& codes);
+// The end of a highlight after a character (zsh's settextattributes with
+// TXT_ATTR_OFF_MASK bits): the sequences that turn the `off` attributes
+// (TXT_ATTR_ON_MASK bits) off, and what is on after them, from `atr`.
+// Bold has none of its own: all go.
+str   attr_off_sgr(zattr off, const ColourCodes& codes);
+zattr attr_after_off(zattr atr, zattr off);
 
 // One entry of $region_highlight: `[P]start end spec [memo=tag]`, in
 // characters of the buffer.

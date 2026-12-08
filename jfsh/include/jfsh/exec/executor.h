@@ -933,6 +933,12 @@ protected:
   // Whether the pipeline running now keeps its processes' times.
   // The job slot the running pipeline holds, or 0 (see mSlots).
   int held_slot() const noexcept { return mSlots.empty() ? 0 : mSlots.back(); }
+  // Notes $PWD as the directory job `jid` runs in (`jobs -d`).
+  void note_job_pwd(int jid) {
+    auto j = mCtx.jobs.get(jid);
+    auto p = mCtx.params.lookup("PWD");
+    if (j and p and p->get().is_set()) j->get().pwd = p->get().scalar();
+  }
   bool timing_job() const noexcept {
     return not mJobTimings.empty() and mJobTimings.back().depth == mPlineDepth;
   }

@@ -103,6 +103,7 @@ void bound(ParamTable& params, str name, s::uint32_t flags, func<str()> get,
   Param& p = params.assign(name, flags & PM_INTEGER ? ParamValue{s::int64_t{0}} : ParamValue{str{}},
                            flags | PM_SPECIAL | PM_LOCAL | (set ? 0 : PM_READONLY));
   p.handlers = s::make_unique<ParamHandlers>();
+  p.handlers->function_level = true;
   p.handlers->get_scalar = s::move(get);
   p.handlers->set_scalar = s::move(set);
 }
@@ -167,6 +168,7 @@ void bind_editor_params(ExecContext& ctx, Editor& ed, bool readonly = false) {
     Zle& z = *ctx.zle;
     Param& k = p.assign("killring", ParamValue{vec<str>{}}, PM_ARRAY | PM_SPECIAL | PM_LOCAL);
     k.handlers = s::make_unique<ParamHandlers>();
+    k.handlers->function_level = true;
     k.handlers->get_array = [&z] {
       if (z.kring.empty()) z.kring.resize(8);
       vec<str> v;
@@ -192,6 +194,7 @@ void bind_editor_params(ExecContext& ctx, Editor& ed, bool readonly = false) {
     Param& r = p.assign("region_highlight", ParamValue{vec<str>{}},
                         PM_ARRAY | PM_SPECIAL | PM_LOCAL);
     r.handlers = s::make_unique<ParamHandlers>();
+    r.handlers->function_level = true;
     r.handlers->get_array = [&ed] {
       vec<str> v;
       for (const auto& rh : ed.region_highlights()) v.push_back(rh.format());

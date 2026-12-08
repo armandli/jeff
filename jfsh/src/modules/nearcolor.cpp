@@ -28,6 +28,7 @@
 #include <cmath>
 
 #include <jfsh/core/aliases.h>
+#include <jfsh/editor/highlight.h>
 #include <jfsh/exec/executor.h>
 #include <jfsh/modules/support.h>
 #include <jfsh/modules/terminfo.h>
@@ -115,17 +116,24 @@ int map_rgb_to_88(int r, int g, int b) {
 void register_nearcolor_module(ModuleManager& mm) {
   mm.register_builtin_module("zsh/nearcolor", [](ModuleFeatures& out, ExecContext& ctx) {
     ExecContext* ctxp = &ctx;
-    truecolor_mapper = [ctxp](unsigned r, unsigned g, unsigned b, bool fg) -> str {
-      // zsh's tccolours: the terminal's number of colours.
+    // zsh's getnearestcolor (the get_color_attr hook): by the terminal's
+    // number of colours (tccolours), -1 for none; highlights read as it.
+    NearestColour = [ctxp](unsigned r, unsigned g, unsigned b) {
       int colours = term_colors(param_or(ctxp->params, "TERM"));
       int ri = static_cast<int>(r), gi = static_cast<int>(g), bi = static_cast<int>(b);
-      int n;
-      if (colours == 256)     n = map_rgb_to_256(ri, gi, bi);
-      else if (colours == 88) n = map_rgb_to_88(ri, gi, bi);
-      else                    return {};
+      return colours == 256 ? map_rgb_to_256(ri, gi, bi)
+           : colours == 88  ? map_rgb_to_88(ri, gi, bi)
+                            : -1;
+    };
+    truecolor_mapper = [](unsigned r, unsigned g, unsigned b, bool fg) -> str {
+      int n = NearestColour(r, g, b);
+      if (n < 0) return {};
       return "\x1b[" + s::to_string(fg ? 38 : 48) + ";5;" + s::to_string(n) + "m";
     };
-    out.on_unload = [] { truecolor_mapper = nullptr; };
+    out.on_unload = [] {
+      truecolor_mapper = nullptr;
+      NearestColour    = nullptr;
+    };
   });
 }
 

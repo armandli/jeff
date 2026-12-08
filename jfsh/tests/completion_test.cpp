@@ -1423,5 +1423,100 @@ TEST(CompletionM20b, ListColorsLinkTarget) {
   t.finish();
 }
 
+// ---- M20d: comptest's listings (Y01, Y02, Y03 under zpty) ------------------------
+// (Expected values from zsh 5.9 through comptest.)
+
+// Under NO_ALWAYS_LAST_PROMPT a list shown goes with clear-screen and
+// isn't drawn again (zsh printed it above the prompt, showinglist 0);
+// clear-screen and redisplay leave a menu going.  comptest's widget runs
+// complete-word, then clear-screen and zle -R.  (With ALWAYS_LAST_PROMPT
+// the list comes back: InteractiveM20d.ClearScreenRedrawsTheList.)
+TEST(CompletionM20d, ClearScreenDropsAShownList) {
+  WRig t;
+  t.sh.run("f() { compadd aa ab }\n"
+           "g() { zle wa; zle clear-screen; zle -R }\n"
+           "zle -N g; bindkey '^Xg' g; setopt automenu nolistambiguous\n"
+           "unsetopt alwayslastprompt");
+  t.widget("a", "complete-word", "f");
+  t.type("x " + CX + "g");
+  EXPECT_NE(t.screen.row(0).find("x a"), str::npos) << t.screen.row(0);
+  EXPECT_EQ(t.screen.row(1), "aa  ab");
+  t.type(CX + "g");
+  EXPECT_NE(t.screen.row(0).find("x aa"), str::npos) << t.screen.row(0);
+  EXPECT_EQ(t.screen.row(1), "");
+  t.type(CX + "g");
+  EXPECT_NE(t.screen.row(0).find("x ab"), str::npos) << t.screen.row(0);
+  t.send("\r");
+  t.finish();
+}
+
+// compadd -o: numeric and reverse orders, each word shortened (zsh's
+// get_comp_order_flags).
+TEST(CompletionM20d, NumericAndReverseOrders) {
+  WRig t;
+  t.sh.run("f() { compadd -onum,rev -J versions r1.10 r1.1 r1.2 r2.3 r2.34 }");
+  t.widget("e", "list-choices", "f");
+  t.type("x r" + CX + "e");
+  str row = t.screen.row(1);
+  s::size_t at = 0;
+  for (strv m : {"r2.34", "r2.3 ", "r1.10", "r1.2 ", "r1.1"}) {
+    s::size_t p = row.find(m, at);
+    ASSERT_NE(p, str::npos) << m << " in " << row;
+    at = p + m.size();
+  }
+  t.send("\r");
+  t.finish();
+}
+
+// compstate[to_end] emptied: the cursor stays after the match and its -s
+// and -S suffixes, before the ignored one.  compstate[insert] emptied:
+// the list alone, even of one match.
+TEST(CompletionM20d, ToEndAndInsertEmptied) {
+  WRig t;
+  t.sh.run("f() { compadd -U -s : -S / -I . word; compstate[to_end]= }\n"
+           "g() { compadd foo; compstate[insert]= }");
+  t.widget("a", "complete-word", "f");
+  t.widget("b", "complete-word", "g");
+  EXPECT_EQ(t.run("tst .\x02" + CX + "aZ"), "tst word:/Z.");
+  t.type("x " + CX + "b");
+  EXPECT_EQ(t.screen.row(1), "foo");
+  t.send("\r");
+  EXPECT_EQ(t.finish(), "x ");
+}
+
+// Matches an M: matcher puts in as the same string are one (zsh's
+// matcheq compares the line's strings).
+TEST(CompletionM20d, LineFormDuplicatesAreOne) {
+  WRig t;
+  t.sh.run("f() { compadd -M 'M:{a-z}={A-Z}' ABC Abc abc }");
+  t.widget("e", "list-choices", "f");
+  t.type("x ab" + CX + "e");
+  str row = t.screen.row(1);
+  EXPECT_NE(row.find("abC"), str::npos) << row;
+  EXPECT_EQ(row.find("abc"), row.rfind("abc")) << row;
+  t.send("\r");
+  t.finish();
+}
+
+// BASH_AUTO_LIST: a Tab that leaves the matches as they were only lists
+// them the next time (zsh's lastambig); with AUTO_MENU the Tab after the
+// list starts the menu.
+TEST(CompletionM20d, BashAutoList) {
+  WRig t;
+  t.sh.run("f() { compadd -- --abc --aah; compstate[insert]= }\n"
+           "setopt bashautolist noautomenu");
+  t.widget("a", "complete-word", "f");
+  t.type("x --a" + CX + "a");
+  EXPECT_EQ(t.screen.row(1), "");
+  t.type(CX + "a");
+  EXPECT_EQ(t.screen.row(1), "--aah  --abc");
+  t.send("\r");
+  EXPECT_EQ(t.finish(), "x --a");
+  t.sh.run("setopt automenu\n"
+           "f() { compadd -- --abc --aah; [[ $compstate[insert] == automenu ]] ||"
+           " compstate[insert]= }");
+  EXPECT_EQ(t.run("x --a" + CX + "a" + CX + "a" + CX + "a"), "x --aah");
+}
+
 }  // namespace
 }  // namespace jfsh

@@ -10,7 +10,8 @@
 namespace jfsh {
 
 RouterDecision HeuristicRouter::classify(strv line) {
-  if (line.empty()) return {RouterVerdict::Run, 1.0f, "heuristic"};
+  // (A NUL can't go through system()'s string: the line runs.)
+  if (line.empty() or line.find('\0') != strv::npos) return {RouterVerdict::Run, 1.0f, "heuristic"};
 
   str cmd = "zsh -n -c '";
   for (char c : line) {
