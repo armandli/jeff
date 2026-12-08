@@ -40,6 +40,7 @@ add_executable(jfsh_tests
   parser_test.cpp
   prompt_test.cpp
   prompt_themes_test.cpp
+  realworld_m20b_test.cpp
   signals_test.cpp
   startup_test.cpp
   subst_m13_test.cpp
@@ -98,3 +99,22 @@ target_compile_definitions(jfsh_compat_tests PRIVATE JFSH_BINARY="$<TARGET_FILE:
   JFSH_ZTST="$<TARGET_FILE:jfsh_ztst>" JFSH_ZTST_DIR="${CMAKE_CURRENT_SOURCE_DIR}/ztst")
 target_include_directories(jfsh_compat_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 gtest_discover_tests(jfsh_compat_tests PROPERTIES TIMEOUT 120 LABELS compat)
+
+# The real-world .zshrc corpus (M20 phase 20b): oh-my-zsh, prezto,
+# powerlevel10k and starship's zsh integration started on a pty under zsh
+# 5.9 and under jfsh, their screens, completions and start times compared
+# (realworld/realworld.py, known differences in realworld/expected.txt);
+# one test per setup, labelled `realworld'.  The frameworks are fetched by
+# `make realworld-fetch' (realworld/fetch.sh) into build/realworld, or
+# $JFSH_REALWORLD_DIR; without them the tests are skipped.  `make
+# test-jfsh' leaves them out: `make test-jfsh-realworld' runs them.
+find_package(Python3 COMPONENTS Interpreter)
+if(Python3_Interpreter_FOUND)
+  foreach(setup omz omz-themes omz-p10k p10k prezto starship)
+    add_test(NAME realworld.${setup}
+             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/realworld/realworld.py
+                     --jfsh $<TARGET_FILE:jfsh> ${setup})
+    set_tests_properties(realworld.${setup} PROPERTIES LABELS realworld SKIP_RETURN_CODE 77
+                         TIMEOUT 600)
+  endforeach()
+endif()

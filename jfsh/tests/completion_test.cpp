@@ -1276,5 +1276,152 @@ TEST(CompletionM15Review, CompleteInWordMatchesTheRest) {
   EXPECT_EQ(line("ls 'sp ace'\x02\x02\x02\x02\t"), "> ls 'sp ace/'|13");
 }
 
+
+// ---- M20b: what the real-world corpus found ------------------------------------------
+
+// A command word's alias is expanded in the words a completion function
+// sees (zsh's get_comp_string, unless COMPLETE_ALIASES): oh-my-zsh's
+// `alias ls='ls -G'` gives _ls `ls -G` and its -G is taken.
+TEST(CompletionM20b, AliasesExpandInTheWords) {
+  WRig t;
+  t.sh.run("f() { got=\"${(j:,:)words}|$CURRENT\" }\n"
+           "alias bar='foo -x' baz='bar -z \"q r\"' semi='foo; foo' g=git "
+           "git='git --no-pager' and='foo && foo -a'");
+  t.widget("a", "complete-word", "f");
+  auto ctx = [&](const str& line) {
+    t.run(line + CX + "a");
+    return t.var("got");
+  };
+  EXPECT_EQ(ctx("bar "), "foo,-x,|3");
+  EXPECT_EQ(ctx("bar -y "), "foo,-x,-y,|4");
+  EXPECT_EQ(ctx("echo x; bar "), "foo,-x,|3");
+  EXPECT_EQ(ctx("baz "), "foo,-x,-z,\"q r\",|5");
+  EXPECT_EQ(ctx("semi "), "foo,|2");
+  EXPECT_EQ(ctx("and "), "foo,-a,|3");
+  EXPECT_EQ(ctx("g "), "git,--no-pager,|3");
+  // Not quoted, not after sudo, not the word being completed.
+  EXPECT_EQ(ctx("\\bar "), "\\bar,|2");
+  EXPECT_EQ(ctx("sudo bar "), "sudo,bar,|3");
+  EXPECT_EQ(ctx("bar"), "bar|1");
+  t.sh.run("setopt complete_aliases");
+  EXPECT_EQ(ctx("bar "), "bar,|2");
+}
+
+// compadd -F's patterns are compiled with compadd's EXTENDED_GLOB (zsh's
+// patcompile), not CASE_GLOB: prezto's hosts-domain ignored-patterns
+// `^[-[:alnum:]]##(.[-[:alnum:]]##)##`.
+TEST(CompletionM20b, IgnoredPatternsAreExtended) {
+  WRig t;
+  t.sh.run("f() { setopt localoptions extendedglob; local -a ig; ig=('^a*' '<->.<->')\n"
+           "  compadd -F ig -- abc bcd 1.2 xyz }\n"
+           "g() { setopt localoptions nocaseglob; local -a ig; ig=('A*')\n"
+           "  compadd -F ig -- abc bcd }");
+  t.widget("e", "list-choices", "f");
+  t.widget("h", "list-choices", "g");
+  t.type("x " + CX + "e");
+  EXPECT_EQ(t.screen.row(1), "abc");
+  t.send("\r");
+  t.finish();
+  t.type("x " + CX + "h");
+  EXPECT_EQ(t.screen.row(1), "abc  bcd");
+  t.send("\r");
+  t.finish();
+}
+
+// An explanation's %B, %F{…}, … are the terminal's attributes in the
+// listing (zsh's printfmt; prezto's ` %F{yellow}-- %d --%f`); with
+// zsh/complist and $LISTPROMPT set (compsys's list-prompt style) no
+// "do you wish to see all" question is asked.
+TEST(CompletionM20b, ExplanationAttributesAndListPrompt) {
+  WRig t;
+  t.sh.run("f() { compadd -X '%F{yellow}-- %Bx%b --%f' a b c }; LISTMAX=2");
+  t.widget("e", "list-choices", "f");
+  t.type("x " + CX + "e");
+  EXPECT_EQ(t.screen.row(1).substr(0, 30), "jfsh: do you wish to see all 3");
+  t.send("n\r");
+  t.finish();
+  t.sh.run("zmodload zsh/complist; LISTPROMPT=");
+  t.raw.clear();
+  t.type("x " + CX + "e");
+  EXPECT_EQ(t.screen.row(1), "-- x --");
+  EXPECT_EQ(t.screen.row(2), "a  b  c");
+  EXPECT_NE(t.raw.find("\x1b[33m-- \x1b[1mx\x1b[0m --\x1b[39m"), str::npos) << t.raw;
+  t.send("\r");
+  t.finish();
+}
+
+// zsh/complist's list-colors ($ZLS_COLORS): a file match coloured by its
+// type (`di`, `ex`) or extension (`*.c`), its type mark after it in `tc`,
+// the rest `no`; nothing without $ZLS_COLORS.
+TEST(CompletionM20b, ListColors) {
+  InDir back;
+  TempDir dir;
+  sf::create_directories(dir.path / "dd1");
+  dir.file("x.c", "", sf::perms::owner_read | sf::perms::owner_write);
+  dir.file("run", "", sf::perms::owner_all);
+  WRig t;
+  t.sh.run("cd " + dir.path.string() + "; f() { compadd -f -- dd1 run x.c; compadd plain }");
+  t.widget("e", "list-choices", "f");
+  t.type("x " + CX + "e");
+  EXPECT_EQ(t.screen.row(1), "dd1/   plain  run*   x.c");
+  EXPECT_EQ(t.raw.find("\x1b[1;36m"), str::npos);
+  t.send("\r");
+  t.finish();
+  // (Only with zsh/complist loaded.)
+  t.sh.run("ZLS_COLORS='di=1;36:*.c=35:ex=32:tc=33'");
+  t.raw.clear();
+  t.type("x " + CX + "e");
+  EXPECT_EQ(t.raw.find("\x1b[1;36m"), str::npos);
+  t.send("\r");
+  t.finish();
+  t.sh.run("zmodload zsh/complist");
+  t.raw.clear();
+  t.type("x " + CX + "e");
+  EXPECT_EQ(t.screen.row(1), "dd1/   plain  run*   x.c");
+  EXPECT_NE(t.raw.find("\x1b[1;36mdd1\x1b[0m\x1b[33m/\x1b[0m"), str::npos) << t.raw;
+  EXPECT_NE(t.raw.find("\x1b[0mplain\x1b[0m"), str::npos) << t.raw;
+  EXPECT_NE(t.raw.find("\x1b[32mrun\x1b[0m\x1b[33m*\x1b[0m"), str::npos) << t.raw;
+  EXPECT_NE(t.raw.find("\x1b[35mx.c\x1b[0m"), str::npos) << t.raw;
+  t.send("\r");
+  t.finish();
+  // A pattern's colours: one for the match, the next ones for its (#b)
+  // groups.
+  t.sh.run("ZLS_COLORS='=(#b)(p)lai(n)=34=31=32'");
+  t.raw.clear();
+  t.type("x " + CX + "e");
+  EXPECT_NE(t.raw.find("\x1b[31mp\x1b[0m\x1b[34mlai\x1b[0m\x1b[32mn\x1b[0m"), str::npos) << t.raw;
+  t.send("\r");
+  t.finish();
+}
+
+// With list-colors' ln=target a link is coloured and marked as what it
+// points to (zsh's fmode and fmodec); one to nothing is an orphan, `or`,
+// with no mark (review round 1).
+TEST(CompletionM20b, ListColorsLinkTarget) {
+  InDir back;
+  TempDir dir;
+  sf::create_directories(dir.path / "d");
+  dir.file("f", "", sf::perms::owner_read | sf::perms::owner_write);
+  sf::create_directory_symlink("d", dir.path / "dlnk");
+  sf::create_symlink("f", dir.path / "lnk");
+  sf::create_symlink("nowhere", dir.path / "orph");
+  WRig t;
+  t.sh.run("cd " + dir.path.string() + "; f() { compadd -f -- d dlnk f lnk orph }\n"
+           "zmodload zsh/complist; ZLS_COLORS='ln=target:di=1;34:or=31'");
+  t.widget("e", "list-choices", "f");
+  t.type("x " + CX + "e");
+  EXPECT_EQ(t.screen.row(1), "d/     dlnk/  f      lnk    orph");
+  EXPECT_NE(t.raw.find("\x1b[1;34mdlnk\x1b[0m"), str::npos) << t.raw;
+  EXPECT_NE(t.raw.find("\x1b[31morph\x1b[0m"), str::npos) << t.raw;
+  t.send("\r");
+  t.finish();
+  t.sh.run("ZLS_COLORS='ln=35:di=1;34:or=31'");
+  t.raw.clear();
+  t.type("x " + CX + "e");
+  EXPECT_EQ(t.screen.row(1), "d/     dlnk@  f      lnk@   orph@");
+  t.send("\r");
+  t.finish();
+}
+
 }  // namespace
 }  // namespace jfsh

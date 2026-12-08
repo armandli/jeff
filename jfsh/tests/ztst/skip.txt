@@ -117,11 +117,6 @@ C01arith.ztst | type of variable when created in arithmetic context | M20: arith
 C01arith.ztst |  Unary minus doesn't apply to base but to number as a whole. | M20: arithmetic — exit status differs
 C02cond.ztst | -v cond with array | M20: conditions — exit status differs
 C02cond.ztst |  = and == appear as input | M20: conditions — exit status differs
-C04funcdef.ztst | User-defined math functions, argument handling | M20: unsupported — functions -M (math functions)
-C04funcdef.ztst | User-defined math functions, complex argument handling | M20: unsupported — functions -M (math functions)
-C04funcdef.ztst | User-defined math functions, argument checking | M20: unsupported — functions -M (math functions)
-C04funcdef.ztst | User-defined math functions, multiple interfaces | M20: unsupported — functions -M (math functions)
-C04funcdef.ztst | User-defined math functions, string arguments | M20: unsupported — functions -M (math functions)
 C04funcdef.ztst | Command not found handler, success | M20: functions and autoload — exit status differs
 C04funcdef.ztst | Command not found handler, failure | M20: functions and autoload — exit status differs
 C04funcdef.ztst | Process substitution with anonymous functions | M20: functions and autoload — exit status differs
@@ -396,7 +391,6 @@ Y03arguments.ztst | with message and noautomenu second tab redisplays the list |
 Y03arguments.ztst | with message two tabs will start menu completion | M20: _arguments (comptest under zpty) — output differs
 Y03arguments.ztst | with message and _oldlist, two tabs will start menu completion | M20: _arguments (comptest under zpty) — output differs
 Y03arguments.ztst | with -W options mixed with arguments | M20: _arguments (comptest under zpty) — output differs
-Z02zmathfunc.ztst | * | M20: unsupported — functions -M (math functions), used by zmathfunc in %prep
 Z03run-help.ztst | btrfs with option flag, no subcmd | M20: run-help — `shift` fails in it (shift count must be <= $#)
 Z03run-help.ztst | btrfs with subcmd | M20: run-help — `shift` fails in it (shift count must be <= $#)
 Z03run-help.ztst | sudo btrfs with subcmd | M20: run-help — `shift` fails in it (shift count must be <= $#)

@@ -329,7 +329,15 @@ struct Scratch {
   // `[#base]` and the like, kept across nested evaluations (zsh's
   // outputradix and outputunderscore, reset at the top level).
   MathOutput      output;
+  // zsh's lastmathval: what the last evaluation gave (math_eval's, or a
+  // `functions -M` function's last argument).
+  MathNum         last;
+  // How deep math_eval is nested (an evaluation in a `functions -M`
+  // function's body is nested): zsh's mlevel.
+  int             depth = 0;
 };
+
+thread_local Scratch Pools;
 
 struct Arith {
   Arith(strv text, ParamTable& p, const MathOptions& o, const MathFuncRegistry* f,
@@ -1410,9 +1418,11 @@ MathNum Arith::callmathfunc(strv text) {
     fail("unknown function: " + str(name));
     return {};
   }
-  // A string function takes the text as it is (zsh's MFF_STR).
+  // A string function takes the text as it is (zsh's MFF_STR).  (A
+  // `functions -M` one is copied first: the shell function it runs may
+  // redefine it.)
   if (def->str_fn) {
-    auto r = def->str_fn(args);
+    auto r = def->user ? MathStrFunc(def->str_fn)(args) : def->str_fn(args);
     if (not r) {
       fail(r.error().message);
       return {};
@@ -1446,7 +1456,11 @@ MathNum Arith::callmathfunc(strv text) {
     fail("wrong number of arguments: " + str(text));
     return {};
   }
-  auto r = def->fn(argv);
+  // (A `functions -M` function that evaluates nothing gives its last
+  // argument: zsh's lastmathval is set by each evaluation, the arguments'
+  // too.  jfsh keeps it per math_eval, and here.)
+  if (def->user and not argv.empty()) scratch.last = argv.back();
+  auto r = def->user ? MathFunc(def->fn)(argv) : def->fn(argv);
   if (not r) {
     fail(r.error().message);
     return {};
@@ -1675,16 +1689,26 @@ ParsedLong zstrtol(strv s, s::size_t pos, int base, bool underscore) {
 
 Result<MathNum> math_eval(strv expr, ParamTable& params, const MathOptions& opts,
                           const MathFuncRegistry* funcs) {
-  thread_local Scratch scratch;
-  scratch.output = {};
+  Scratch& scratch = Pools;
+  // `[#base]` is reset at the top level only, as zsh's matheval does.
+  if (scratch.depth == 0) scratch.output = {};
+  // (A `functions -M` function that evaluates itself.)
+  if (scratch.depth + 1 >= MAX_LEVEL)
+    return s::unexpected(ShellError{ErrorKind::BadSubstitution,
+                                    "math recursion limit exceeded: " + str(expr)});
+  ++scratch.depth;
   Arith a{expr, params, opts, funcs, scratch, 0};
   MathNum v = a.matheval();
+  scratch.last = v;
+  --scratch.depth;
   if (opts.last_base) *opts.last_base = a.lastbase;
   if (opts.output) *opts.output = scratch.output;
   if (a.failed())
     return s::unexpected(ShellError{ErrorKind::BadSubstitution, s::move(a.err)});
   return v;
 }
+
+MathNum last_math_value() noexcept { return Pools.last; }
 
 Result<s::int64_t> arith_eval(strv expr, ParamTable& params, const MathOptions& opts,
                               const MathFuncRegistry* funcs) {

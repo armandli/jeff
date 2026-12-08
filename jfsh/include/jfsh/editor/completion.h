@@ -43,6 +43,9 @@ struct CompCandidate {
   str  display;         // shown in a listing; the word when empty
   str  description;
   str  suffix = " ";    // added after a unique match: " ", "/", "}" or nothing
+  // A file match's modes, lstat's and stat's (0 for none): zsh's cm->mode
+  // and cm->fmode, which list-colors colours it by.
+  s::uint32_t mode = 0, fmode = 0;
   char type   = 0;      // LIST_TYPES marker: / * @ | = or 0
   // A parameter's name added with compadd -e and no -S suffix in a
   // parameter's name (zsh's partest), or by the builtin completer: 1
@@ -107,6 +110,9 @@ struct CompAddSpec {
   opt<str> message;              // -x
   vec<str> display;              // -d
   vec<str> ignore;               // -F: patterns of words that are not matches
+  // -F's patterns are compiled with compadd's EXTENDED_GLOB (zsh's
+  // patcompile).
+  bool     ignore_extended = false;
   bool     no_match = false;     // -U: every word is a match
   bool     extended = false;     // EXTENDED_GLOB, for compstate[pattern_match]
   bool     raw      = false;     // -Q
@@ -256,6 +262,10 @@ struct CompletionSources {
   // Runs shell function `fn` as a completion function, with the special
   // parameters bound to `state`; it adds matches with compadd.
   func<int(const str& fn, CompState& state)> call_function;
+  // The text of the regular alias `name`, when the words are read with
+  // aliases expanded (zsh's get_comp_string, unless COMPLETE_ALIASES or
+  // NO_ALIASES).
+  func<opt<str>(const str& name)> alias;
 };
 
 struct CompletionEngine {

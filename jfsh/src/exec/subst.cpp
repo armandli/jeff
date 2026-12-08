@@ -2272,14 +2272,16 @@ struct Scan {
   }
 
   // Index of the end of the nested substitution that starts at t[i].
-  static s::size_t nested_end(strv t, s::size_t i) {
+  // `dq`: in double quotes, where a `{` in an inner ${…} doesn't pair
+  // ("${${:-%F{1\}}+}", powerlevel10k's prompt).
+  static s::size_t nested_end(strv t, s::size_t i, bool dq) {
     if (t[i] == '"') {
       auto e = dquote_end(t, i);
       return e == strv::npos ? t.size() : e + 1;
     }
     // t[i] == '$'
     if (i + 1 < t.size() and (t[i + 1] == '{' or t[i + 1] == '(')) {
-      auto e = find_close(t, i + 1);
+      auto e = find_close(t, i + 1, dq and t[i + 1] == '{');
       return e == strv::npos ? t.size() : e + 1;
     }
     s::size_t j = i + 1;
@@ -4729,7 +4731,7 @@ struct Scan {
     bool name_ended  = false;   // … with text after its subscripts
     if (i + 1 < t.size() and (t[i] == '$' or t[i] == '"')) {
       nested = true;
-      s::size_t e = nested_end(t, i);
+      s::size_t e = nested_end(t, i, dq);
       strv inner = t.substr(i, e - i);
       if (inner.size() > 2 and inner[0] == '$' and inner[1] == '{') {
         strv outer = flag_ctx;

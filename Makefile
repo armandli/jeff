@@ -9,6 +9,8 @@
 #   make test-jfsh-compat  run only zsh's test suite (ztst) and the compat corpus
 #   make ztst ZTST=A01grammar  run one zsh test file under jfsh, showing failures' diffs
 #   make compat-regen    record zsh's output for jfsh/tests/compat/*.zsh (COMPAT_SHELL=/bin/zsh)
+#   make realworld-fetch fetch the real-world .zshrc corpus (oh-my-zsh, prezto, p10k, starship)
+#   make test-jfsh-realworld  start those frameworks under zsh and jfsh on a pty and compare
 #   make jfsh            build the standalone jfsh shell (jfsh/) into build/jfsh-<build_type>
 #   make bash_router ARGS="ls -la"   build, then run a binary with ARGS
 #   make help            list every target and variable
@@ -68,7 +70,7 @@ JFSH_CMAKE_SOURCES := jfsh/CMakeLists.txt $(wildcard jfsh/cmake/*.cmake) \
 
 .DEFAULT_GOAL := all
 .PHONY: all build release debug configure reconfigure routers test test-jeff test-jfsh \
-        test-jfsh-compat ztst compat-regen \
+        test-jfsh-compat ztst compat-regen realworld-fetch test-jfsh-realworld \
         jfsh $(BINARIES) \
         compile-commands clean distclean rebuild info help
 
@@ -121,8 +123,10 @@ test: test-jeff test-jfsh
 test-jeff: build
 	ctest --test-dir $(BUILD_DIR) --output-on-failure -j $(JOBS)
 
+# (Not the real-world corpus, label realworld, which needs a fetch and zsh.)
 test-jfsh: jfsh
-	ctest --test-dir $(JFSH_BUILD_DIR) --output-on-failure --timeout 300 -j $(JOBS) </dev/null
+	ctest --test-dir $(JFSH_BUILD_DIR) -LE realworld --output-on-failure --timeout 300 \
+	  -j $(JOBS) </dev/null
 
 # zsh 5.9's Test/*.ztst (label ztst, skip list jfsh/tests/ztst/skip.txt) and the
 # compat corpus (label compat).
@@ -136,6 +140,27 @@ ZTST ?= A01grammar
 ZTST_ARGS ?=
 ztst: jfsh
 	$(JFSH_BUILD_DIR)/tests/jfsh_ztst -v $(ZTST_ARGS) $(ZTST) </dev/null
+
+# The real-world .zshrc corpus (M20 phase 20b): oh-my-zsh, prezto, powerlevel10k and
+# starship's zsh integration, cloned at the commits jfsh/tests/realworld/fetch.sh pins
+# into REALWORLD_DIR; then each setup started under zsh ($(REALWORLD_ZSH)) and jfsh on a
+# pty, the screens, a dozen completions and the start times compared
+# (jfsh/tests/realworld/realworld.py; REALWORLD_ARGS adds its options: -v, --show, a
+# setup's name).
+REALWORLD_DIR ?= $(CURDIR)/build/realworld
+REALWORLD_ZSH ?= /bin/zsh
+REALWORLD_ARGS ?=
+realworld-fetch:
+	jfsh/tests/realworld/fetch.sh $(REALWORLD_DIR)
+
+test-jfsh-realworld: jfsh
+ifeq ($(REALWORLD_ARGS),)
+	JFSH_REALWORLD_DIR=$(REALWORLD_DIR) ctest --test-dir $(JFSH_BUILD_DIR) -L realworld \
+	  --output-on-failure --timeout 600 -j $(JOBS) </dev/null
+else
+	python3 jfsh/tests/realworld/realworld.py --jfsh $(abspath $(JFSH_BUILD_DIR))/jfsh \
+	  --zsh $(REALWORLD_ZSH) --corpus $(abspath $(REALWORLD_DIR)) $(REALWORLD_ARGS) </dev/null
+endif
 
 # Rewrites jfsh/tests/compat/*.{out,err,status} from $(COMPAT_SHELL)'s run of each
 # script.  (Not $(ZSH): oh-my-zsh exports ZSH as its install directory.)
@@ -188,6 +213,10 @@ help:
 	@echo "  test-jfsh-compat  run zsh's test suite (ztst) and the compat corpus only"
 	@echo "  ztst              run ZTST=<file ...> of zsh's tests verbosely (ZTST_ARGS=...)"
 	@echo "  compat-regen      record COMPAT_SHELL's (/bin/zsh) output for jfsh/tests/compat/*.zsh"
+	@echo "  realworld-fetch   clone oh-my-zsh, prezto, powerlevel10k and starship's zsh script at"
+	@echo "                    their pinned commits into REALWORLD_DIR (build/realworld)"
+	@echo "  test-jfsh-realworld  start each framework's .zshrc under zsh and jfsh on a pty and"
+	@echo "                    compare screens, completions and start times (REALWORLD_ARGS=...)"
 	@echo "  jfsh              build the standalone jfsh shell into JFSH_BUILD_DIR"
 	@echo "  <binary>          build one of: $(BINARIES)"
 	@echo "                    with ARGS=\"...\" it also runs it, e.g."
@@ -199,4 +228,4 @@ help:
 	@echo "  info              print the resolved variables"
 	@echo ""
 	@echo "Variables: BUILD_TYPE BUILD_DIR TORCH_DIR CUDACXX GENERATOR JOBS CMAKE_ARGS"
-	@echo "           JFSH_BUILD_DIR JFSH_CXX"
+	@echo "           JFSH_BUILD_DIR JFSH_CXX REALWORLD_DIR REALWORLD_ZSH REALWORLD_ARGS"

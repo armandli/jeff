@@ -20,6 +20,11 @@ Checks, in order (each prints PASS or FAIL):
   5. `run-help` is the alias zsh sets up and `which-command` too;
   6. the zsh-compat-check script finds nothing to report in the .zshrc.
 
+The frameworks themselves (oh-my-zsh, prezto, powerlevel10k, starship),
+fetched at pinned commits and compared with zsh screen by screen, are the
+M20b corpus: jfsh/tests/realworld (make realworld-fetch, make
+test-jfsh-realworld).
+
 Usage:
   python3 jfsh/tests/manual/zshrc_session.py [path/to/jfsh]
 The default binary is build/jfsh-release/jfsh from the repository root.

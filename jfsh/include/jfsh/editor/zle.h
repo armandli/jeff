@@ -111,6 +111,10 @@ struct ZleHooks {
   func<HookCall(const str& fn, const vec<str>& args)>     call_function;
   // Assigns scalar parameter `name` (zsh's setsparam): $ZLE_LINE_ABORTED.
   func<void(const str& name, const str& value)>           set_param;
+  // The shell's last status ($?), read and set: reset-prompt shows the
+  // one the line was started with (zsh's pre_zle_status).
+  func<int()>                                             get_status;
+  func<void(int)>                                         set_status;
   // zsh's spckword for spell-word: `word` corrected, or as it was; `cmd`
   // in command position, `lead` its `~`, `$` or `=` (else NUL).
   func<str(const str& word, bool cmd, char lead)>         spell_word;
@@ -137,6 +141,8 @@ struct Zle {
 
   // Keymaps by name; aliases share the object.
   umap<str, sptr<Keymap>> keymaps;
+  // zsh/complist is loaded: listings take $ZLS_COLORS's colours.
+  bool complist = false;
   // User widgets (zle -N, zle -C): widget name → shell function.
   s::map<str, str>        user_widgets;
   // Completion widgets (zle -C): widget name → the builtin completion

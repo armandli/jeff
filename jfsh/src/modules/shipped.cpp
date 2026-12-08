@@ -5,6 +5,7 @@
 #include <jfsh/builtins/builtins.h>
 #include <jfsh/core/aliases.h>
 #include <jfsh/core/warn.h>
+#include <jfsh/editor/zle.h>
 #include <jfsh/exec/executor.h>
 #include <jfsh/modules/assist.h>
 #include <jfsh/modules/attr.h>
@@ -85,7 +86,37 @@ void register_core_modules(ModuleManager& mm) {
       out.conds.push_back(s::move(c));
     }
   });
-  mm.register_builtin_module("zsh/complist", [](ModuleFeatures&, ExecContext&) {});
+  // zsh/complist: its keymaps, `menuselect` and `listscroll`, with zsh's
+  // bindings (complist.c's menuselect_bindings), so that a .zshrc can bind
+  // keys in them (oh-my-zsh's `bindkey -M menuselect`); and its listing's
+  // colours ($ZLS_COLORS, compsys's list-colors).  Menu selection, which
+  // reads the keymaps, is still to come (see TODO.md, 15d).
+  mm.register_builtin_module("zsh/complist", [](ModuleFeatures& out, ExecContext& ctx) {
+    if (not ctx.zle) return;
+    Zle* zle = ctx.zle;
+    auto make = [zle](const char* name, s::initializer_list<s::pair<strv, const char*>> keys) {
+      if (zle->keymap(name)) return;
+      auto km = s::make_shared<Keymap>();
+      km->primary = name;
+      for (auto [seq, widget] : keys) km->bind(seq, widget);
+      zle->keymaps[name] = s::move(km);
+    };
+    make("menuselect", {{"\t", "complete-word"}, {"\n", "accept-line"},
+                        {"\r", "accept-line"}, {"\33[A", "up-line-or-history"},
+                        {"\33[B", "down-line-or-history"}, {"\33[C", "forward-char"},
+                        {"\33[D", "backward-char"}, {"\33OA", "up-line-or-history"},
+                        {"\33OB", "down-line-or-history"}, {"\33OC", "forward-char"},
+                        {"\33OD", "backward-char"}});
+    make("listscroll", {{"\t", "complete-word"}, {" ", "complete-word"},
+                        {"\n", "accept-line"}, {"\r", "accept-line"},
+                        {"\33[B", "down-line-or-history"}, {"\33OB", "down-line-or-history"}});
+    zle->complist = true;
+    out.on_unload = [zle] {
+      zle->keymaps.erase("menuselect");
+      zle->keymaps.erase("listscroll");
+      zle->complist = false;
+    };
+  });
   mm.register_builtin_module("zsh/rlimits", [](ModuleFeatures& out, ExecContext&) {
     out.builtins = {{"limit", builtin_limit, BINF_NONE}, {"ulimit", builtin_ulimit, BINF_NONE},
                     {"unlimit", builtin_unlimit, BINF_NONE}};

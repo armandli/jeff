@@ -136,6 +136,169 @@ str autoload_stub(const ExecContext& ctx, const str& name) {
   return name + " () {\n\t# undefined\n\t" + traced + autoload_stub_body(ctx, name) + "\n}";
 }
 
+// zsh's callmathfunc for a `functions -M` function `name`: the shell
+// function `fn` runs with the arguments, $0 the math function's name (one
+// shell function can serve several), `$?` kept (doshfunc's
+// noreturnval); its value is the last expression's it evaluated
+// (lastmathval).
+Result<MathNum> call_user_math(ExecContext& ctx, const str& name, const str& fn,
+                               vec<str> args) {
+  if (not ctx.functions.contains(fn) and ctx.autoloads.contains(fn))
+    (void)ctx.executor->load_autoload(fn);
+  auto it = ctx.functions.find(fn);
+  if (it == ctx.functions.end())
+    return s::unexpected(ShellError{ErrorKind::ExecError, "no such function: " + fn});
+  ProgRef body = it->second;
+  args.insert(args.begin(), name);
+  int      last_exit  = ctx.last_exit;
+  vec<int> pipestatus = ctx.pipestatus;
+  (void)ctx.executor->call_function(body, args);
+  ctx.last_exit  = last_exit;
+  ctx.pipestatus = s::move(pipestatus);
+  return last_math_value();
+}
+
+// An unclosed `(` outside brackets: zsh's patcompile fails on it (but
+// under SH_GLOB, where a `(` is text).
+bool unclosed_paren(strv pat) {
+  int open = 0;
+  for (s::size_t k = 0; k < pat.size(); ++k) {
+    if (pat[k] == '\\') {
+      ++k;
+    } else if (pat[k] == '[') {
+      s::size_t close = pat.find(']', k + 2);
+      if (close != strv::npos) k = close;
+    } else if (pat[k] == '(') {
+      ++open;
+    } else if (pat[k] == ')' and open > 0) {
+      --open;
+    }
+  }
+  return open > 0;
+}
+
+// zsh's listusermathfunc.
+void list_user_math(const MathFuncDef& f) {
+  int show = not f.shfn.empty()                                  ? 3
+           : f.max_args != (f.min_args ? f.min_args : -1)        ? 2
+           : f.min_args                                          ? 1
+                                                                 : 0;
+  s::printf("functions -M%s %s", f.str_fn ? "s" : "", f.name.c_str());
+  if (show-- > 0) s::printf(" %d", f.min_args);
+  if (show-- > 0) s::printf(" %d", f.max_args);
+  if (show-- > 0) s::printf(" %s", shell_quote(f.shfn).c_str());
+  s::putchar('\n');
+}
+
+// `functions -M` and `+M` (zsh's bin_functions): define, list (`-m`
+// patterns) or remove the math functions that call shell functions.
+// `args[0]` is the command name; options other than -M, -m and -s are
+// refused.
+int functions_math(const vec<str>& args, ExecContext& ctx) {
+  const str& cmd = args[0];
+  bool plus = false, match = false, single = false, other = false;
+  s::size_t i = 1;
+  for (; i < args.size(); ++i) {
+    const str& a = args[i];
+    if (a == "--") {
+      ++i;
+      break;
+    }
+    if (a.size() < 2 or (a[0] != '-' and a[0] != '+')) break;
+    for (char c : strv(a).substr(1)) {
+      if (c == 'M')      plus = plus or a[0] == '+';
+      else if (c == 'm') match = true;
+      else if (c == 's') single = true;
+      else               other = true;
+    }
+  }
+  if (other) return builtin_error(cmd, "invalid option(s)");
+  MathFuncRegistry& reg = ctx.modules.math_funcs();
+  if (i == args.size()) {
+    for (const auto& n : reg.user_names())
+      if (auto f = reg.find(n); f and *f) list_user_math(**f);
+    return 0;
+  }
+  if (match) {
+    int rc = 0;
+    for (; i < args.size(); ++i) {
+      auto pat = CompiledPattern::compile(args[i], false, ctx.opts.get(OPT_EXTENDEDGLOB));
+      if (pat.bad() or (not ctx.opts.get(OPT_SHGLOB) and unclosed_paren(args[i]))) {
+        rc = builtin_error(cmd, "bad pattern : " + args[i]);
+        continue;
+      }
+      vec<str> names = reg.user_names();
+      for (const auto& n : names) {
+        if (not pat.matches(n)) continue;
+        if (plus) reg.remove(n);
+        else if (auto f = reg.find(n); f and *f) list_user_math(**f);
+      }
+    }
+    return rc;
+  }
+  if (plus) {
+    int rc = 0;
+    for (; i < args.size(); ++i) {
+      auto f = reg.find(args[i]);
+      if (not f or not *f) continue;
+      if (not (*f)->user) {
+        rc = builtin_error(cmd, "+M " + args[i] + ": is a library function");
+        continue;
+      }
+      reg.remove(args[i]);
+    }
+    return rc;
+  }
+  MathFuncDef def;
+  def.name = args[i++];
+  def.user = true;
+  def.min_args = single ? 1 : 0;
+  def.max_args = single ? 1 : -1;
+  if (def.name.empty() or s::isdigit(static_cast<unsigned char>(def.name[0]))
+      or not is_identifier(def.name))
+    return builtin_error(cmd, "-M " + def.name + ": bad math function name");
+  auto number = [](const str& t, long& out) {
+    char* end = nullptr;
+    errno = 0;
+    out = s::strtol(t.c_str(), &end, 0);
+    return not t.empty() and *end == '\0';
+  };
+  long n = 0;
+  if (i < args.size()) {
+    if (not number(args[i], n) or n < 0)
+      return builtin_error(cmd, "-M: invalid min number of arguments: " + args[i]);
+    if (single and n != 1) return builtin_error(cmd, "-Ms: must take a single string argument");
+    def.min_args = def.max_args = static_cast<int>(n);
+    ++i;
+  }
+  if (i < args.size()) {
+    if (not number(args[i], n) or n < -1 or (n != -1 and n < def.min_args))
+      return builtin_error(cmd, "-M: invalid max number of arguments: " + args[i]);
+    if (single and n != 1) return builtin_error(cmd, "-Ms: must take a single string argument");
+    def.max_args = static_cast<int>(n);
+    ++i;
+  }
+  if (i < args.size()) def.shfn = args[i++];
+  if (i < args.size()) return builtin_error(cmd, "-M: too many arguments");
+  str fn = def.shfn.empty() ? def.name : def.shfn;
+  ExecContext* c = &ctx;
+  if (single) {
+    // The text unevaluated, one argument (empty text too).
+    def.str_fn = [c, name = def.name, fn](strv text) {
+      return call_user_math(*c, name, fn, {str(text)});
+    };
+  } else {
+    // Each argument evaluated, passed as $((…)) would write it.
+    def.fn = [c, name = def.name, fn](const vec<MathNum>& argv) {
+      vec<str> words;
+      for (const auto& v : argv) words.push_back(format_math(v));
+      return call_user_math(*c, name, fn, s::move(words));
+    };
+  }
+  reg.add(s::move(def));
+  return 0;
+}
+
 }  // namespace
 
 int builtin_dot(vec<str>& args, ExecContext& ctx)    { return source_common(args, ctx, false); }
@@ -418,10 +581,10 @@ int builtin_functions(vec<str>& args, ExecContext& ctx) {
     if (a == "+") names_only = true;
     else          a2.push_back(a);
   }
-  // -M / +M with no names lists the math functions defined with -M (zsh's
-  // listusermathfunc): there are none, since jfsh can't define them yet;
-  // _user_math_func asks when completing in $(( )).
-  if (a2.size() == 2 and (a2[1] == "-M" or a2[1] == "+M")) return 0;
+  // -M / +M: the math functions that call shell functions.
+  for (s::size_t i = 1; i < a2.size() and a2[i].size() > 1
+                        and (a2[i][0] == '-' or a2[i][0] == '+') and a2[i] != "--"; ++i)
+    if (a2[i].find('M') != str::npos) return functions_math(a2, ctx);
   if (not parse_options(a2, "cmukzUtT", "x", o, true)) return 1;
   // -c old new: a copy of function `old` (loaded first if it is marked
   // for autoloading) named `new` (zsh 5.9's bin_functions); +c too (its

@@ -50,6 +50,10 @@ struct MathFuncDef {
   MathStrFunc str_fn;        // set for a string function
   int         min_args = -1; // -1 = any
   int         max_args = -1;
+  // Defined with `functions -M` (zsh's MFF_USERFUNC): `fn` or `str_fn`
+  // calls a shell function, `shfn` when given, else `name`.
+  bool        user = false;
+  str         shfn;
 };
 
 // The math functions by name: those modules added and the autoload marks
@@ -60,8 +64,17 @@ struct MathFuncRegistry {
   // Marks: name → module, newest first as zsh lists them.
   struct Mark { str name, module; bool autoall = false; };
 
-  void add(MathFuncDef def) { mFuncs[def.name] = s::move(def); }
-  void remove(strv name)    { mFuncs.erase(str(name)); }
+  void add(MathFuncDef def) {
+    s::erase(mUsers, def.name);
+    if (def.user) mUsers.insert(mUsers.begin(), def.name);
+    mFuncs[def.name] = s::move(def);
+  }
+  void remove(strv name) {
+    s::erase(mUsers, name);
+    mFuncs.erase(str(name));
+  }
+  // The `functions -M` ones, newest first (zsh lists its mathfuncs so).
+  const vec<str>& user_names() const noexcept { return mUsers; }
   // As zsh's getmathfunc(name, 1): a mark loads its module (and goes).
   // nullptr for no such function; an error when the module that came
   // didn't define it.
@@ -77,6 +90,7 @@ struct MathFuncRegistry {
 
 private:
   HashTable<MathFuncDef> mFuncs;
+  vec<str>               mUsers;
   // find() takes a mark away as it loads the module, as zsh does.
   mutable vec<Mark>      mMarks;
 };
@@ -196,6 +210,7 @@ struct ModuleManager {
   const CondDef* find_cond(strv name, bool infix);
 
   const MathFuncRegistry& math_funcs() const noexcept { return mMathFuncs; }
+  MathFuncRegistry&       math_funcs() noexcept { return mMathFuncs; }
 
   // The modules as $modules shows them: name → "loaded", "autoloaded" or
   // "alias:other".

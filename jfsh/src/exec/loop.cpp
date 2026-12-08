@@ -417,6 +417,11 @@ HookResult call_hooks(Executor& ex, strv name, const vec<str>& args) {
     vec<str> argv{fn};
     argv.insert(argv.end(), args.begin(), args.end());
     int rc = ex.call_function(body, argv);
+    // Each function starts with the status the hook did (doshfunc's
+    // noreturnval): powerlevel10k's _p9k_precmd reads $? after
+    // _p9k_do_nothing.
+    ctx.last_exit  = keep.rc;
+    ctx.pipestatus = keep.pipestatus;
     if (r.status == 0) r.status = rc;
     r.ran = true;
     if (ctx.exiting) break;

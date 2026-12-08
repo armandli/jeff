@@ -59,6 +59,62 @@ str nice_byte(unsigned char c) {
   return out;
 }
 
+// The SGR sequence that puts the attributes `text`'s SGR sequences leave
+// on back after a reset: what zsh restores after RPROMPT (the main
+// prompt's attributes, its pmpt_attr), as the buffer is drawn with them.
+str sgr_state_after(strv text) {
+  // Intensity, italic, underline, blink, reverse, conceal, strike, fg, bg.
+  str on[9];
+  for (s::size_t i = text.find("\x1b["); i != strv::npos; i = text.find("\x1b[", i + 1)) {
+    s::size_t j = i + 2;
+    while (j < text.size() and (s::isdigit(static_cast<unsigned char>(text[j])) or text[j] == ';'
+                                or text[j] == ':'))
+      ++j;
+    if (j >= text.size() or text[j] != 'm') continue;
+    vec<str> ps;
+    strv body = text.substr(i + 2, j - i - 2);
+    for (s::size_t a = 0;;) {
+      s::size_t b = body.find(';', a);
+      ps.emplace_back(body.substr(a, b == strv::npos ? strv::npos : b - a));
+      if (b == strv::npos) break;
+      a = b + 1;
+    }
+    for (s::size_t k = 0; k < ps.size(); ++k) {
+      int n = ps[k].empty() ? 0 : s::atoi(ps[k].c_str());
+      if (n == 0) {
+        for (auto& o : on) o.clear();
+      } else if (n == 1 or n == 2) {
+        on[0] = ps[k];
+      } else if (n >= 3 and n <= 9 and n != 6) {
+        on[n == 3 ? 1 : n == 4 ? 2 : n == 5 ? 3 : n == 7 ? 4 : n == 8 ? 5 : 6] = ps[k];
+      } else if (n == 22) {
+        on[0].clear();
+      } else if (n >= 23 and n <= 29 and n != 26) {
+        on[n == 23 ? 1 : n == 24 ? 2 : n == 25 ? 3 : n == 27 ? 4 : n == 28 ? 5 : 6].clear();
+      } else if ((n >= 30 and n <= 37) or (n >= 90 and n <= 97)) {
+        on[7] = ps[k];
+      } else if ((n >= 40 and n <= 47) or (n >= 100 and n <= 107)) {
+        on[8] = ps[k];
+      } else if (n == 38 or n == 48) {
+        str& slot = on[n == 38 ? 7 : 8];
+        s::size_t more = k + 1 < ps.size() and ps[k + 1] == "5" ? 2
+                       : k + 1 < ps.size() and ps[k + 1] == "2" ? 4 : 0;
+        slot = ps[k];
+        for (s::size_t m = 1; m <= more and k + m < ps.size(); ++m) slot += ";" + ps[k + m];
+        k += more;
+      } else if (n == 39) {
+        on[7].clear();
+      } else if (n == 49) {
+        on[8].clear();
+      }
+    }
+  }
+  str codes;
+  for (const auto& o : on)
+    if (not o.empty()) codes += ";" + o;
+  return "\x1b[0" + codes + "m";
+}
+
 // Lays text out in rows of `cols` columns, a cell for each character.
 struct Layout {
   explicit Layout(int width) : cols(width) {}
@@ -495,8 +551,7 @@ Editor::Display Editor::lay_out(int cols) {
     if (w < at) {
       // (Blanks a column each, so a key typed before them changes one.)
       for (; w < at; ++w) row.push_back(ScreenCell{" ", 0, 1, false, true});
-      row.push_back(ScreenCell{PromptRenderer::strip_markers(mRPromptText), 0,
-                               static_cast<s::uint16_t>(rw), true, false});
+      row.push_back(ScreenCell{mRPromptCell, 0, static_cast<s::uint16_t>(rw), true, false});
       if (d.end_row == prompt_row) end_col = at + rw;
     }
   }
@@ -699,7 +754,8 @@ void Editor::refresh() {
   int lines = terminal_height();
   Display d = lay_out(cols);
   ScreenWriter w(*this, cols);
-  if (not mDrawn or cols != mCols or lines != mLines) {
+  if (not mDrawn or mResetNeeded or cols != mCols or lines != mLines) {
+    mResetNeeded = false;
     // All of it, from the prompt's first row (zsh's resetneeded after a
     // SIGWINCH): up the rows drawn, no further than the screen's top.
     // (A terminal that reflowed the rows at a new width has them
@@ -782,6 +838,14 @@ void Editor::finish_display() {
   write_out(s::exchange(mListingLeft, false) ? "\r\n" + tc("cd") : str("\r\n"));
   mDrawn     = false;
   mCursorRow = 0;
+}
+
+// RPROMPT's cell: its text, then the attributes the main prompt left,
+// which the buffer is drawn with (zsh's put_rpmpt resets to its
+// pmpt_attr).  Made once for each expansion of the prompts.
+void Editor::rprompt_cell_text() {
+  mRPromptCell = PromptRenderer::strip_markers(mRPromptText)
+               + sgr_state_after(PromptRenderer::strip_markers(mPromptText));
 }
 
 // zsh's trashzle: the line stays on the screen; the cursor goes to the

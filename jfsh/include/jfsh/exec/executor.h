@@ -1037,6 +1037,9 @@ protected:
   // Prints the error and fails on a failed expansion or a readonly name.
   // `subst_status` receives the last command substitution's status.
   AssignResult apply_assigns(vec<Assignment>& assigns, AssignTo to, opt<int>& subst_status);
+  // assign_var's and assign_array_var's: the name checked (zsh's
+  // isident), an element's subscript expanded, then assigned.
+  bool assign_named(Assignment a);
   // An error in a special builtin or `exec` (`special`): fatal under
   // POSIX_BUILTINS in a shell that isn't interactive.  Returns 1.
   int  exec_failed(bool special);
@@ -1049,6 +1052,9 @@ public:
   // (an integer parameter evaluates the value, `2` sets $2).  A failure is
   // reported and, as in zsh, ends the command line.
   bool assign_var(str name, str value);
+  // `name=(values…)` as read -A makes it (zsh's setaparam): `name[sub]`
+  // assigns that element or slice.
+  bool assign_array_var(str name, vec<str> values);
   // A `for` loop's variable (zsh's setloopvar): assign_var, but a named
   // reference is made to refer to each value in turn.
   bool loop_var(const str& name, str value);

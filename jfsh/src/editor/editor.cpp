@@ -345,6 +345,7 @@ opt<str> Editor::run(str initial) {
     mPromptText  = mContinuation ? mPrompt.continuation() : mPrompt.primary();
     mRPromptText = mContinuation ? mPrompt.right_continuation() : mPrompt.right();
   }
+  rprompt_cell_text();
 
   if (not ::isatty(mIn)) {
     // B54: without a terminal the prompt goes to stderr, as zsh's does
@@ -372,6 +373,7 @@ opt<str> Editor::run(str initial) {
   Editor* outer = mZle.active;
   mZle.active = this;
   mReading = true;
+  if (mZle.hooks.get_status) mPreZleStatus = mZle.hooks.get_status();
   TrashScope trash_scope{this};
   // $TMOUT: SIGALRM if no line comes in time, for every read the editor
   // does on the terminal (zsh's zleread: alarm(tmout), alarm(0) at the end).
@@ -972,6 +974,12 @@ void Editor::set_widget_flag(strv flag) {
 }
 
 void Editor::reset_prompt() {
+  // The prompt shows the status the line began with, not one a widget or
+  // a `zle -F` handler left (zsh's reexpandprompt; prezto's sorin prompt
+  // resets it from its async callback).
+  bool swap = mReading and mZle.hooks.get_status and mZle.hooks.set_status;
+  int saved = swap ? mZle.hooks.get_status() : 0;
+  if (swap) mZle.hooks.set_status(mPreZleStatus);
   mPrompt.reload();
   if (mVared) {
     mPromptText  = mPrompt.expand(mVaredPrompt);
@@ -980,6 +988,8 @@ void Editor::reset_prompt() {
     mPromptText  = mContinuation ? mPrompt.continuation() : mPrompt.primary();
     mRPromptText = mContinuation ? mPrompt.right_continuation() : mPrompt.right();
   }
+  rprompt_cell_text();
+  if (swap) mZle.hooks.set_status(saved);
   if (mReading) refresh();
 }
 
@@ -1881,7 +1891,11 @@ bool Editor::w_clear_screen() {
   return true;
 }
 
+// zsh's redisplay: everything is drawn again, from the prompt's first row
+// (what a widget wrote behind the editor's back goes: prezto's
+// expand-or-complete-with-indicator prints `...` and calls it).
 bool Editor::w_redisplay() {
+  mResetNeeded = true;
   return true;
 }
 

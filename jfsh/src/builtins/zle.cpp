@@ -351,6 +351,8 @@ void install_zle_hooks(Executor& ex) {
   zle.hooks.set_param = [&ctx](const str& name, const str& value) {
     (void)ctx.params.set_scalar(name, value);
   };
+  zle.hooks.get_status = [&ctx] { return ctx.last_exit; };
+  zle.hooks.set_status = [&ctx](int st) { ctx.last_exit = st; };
   zle.hooks.expand_word = [&ctx, &ex](const str& word) -> opt<vec<str>> {
     // zsh's noerrs: no messages of the shell's own (a command run in a
     // $( … ) still writes its errors), and the error is cleared.
@@ -512,6 +514,12 @@ void install_zle_hooks(Executor& ex) {
     unbind_completion_params(ctx);
     ctx.params.pop_scope();
     return rc;
+  };
+  src.alias = [&ctx](const str& name) -> opt<str> {
+    if (ctx.opts.get(OPT_COMPLETEALIASES) or not ctx.opts.get(OPT_ALIASES)) return s::nullopt;
+    auto it = ctx.aliases.regular.find(name);
+    if (it == ctx.aliases.regular.end() or it->second.global) return s::nullopt;
+    return it->second.text;
   };
   zle.completion->set_sources(s::move(src));
 }

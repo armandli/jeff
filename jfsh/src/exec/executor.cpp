@@ -388,9 +388,8 @@ s::size_t note_written_subscript(Assignment& a, strv written) {
   return flags_len;
 }
 
-// Expands an assignment's value in place: a scalar without splitting, an
-// array like command arguments.
-static Result<void> expand_assignment(Expander& ex, Assignment& a, bool glob_assign = false) {
+// Splits `name[sub]` in a.name into the name and its expanded subscript.
+static Result<void> expand_subscript(Expander& ex, Assignment& a) {
   if (auto lb = a.name.find('['); lb != str::npos and a.name.back() == ']') {
     strv raw = strv(a.name).substr(lb + 1, a.name.size() - lb - 2);
     // zsh's parse_subscript: unbalanced parentheses (escaped ones don't
@@ -434,6 +433,13 @@ static Result<void> expand_assignment(Expander& ex, Assignment& a, bool glob_ass
     a.subscript = str(raw.substr(0, flags_len)) + s::move(*sub);
     a.name.resize(lb);
   }
+  return {};
+}
+
+// Expands an assignment's value in place: a scalar without splitting, an
+// array like command arguments.
+static Result<void> expand_assignment(Expander& ex, Assignment& a, bool glob_assign = false) {
+  if (auto r = expand_subscript(ex, a); not r) return r;
   if (a.array) {
     a.keyed.clear();
     auto el = ex.array_elements(a.value, &a.keyed);
@@ -3710,6 +3716,14 @@ bool Executor::apply_redirects(const vec<Redirection>& redirs,
         return abandon();
       }
       str v = p and p->get().is_set() ? p->get().scalar() : str{};
+      // `{1}>&-` names a positional parameter (powerlevel10k's
+      // _p9k_do_dump closes the fd its zle -F handler is given).
+      if (not r.varid.empty() and s::all_of(r.varid.begin(), r.varid.end(), [](char c) {
+            return s::isdigit(static_cast<unsigned char>(c)) != 0;
+          })) {
+        auto n = s::strtoul(r.varid.c_str(), nullptr, 10);
+        v = n >= 1 and n <= mCtx.positional.size() ? mCtx.positional[n - 1] : str{};
+      }
       VaridFd big = varid_fd(v);
       if (big.bad_base) {
         zwarnf("invalid base (must be 2 to 36 inclusive): %d", big.bad_base);
@@ -5042,29 +5056,73 @@ static Result<void> prefix_param(ParamTable& params, const str& name, bool expor
 
 Result<void> Executor::assign_expanded(const Assignment& a) { return assign_one(mCtx, a); }
 
-bool Executor::assign_var(str name, str value) {
+namespace {
+
+// zsh's isident for a name a builtin assigns: a positional parameter's
+// number or an identifier (its letters may be multibyte), or an element,
+// `name[sub]` with balanced brackets ending the word.
+enum class NameKind : s::uint8_t { Bad, Plain, Element };
+
+NameKind assigned_name(strv name) {
   auto digit = [](char c) { return s::isdigit(static_cast<unsigned char>(c)) != 0; };
-  // As zsh's isident: a positional parameter's number, or an identifier
-  // whose letters may be multibyte.
-  bool ok = not name.empty()
-        and (s::all_of(name.begin(), name.end(), digit)
-             or (not digit(name[0]) and s::all_of(name.begin(), name.end(), [](char c) {
-                   return s::isalnum(static_cast<unsigned char>(c)) or c == '_'
-                       or static_cast<unsigned char>(c) >= 0x80;
-                 })));
-  if (not ok) {
-    zwarnf("not an identifier: %s", name.c_str());
+  if (not name.empty()
+      and (s::all_of(name.begin(), name.end(), digit)
+           or (not digit(name[0]) and s::all_of(name.begin(), name.end(), [](char c) {
+                 return s::isalnum(static_cast<unsigned char>(c)) or c == '_'
+                     or static_cast<unsigned char>(c) >= 0x80;
+               }))))
+    return NameKind::Plain;
+  auto lb = name.find('[');
+  if (lb == strv::npos or lb == 0 or name.back() != ']' or lb + 2 >= name.size()
+      or not is_identifier(name.substr(0, lb)))
+    return NameKind::Bad;
+  int depth = 0;
+  for (s::size_t i = lb; i < name.size(); ++i) {
+    if (name[i] == '\\') ++i;
+    else if (name[i] == '[') ++depth;
+    else if (name[i] == ']' and --depth == 0 and i + 1 != name.size()) return NameKind::Bad;
+  }
+  return depth == 0 ? NameKind::Element : NameKind::Bad;
+}
+
+}  // namespace
+
+bool Executor::assign_named(Assignment a) {
+  // An element's subscript is expanded, as zsh's getarg does (oh-my-zsh's
+  // `read -u $fd "_OMZ_ASYNC_PIDS[$handler]"`, powerlevel10k's `sysread
+  // 'buf[$#buf+1]'`).
+  auto kind = assigned_name(a.name);
+  if (kind == NameKind::Bad) {
+    zwarnf("not an identifier: %s", a.name.c_str());
     mCtx.aborting = true;
     return false;
   }
-  Assignment a;
-  a.name  = s::move(name);
-  a.value = s::move(value);
-  if (auto r = assign_one(mCtx, a); not r) {
+  Result<void> r;
+  if (kind == NameKind::Element) {
+    Expander ex{*this, mCtx};
+    r = expand_subscript(ex, a);
+  }
+  if (r) r = assign_one(mCtx, a);
+  if (not r) {
     mCtx.assign_failed(r.error());
     return false;
   }
   return true;
+}
+
+bool Executor::assign_var(str name, str value) {
+  Assignment a;
+  a.name  = s::move(name);
+  a.value = s::move(value);
+  return assign_named(s::move(a));
+}
+
+bool Executor::assign_array_var(str name, vec<str> values) {
+  Assignment a;
+  a.name     = s::move(name);
+  a.elements = s::move(values);
+  a.array    = true;
+  return assign_named(s::move(a));
 }
 
 bool Executor::loop_var(const str& name, str value) {
@@ -6141,6 +6199,11 @@ void Executor::fill_command_hash(bool keep) {
 void Executor::enter_child(ChildKind kind, bool again) {
   bool keep_jc = s::exchange(mKeepJobControl, false);
   sigset_t keep = mCtx.signals.child_reset(kind, mCtx.opts.get(OPT_POSIXTRAPS), keep_jc);
+  // The terminal child_reset closed is the line editor's too: no longer
+  // the shell's own, so `{fd}>…` may take its number and use it
+  // (_call_program in a $(…) of a completion function).
+  if (mCtx.zle and mCtx.zle->tty_out >= 0 and ::fcntl(mCtx.zle->tty_out, F_GETFD) < 0)
+    mCtx.zle->tty_out = -1;
   if (not again) ++mCtx.zsh_subshell;
   // What `limit` set for the shell's commands (zsh's setlimits).
   if (not mCtx.child_limits.empty()) apply_child_limits(mCtx);
