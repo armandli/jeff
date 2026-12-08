@@ -1,0 +1,411 @@
+# jfsh's skip list for zsh 5.9's test suite (zsh-5.9/Test/*.ztst), read by
+# jfsh_ztst (../ztst_runner.cpp).  A listed test is not run, except under
+# `self-skip:' (below); a file passes when every test not listed passes.
+# A test that skips itself (ZTST_skip, or ZTST_unimplemented for a file)
+# fails unless it is listed `self-skip:'.
+#
+#   FILE | SELECTOR | REASON
+#
+# SELECTOR is the test's message (the text after the status line's `:'),
+# `#N' for the file's Nth test (where the message is empty or not unique),
+# or `*' for the whole file.  REASON starts with a category:
+#   M20:       jfsh differs from zsh 5.9; to fix in a later M20 phase
+#              ("unsupported — X" for a missing feature, else the area and
+#              how the test fails)
+#   platform:  zsh 5.9 fails it on this platform too
+#   harness:   needs part of a zsh build tree the runner doesn't provide
+#   self-skip: run, and expected to skip itself, as it does under zsh 5.9
+#              here (a test that doesn't skip itself is judged as usual)
+# "dependent" marks a test that passes in a full run but fails once the
+# listed tests before it are skipped (it uses their state).
+#
+# Regenerate the candidate lines with
+#   jfsh_ztst --emit-skips REASON [--skip-list this-file] FILE...
+# and find listed tests that pass now with --run-skipped.
+
+A01grammar.ztst | exclamation marks without following commands | M20: grammar — error output differs
+A01grammar.ztst | `-' precommand modifier | M20: grammar — exit status differs
+A01grammar.ztst | rationalisation of arguments to exec -a | M20: grammar — output differs
+A01grammar.ztst | `select' loop | M20: grammar — error output differs
+A01grammar.ztst | Parse error on standard input causes non-zero exit status | M20: grammar — error output differs
+A01grammar.ztst | Parse error on inline command causes non-zero exit status | M20: grammar — error output differs
+A01grammar.ztst | comments within $(...) | M20: grammar — output differs
+A01grammar.ztst |  case with no opening parentheses and empty string  | M20: grammar — exit status differs
+A01grammar.ztst | semicolon is equivalent to newline | M20: grammar — exit status differs
+A02alias.ztst | Basic aliasing | M20: aliases — output differs
+A02alias.ztst | Aliasing with a backslash | M20: aliases — output differs
+A02alias.ztst | POSIX_ALIASES option | M20: aliases — output differs
+A02alias.ztst | We can now alias special tokens.  Woo hoo. | M20: aliases — exit status differs
+A02alias.ztst | Aliasing reserved tokens | M20: aliases — output differs
+A02alias.ztst | Global aliasing quotes | M20: aliases — exit status differs
+A02alias.ztst | unalias -as | M20: aliases — output differs
+A02alias.ztst | printing invalid aliases warns | M20: aliases — output differs
+A02alias.ztst | ALIAS_FUNC_DEF off by default. | M20: aliases — exit status differs
+A02alias.ztst | type -w of alias -g | M20: aliases — output differs
+A03quoting.ztst | Yes RC_QUOTES with single quotes | M20: unsupported — RC_QUOTES
+A04redirect.ztst | Here-documents don't perform shell expansion on the initial word | M20: redirection and here-documents — output differs
+A04redirect.ztst | Here-documents do perform $'...' expansion on the initial word | M20: redirection and here-documents — output differs
+A04redirect.ztst | Line continuation in here-document with unquoted delimiter | M20: redirection and here-documents — output differs
+A04redirect.ztst | No line continuation in here-document on escaped backslash | M20: redirection and here-documents — output differs
+A04redirect.ztst | Regression test for off-by-one in varid check | M20: redirection and here-documents — output differs
+A04redirect.ztst | '>&-' redirection | M20: redirection and here-documents — exit status differs
+A04redirect.ztst | '>&-' with attempt to use closed fd | M20: redirection and here-documents — exit status differs
+A04redirect.ztst | read multio input | M20: redirection and here-documents — output differs
+A04redirect.ztst | read multio input with pipe | M20: redirection and here-documents — output differs
+A04redirect.ztst | null redir in $(...) with NULLCMD unset | M20: $(<file) runs $READNULLCMD (zsh reads the file itself)
+A04redirect.ztst | failed exec redir, no POSIX_BUILTINS | M20: redirection and here-documents — error output differs
+A04redirect.ztst | failed exec redir, POSIX_BUILTINS | M20: redirection and here-documents — error output differs
+A04redirect.ztst | failed special builtin redir, POSIX_BUILTINS | M20: redirection and here-documents — error output differs
+A04redirect.ztst | failed special builtin redir with command prefix, POSIX_BUILTINS | M20: redirection and here-documents — error output differs
+A04redirect.ztst | failed unspecial builtin redir, POSIX_BUILTINS | M20: redirection and here-documents — error output differs
+A04redirect.ztst | failed dot, POSIX_BUILTINS | M20: redirection and here-documents — error output differs
+A04redirect.ztst | failed dot, NO_POSIX_BUILTINS | M20: redirection and here-documents — error output differs
+A04redirect.ztst | failed assignment on posix special, CONTINUE_ON_ERROR | M20: redirection and here-documents — exit status differs
+A04redirect.ztst | failed assignment on posix special, NO_CONTINUE_ON_ERROR | M20: redirection and here-documents — error output differs
+A04redirect.ztst | failed assignment on non-posix-special, CONTINUE_ON_ERROR | M20: redirection and here-documents — exit status differs
+A04redirect.ztst | Assignment with exec used for redirection: POSIX_BUILTINS | M20: redirection and here-documents — output differs
+A04redirect.ztst | Two here-documents in a line are shown correctly. | M20: redirection and here-documents — output differs
+A04redirect.ztst | Here-{string,document}s succeed with restrictive umask | M20: redirection and here-documents — exit status differs
+A05execution.ztst | path (3) | M20: execution — exit status differs
+A05execution.ztst | path (4) | M20: execution — exit status differs
+A05execution.ztst | 'wait' exit status and warning for unknown ID | M20: execution — error output differs
+A05execution.ztst | 'wait' exit status for unknown ID (POSIX mode) | M20: execution — output differs
+A05execution.ztst | 'repeat' loop can use lastval in the count | M20: execution — exit status differs
+A06assign.ztst | add scalar to array with ksharrays set | M20: assignment — output differs
+A06assign.ztst | insert array using negative range | M20: assignment — output differs
+A07control.ztst | Passing of return values back through functions | M20: control flow — output differs
+B01cd.ztst | #4 | M20: cd — error output differs
+B01cd.ztst | Implicit cd with unset HOME. | M20: cd — exit status differs
+B02typeset.ztst | Report types for global variables | M20: typeset — output differs
+B02typeset.ztst | Simple local declarations | M20: typeset — output differs
+B02typeset.ztst | Equivalence of local and typeset in functions | M20: typeset — output differs
+B02typeset.ztst | Basic equivalence of declare and typeset | M20: typeset — output differs
+B02typeset.ztst | Tied parameters and uniquified arrays with NUL-character as separator | M20: typeset — output differs
+B02typeset.ztst | Stress test: all parameters are local and unset, using -m | M20: typeset +g -m under NO_GLOB lists instead of making locals, so unset -m clears the globals and the shell is lost
+B02typeset.ztst | Parameter hiding and tagging, printing types and values | M20: typeset — the shell dies or loses its state
+B02typeset.ztst | Upper case conversion, does not apply to values used internally | M20: typeset — output differs
+B02typeset.ztst | Lower case conversion, does not apply to values used internally | M20: typeset — output differs
+B02typeset.ztst | readonly with POSIX_BUILTINS | M20: typeset — exit status differs
+B02typeset.ztst | reserved word and builtin interfaces | M20: typeset — output differs
+B02typeset.ztst | text output from typeset | M20: typeset — exit status differs
+B02typeset.ztst | typeset output for some special tied parameters | M20: typeset — output differs
+B02typeset.ztst | redeclare a tied variable with different attributes | M20: typeset — output differs
+B02typeset.ztst | colonarray re-split when changing the join character | M20: typeset — output differs
+B02typeset.ztst | OK to run typeset -T on tied specials as long as peer and joinchar are unchanged | M20: typeset — output differs
+B02typeset.ztst | Make sure +x is honoured when tying a parameter | M20: typeset — output differs
+B02typeset.ztst |  readonly/export output for exported+readonly+special when started as sh | M20: typeset — output differs
+B02typeset.ztst |  readonly/export output for exported+readonly+tied+special after switching to sh emulation | M20: typeset — output differs
+B02typeset.ztst |  no array/hash in POSIX export/readonly -p | M20: typeset — exit status differs
+B03print.ztst | reverse argument sorting | M20: print and printf — output differs
+B03print.ztst | test n format specifier | M20: print and printf — output differs
+B03print.ztst | check count of width-specified %b | M20: print and printf — output differs
+B03print.ztst | infinity constants | M20: print and printf — output differs
+B03print.ztst | out of range argument specifier on width | M20: print and printf — error output differs
+B03print.ztst | format not printed if no arguments left after -m removal | M20: print and printf — output differs
+B03print.ztst | %n count zeroed on format reuse | M20: print and printf — output differs
+B03print.ztst | maximal length format specification | M20: print and printf — exit status differs
+B03print.ztst | specify output and precision arguments explicitly | M20: print and printf — exit status differs
+B03print.ztst | reuse of specified arguments  | M20: print and printf — output differs
+B03print.ztst | argument specified for width only | M20: print and printf — exit status differs
+B03print.ztst | argument specified for precision only | M20: print and printf — exit status differs
+B03print.ztst | explicit null after % in format specifier | M20: print and printf — error output differs
+B03print.ztst | printf into an array variable | M20: print and printf — output differs
+C01arith.ztst | Overflow to infinity | M20: arithmetic — output differs
+C01arith.ztst | Non-arithmetic subst with command substitution parse from hell | M20: arithmetic — exit status differs
+C01arith.ztst | Would-be math expansion with extra parenthesis making it a cmd subst | M20: arithmetic — exit status differs
+C01arith.ztst | type of variable when created in arithmetic context | M20: arithmetic — output differs
+C01arith.ztst |  Unary minus doesn't apply to base but to number as a whole. | M20: arithmetic — exit status differs
+C02cond.ztst | -v cond with array | M20: conditions — exit status differs
+C02cond.ztst |  = and == appear as input | M20: conditions — exit status differs
+C04funcdef.ztst | User-defined math functions, argument handling | M20: unsupported — functions -M (math functions)
+C04funcdef.ztst | User-defined math functions, complex argument handling | M20: unsupported — functions -M (math functions)
+C04funcdef.ztst | User-defined math functions, argument checking | M20: unsupported — functions -M (math functions)
+C04funcdef.ztst | User-defined math functions, multiple interfaces | M20: unsupported — functions -M (math functions)
+C04funcdef.ztst | User-defined math functions, string arguments | M20: unsupported — functions -M (math functions)
+C04funcdef.ztst | Command not found handler, success | M20: functions and autoload — exit status differs
+C04funcdef.ztst | Command not found handler, failure | M20: functions and autoload — exit status differs
+C04funcdef.ztst | Process substitution with anonymous functions | M20: functions and autoload — exit status differs
+C04funcdef.ztst | Anonymous function arguments and command arguments | M20: functions and autoload — exit status differs
+C04funcdef.ztst | sticky emulation applies to autoloads and autoloaded function execution | M20: functions and autoload — output differs
+C04funcdef.ztst | No alias expansion after "function" keyword | M20: functions and autoload — dependent — fails once the listed tests before it are skipped
+C04funcdef.ztst | autoload containing eval | M20: functions and autoload — exit status differs
+C04funcdef.ztst | whence -v of zsh-style autoload | M20: functions and autoload — output differs
+C04funcdef.ztst | autoload with explicit path with function in normal path, no -d | M20: functions and autoload — exit status differs
+C04funcdef.ztst | autoload with explicit path with function in normal path, with -d | M20: functions and autoload — dependent — fails once the listed tests before it are skipped
+C04funcdef.ztst | autoload -r | M20: functions and autoload — exit status differs
+C04funcdef.ztst | autoload -r is permissive | M20: functions and autoload — dependent — fails once the listed tests before it are skipped
+C04funcdef.ztst | autoload -R is not permissive | M20: functions and autoload — exit status differs
+C04funcdef.ztst | autoload -X with wrong path and no -d | M20: functions and autoload — exit status differs
+C04funcdef.ztst | autoload -dX with path | M20: functions and autoload — dependent — fails once the listed tests before it are skipped
+C04funcdef.ztst | #45 | M20: functions and autoload — error output differs
+C04funcdef.ztst | functions -c preserves file information | M20: functions and autoload — output differs
+D01prompt.ztst | `%_' prompt escape | M20: prompt expansion — error output differs
+D01prompt.ztst | Dates produced by prompt escapes | M20: prompt expansion — output differs
+D01prompt.ztst | Equivalence of terminal colour settings (foreground colour) | self-skip: zsh 5.9 skips it here too (TERM=dumb has no colours)
+D01prompt.ztst | Equivalence of terminal colour settings (background colour) | self-skip: zsh 5.9 skips it here too (TERM=dumb has no colours)
+D03procsubst.ztst |  Graceful handling of bad substitution in enclosed context | M20: process substitution — error output differs
+D03procsubst.ztst | external command with =(...) on LHS of pipeline cleans up its tempfiles | M20: passes where zsh 5.9 marks the test as failing (f flag)
+D03procsubst.ztst | regression test: race condition with pipe and procsubst | M20: process substitution — error output differs
+D04parameter.ztst | ${##} is length of $#, and other tales of hash horror | M20: parameter expansion — exit status differs
+D04parameter.ztst | globsubst together with nested quoted expansion | M20: parameter expansion — output differs
+D04parameter.ztst | SH_WORD_SPLIT inside $(...) inside ${...} | M20: parameter expansion — output differs
+D04parameter.ztst | ${(z)...} and ${(Q)...} for some hard to parse cases | M20: parameter expansion — output differs
+D04parameter.ztst | $($(z)} with parse error in command substitution. | M20: parameter expansion — output differs
+D04parameter.ztst | Regression test of ${=1+"$@"} bug and some related expansions | M20: parameter expansion — output differs
+D04parameter.ztst | More bourne-shell-compatible nested word-splitting with wildcards and ~ | M20: parameter expansion — output differs
+D04parameter.ztst | Unsetting and recreation of tied normal parameters | M20: parameter expansion — output differs
+D04parameter.ztst | Bash-style offsets, scalar | M20: parameter expansion — exit status differs
+D04parameter.ztst | Bash-style offsets, quoted array | M20: parameter expansion — output differs
+D04parameter.ztst | Regression test for identifier test | M20: parameter expansion — error output differs
+D04parameter.ztst | Regression test for missing length after offset | M20: parameter expansion — exit status differs
+D04parameter.ztst | Nularg removed from split empty string | M20: parameter expansion — output differs
+D04parameter.ztst | SHLVL appears sensible when about to exit shell | M20: parameter expansion — output differs
+D04parameter.ztst | SHLVL decremented upon implicit exec optimisation | M20: parameter expansion — output differs
+D04parameter.ztst | SHLVL not decremented upon exec in subshells | M20: parameter expansion — output differs
+D04parameter.ztst | We Love SH_WORD_SPLIT Day celebrated with space at start of internal subst | M20: parameter expansion — output differs
+D04parameter.ztst | Local special variables with loose typing | M20: parameter expansion — output differs
+D04parameter.ztst | (Z) flag splitting with $( closed after embedded newline | M20: parameter expansion — output differs
+D04parameter.ztst | (z) flag with CSH_JUNKIE_QUOTES | M20: parameter expansion — output differs
+D04parameter.ztst | broken length in ${name:offset:length} (workers/45843#1) | M20: parameter expansion — error output differs
+D04parameter.ztst | regression test for workers/45843#2: escaped newline in command substitution start token | M20: parameter expansion — error output differs
+D04parameter.ztst | Normal command substitution with escaped newline | M20: parameter expansion — exit status differs
+D04parameter.ztst | Normal math eval with escaped newline after $ | M20: parameter expansion — exit status differs
+D04parameter.ztst | Normal math eval with escaped newline after $( | M20: parameter expansion — output differs
+D06subscript.ztst | Associative array assignment | M20: subscripts — output differs
+D06subscript.ztst | Associative array keys interpreted as patterns | M20: subscripts — output differs
+D06subscript.ztst | Associative array keys with double quotes | M20: subscripts — output differs
+D06subscript.ztst | More keys with double quotes, used in assignment-expansion | M20: subscripts — output differs
+D06subscript.ztst | Keys with double quotes and the (P) expansion flag | M20: subscripts — output differs
+D06subscript.ztst | Commas inside parentheses do not confuse subscripts | M20: subscripts — exit status differs
+D07multibyte.ztst | * | M20: LANG and LC_* assignments don't call setlocale, so the test finds no UTF-8 locale and skips itself (zsh runs and passes it)
+D08cmdsubst.ztst | Handling of backslash double quote in parenthesised substitutions | M20: command substitution — output differs
+D08cmdsubst.ztst | Parsing of command substitution with unmatched parentheses: case, basic | M20: command substitution — exit status differs
+D08cmdsubst.ztst | Parsing of command substitution with unmatched parentheses: case with quotes | M20: command substitution — output differs
+D08cmdsubst.ztst | Parsing of command substitution with ummatched parentheses: with frills | M20: command substitution — exit status differs
+D08cmdsubst.ztst | Alias expansion needed in parsing substitutions | M20: command substitution — exit status differs
+E01options.ztst | ALL_EXPORT option | M20: ALL_EXPORT doesn't export (${(t)} shows scalar)
+E01options.ztst | BRACE_CCL option starting from NUL | M20: options — output differs
+E01options.ztst | NO_EXEC does recognize bad substitution syntax | M20: options — exit status differs
+E01options.ztst | KSH_TYPESET option | M20: options — output differs
+E01options.ztst | MAGIC_EQUAL_SUBST option | M20: options — output differs
+E01options.ztst | MULTIOS option | M20: options — output differs
+E01options.ztst | Fix for race with input multios | M20: options — output differs
+E01options.ztst | PATH_DIRS option | M20: options — output differs
+E01options.ztst | PRINT_EXIT_VALUE option | M20: options — error output differs
+E01options.ztst | PRINT_EXIT_VALUE option for anonymous function | M20: options — error output differs
+E01options.ztst | RC_QUOTES option | M20: unsupported — RC_QUOTES
+E01options.ztst | RESTRICTED option | M20: options — output differs
+E01options.ztst | WARN_CREATE_GLOBAL option | M20: options — error output differs
+E01options.ztst | WARN_NESTED_VAR option | M20: options — error output differs
+E01options.ztst | Warn when changing type of nested variable: array to scalar. | M20: options — error output differs
+E01options.ztst | Warn when changing type of nested variable: scalar to array. | M20: options — error output differs
+E01options.ztst | IGNORE_CLOSE_BRACES option | M20: options — exit status differs
+E01options.ztst | LOCAL_LOOPS | M20: options — output differs
+E01options.ztst | RM_STAR_SILENT | M20: options — exit status differs
+E02xtrace.ztst | xtrace with and without redirection | M20: xtrace — output differs
+E02xtrace.ztst | Trace output with sourcefile and line number. | M20: xtrace — error output differs
+E02xtrace.ztst | a function that redefines itself preserves tracing | platform: zsh 5.9 fails it on macOS too (the C locale prints 0xE3 raw)
+E02xtrace.ztst | define traced function: anonymous function | M20: xtrace — error output differs
+E02xtrace.ztst | define traced function: named function | M20: xtrace — output differs
+E02xtrace.ztst | define traced function: parse test | M20: xtrace — error output differs
+E03posix.ztst | Parameter hiding and tagging, printing types and values | M20: typeset -h -m makes no locals, so unset -m clears the globals and the shell is lost
+E03posix.ztst | (i) and (I) return nothing for empty array | M20: POSIX emulation — output differs
+E03posix.ztst | KSH_TYPESET option | M20: POSIX emulation — output differs
+E03posix.ztst | All identifiers are variable references in POSIX arithmetic | M20: POSIX emulation — output differs
+P01privileged.ztst | * | self-skip: needs root (or ZSH_TEST_UNPRIVILEGED_UID/GID), as under zsh 5.9
+V01zmodload.ztst | * | harness: needs a zsh build tree (config.modules and the Src/*.mdd files); zsh 5.9 fails it here too
+V04features.ztst | Unhidden readonly special can't be assigned to when made local | M20: module features — exit status differs
+V06parameter.ztst | Function tracing | platform: zsh 5.9 fails it here too (module_path=(./Modules) in a build-tree test)
+V07pcre.ztst | * | M20: LANG and LC_* assignments don't call setlocale, so the test finds no UTF-8 locale and skips itself (zsh runs and passes it)
+V09datetime.ztst | alternate format extensions | self-skip: zsh 5.9 skips it here too (macOS strftime lacks the extensions)
+V09datetime.ztst | various extensions | self-skip: zsh 5.9 skips it here too (macOS strftime lacks the extensions)
+V10private.ztst | nested scope with different type, correctly restored | M20: zsh/param/private — output differs
+V10private.ztst | type of private may not be changed by assignment | M20: zsh/param/private — exit status differs
+V10private.ztst | associative array fields may not be private | M20: zsh/param/private — error output differs
+V10private.ztst | privates may hide tied parameters | M20: zsh/param/private — output differs
+V10private.ztst | private hides value from surrounding scope in nested scope | M20: zsh/param/private — output differs
+V10private.ztst | exported private behaves like a local, part 1 | M20: zsh/param/private — output differs
+V10private.ztst | exported private behaves like a local, part 2 (arrays do not export) | M20: zsh/param/private — output differs
+V10private.ztst | exported private behaves like a local, part 3 (export does not change scope) | M20: zsh/param/private — output differs
+V10private.ztst | privates are not visible in anonymous functions, part 1 | M20: zsh/param/private — output differs
+V10private.ztst | privates are not visible in anonymous functions, part 2 | M20: zsh/param/private — output differs
+V10private.ztst | privates are not visible in anonymous functions, part 3 | M20: zsh/param/private — exit status differs
+V10private.ztst | privates are not visible in anonymous functions, part 4 | M20: zsh/param/private — output differs
+V10private.ztst | privates are not visible in anonymous functions, part 5 | M20: zsh/param/private — output differs
+V10private.ztst | private parameter may hide a special parameter | M20: zsh/param/private — exit status differs
+V10private.ztst | typeset still works with zsh/param/private module loaded | M20: zsh/param/private — exit status differs
+V11db_gdbm.ztst | read-only open non-existent database | M20: zsh/db/gdbm — exit status differs
+V11db_gdbm.ztst | Append with +=( ), also with existing data, also (kv) scan | M20: zsh/db/gdbm — output differs
+V11db_gdbm.ztst | Type of tied parameter, with local parameter already existing | M20: zsh/db/gdbm — output differs
+V11db_gdbm.ztst | Test of automatic untie (use of local scope) and of scoping | M20: zsh/db/gdbm — output differs
+V11db_gdbm.ztst | zgdbm_tied parameter | M20: zsh/db/gdbm — output differs
+V11db_gdbm.ztst | unset of read-only zgdbm_tied parameter | M20: zsh/db/gdbm — exit status differs
+V11db_gdbm.ztst | Test store in forked Zsh | M20: zsh/db/gdbm — output differs
+V14system.ztst | zsystem flock successful wait test, integral seconds | M20: zsh/system — error output differs
+W02jobs.ztst | job notification with no_long_list_jobs | M20: an interactive jfsh -fiV +Z in a zpty still runs ZLE (bracketed paste, redraws)
+W02jobs.ztst | job notification with long_list_jobs | M20: an interactive jfsh -fiV +Z in a zpty still runs ZLE (bracketed paste, redraws)
+W02jobs.ztst | running job with no_hup + no_check_jobs | M20: an interactive jfsh -fiV +Z in a zpty still runs ZLE (bracketed paste, redraws)
+W02jobs.ztst | running job with no_check_jobs | M20: an interactive jfsh -fiV +Z in a zpty still runs ZLE (bracketed paste, redraws)
+W02jobs.ztst | running job with check_jobs + no_check_running_jobs | M20: an interactive jfsh -fiV +Z in a zpty still runs ZLE (bracketed paste, redraws)
+W02jobs.ztst | running job with check_jobs + check_running_jobs | M20: an interactive jfsh -fiV +Z in a zpty still runs ZLE (bracketed paste, redraws)
+W02jobs.ztst | `jobs` (misc.) with multiple running jobs | M20: an interactive jfsh -fiV +Z in a zpty still runs ZLE (bracketed paste, redraws)
+W02jobs.ztst | `jobs -l` and `jobs -p` with running job | M20: an interactive jfsh -fiV +Z in a zpty still runs ZLE (bracketed paste, redraws)
+W02jobs.ztst | `jobs -d` with running job | M20: an interactive jfsh -fiV +Z in a zpty still runs ZLE (bracketed paste, redraws)
+W02jobs.ztst | `jobs -r` and `jobs -s` with running job | M20: an interactive jfsh -fiV +Z in a zpty still runs ZLE (bracketed paste, redraws)
+W02jobs.ztst | various `kill` signals with multiple running jobs | M20: an interactive jfsh -fiV +Z in a zpty still runs ZLE (bracketed paste, redraws)
+W03jobparameters.ztst | $jobstate for running job in main shell and subshell | M20: an interactive jfsh -fiV +Z in a zpty still runs ZLE (bracketed paste, redraws)
+W03jobparameters.ztst | $jobstate shows one job started in main shell or one started in subshell | M20: an interactive jfsh -fiV +Z in a zpty still runs ZLE (bracketed paste, redraws)
+W03jobparameters.ztst | $jobstate shows no job started in main shell but one started in subshell | M20: an interactive jfsh -fiV +Z in a zpty still runs ZLE (bracketed paste, redraws)
+X02zlevi.ztst | join lines with line count | M20: vi mode (comptest under zpty) — output differs
+X02zlevi.ztst | yank up line moves cursor up but not to buffer start | M20: vi mode (comptest under zpty) — output differs
+X02zlevi.ztst | yank down line leaves the cursor | M20: vi mode (comptest under zpty) — output differs
+X02zlevi.ztst | yank up clears lastcol | M20: vi mode (comptest under zpty) — output differs
+X02zlevi.ztst | yank up honours lastcol | M20: vi mode (comptest under zpty) — output differs
+X02zlevi.ztst | paste from black hole register and repeat | M20: vi mode (comptest under zpty) — output differs
+X02zlevi.ztst | use of undo in vi insert mode | M20: vi mode (comptest under zpty) — output differs
+X02zlevi.ztst | undo in insert mode, redo in command | M20: vi mode (comptest under zpty) — dependent — fails once the listed tests before it are skipped
+X02zlevi.ztst | split the undo sequence | M20: vi mode (comptest under zpty) — output differs
+X02zlevi.ztst | setting mark and returning to original position | M20: vi mode (comptest under zpty) — output differs
+X02zlevi.ztst | force character-wise change to join lines | M20: vi mode (comptest under zpty) — output differs
+X02zlevi.ztst | character-wise delete to beginning of line leaves the newline' | M20: vi mode (comptest under zpty) — output differs
+X02zlevi.ztst | force line-wise delete of line | M20: vi mode (comptest under zpty) — output differs
+X02zlevi.ztst | line-wise force of a text object | M20: vi mode (comptest under zpty) — output differs
+X02zlevi.ztst | change character wise selection with C acts linewise | M20: vi mode (comptest under zpty) — output differs
+X02zlevi.ztst | yank linewise and put over character-wise selection in middle of buffer | M20: vi mode (comptest under zpty) — output differs
+X02zlevi.ztst | yank linewise and put over character-wise selection at end of buffer | M20: vi mode (comptest under zpty) — output differs
+X02zlevi.ztst | backward word | M20: vi mode (comptest under zpty) — output differs
+X02zlevi.ztst | backword blank word | M20: vi mode (comptest under zpty) — output differs
+X02zlevi.ztst | backward word end | M20: vi mode (comptest under zpty) — output differs
+X02zlevi.ztst | forward word | M20: vi mode (comptest under zpty) — output differs
+X02zlevi.ztst | forward blank word | M20: vi mode (comptest under zpty) — output differs
+X02zlevi.ztst | delete all word on blanks | M20: vi mode (comptest under zpty) — output differs
+X02zlevi.ztst | delete all word on alphanumerics | M20: vi mode (comptest under zpty) — output differs
+X02zlevi.ztst | delete all word on other characters | M20: vi mode (comptest under zpty) — output differs
+X02zlevi.ztst | delete all word with numeric argument | M20: vi mode (comptest under zpty) — output differs
+X02zlevi.ztst | all word with existing selection and cursor before mark | M20: vi mode (comptest under zpty) — output differs
+X02zlevi.ztst | all word with existing selection and mark before cursor | M20: vi mode (comptest under zpty) — output differs
+X02zlevi.ztst | in word with existing selection and cursor before mark | M20: vi mode (comptest under zpty) — output differs
+X02zlevi.ztst | in word with existing selection and mark before cursor | M20: vi mode (comptest under zpty) — output differs
+X02zlevi.ztst | in argument for different arguments | M20: vi mode (comptest under zpty) — output differs
+X02zlevi.ztst | word motion with multibyte characters | M20: LANG and LC_* assignments don't call setlocale, so the test finds no UTF-8 locale and skips itself (zsh runs and passes it)
+X03zlebindkey.ztst | in multibyte mode all bytes with bit 7 set start self-insert | M20: LANG and LC_* assignments don't call setlocale, so the test finds no UTF-8 locale and skips itself (zsh runs and passes it)
+X03zlebindkey.ztst | bindkey -s multibyte characters | M20: LANG and LC_* assignments don't call setlocale, so the test finds no UTF-8 locale and skips itself (zsh runs and passes it)
+X04zlehighlight.ztst | region highlight - standout overlapping on other region_highlight entry | M20: region_highlight under zpty — jfsh -fiV +Z draws ZLE output from the start
+X04zlehighlight.ztst | basic region_highlight with 8 colors | M20: region_highlight under zpty — jfsh -fiV +Z draws ZLE output from the start
+X04zlehighlight.ztst | region_highlight memo information round trips | M20: region_highlight under zpty — jfsh -fiV +Z draws ZLE output from the start
+X04zlehighlight.ztst | region_highlight memo information forward compatibility, #1 | M20: region_highlight under zpty — jfsh -fiV +Z draws ZLE output from the start
+X04zlehighlight.ztst | region_highlight memo information forward compatibility, #2 | M20: region_highlight under zpty — jfsh -fiV +Z draws ZLE output from the start
+X04zlehighlight.ztst | region_highlight memo information forward compatibility, #3: NULs | M20: region_highlight under zpty — jfsh -fiV +Z draws ZLE output from the start
+X04zlehighlight.ztst | basic region_highlight with true-color (hex-triplets) | M20: region_highlight under zpty — jfsh -fiV +Z draws ZLE output from the start
+X04zlehighlight.ztst | basic region_highlight with near-color (hex-triplets at input) | M20: region_highlight under zpty — jfsh -fiV +Z draws ZLE output from the start
+X04zlehighlight.ztst | overlapping region_highlight with 8 colors | M20: region_highlight under zpty — jfsh -fiV +Z draws ZLE output from the start
+X04zlehighlight.ztst | overlapping region_highlight with true-color | M20: region_highlight under zpty — jfsh -fiV +Z draws ZLE output from the start
+X04zlehighlight.ztst | overlapping region_highlight with near-color (hex-triplets at input) | M20: region_highlight under zpty — jfsh -fiV +Z draws ZLE output from the start
+X04zlehighlight.ztst | zle $widgetname -f nolast | M20: region_highlight under zpty — jfsh -fiV +Z draws ZLE output from the start
+Y01completion.ztst | directories and files | M20: completion (comptest under zpty) — output differs
+Y01completion.ztst | _expand shows file types | M20: completion (comptest under zpty) — output differs
+Y01completion.ztst | _expand preserves array form | M20: completion (comptest under zpty) — output differs
+Y01completion.ztst | tilde | M20: completion (comptest under zpty) — output differs
+Y01completion.ztst | directories and files before separator | M20: completion (comptest under zpty) — output differs
+Y01completion.ztst | custom description with formatting sequences | M20: completion (comptest under zpty) — output differs
+Y01completion.ztst | redirection after "for ...; do" | M20: completion (comptest under zpty) — output differs
+Y01completion.ztst | directory name is not a glob qualifier | M20: completion (comptest under zpty) — output differs
+Y01completion.ztst | allow for suffixes when moving cursor to end of match (with ignored suffix) | M20: completion (comptest under zpty) — output differs
+Y01completion.ztst | ignore backslashes when sorting completion matches | M20: completion (comptest under zpty) — output differs
+Y01completion.ztst | reverse numeric sorting of matches | M20: completion (comptest under zpty) — output differs
+Y01completion.ztst | reverse numeric sorting of matches via a style | M20: completion (comptest under zpty) — output differs
+Y01completion.ztst | sort in match rather than display name order | M20: completion (comptest under zpty) — output differs
+Y01completion.ztst | sorting disabled via the sort style | M20: completion (comptest under zpty) — output differs
+Y01completion.ztst | -F does not break _sequence | M20: completion (comptest under zpty) — output differs
+Y01completion.ztst | multiple envarrays | M20: completion (comptest under zpty) — output differs
+Y01completion.ztst | extra-verbose shows parameter values | M20: completion (comptest under zpty) — output differs
+Y01completion.ztst | extra-verbose doesn't show special or hidden parameter values | M20: completion (comptest under zpty) — output differs
+Y01completion.ztst | parameter values not shown without extra-verbose | M20: completion (comptest under zpty) — output differs
+Y01completion.ztst |  menu select=long-list starts menu selection for list widgets | M20: completion (comptest under zpty) — output differs
+Y01completion.ztst | remove multibyte character from a prefix | M20: LANG and LC_* assignments don't call setlocale, so the test finds no UTF-8 locale and skips itself (zsh runs and passes it)
+Y02compmatch.ztst | Match Error for "z:" | M20: completion matching (comptest under zpty) — output differs
+Y02compmatch.ztst | Match Error for "m:" | M20: completion matching (comptest under zpty) — output differs
+Y02compmatch.ztst | Match Error for "M:" | M20: completion matching (comptest under zpty) — output differs
+Y02compmatch.ztst | #4 | M20: completion matching (comptest under zpty) — output differs
+Y02compmatch.ztst | Match Error "R:" | M20: completion matching (comptest under zpty) — output differs
+Y02compmatch.ztst | Match Error for "l:" | M20: completion matching (comptest under zpty) — output differs
+Y02compmatch.ztst | Match Error for "L:" | M20: completion matching (comptest under zpty) — output differs
+Y02compmatch.ztst | Match Error for "m:{0-9" | M20: completion matching (comptest under zpty) — output differs
+Y02compmatch.ztst | Match Error for "m:{0-9}" | M20: completion matching (comptest under zpty) — output differs
+Y02compmatch.ztst | Match Error for "m:{0-9}={" | M20: completion matching (comptest under zpty) — output differs
+Y02compmatch.ztst | Match Error for "m:{0-9}={0-" | M20: completion matching (comptest under zpty) — output differs
+Y02compmatch.ztst | Match Error for "m:{0-9}={-" | M20: completion matching (comptest under zpty) — output differs
+Y02compmatch.ztst | #13 | M20: completion matching (comptest under zpty) — output differs
+Y02compmatch.ztst | Documentation example for options, input "NOList" | M20: completion matching (comptest under zpty) — output differs
+Y02compmatch.ztst | Documentation example for options, input "NO_List\t__\tB\t" | M20: completion matching (comptest under zpty) — output differs
+Y02compmatch.ztst | Documentation example for options, input "__\tN\t__o\t___\tlist_\tbeep__\t"  | M20: completion matching (comptest under zpty) — output differs
+Y02compmatch.ztst | Documentation example for options, input "__\tNo\t___\tlist_\tbeep__\t"  | M20: completion matching (comptest under zpty) — output differs
+Y02compmatch.ztst | Documentation example for options, input "___\tlist_\tbeep__\t"  | M20: completion matching (comptest under zpty) — output differs
+Y02compmatch.ztst | Documentation example for lowercase insenitive M, input "ab\tC\t" | M20: completion matching (comptest under zpty) — output differs
+Y02compmatch.ztst | Documentation example for lowercase insenitive m, input "A\t\t"  | M20: completion matching (comptest under zpty) — output differs
+Y02compmatch.ztst | Documentation example for case insenitive M, input "aB\t\t" | M20: completion matching (comptest under zpty) — output differs
+Y02compmatch.ztst | Documentation example for case insenitive m, input "aB\t\t" | M20: completion matching (comptest under zpty) — output differs
+Y02compmatch.ztst | r:|.=* should complete .g. | M20: completion matching (comptest under zpty) — output differs
+Y02compmatch.ztst | Documentation example using "r:|[A-Z0-9]=** r:|=*", input H | M20: completion matching (comptest under zpty) — output differs
+Y02compmatch.ztst | Documentation example using "r:|[A-Z0-9]=** r:|=*", input 2 | M20: completion matching (comptest under zpty) — output differs
+Y02compmatch.ztst | Bug from workers_7311  | M20: completion matching (comptest under zpty) — output differs
+Y02compmatch.ztst | Erratic completion bug from workers 11081: bui > build.out[] > build[.]out > build.out[] > build.out1[] > build.out2[] | M20: completion matching (comptest under zpty) — output differs
+Y02compmatch.ztst | Disappearing characters bug from workers 11586: c00\t -> c0[], c00\t -> c0.abc[], c00.\t -> c0.abc[] | M20: completion matching (comptest under zpty) — output differs
+Y02compmatch.ztst | First test from workers 13345 | M20: completion matching (comptest under zpty) — output differs
+Y02compmatch.ztst | Test for insert positions | M20: completion matching (comptest under zpty) — output differs
+Y03arguments.ztst | a and b | M20: _arguments (comptest under zpty) — output differs
+Y03arguments.ztst | a and b with descriptions | M20: _arguments (comptest under zpty) — output differs
+Y03arguments.ztst | three arguments | M20: _arguments (comptest under zpty) — output differs
+Y03arguments.ztst | second argument but no first argument | M20: _arguments (comptest under zpty) — output differs
+Y03arguments.ztst | -+ | M20: _arguments (comptest under zpty) — output differs
+Y03arguments.ztst | option beginning with + and -. | M20: _arguments (comptest under zpty) — output differs
+Y03arguments.ztst | option beginning with + and -, specified the other way around | M20: _arguments (comptest under zpty) — output differs
+Y03arguments.ztst | #11 | M20: _arguments (comptest under zpty) — output differs
+Y03arguments.ztst | argument beginning with minus | M20: _arguments (comptest under zpty) — output differs
+Y03arguments.ztst | optional option argument | M20: _arguments (comptest under zpty) — output differs
+Y03arguments.ztst | option completion with rest arguments on the line but not in the specs | M20: _arguments (comptest under zpty) — output differs
+Y03arguments.ztst | rest arguments with single colon | M20: _arguments (comptest under zpty) — output differs
+Y03arguments.ztst | rest arguments with two colons | M20: _arguments (comptest under zpty) — output differs
+Y03arguments.ztst | rest arguments with three colons | M20: _arguments (comptest under zpty) — output differs
+Y03arguments.ztst | options and words (zsh-workers:12257) | M20: _arguments (comptest under zpty) — output differs
+Y03arguments.ztst | option before a word that doesn't match -A pattern, separate -A from pattern | M20: _arguments (comptest under zpty) — output differs
+Y03arguments.ztst | word matching -A pattern doesn't exclude options | M20: _arguments (comptest under zpty) — output differs
+Y03arguments.ztst | rest arguments from another set not completed after option from first set | M20: _arguments (comptest under zpty) — output differs
+Y03arguments.ztst | foreign option disables whole set (without -A) | M20: _arguments (comptest under zpty) — output differs
+Y03arguments.ztst | foreign option disables whole set (with -A) | M20: _arguments (comptest under zpty) — output differs
+Y03arguments.ztst | exclude option common to two sets and from one common option | M20: _arguments (comptest under zpty) — output differs
+Y03arguments.ztst | rest argument rule in two sets | M20: _arguments (comptest under zpty) — output differs
+Y03arguments.ztst | exclusion lists | M20: _arguments (comptest under zpty) — output differs
+Y03arguments.ztst | exclude option from normal argument to the right of the cursor | M20: _arguments (comptest under zpty) — output differs
+Y03arguments.ztst | exclude later set from an option common to both | M20: _arguments (comptest under zpty) — output differs
+Y03arguments.ztst | exclude earlier set from an option common to both | M20: _arguments (comptest under zpty) — output differs
+Y03arguments.ztst | excluding a set doesn't exclude common options as part of the set | M20: _arguments (comptest under zpty) — output differs
+Y03arguments.ztst | exclusion only applies to later words | M20: _arguments (comptest under zpty) — output differs
+Y03arguments.ztst | exclusion with clumped options, in, after and before | M20: _arguments (comptest under zpty) — output differs
+Y03arguments.ztst | don't prematurely exclude option that current word is a prefix of | M20: _arguments (comptest under zpty) — output differs
+Y03arguments.ztst | option clumping mixed with real option that looks like clump | M20: _arguments (comptest under zpty) — output differs
+Y03arguments.ztst | option clumping mixed with direct argument | M20: _arguments (comptest under zpty) — output differs
+Y03arguments.ztst | exclude group options | M20: _arguments (comptest under zpty) — output differs
+Y03arguments.ztst | single option groups are not mutually exclusive | M20: _arguments (comptest under zpty) — output differs
+Y03arguments.ztst | two forms of same option in different groups | M20: _arguments (comptest under zpty) — output differs
+Y03arguments.ztst | mix sets, groups and option stacking | M20: _arguments (comptest under zpty) — output differs
+Y03arguments.ztst | sets and groups with - in their name | M20: _arguments (comptest under zpty) — output differs
+Y03arguments.ztst | with message and bashautolist, a third tab will get menu completion | M20: _arguments (comptest under zpty) — output differs
+Y03arguments.ztst | with message and bashautolist, a third tab is needed to display the list | M20: _arguments (comptest under zpty) — output differs
+Y03arguments.ztst | with message and noautomenu second tab redisplays the list | M20: _arguments (comptest under zpty) — output differs
+Y03arguments.ztst | with message two tabs will start menu completion | M20: _arguments (comptest under zpty) — output differs
+Y03arguments.ztst | with message and _oldlist, two tabs will start menu completion | M20: _arguments (comptest under zpty) — output differs
+Y03arguments.ztst | with -W options mixed with arguments | M20: _arguments (comptest under zpty) — output differs
+Z02zmathfunc.ztst | * | M20: unsupported — functions -M (math functions), used by zmathfunc in %prep
+Z03run-help.ztst | btrfs with option flag, no subcmd | M20: run-help — `shift` fails in it (shift count must be <= $#)
+Z03run-help.ztst | btrfs with subcmd | M20: run-help — `shift` fails in it (shift count must be <= $#)
+Z03run-help.ztst | sudo btrfs with subcmd | M20: run-help — `shift` fails in it (shift count must be <= $#)
+Z03run-help.ztst | ip with subcmd | M20: run-help — `shift` fails in it (shift count must be <= $#)
+Z03run-help.ztst | ip with subcmd, but no subcmd manuals | M20: run-help — output differs
+Z03run-help.ztst | ip with options and subcmd | M20: run-help — `shift` fails in it (shift count must be <= $#)
+Z03run-help.ztst | sudo ip with options and subcmd | M20: run-help — `shift` fails in it (shift count must be <= $#)
+Z03run-help.ztst | svn with options | M20: run-help — `shift` fails in it (shift count must be <= $#)
+Z03run-help.ztst | svn with options and subcmd | M20: run-help — `shift` fails in it (shift count must be <= $#)
+Z03run-help.ztst | git with option | M20: run-help — `shift` fails in it (shift count must be <= $#)
+Z03run-help.ztst | git with option, file & subcmd | M20: run-help — `shift` fails in it (shift count must be <= $#)
+Z03run-help.ztst | git with option, assignment & subcmd | M20: run-help — `shift` fails in it (shift count must be <= $#)

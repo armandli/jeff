@@ -1,0 +1,2 @@
+# H02unimplemented.ztst's ZTST_unimplemented expected, as zsh's own skips.
+H02unimplemented.ztst | * | self-skip: expected to skip itself

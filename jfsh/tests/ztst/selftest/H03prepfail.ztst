@@ -1,0 +1,15 @@
+# A file whose %prep fails: its tests are counted as not run and the file
+# fails (ZtstHarness.Rules).
+
+%prep
+  false
+
+%test
+
+  print a
+0:first
+>a
+
+  print b
+0:second
+>b
