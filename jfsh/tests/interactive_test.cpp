@@ -2247,3 +2247,85 @@ TEST(InteractiveM19e, CurrentJobAfterABackgroundSuperjob) {
 }
 
 }  // namespace
+
+// ---- M20b: what the real-world corpus found ------------------------------------
+
+namespace {
+
+// $TTY is the terminal standard input names (zsh's ttystrname):
+// powerlevel10k's instant prompt stats it to tell a new terminal.
+TEST(InteractiveM20b, TtyParameter) {
+  Pty sh;
+  ASSERT_TRUE(sh.expect("% "));
+  sh.line("[[ $TTY == /dev/* && $TTY -ef /dev/stdin ]] && print tty-ok");
+  EXPECT_TRUE(sh.expect("tty-ok\r\n")) << sh.out;
+}
+
+// zle reset-prompt shows the status the line began with, not the one a
+// widget left (zsh's pre_zle_status): prezto's sorin prompt resets it
+// from its async callback.
+TEST(InteractiveM20b, ResetPromptShowsTheLinesStatus) {
+  RcDir rc("PS1='%?> '\n"
+           "w() { false; zle reset-prompt }\n"
+           "zle -N w; bindkey '^T' w\n");
+  Pty sh(rc.path);
+  ASSERT_TRUE(sh.expect("0> ")) << sh.out;
+  sh.send("\x14");
+  sh.pump(300ms);
+  EXPECT_EQ(sh.tail().find("1> "), std::string::npos) << sh.out;
+  sh.line("false");
+  ASSERT_TRUE(sh.expect("1> ")) << sh.out;
+  sh.send("\x14");
+  sh.pump(300ms);
+  EXPECT_EQ(sh.tail().find("0> "), std::string::npos) << sh.out;
+}
+
+// After RPROMPT the attributes the main prompt left are put back (zsh's
+// put_rpmpt): text typed after `%F{red}> ` stays red, not RPROMPT's
+// blue (powerlevel10k's frame colour after a completion).
+TEST(InteractiveM20b, RpromptRestoresThePromptsAttributes) {
+  RcDir rc("PS1='%F{red}> '\nRPROMPT='%F{blue}R'\n");
+  Pty sh(rc.path);
+  EXPECT_TRUE(sh.expect("R\x1b[0;31m")) << sh.out;
+}
+
+// Each function of a hook starts with the status the hook did, not the
+// one the function before it returned (zsh's doshfunc with noreturnval):
+// powerlevel10k's _p9k_precmd reads $? after _p9k_do_nothing.
+TEST(InteractiveM20b, HookFunctionsSeeTheStatus) {
+  RcDir rc("a() { print \"<a $?>\"; true }\n"
+           "b() { print \"<b $? $pipestatus>\" }\n"
+           "precmd_functions=(a b)\n");
+  Pty sh(rc.path);
+  ASSERT_TRUE(sh.expect("<b 0 0>")) << sh.out;
+  sh.line("true | (exit 3)");
+  EXPECT_TRUE(sh.expect("<a 3>\r\n<b 3 0 3>\r\n")) << sh.out;
+}
+
+// zle redisplay draws it all again, from the prompt (zsh's resetneeded):
+// what a widget wrote goes (prezto's expand-or-complete-with-indicator
+// prints `...` first).
+TEST(InteractiveM20b, RedisplayDrawsItAll) {
+  RcDir rc("w() { print -n '...'; zle redisplay }\nzle -N w; bindkey '^T' w\n");
+  Pty sh(rc.path);
+  ASSERT_TRUE(sh.expect("% ")) << sh.out;
+  sh.send("ab");
+  ASSERT_TRUE(sh.expect("ab")) << sh.out;
+  sh.send("\x14");
+  EXPECT_TRUE(sh.expect("...\r")) << sh.out;
+  EXPECT_TRUE(sh.expect("% ab")) << sh.out;
+}
+
+// A $(…) in an interactive shell: the terminal's fd, closed there, may
+// be taken by `{fd}>…` and used (_call_program's `2>&$err_fd` in a
+// completion function's command substitution).
+TEST(InteractiveM20b, TerminalFdFreeInASubstitution) {
+  Pty sh;
+  ASSERT_TRUE(sh.expect("% "));
+  sh.line("print -r -- \"<$(exec {e}>/dev/null; print ok 2>&$e; exec {e}>&-)>\"");
+  EXPECT_TRUE(sh.expect("<ok>\r\n")) << sh.out;
+  EXPECT_EQ(sh.out.find("bad file descriptor"), std::string::npos) << sh.out;
+  EXPECT_EQ(sh.out.find("used by shell"), std::string::npos) << sh.out;
+}
+
+}  // namespace

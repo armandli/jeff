@@ -116,6 +116,9 @@ MathOptions math_options(const ExecContext& ctx) noexcept;
 // zsh/datetime, …).  Pass nullptr when the caller has no shell context.
 Result<MathNum>    math_eval (strv expr, ParamTable& params, const MathOptions& opts = {},
                               const MathFuncRegistry* funcs = nullptr);
+// zsh's lastmathval: the value of the last expression evaluated, which a
+// `functions -M` function returns.
+MathNum last_math_value() noexcept;
 // math_eval converted to an integer, for counts, indexes and `typeset -i`.
 Result<s::int64_t> arith_eval(strv expr, ParamTable& params, const MathOptions& opts = {},
                               const MathFuncRegistry* funcs = nullptr);

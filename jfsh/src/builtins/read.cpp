@@ -517,8 +517,8 @@ int builtin_read(vec<str>& args, ExecContext& ctx) {
     if (echo_only) return eof ? 1 : 0;
     str name = names.empty() ? "reply" : names[0];
     // A failed setaparam ends the line, but bin_read still returns its
-    // own status.
-    if (auto r = ctx.params.set_array(name, fields); not r) ctx.assign_failed(r.error());
+    // own status.  (`a[2]` assigns that element or slice.)
+    (void)ctx.executor->assign_array_var(s::move(name), s::move(fields));
     return eof ? 1 : 0;
   }
   if (names.empty()) names.push_back("REPLY");

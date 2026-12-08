@@ -334,6 +334,80 @@ str home_of(const ParamTable& params, strv user) {
   return pw ? str(pw->pw_dir) : str{};
 }
 
+// A command word's alias expanded, as zsh's lexer does while completion
+// reads the line (get_comp_string): `alias ls='ls -G'` gives _ls the
+// words `ls -G`.  The words as typed and unquoted; the first expands
+// again unless it names an alias already expanded.  None for no alias, or
+// a text that holds more than plain words and separators (a redirection,
+// a substitution), which is left as it was.
+opt<vec<s::pair<str, str>>> alias_words(const CompletionSources& src, const str& name) {
+  if (not src.alias) return s::nullopt;
+  vec<s::pair<str, str>> out;
+  vec<str> seen;
+  str first = name;
+  while (s::find(seen.begin(), seen.end(), first) == seen.end()) {
+    auto text = src.alias(first);
+    if (not text) break;
+    seen.push_back(first);
+    vec<s::pair<str, str>> words;
+    str raw, plain;
+    bool in_word = false;
+    char q = 0;
+    for (s::size_t i = 0; i < text->size(); ++i) {
+      char c = (*text)[i];
+      if (q) {
+        raw += c;
+        if (c == q) {
+          q = 0;
+        } else if (c == '\\' and q == '"' and i + 1 < text->size()) {
+          raw += (*text)[++i];
+          plain += (*text)[i];
+        } else {
+          plain += c;
+        }
+        continue;
+      }
+      if (c == ' ' or c == '\t') {
+        if (in_word) words.emplace_back(s::move(raw), s::move(plain));
+        raw.clear();
+        plain.clear();
+        in_word = false;
+        continue;
+      }
+      // A separator starts the command again (`alias x='cd /; ls'`).
+      if (strchr(";&|\n", c)) {
+        if (in_word) words.emplace_back(s::move(raw), s::move(plain));
+        words.clear();
+        raw.clear();
+        plain.clear();
+        in_word = false;
+        continue;
+      }
+      if (strchr("<>()`", c) or (c == '$' and i + 1 < text->size() and (*text)[i + 1] == '('))
+        return s::nullopt;
+      in_word = true;
+      raw += c;
+      if (c == '\'' or c == '"') {
+        q = c;
+      } else if (c == '\\' and i + 1 < text->size()) {
+        raw += (*text)[++i];
+        plain += (*text)[i];
+      } else {
+        plain += c;
+      }
+    }
+    if (q) return s::nullopt;
+    if (in_word) words.emplace_back(s::move(raw), s::move(plain));
+    if (words.empty()) return s::nullopt;
+    if (not out.empty()) out.erase(out.begin());
+    out.insert(out.begin(), words.begin(), words.end());
+    first = out.front().first == out.front().second ? out.front().first : str{};
+    if (first.empty()) break;
+  }
+  if (out.empty()) return s::nullopt;
+  return out;
+}
+
 // The name (identifier characters) around the cursor: [b, e).
 s::pair<s::size_t, s::size_t> name_at(strv line, s::size_t cursor) {
   auto ident = [](char ch) { return s::isalnum(static_cast<unsigned char>(ch)) or ch == '_'; };
@@ -433,8 +507,18 @@ CompContext CompletionEngine::build_context(strv line, s::size_t cursor) const {
         if (starts_command(cur)) words.clear();
         else                     words.push_back(s::move(raw));
       } else if (not assigning) {
-        args.push_back(cur);
-        words.push_back(s::move(raw));
+        // An alias, unquoted where the lexer reads a command, gives its
+        // words.
+        auto expanded = was_lex and raw == cur ? alias_words(mSources, cur) : s::nullopt;
+        if (expanded) {
+          for (auto& [text, unquoted] : *expanded) {
+            args.push_back(s::move(unquoted));
+            words.push_back(s::move(text));
+          }
+        } else {
+          args.push_back(cur);
+          words.push_back(s::move(raw));
+        }
         assigns.clear();
         cmd_pos = false;
       } else {
@@ -1525,7 +1609,8 @@ int CompState::add(const CompAddSpec& spec, const vec<str>& list, vec<bool>* mat
     }
   }
   vec<CompiledPattern> ignore;
-  for (const auto& p : spec.ignore) ignore.push_back(CompiledPattern::compile(p));
+  for (const auto& p : spec.ignore)
+    ignore.push_back(CompiledPattern::compile(p, false, spec.ignore_extended));
   // compstate[pattern_match]: a line with pattern characters is matched as
   // a pattern, a `*` at the cursor when it says `*` (zsh's comppatmatch).
   opt<CompiledPattern> line_pattern;
@@ -1612,6 +1697,8 @@ int CompState::add(const CompAddSpec& spec, const vec<str>& list, vec<bool>* mat
         c.suffix = not spec.hsuf.empty() ? str{} : dir ? "/" : exists ? " " : "";
       // The listing's mark is the link's own type (zsh's modec, lstat).
       c.type = listed and not w.ends_with('/') ? file_type(lst.st_mode) : 0;
+      c.mode  = listed ? lst.st_mode : 0;
+      c.fmode = exists ? st.st_mode : 0;
     }
     // compadd -e in a parameter's name (zsh's CMF_ISPAR with parpre).
     if (spec.param and param_name and not spec.has_suffix) c.param = param_name;
@@ -2072,6 +2159,268 @@ void Editor::remove_suffix(strv widget) {
   mBuf.cursor = sfx->end - len;
 }
 
+namespace {
+
+// zsh/complist's colours for a listing (complist.c's getcols): what
+// $ZLS_COLORS (or $ZLS_COLOURS; compsys's list-colors style) says, `:`
+// separated: `no=0`, `di=1;31` … for the kinds of match and file,
+// `*.ext=col` for an extension, `=pattern=col[=col…]` for matches a
+// pattern matches (the colours after the first for its (#b) groups), each
+// optionally for the groups `(pattern)` before it matches.
+struct ListColors {
+  enum : int {
+    NO, FI, DI, LN, PI, SO, BD, CD, OR, MI, SU, SG, TW, OW, ST, EX,
+    LC, RC, EC, TC, SP, MA, HI, DU, SA, NUM
+  };
+  struct Col { sptr<CompiledPattern> group; str col; };
+  struct Pat { sptr<CompiledPattern> group; CompiledPattern pat; vec<str> cols; };
+  struct Ext { sptr<CompiledPattern> group; str ext, col; };
+
+  static opt<ListColors> parse(const ParamTable* params);
+  static bool in(const sptr<CompiledPattern>& group, strv name) {
+    return not group or name.empty() or group->matches(name);
+  }
+
+  // zsh's zcputs: lc, the first colour of `which` for the group, rc.
+  str code(int which, strv group) const {
+    for (const auto& c : files[which])
+      if (in(c.group, group)) return wrap(c.col);
+    return wrap("0");
+  }
+  str wrap(strv col) const { return files[LC].front().col + str(col) + files[RC].front().col; }
+  // zsh's zcoff.
+  str off() const {
+    return not files[EC].empty() ? files[EC].front().col : code(NO, {});
+  }
+  // The colours for the match `text` (zsh's putmatchcol): a pattern's,
+  // one for each character when it has more than one, else `no`.
+  vec<str> match(strv group, strv text) const;
+  // The colour for a file match (zsh's putfilecol).
+  vec<str> file(strv group, strv name, s::uint32_t mode, int special) const;
+
+  vec<Col> files[NUM];
+  vec<Pat> pats;
+  vec<Ext> exts;
+  bool     follow_links = false;   // ln=target
+
+ protected:
+  // The first pattern's colours that matches `text`; none when none does.
+  opt<vec<str>> by_pattern(strv group, strv text) const;
+};
+
+// zsh's getcolval: a value from `from` up to `:` (or `=` in a pattern's
+// colours), its backslash and caret escapes made, and where it ends.
+struct ColorValue {
+  str       value;
+  s::size_t next = 0;
+};
+
+ColorValue color_value(strv s, s::size_t from, bool multi) {
+  str out;
+  s::size_t i = from;
+  for (; i < s.size() and s[i] != ':' and (not multi or s[i] != '='); ++i) {
+    char c = s[i];
+    if (c == '\\' and i + 1 < s.size()) {
+      char e = s[++i];
+      switch (e) {
+        case 'a': out += '\a';
+        break; case 'n': out += '\n';
+        break; case 'b': out += '\b';
+        break; case 't': out += '\t';
+        break; case 'v': out += '\v';
+        break; case 'f': out += '\f';
+        break; case 'r': out += '\r';
+        break; case 'e': out += '\x1b';
+        break; case '_': out += ' ';
+        break; case '?': out += '\x7f';
+        break; default:
+          if (e >= '0' and e <= '7') {
+            int v = e - '0';
+            for (int k = 0; k < 2 and i + 1 < s.size() and s[i + 1] >= '0' and s[i + 1] <= '7'; ++k)
+              v = v * 8 + (s[++i] - '0');
+            out += static_cast<char>(v);
+          } else {
+            out += e;
+          }
+      }
+    } else if (c == '^' and i + 1 < s.size()) {
+      char n = s[i + 1];
+      if ((n >= '@' and n <= '_') or (n >= 'a' and n <= 'z')) {
+        out += static_cast<char>(n & ~0x60);
+      } else if (n == '?') {
+        out += '\x7f';
+      } else {
+        out += c;
+        out += n;
+      }
+      ++i;
+    } else {
+      out += c;
+    }
+  }
+  return {s::move(out), i};
+}
+
+opt<ListColors> ListColors::parse(const ParamTable* params) {
+  if (not params) return s::nullopt;
+  opt<str> spec;
+  for (strv name : {"ZLS_COLORS", "ZLS_COLOURS"}) {
+    if (auto p = params->lookup(name); p and p->get().is_set()) {
+      spec = p->get().scalar();
+      break;
+    }
+  }
+  if (not spec) return s::nullopt;
+  static constexpr strv NAMES[NUM] = {
+    "no", "fi", "di", "ln", "pi", "so", "bd", "cd", "or", "mi", "su", "sg", "tw",
+    "ow", "st", "ex", "lc", "rc", "ec", "tc", "sp", "ma", "hi", "du", "sa"};
+  static constexpr const char* DEFAULTS[NUM] = {
+    "0", "0", "1;31", "1;36", "33", "1;35", "1;33", "1;33", nullptr, nullptr,
+    "37;41", "30;43", "30;42", "34;42", "37;44", "1;32", "\x1b[", "m", nullptr, "0", "0",
+    "7", nullptr, nullptr, "0"};
+  ListColors lc;
+  const str& t = *spec;
+  for (s::size_t i = 0; i < t.size();) {
+    if (t[i] == ':') {
+      ++i;
+      continue;
+    }
+    // (group): the definition is for the groups the pattern matches.
+    sptr<CompiledPattern> group;
+    if (t[i] == '(') {
+      s::size_t p = i + 1;
+      for (int l = 0; p < t.size() and (t[p] != ')' or l); ++p) {
+        if (t[p] == '\\' and p + 1 < t.size()) ++p;
+        else if (t[p] == '(') ++l;
+        else if (t[p] == ')') --l;
+      }
+      if (p < t.size()) {
+        group = s::make_shared<CompiledPattern>(
+            CompiledPattern::compile(strv(t).substr(i, p + 1 - i), false, true));
+        i = p + 1;
+      }
+    }
+    if (i < t.size() and t[i] == '*') {
+      s::size_t eq = t.find('=', i + 1);
+      if (eq == str::npos) break;
+      auto v = color_value(t, eq + 1, false);
+      lc.exts.push_back(Ext{group, t.substr(i + 1, eq - i - 1), s::move(v.value)});
+      i = v.next;
+    } else if (i < t.size() and t[i] == '=') {
+      s::size_t j = i + 1;
+      for (int nest = 0; j < t.size() and (nest or t[j] != '='); ++j) {
+        if (t[j] == '\\' and j + 1 < t.size()) ++j;
+        else if (t[j] == '(') ++nest;
+        else if (t[j] == ')') --nest;
+      }
+      if (j >= t.size()) break;
+      strv pat = strv(t).substr(i + 1, j - i - 1);
+      i = j + 1;
+      vec<str> cols;
+      for (;;) {
+        auto v = color_value(t, i, true);
+        cols.push_back(s::move(v.value));
+        i = v.next;
+        if (i >= t.size() or t[i] != '=') break;
+        ++i;
+      }
+      auto prog = CompiledPattern::compile(pat, false, true);
+      if (not prog.bad()) lc.pats.push_back(Pat{group, s::move(prog), s::move(cols)});
+    } else {
+      s::size_t eq = t.find('=', i);
+      if (eq == str::npos) break;
+      strv name = strv(t).substr(i, eq - i);
+      i = eq + 1;
+      auto at = s::find(s::begin(NAMES), s::end(NAMES), name);
+      int k = static_cast<int>(at - s::begin(NAMES));
+      if (k == LN and strv(t).substr(i).starts_with("target")
+          and (i + 6 == t.size() or t[i + 6] == ':')) {
+        lc.follow_links = true;
+        i += 6;
+        continue;
+      }
+      auto v = color_value(t, i, false);
+      i = v.next;
+      // (lc, rc and ec are for every group.)
+      bool all = k == EC or k == LC or k == RC;
+      if (k < NUM) lc.files[k].push_back(Col{all ? nullptr : group, s::move(v.value)});
+    }
+  }
+  for (int k = 0; k < NUM; ++k)
+    if (lc.files[k].empty() and DEFAULTS[k]) lc.files[k].push_back(Col{nullptr, DEFAULTS[k]});
+  // An orphan link is coloured as a link, unless said.
+  if (lc.files[OR].empty()) lc.files[OR] = lc.files[LN];
+  return lc;
+}
+
+opt<vec<str>> ListColors::by_pattern(strv group, strv text) const {
+  for (const auto& pc : pats) {
+    PatternMatch info;
+    if (not in(pc.group, group) or not pc.pat.matches(text, &info)) continue;
+    if (pc.cols.size() < 2) return vec<str>{wrap(pc.cols.front())};
+    // In-string colours (zsh's doiscol): the first for the match, each
+    // next one for the (#b) group of its number, from where it starts to
+    // where it ends, the later ones on top; a reset to `no` first at each
+    // change.
+    vec<int> which(text.size(), 0);
+    for (s::size_t g = 0; g + 1 < pc.cols.size() and g < info.groups.size(); ++g) {
+      auto [b, e] = info.groups[g];
+      if (b == strv::npos or e == strv::npos or b > e) continue;
+      for (s::size_t k = b; k < e and k < text.size(); ++k) which[k] = static_cast<int>(g + 1);
+    }
+    vec<str> out(text.size() + 1);
+    int last = -1;
+    for (s::size_t k = 0; k < text.size(); ++k) {
+      if (which[k] == last) continue;
+      out[k] = (k ? code(NO, {}) : str{}) + wrap(pc.cols[static_cast<s::size_t>(which[k])]);
+      last = which[k];
+    }
+    return out;
+  }
+  return s::nullopt;
+}
+
+vec<str> ListColors::match(strv group, strv text) const {
+  if (auto cols = by_pattern(group, text)) return s::move(*cols);
+  return {code(NO, group)};
+}
+
+vec<str> ListColors::file(strv group, strv name, s::uint32_t m, int special) const {
+  if (auto cols = by_pattern(group, name)) return s::move(*cols);
+  int colour = special;
+  if (colour < 0) {
+    if (S_ISDIR(m))
+      colour = m & S_IWOTH ? (m & S_ISVTX ? TW : OW) : m & S_ISVTX ? ST : DI;
+    else if (S_ISLNK(m))                           colour = LN;
+    else if (S_ISFIFO(m))                          colour = PI;
+    else if (S_ISSOCK(m))                          colour = SO;
+    else if (S_ISBLK(m))                           colour = BD;
+    else if (S_ISCHR(m))                           colour = CD;
+    else if (m & S_ISUID)                          colour = SU;
+    else if (m & S_ISGID)                          colour = SG;
+    else if (S_ISREG(m) and (m & (S_IXUSR | S_IXGRP | S_IXOTH))) colour = EX;
+  }
+  if (colour >= 0) return {code(colour, group)};
+  for (const auto& e : exts)
+    if (name.ends_with(e.ext) and in(e.group, group)) return {wrap(e.col)};
+  return {code(FI, group)};
+}
+
+// `text` with the colours of `cols` (one for all, or one for each
+// character where it changes).
+str colored(const ListColors& lc, const vec<str>& cols, strv text) {
+  if (cols.empty()) return str(text);
+  if (cols.size() == 1) return cols.front() + str(text) + lc.off();
+  str out;
+  for (s::size_t k = 0; k < text.size(); ++k) {
+    if (k < cols.size()) out += cols[k];
+    out += text[k];
+  }
+  return out + lc.off();
+}
+
+}  // namespace
+
 void Editor::list_matches(const CompletionResult& r, strv mode) {
   bool types    = mOpts.get(OPT_LISTTYPES);
   bool explains = mode.find("explanations") != strv::npos;
@@ -2083,10 +2432,14 @@ void Editor::list_matches(const CompletionResult& r, strv mode) {
 
   // What is listed, group by group: explanations and messages on lines
   // of their own, then the matches in columns, and -l ones one a line.
+  // zsh/complist's colours, when it is loaded and $ZLS_COLORS is set.
+  opt<ListColors> colors = mZle.complist ? ListColors::parse(mZle.params) : s::nullopt;
   struct Block {
     vec<str> heads;
     vec<str> items;
+    vec<str> painted;   // the items with their colours, when there are colours
     vec<str> lines;
+    str      group;     // the group's name, for the colours
     bool packed = true, rows = true;   // all its matches were added so
   };
   vec<Block> blocks;
@@ -2094,6 +2447,7 @@ void Editor::list_matches(const CompletionResult& r, strv mode) {
   s::size_t ngroups = s::max<s::size_t>(r.groups.size(), 1);
   for (s::size_t g = 0; g < ngroups; ++g) {
     Block b;
+    if (g < r.groups.size()) b.group = r.groups[g].name;
     for (const auto& m : r.matches) {
       if (m.group != g or m.hidden) continue;
       if (m.all) {
@@ -2129,11 +2483,35 @@ void Editor::list_matches(const CompletionResult& r, strv mode) {
                 : not m.qword.empty()    ? m.qword
                 : m.raw                  ? m.word
                                          : comp_quote(m.word, r.quote);
-      if (types and m.type) shown += m.type;
+      str body = shown;
+      // The type's mark: with list-colors' ln=target the link's target's
+      // (zsh's fmodec), none for a link to nothing.
+      char mark = m.type;
+      if (mark and colors and colors->follow_links and m.mode)
+        mark = m.fmode ? file_type(static_cast<mode_t>(m.fmode)) : 0;
+      if (types and mark) shown += mark;
       if (not m.description.empty()) shown += "  -- " + m.description;
       if (m.line) {
-        b.lines.push_back(s::move(shown));
+        b.lines.push_back(colors ? colored(*colors, colors->match(b.group, shown), shown)
+                                 : s::move(shown));
         continue;
+      }
+      if (colors) {
+        // A file by its type (lstat's, or stat's with ln=target; a link
+        // to nothing is an orphan), the rest by the patterns; the type's
+        // mark after it in the `tc` colour (zsh's clprintm).
+        str painted;
+        if (m.mode) {
+          int special = m.fmode ? -1 : ListColors::OR;
+          s::uint32_t fmode = colors->follow_links ? m.fmode : m.mode;
+          painted = colored(*colors, colors->file(b.group, m.word, fmode, special), body);
+          if (types and mark)
+            painted += colors->code(ListColors::TC, b.group) + mark + colors->off();
+          if (not m.description.empty()) painted += "  -- " + m.description;
+        } else {
+          painted = colored(*colors, colors->match(b.group, shown), shown);
+        }
+        b.painted.push_back(s::move(painted));
       }
       b.items.push_back(s::move(shown));
       // Without a function, compstate[list] (the options) says.
@@ -2275,10 +2653,22 @@ void Editor::list_matches(const CompletionResult& r, strv mode) {
       for (int mc = 0; mc < g.cols and left > 0; ++mc) {
         if (q >= g.dcount) break;
         const str& it = b.items[static_cast<s::size_t>(q)];
-        line += it;
         int wid = g.widths.empty() ? g.width : g.widths[static_cast<s::size_t>(mc)];
-        if (mc + 1 < g.cols)
-          line += str(static_cast<s::size_t>(s::max(0, wid - text_width(it))), ' ');
+        if (colors) {
+          // The padding and the gap in the `sp` colour, the last column
+          // padded too (zsh's clprintm).
+          line += b.painted[static_cast<s::size_t>(q)];
+          int pad = wid - text_width(it) - CM_SPACE;
+          if (pad > 0)
+            line += colors->code(ListColors::SP, b.group) + str(static_cast<s::size_t>(pad), ' ')
+                  + colors->off();
+          if (mc + 1 < g.cols and left > 1 and q + step < g.dcount)
+            line += colors->code(ListColors::SP, b.group) + "  " + colors->off();
+        } else {
+          line += it;
+          if (mc + 1 < g.cols)
+            line += str(static_cast<s::size_t>(s::max(0, wid - text_width(it))), ' ');
+        }
         --left;
         q += step;
       }
@@ -2295,6 +2685,13 @@ void Editor::list_matches(const CompletionResult& r, strv mode) {
   int height  = terminal_height();
   bool ask = (listmax > 0 and n > listmax) or (listmax == 0 and nrows + 1 >= height)
           or (listmax < 0 and nrows > -listmax);
+  // zsh/complist with $LISTPROMPT (compsys's list-prompt style) asks no
+  // question: it shows a listing taller than the screen a page at a time
+  // instead (complistmatches' mscroll; the pages themselves are still to
+  // come: it is shown whole).
+  if (auto lp = mZle.params and mZle.complist ? mZle.params->lookup("LISTPROMPT") : s::nullopt;
+      lp and lp->get().is_set())
+    ask = false;
   if (ask) {
     // zsh's getzlequery, the cursor after the question: keys typed ahead
     // are a no (`n` is shown, they stay to be read); else Tab is a yes,
@@ -2359,27 +2756,74 @@ void Editor::list_matches(const CompletionResult& r, strv mode) {
   mListed = true;
 }
 
+// zsh's printfmt for a listing's explanation or message: %B %b %S %s %U
+// %u %F{…} %f %K{…} %k as the terminal's attributes (each `off` puts the
+// others still on back), %{…%} as it is, %% a %.
 str Editor::format_explanation(strv text) {
-  // %B %b %S %s %U %u %F{…} %f %K{…} %k %{…%}: attributes, left out of
-  // a plain listing; %% is a %.
   str out;
+  bool bold = false, standout = false, under = false;
   for (s::size_t i = 0; i < text.size(); ++i) {
     if (text[i] != '%' or i + 1 >= text.size()) {
       out += text[i];
       continue;
     }
-    char c = text[++i];
-    if (c == '%') {
-      out += '%';
-    } else if ((c == 'F' or c == 'K') and i + 1 < text.size() and text[i + 1] == '{') {
-      auto close = text.find('}', i);
-      i = close == strv::npos ? text.size() : close;
-    } else if (c == '{') {
-      auto close = text.find("%}", i);
-      i = close == strv::npos ? text.size() : close + 1;
-    } else if (not strchr("BbSsUuFfKk", c)) {
-      out += '%';
-      out += c;
+    s::size_t d = i + 1;
+    while (d < text.size() and s::isdigit(static_cast<unsigned char>(text[d]))) ++d;
+    strv arg = text.substr(i + 1, d - i - 1);
+    if (d >= text.size()) break;
+    i = d;
+    char c = text[i];
+    bool off = false;
+    switch (c) {
+      case '%':
+        out += '%';
+      break; case 'B':
+        bold = true;
+        out += "\x1b[1m";
+      break; case 'b':
+        bold = false;
+        off  = true;
+        out += "\x1b[0m";
+      break; case 'S':
+        standout = true;
+        out += "\x1b[7m";
+      break; case 's':
+        standout = false;
+        off      = true;
+        out += "\x1b[27m";
+      break; case 'U':
+        under = true;
+        out += "\x1b[4m";
+      break; case 'u':
+        under = false;
+        off   = true;
+        out += "\x1b[24m";
+      break; case 'F': case 'K': {
+        str name(arg);
+        if (i + 1 < text.size() and text[i + 1] == '{') {
+          auto close = text.find('}', i + 2);
+          name = str(text.substr(i + 2, close == strv::npos ? strv::npos : close - i - 2));
+          i = close == strv::npos ? text.size() : close;
+        }
+        if (auto sgr = prompt_color(name, c == 'F')) out += *sgr;
+      }
+      break; case 'f':
+        out += "\x1b[39m";
+      break; case 'k':
+        out += "\x1b[49m";
+      break; case '{': {
+        auto close = text.find("%}", i);
+        out += str(text.substr(i + 1, close == strv::npos ? strv::npos : close - i - 1));
+        i = close == strv::npos ? text.size() : close + 1;
+      }
+      break; default:
+        out += '%';
+        out += c;
+    }
+    if (off) {
+      if (bold)     out += "\x1b[1m";
+      if (standout) out += "\x1b[7m";
+      if (under)    out += "\x1b[4m";
     }
   }
   return out;

@@ -9197,6 +9197,7 @@ and zsh's own test suite, both run by `make test-jfsh`.
   instead of making locals, so B02typeset's stress test unsets the
   globals and the shell's state is lost (B02 tests 37-38, E03 test 1).
 - Unsupported: `functions -M` (C04 tests 7-11, Z02zmathfunc's %prep).
+  Done in 20b.
 - An interactive jfsh in a zpty (`-fiV +Z`) draws ZLE (bracketed paste,
   redraws) where zsh doesn't: W02jobs, W03jobparameters, X04zlehighlight
   fail whole; comptest's completion listings differ in Y01 (20), Y02 (30),
@@ -9222,9 +9223,197 @@ and zsh's own test suite, both run by `make test-jfsh`.
   in range", the script stops), jfsh prints the bytes; `[[ ]]` reports its
   parse error at another token.
 - The real-world corpus (oh-my-zsh, prezto, starship, powerlevel10k
-  `.zshrc`s parse and start a prompt): 20b.  CI (the matrix, sanitizers,
-  `-Werror`, a calibration run of the ztst runner with `--shell zsh`),
-  benchmarks and packaging, as above.
+  `.zshrc`s parse and start a prompt): done in 20b, below.  CI (the
+  matrix, sanitizers, `-Werror`, a calibration run of the ztst runner with
+  `--shell zsh`), benchmarks and packaging, as above.
+
+**Phase 20b — done** (branch `jfsh-m20b-realworld`): the real-world
+corpus.  oh-my-zsh, prezto, powerlevel10k and starship, each as a fresh
+user installs it, start a prompt under jfsh (no flags) with no error and
+the same screen as zsh 5.9's, and complete 14 common commands the same
+but for two listed differences (both prezto's).
+- `tests/realworld/fetch.sh` (`make realworld-fetch`, `REALWORLD_DIR`,
+  default `build/realworld`, gitignored) clones the public repositories
+  read-only, shallow, at pinned commits, checked after the fetch, and
+  writes a `PINS` stamp the driver checks: oh-my-zsh `f79c2db6` (master,
+  2026-12-07), prezto `a7c61670` (master, 2026-11-19) with the submodules
+  its default modules load (zsh-completions, history-substring-search,
+  zsh-async and the prompt themes promptinit lists, at prezto's
+  gitlinks), powerlevel10k `50a35cc8` (tag v1.21.0), starship `ba231256`
+  (tag v1.28.0; `src/init/starship.zsh` and its licence only, sparse).
+  Each project's licence is in its clone; nothing is vendored.
+- starship's program is a stand-in, `tests/realworld/starship` (`/bin/sh`):
+  `starship init zsh [--print-full-init]` prints starship's own
+  `starship.zsh` from the corpus with `::STARSHIP::` replaced by its
+  quoted path, as starship's print_script does; `starship prompt` prints
+  a fixed prompt in starship's default layout (blank line, directory, git
+  branch, `❯` red after a failure), its colours in `%{ %}`, and a right
+  prompt showing the status, pipestatus, keymap, jobs and width it was
+  given, so the integration's arguments are compared too.  Nothing is
+  built or downloaded to run.
+- The setups (`realworld.py`'s SETUPS): `omz` (the template `.zshrc`,
+  robbyrussell, `plugins=(git)`), `omz-themes` (agnoster, `git sudo extract
+  colored-man-pages z history`), `omz-p10k` (powerlevel10k as an oh-my-zsh
+  theme, `p10k-classic.zsh` as `~/.p10k.zsh`, the wizard's instant-prompt
+  preamble), `p10k` (standalone, `p10k-lean.zsh`, instant prompt,
+  compinit), `prezto` (the runcoms linked as its README says: sorin
+  prompt, the default modules), `starship` (compinit and `eval "$(starship
+  init zsh)"`).  What they change from a fresh install so that nothing
+  reaches the network: the frameworks are copied without `.git`
+  (oh-my-zsh's update check stops at "not a git repository"), and
+  powerlevel10k's gitstatusd (a binary it downloads) is off
+  (`POWERLEVEL9K_DISABLE_GITSTATUS`, set after `~/.p10k.zsh`, which unsets
+  every `POWERLEVEL9K_` parameter): its git segment comes from vcs_info.
+- `tests/realworld/realworld.py` (python3; `make test-jfsh-realworld`,
+  one CTest per setup, label `realworld`, exit 77 = skipped without the
+  corpus; `make test-jfsh` leaves the label out and needs no network):
+  for each setup zsh and then jfsh run on a pty (120×40), each in a fresh
+  copy of the same scratch tree (HOME with the setup, `~/.ssh/config`
+  with two hosts, the git repository `~/work/demo` as the working
+  directory: a commit, a branch `feature`, a modified README.md, a
+  Makefile), the environment built from scratch (PATH `bin:/usr/bin:/bin:
+  /usr/sbin:/sbin`, TERM xterm-256color, LANG en_US.UTF-8, TZ UTC, TMPDIR
+  in the tree; nothing from the user's), the shell and everything it
+  started ended after each run (SIGHUP as when a terminal closes, three
+  seconds, then SIGKILL for what is left: a zsh killed outright leaves
+  its history file's lock, and its next start waits 10 s on it, which
+  the first version of the driver took for an omz-p10k difference).  A
+  small xterm emulator keeps the screen
+  (cells with their SGR state, scrollback, deferred wrap, DSR answered),
+  and the driver compares: `start` (the screen with what scrolled away
+  once nothing has come for a second, then whether a command runs),
+  `warm` (a second start, with the caches the first left: compdump,
+  powerlevel10k's instant prompt) and `complete:NAME` (Tab on each of 14
+  lines from a cleared screen, then ^C ^C).  Normalised: a row starting
+  `jfsh:` reads `zsh:` (one cell shorter; zsh's "do you wish to see all"
+  question is hard-coded `zsh:`), a clock `hh:mm:ss`.  The start time is
+  the shell's start to the last byte of its settled screen; a jfsh warm
+  start over 500 ms is a warning, not a failure (it depends on the
+  machine and its load).  `tests/realworld/expected.txt` lists the known
+  differences (`SETUP | CHECK | REASON`); one not listed fails.  `-v`
+  shows each differing pair of screens with a diff, `--show` all,
+  `--keep` keeps the tree; `REALWORLD_ARGS='-v prezto'` runs it so.
+  `tests/manual/zshrc_session.py` (M18) stays the network-free check.
+- Results (this machine, arm64 macOS, zsh 5.9, one setup at a time; ms
+  from the start to the settled prompt, cold = the first start, with
+  compinit's dump and the caches to make, warm = the median of three
+  more):
+
+  | setup | starts | prompt | warm prompt | completions | zsh ms cold/warm | jfsh ms cold/warm |
+  |---|---|---|---|---|---|---|
+  | omz | yes | same | same | 14/14 | 389 / 133 | 349 / 153 |
+  | omz-themes (agnoster) | yes | same | same | 14/14 | 565 / 274 | 492 / 295 |
+  | omz-p10k | yes | same | same | 14/14 | 694 / 249 | 543 / 281 |
+  | p10k | yes | same | same | 14/14 | 601 / 219 | 429 / 255 |
+  | prezto (sorin) | yes | same | same | 12/14 (2 listed) | 301 / 86 | 336 / 58 |
+  | starship | yes | same | same | 14/14 | 393 / 104 | 286 / 121 |
+
+  Each warm start is under 500 ms under jfsh as under zsh.  The 14
+  completions (all the same but where listed): `ech` (command), `git
+  checko`, `git sta` (subcommands with descriptions), `git checkout fea`
+  (branch), `git add ` (modified file), `cd ` (directories), `cat RE`
+  (file), `ls -` (111 options: the "do you wish to see all" question, or
+  under prezto's list-prompt the listing), `kill -` (signals), `ssh `
+  (users and `~/.ssh/config` hosts, prezto's tag-order and
+  ignored-patterns), `make ` (targets), `echo $HO` (parameters), `setopt
+  autol` (options), `export LC_` (prezto: _approximate's corrections).
+- jfsh fixes (zsh 5.9's behaviour ported; tests `…M20b` in
+  `tests/realworld_m20b_test.cpp`, `tests/interactive_test.cpp` and
+  `tests/completion_test.cpp`):
+  - `read`, `sysread`, `print -v` and the other builtins that assign a
+    name take `name[subscript]`, the subscript expanded (zsh's isident,
+    assignsparam and getarg): oh-my-zsh's async prompt (`read -u $fd
+    "_OMZ_ASYNC_PIDS[$handler]"`), powerlevel10k's worker (`sysread …
+    'buf[$#buf+1]'`); `read -A 'a[2]'` assigns that element or slice
+    (zsh's setaparam), where it made a parameter named `a[2]`.
+    (ReadM20b.ElementNames)
+  - `functions -M [-s] name [min [max [shfn]]]`, `+M`, `-m` (its
+    patterns with EXTENDED_GLOB, a bad one an error), the listing and its
+    errors (zsh's bin_functions -M): the math function
+    runs the shell function, $0 its own name, `$?` kept, and its value is
+    zsh's lastmathval, the last expression it evaluated (stored once per
+    evaluation and for a function's arguments, not at each
+    sub-expression as zsh does, which cost 3% on `(( y += sin(i) ))`; the
+    values are the same: arguments, `(( ))`, subscripts and integer
+    assignments in the function were checked against zsh); `math recursion
+    limit exceeded` at 256 nested evaluations; `[#base]` reset at the top
+    level only.  powerlevel10k's prompt calls `_p9k_on_expand()`.  C04
+    tests 7-11 and Z02zmathfunc (6) pass now, off the skip list: zsh's
+    Test/ suite 1627 of 2110 passing, 471 listed (78% of those run).
+    (FunctionsM20b.*)
+  - `exec {1}>&-` closes the fd positional parameter $1 holds
+    (powerlevel10k's `_p9k_do_dump`).  (RedirM20b.CloseThroughPositional)
+  - In double quotes a `{` in a nested `${…}` doesn't pair with a `}`
+    (zsh's dquote_parse counts `${` only): `"${${:-%F{070\}}+}"` in
+    powerlevel10k's prompt was shown as its source.
+    (SubstM20b.InnerBraceInDoubleQuotes)
+  - zsh/complist makes the `menuselect` and `listscroll` keymaps with
+    zsh's bindings (oh-my-zsh's `bindkey -M menuselect '^o' …` failed),
+    gone on unload (ComplistM20b.Keymaps); with it loaded, `$ZLS_COLORS`
+    (compsys's list-colors) colours listings as complist.c does: `no fi di
+    ln … ex lc rc ec tc sp` with zsh's defaults, `(group)` prefixes,
+    `*.ext`, `=pattern=col[=col…]` with (#b) groups coloured in the
+    match, `ln=target` (colour and type mark the target's), orphans, the
+    type mark in `tc`, the padding in `sp` (CompletionM20b.ListColors,
+    .ListColorsLinkTarget); and `$LISTPROMPT` (list-prompt) means no "do
+    you wish to see all" question (prezto).
+  - A listing's explanations and messages show their `%B %b %S %s %U %u
+    %F %f %K %k` as attributes (zsh's printfmt; prezto's `%F{yellow}-- %d
+    --%f`), not stripped.  (CompletionM20b.ExplanationAttributesAndListPrompt)
+  - compadd `-F` patterns are compiled with compadd's EXTENDED_GLOB:
+    prezto's `^[-[:alnum:]]##(…)##` ignored-patterns for ssh's
+    hosts-domain and hosts-ipaddr.  (CompletionM20b.IgnoredPatternsAreExtended)
+  - A command word's alias is expanded in the words completion reads,
+    unquoted, where the lexer reads a command, recursively but not into
+    itself, the words after a separator in it starting the command
+    (zsh's get_comp_string unless COMPLETE_ALIASES): oh-my-zsh's `alias
+    ls='ls -G'` gives _ls `ls -G`.  (CompletionM20b.AliasesExpandInTheWords)
+  - `$TTY`: the terminal standard input names, else standard output's,
+    else /dev/tty's (zsh's init_io); powerlevel10k's instant prompt stats
+    it.  (InteractiveM20b.TtyParameter)
+  - `zle reset-prompt` expands the prompt with the status the line began
+    with (zsh's pre_zle_status), not a widget's or a `zle -F` handler's:
+    prezto's sorin prompt showed `✘ 2`.
+    (InteractiveM20b.ResetPromptShowsTheLinesStatus)
+  - Each function of a hook (precmd_functions, …) starts with the hook's
+    `$?` and `$pipestatus`, not the function before it's (doshfunc's
+    noreturnval): powerlevel10k's `_p9k_precmd` comes after
+    `_p9k_do_nothing`.  (InteractiveM20b.HookFunctionsSeeTheStatus)
+  - After RPROMPT the attributes the main prompt left are put back (zsh's
+    put_rpmpt to pmpt_attr): text typed after powerlevel10k's frame took
+    its RPROMPT colour; the cell is made when the prompts are expanded,
+    not at each refresh.  (InteractiveM20b.RpromptRestoresThePromptsAttributes)
+  - `zle redisplay` draws everything again from the prompt (zsh's
+    resetneeded): prezto's expand-or-complete-with-indicator's `...`
+    stayed on the line.  (InteractiveM20b.RedisplayDrawsItAll)
+  - In a forked child of an interactive shell the line editor's terminal
+    fd, closed there, is no longer the shell's: `{fd}>…` may take its
+    number and `2>&$fd` use it (`_call_program: 10: bad file descriptor`
+    in every git completion).  (InteractiveM20b.TerminalFdFreeInASubstitution)
+
+**Left after 20b**
+- Listed in `tests/realworld/expected.txt`:
+  - prezto's `git checkout fea<Tab>` (group-name ''): jfsh offers
+    `feature` in a `local head` and a `head` group, zsh only the first, so
+    jfsh's isn't a unique match and gets no space; _git's heads and the
+    tags offered (comptags / _alternative) differ.
+  - Menu selection (`menu-select`, zsh/complist's selection, its
+    `menuselect` keymap now there but unused) and the list-prompt pager
+    (a listing taller than the screen is shown whole): phase 15d's.
+- Found on the way: `getopts a 'o[1]' -a` assigns nothing (`typeset -p
+  o`: "no such variable: o"; zsh assigns `o=(a)` through setsparam:
+  getopts doesn't use assign_var's element path); `print -1` is "bad option: -1" (zsh prints
+  `-1`); zsh keeps its terminal fd open in a subshell, jfsh
+  closes it, so `{fd}` numbers in a `$(…)` of an interactive shell are one
+  lower (10, zsh 11); preexec's `$2` is the whole line in jfsh, zsh's is
+  size-limited text (`print -r -- ` for a line with a long quoted word);
+  list-colors' `sa` (suffix aliases) isn't looked at; an unquoted
+  `${${:-a{1\}}+}` is zsh's "closing brace expected", jfsh's `unmatched
+  "`.
+- The rest of 20a's Left list but `functions -M`; CI (the matrix,
+  sanitizers, `-Werror`, a ztst calibration run with `--shell zsh`, and
+  this corpus with a fetch), benchmarks beyond the start times above, and
+  packaging, as in the M20 plan.
 
 ### R. System 1 router and LLM agent (jfsh-specific track)
 

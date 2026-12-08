@@ -1,0 +1,15 @@
+# The differences realworld.py knows of between jfsh and zsh 5.9 on the
+# real-world corpus: `SETUP | CHECK | REASON`, CHECK as the driver names it
+# (start, warm, complete:NAME).  A difference listed here is reported, not
+# failed; one not listed fails the run, and a listed one that no longer
+# differs is reported as SAME (listed), to be taken off.  See jfsh/TODO.md,
+# M20 phase 20b's Left list.
+
+# Under prezto (group-name ''), `git checkout fea<Tab>` offers `feature`
+# in a `local head` and a `head` group in jfsh, only `local head` in zsh:
+# jfsh's is no unique match, so no space goes after it.
+prezto | complete:git-branch | M20b: _git's heads offered twice (group-name '')
+
+# Menu selection (zsh/complist's menu-select): zsh shows the selected
+# correction in standout; jfsh has no menu selection yet (15d).
+prezto | complete:export | M20b: no menu selection (zsh/complist), 15d

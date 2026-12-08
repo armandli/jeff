@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
+#include <fcntl.h>
 #include <grp.h>
 #include <pwd.h>
 #include <sys/stat.h>
@@ -463,6 +464,25 @@ void install_special_params(ExecContext& ctx) {
   }
   char host[256] = {};
   if (::gethostname(host, sizeof host - 1) == 0) params.assign("HOST", str(host));
+  // $TTY: zsh's ttystrname from init_io, the terminal standard input
+  // names, else standard output's when it is read-write, else /dev/tty's;
+  // empty without one.  (powerlevel10k's instant prompt stats it.)
+  {
+    auto rdwr = [](int fd) { return (::fcntl(fd, F_GETFL, 0) & O_ACCMODE) == O_RDWR; };
+    str tty;
+    if (::isatty(STDIN_FILENO)) {
+      const char* name = ::ttyname(STDIN_FILENO);
+      tty = name ? str(name) : str("/dev/tty");
+    } else if (::isatty(STDOUT_FILENO) and rdwr(STDOUT_FILENO)) {
+      const char* name = ::ttyname(STDOUT_FILENO);
+      tty = name ? str(name) : str("/dev/tty");
+    } else if (int fd = ::open("/dev/tty", O_RDWR | O_NOCTTY | O_CLOEXEC); fd >= 0) {
+      const char* name = ::ttyname(fd);
+      tty = name ? str(name) : str("/dev/tty");
+      ::close(fd);
+    }
+    params.assign("TTY", s::move(tty));
+  }
   // $OSTYPE and friends from uname, in the form configure gives zsh
   // (`darwin26.0`, `linux-gnu`).
   struct utsname u{};

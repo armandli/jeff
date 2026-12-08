@@ -362,6 +362,7 @@ int builtin_compadd(vec<str>& args, ExecContext& ctx) {
   if (has('x')) spec.message     = get('x');
   if (has('d')) spec.display     = array_arg(ctx, get('d'));
   if (has('F')) spec.ignore      = array_arg(ctx, get('F'));
+  spec.ignore_extended = ctx.opts.get(OPT_EXTENDEDGLOB);
   // -q: the -S suffix goes when a blank, a widget that inserts nothing,
   // or (a one-character suffix) the same character comes next.
   if (has('q') and has('S')) {

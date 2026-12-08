@@ -194,6 +194,7 @@ struct Editor {
   static str nice_message(strv msg);
   static str status_text(strv text);
   void reset_prompt();                                       // zle reset-prompt
+  void rprompt_cell_text();                                  // sets mRPromptCell
   bool select_keymap(strv name);                             // zle -K
   str  keymap_name() const;
   const str& widget_name()      const noexcept { return mWidget; }
@@ -702,12 +703,16 @@ private:
   bool                     mArgNeg       = false;  // neg-argument, no digits yet
   bool                     mDone         = false;
   bool                     mReading      = false;
+  int                      mPreZleStatus = 0;   // $? when the read began
   bool                     mVared        = false;   // vared is editing
   bool                     mRegionActive = false;
   bool                     mRegionLines  = false;
 
   // Prompts, expanded once per line (B26).
   str                      mPromptText, mRPromptText;
+  // RPROMPT as drawn: its text without markers, then the attributes the
+  // main prompt left (rprompt_cell_text, when the prompts are expanded).
+  str                      mRPromptCell;
   strv                     mVaredPrompt, mVaredRPrompt;
 
   // History navigation: index into mHist.entries(), size() for the line
@@ -753,6 +758,7 @@ private:
   s::uint8_t               mWidgetFlags  = 0;  // zle -f: 1 kill, 2 yank, 4 yankbefore
   // Display (and completion's, below).
   bool                     mDrawn        = false;
+  bool                     mResetNeeded  = false;   // redisplay: all of it at the next refresh
   bool                     mFinalDraw    = false;   // accept: cursor to the end
   bool                     mMenuActive   = false;
   bool                     mListed       = false;   // the last Tab listed
