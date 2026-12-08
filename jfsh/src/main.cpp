@@ -631,7 +631,10 @@ int main(int argc, char* argv[]) {
       };
       str raw = line;
       line = expand(line, {});
-      while (not hist_failed and jfsh::is_incomplete(line, comments)) {
+      while (not hist_failed
+             and jfsh::is_incomplete(line, comments,
+                                     opts.get(jfsh::OPT_ALIASES) ? &ctx.aliases : nullptr,
+                                     &opts)) {
         editor.set_prebuffer(line + "\n");
         auto more = editor.read_line(/*continuation=*/true);
         if (not more) {
@@ -699,7 +702,7 @@ int main(int argc, char* argv[]) {
       s::time_t started = s::time(nullptr);
 
       // System 1 routing
-      auto decision = router.classify(line);
+      auto decision = router.classify(line, prog.has_value());
 
       if (decision.is_agent()) {
         auto result = agent->handle(line,
@@ -814,7 +817,10 @@ int main(int argc, char* argv[]) {
     str line;
     while (more and get_line(line)) {
       pending += line;
-      if (pending.back() != '\n' or jfsh::is_incomplete(pending)) continue;
+      if (pending.back() != '\n'
+          or jfsh::is_incomplete(pending, true,
+                                 opts.get(jfsh::OPT_ALIASES) ? &ctx.aliases : nullptr, &opts))
+        continue;
       more = run();
     }
     if (more and not pending.empty()) run();

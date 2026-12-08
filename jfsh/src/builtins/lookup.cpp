@@ -1,6 +1,7 @@
 // Builtins that look commands up or name them: whence, which, type,
 // command -v/-V, builtin, hash, rehash, alias, unalias.
 
+#include <cassert>
 #include <cstdio>
 #include <cstdlib>
 #include <climits>
@@ -127,13 +128,16 @@ struct WhenceOpts {
 // Describes `name`; false when it is nothing at all.
 bool whence_one(const str& name, const WhenceOpts& w, ExecContext& ctx) {
   bool found = false;
-  auto say = [&](const str& plain, const str& verbose, const str& csh, const str& word) {
+  // (`who`: the name -w gives, when not `name`.)
+  auto say = [&](const str& plain, const str& verbose, const str& csh, const str& word,
+                 const str& who) {
     found = true;
     switch (w.style) {
-      case Style::Plain:   s::printf("%s\n", plain.c_str());   break;
-      case Style::Verbose: s::printf("%s\n", verbose.c_str()); break;
-      case Style::Csh:     s::printf("%s\n", csh.c_str());     break;
-      case Style::Word:    s::printf("%s: %s\n", name.c_str(), word.c_str()); break;
+      case Style::Plain:   s::printf("%s\n", plain.c_str());
+      break; case Style::Verbose: s::printf("%s\n", verbose.c_str());
+      break; case Style::Csh:     s::printf("%s\n", csh.c_str());
+      break; case Style::Word:    s::printf("%s: %s\n", who.c_str(), word.c_str());
+      break; default:             assert(false);  // should never get here
     }
   };
   if (not w.path_only) {
@@ -143,11 +147,23 @@ bool whence_one(const str& name, const WhenceOpts& w, ExecContext& ctx) {
       say(text,
           name + " is " + (a->second.global ? "a global alias" : "an alias") + " for " + text,
           name + ": " + (a->second.global ? "globally " : "") + "aliased to " + text,
-          "alias");
+          a->second.global ? "global alias" : "alias", name);
       if (not w.all) return true;
     }
+    // A suffix alias for the name's last `.ext` (not a leading dot), told
+    // by the suffix (zsh's bin_whence and printaliasnode).
+    if (auto dot = name.rfind('.');
+        (w.kinds & K_ALIAS) and dot != str::npos and dot > 0 and dot + 1 < name.size()) {
+      str sfx = name.substr(dot + 1);
+      if (auto a = ctx.aliases.suffix.find(sfx); a != ctx.aliases.suffix.end()) {
+        const str& text = a->second;
+        say(text, sfx + " is a suffix alias for " + text, sfx + ": suffix aliased to " + text,
+            "suffix alias", sfx);
+        if (not w.all) return true;
+      }
+    }
     if ((w.kinds & K_RESERVED) and is_reserved_word(name)) {
-      say(name, name + " is a reserved word", name + ": shell reserved word", "reserved");
+      say(name, name + " is a reserved word", name + ": shell reserved word", "reserved", name);
       if (not w.all) return true;
     }
     // A disabled function or builtin isn't there for whence (zsh's
@@ -166,12 +182,13 @@ bool whence_one(const str& name, const WhenceOpts& w, ExecContext& ctx) {
                   : name + " is an autoload shell function";
       // -f shows the definition alone, -v or not (zsh's printshfuncexpand).
       if (w.func_body and w.style == Style::Verbose) verbose = def;
-      say(w.func_body ? def : name, verbose, def, "function");
+      say(w.func_body ? def : name, verbose, def, "function", name);
       if (not w.all) return true;
     }
     if ((w.kinds & K_BUILTIN) and not ctx.disabled_builtins.contains(name)
         and ctx.executor->is_builtin(name)) {
-      say(name, name + " is a shell builtin", name + ": shell built-in command", "builtin");
+      say(name, name + " is a shell builtin", name + ": shell built-in command", "builtin",
+          name);
       if (not w.all) return true;
     }
   }
@@ -184,7 +201,7 @@ bool whence_one(const str& name, const WhenceOpts& w, ExecContext& ctx) {
   for (const auto& p : paths) {
     str shown = p;
     if (w.symlinks) shown = p + link_suffix(p, w.link_steps);
-    say(shown, name + " is " + shown, shown, "command");
+    say(shown, name + " is " + shown, shown, "command", name);
   }
   if (not found) {
     if (w.style == Style::Verbose or w.style == Style::Csh) s::printf("%s not found\n", name.c_str());
@@ -254,7 +271,14 @@ int whence_common(vec<str>& args, ExecContext& ctx, WhenceOpts w, bool takes_x =
 
 void print_alias(const str& name, const str& text, char kind, bool as_command) {
   if (as_command) {
+    // A name with `=` can't be written back (zsh's printaliasnode warns
+    // and goes on); one starting `-` or `+` follows a `--`.
+    if (name.find('=') != str::npos) {
+      zwarnf("invalid alias '%s' encountered while printing aliases", name.c_str());
+      return;
+    }
     str flag = kind == 'g' ? " -g" : kind == 's' ? " -s" : "";
+    if (name.starts_with('-') or name.starts_with('+')) flag += " --";
     s::printf("alias%s %s=%s\n", flag.c_str(), shell_quote(name).c_str(), shell_quote(text).c_str());
   } else {
     s::printf("%s=%s\n", shell_quote(name).c_str(), shell_quote(text).c_str());

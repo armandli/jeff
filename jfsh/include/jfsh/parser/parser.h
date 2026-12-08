@@ -166,7 +166,9 @@ protected:
   // When the next token is an alias that applies here (any alias in
   // command position, a global one anywhere, a suffix alias for a command
   // word ending in .ext), replaces it with the alias text and returns true.
-  bool expand_alias(bool cmdpos);
+  // `after_blank`: the word follows an alias ending in a space, so any
+  // alias but a suffix one applies (zsh's inalmore).
+  bool expand_alias(bool cmdpos, bool after_blank = false);
 
   const LexToken& cur() { return mLex.peek(); }
   bool   eat(TokType t) {
@@ -226,8 +228,11 @@ private:
 
 // True when `src` is the start of a program cut off too early: an open
 // `if`, loop, brace, quote or here-document.  An interactive shell then
-// reads more lines; `comments` says whether `#` starts a comment.
-bool is_incomplete(strv src, bool comments = true);
+// reads more lines; `comments` says whether `#` starts a comment.  With
+// `aliases` (and the shell's `opts`) the line is read with them expanded,
+// as zsh's lexer reads it (`alias \{=echo` makes `{ x` complete).
+bool is_incomplete(strv src, bool comments = true, const AliasTable* aliases = nullptr,
+                   const OptionState* opts = nullptr);
 
 // A here-document's delimiter as the end line is matched: `raw` (the word
 // after `<<`) without its quotes; `quoted` says whether it had any, which

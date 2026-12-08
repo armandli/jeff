@@ -25,9 +25,11 @@ RouterDecision HeuristicRouter::classify(strv line) {
   return          {RouterVerdict::Agent, 0.9f, "heuristic"};
 }
 
-RouterDecision Router::classify(strv line) {
+RouterDecision Router::classify(strv line, bool parses) {
   if (mBypass or line.empty())
     return {RouterVerdict::Run, 1.0f, "bypass"};
+  if (parses and mModel->name() == "heuristic")
+    return {RouterVerdict::Run, 1.0f, "heuristic"};
   auto decision = mModel->classify(line);
   if (decision.confidence < mThreshold)
     return {RouterVerdict::Run, decision.confidence, decision.model_name};

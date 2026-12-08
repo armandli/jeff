@@ -1543,6 +1543,8 @@ TEST(BuiltinsM7Review, BuiltinsAsZshC) {
      "r1\n",
      ""},
   };
+  // (zsh ran in a UTF-8 locale, where printf's widths count characters.)
+  Utf8Ctype utf8;
   TempDir t;
   CwdGuard guard;
   ASSERT_EQ(::chdir(t.path.c_str()), 0);

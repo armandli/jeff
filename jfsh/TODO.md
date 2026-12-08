@@ -9214,8 +9214,9 @@ and zsh's own test suite, both run by `make test-jfsh`.
   shell's name but the two CONTINUE_ON_ERROR exit statuses, 59 and 61);
   input multios (36-37).  Done in 20e.
 - print/printf: `%n`, `%b` widths, infinity, `%N$` argument numbers (B03,
-  14); typeset output of tied specials, `-T` re-splitting, POSIX
-  `export -p`/`readonly -p` (B02, 20); aliases (A02, 10); parameter
+  14; done in 20f); typeset output of tied specials, `-T` re-splitting,
+  POSIX `export -p`/`readonly -p` (B02, 20); aliases (A02, 10; done in
+  20f); parameter
   expansion (D04, 25), subscripts (D06, 6), command substitution with
   unmatched parentheses in `case` (D08, 5); xtrace (E02, 6); the other
   options (E01, 19); zsh/param/private scoping (V10, 15); zsh/db/gdbm
@@ -9730,6 +9731,121 @@ silence for `echo x >&-`.
 - The rest of 20a's Left list (print/printf, typeset, aliases, parameter
   expansion, V01's module files, the compat corpus's leftovers) and 20c's;
   CI, benchmarks and packaging, as in the M20 plan.
+
+**Phase 20f — done** (branch `jfsh-m20f-print-alias`): the print/printf
+and aliases classes of 20a's skip list.  zsh's Test/ suite: 1906 of 2110
+passing (90%), 192 listed, 12 skipping themselves (1880 before);
+B03print (66) and A02alias (18) pass whole, and D01prompt 8 (`print -P
+-f`) and D04parameter 135 (`printf %n` of a bad name) are off the list
+too: 26 fewer.  Tests `…M20f` in `tests/print_alias_m20f_test.cpp`;
+BuiltinsM7Review.BuiltinsAsZshC runs in a UTF-8 LC_CTYPE, as zsh did.
+- printf (and print -f) as bin_print's printf-style loop (`Printf::run`):
+  the format's escapes read first (a \c ends it and it runs once; a `%`
+  from an octal or hex escape stays literal, GETKEY_PRINTF_PERCENT), then
+  `%N$` taking argument N of those its pass started at, `*` and `*N$`
+  widths and precisions (after which arguments go on from there), one of
+  each flag, numbers read as strtoul(…, 0) (`%.010d` is octal), each pass
+  after a `%N$` starting past the highest argument used, and "N: argument
+  specifier out of range" against what is left; `%n` setting what the
+  pass printed (a new name an integer, as setiparam); `%s`/`%b` widths in
+  characters under MULTIBYTE (bytes in the C locale), `%q` widths in
+  bytes; `%e`…`%G` reading a strtod constant first (`Infinity`, `NaN`)
+  with Inf and NaN printed as `inf`/`-inf`/`nan` without the width;
+  `%o`…`%X` reading zstrtoul_underscore's constants (`1_000`, `0b101`);
+  the directive in "invalid directive" cut at a NUL; numbers printed in
+  zsh's LC_NUMERIC (`%'d` grouping, the radix).  That locale is now kept
+  as zsh's setters set it (`numeric_locale`: the environment's at first,
+  then what LANG, LC_ALL and LC_NUMERIC give, an empty or unknown name
+  changing nothing), not worked out from the parameters on each use;
+  read for each directive, as a math function an argument calls may
+  assign it; at the start, with a name the system doesn't know in the
+  environment, a valid LC_NUMERIC, else LANG unless LC_ALL is set (an
+  approximation of zsh 5.9, see Left after 20f); zsh/langinfo's
+  RADIXCHAR and THOUSEP use it too, and the test shells reset it.
+  (PrintfM20f.ExplicitArguments, ArgumentOutOfRange, CountDirective,
+  InfinityAndNaN, Directives, LongResults, NumericLocale,
+  NumericLocaleFromABadEnvironment)
+- print -f: -P, -D, -o/-O and -m apply to the arguments (nothing printed
+  when -m or a sort leaves none, "no pattern specified" without one), -r
+  runs the format once, -s and -z store it and -S prints it, and an
+  error that stops the format stores nothing.  -v (print and printf) of
+  an array variable makes one element a pass of the format.
+  (PrintfM20f.PrintFormatOptions, IntoAnArray)
+- An alias's text is followed by a space only when no blank follows it
+  in the input (zsh's checkalias), and that space doesn't make the next
+  word an alias candidate: only a text ending in a space does (not a
+  tab, as inpoptop), so `QQQ QQQ` and `\bar \bar` expand once and
+  `alias -g S=\"` opens a string at the blank after it.  After such an
+  alias a suffix alias doesn't apply (zsh's incmdpos).  The flag is the
+  alias's own (a suffix alias's text ending in a space makes the word
+  after the file name a candidate), and a word expanded for following
+  such a text passes it on to its own text's first word (zsh resets
+  inalmore only for a word not expanded: `alias sudo='echo sudo '
+  ll='ls -l' ls='ls -G'; sudo ll` runs `ls -G -l`; also wrong on main).
+  (AliasM20f.NextWordAfterAlias)
+- `!`, `coproc` and `time` are alias candidates in command position
+  (par_sublist expands before taking them); a separator, pipe or
+  parenthesis token is looked up by its text as a global alias or after
+  an alias ending in a space (zsh's exalias on a token without tokstr),
+  so `alias -g '&&=…'` works, a function definition's `()` (INOUTPAR)
+  as `()`, not `(`; under POSIX_ALIASES neither.  In command
+  position an alias for `{` applies to `{word` (gettokstr's lone `{`).
+  (AliasM20f.SeparatorsAndReservedWords)
+- whence/type/which of `name.ext` with a suffix alias for `ext` (told by
+  the suffix: `txt: suffix alias`), `type -w` of a global alias `global
+  alias`; `alias -L` warns "invalid alias 'x=y' encountered while
+  printing aliases" for a name with `=` and writes `--` before a name
+  starting with `-` or `+`.  (AliasM20f.SuffixAliases, ListingAsCommands)
+- NO_ALIAS_FUNC_DEF (the default): `name ()` with the name read from an
+  alias whose text the `()` isn't in is "defining function based on
+  alias `name'" and a parse error near `()` (zsh's hasalias in
+  par_simple; a suffix alias named by its suffix, kept among a token's
+  aliases under a NUL so a regular alias named `.txt` isn't mistaken
+  for it).
+  (AliasM20f.AliasFuncDef, AliasFuncDefOfSuffixAlias)
+- An interactive line (and standard input read as a script) is checked
+  for completeness with the shell's aliases and options, so `alias
+  \{=echo` makes `{ begin` complete; and the heuristic router takes a line
+  the shell parsed (with its aliases, which `zsh -n` lacks) as shell
+  without running `zsh -n` (B42 for those lines).
+  (AliasM20f.IncompleteWithAliases, ParsedLineRunsUnderHeuristic)
+
+**Left after 20f**
+- 20e's leftovers: 20d's (Y01 tests 24 and 26, Y02 tests 27 and 40,
+  zwcputc's attribute bytes, C04 27/32/34/39 and D06 34 passing under
+  `--run-skipped` as dependent, `print hi^D` without ZLE, `zle -R` with
+  strings, ^C while reading without ZLE, the vi undo merge, the 20d
+  review's vi, PROMPT_SP and TERM=dumb items), `nocorrect() { … }`, and
+  POSIX_BUILTINS fatal errors inside a function running its EXIT trap.
+- `echo hi >f; exec 1<f; pwd; exec 1<f; true` warns twice in jfsh, once
+  in zsh: reopening the same file on fd 1 should clear the pending stdout
+  error (20e review).
+- A backslash-newline inside a here-document's delimiter word isn't
+  removed as zsh's lexer removes it (`$'cat <<E\\\nOF\na\nEOF\nE\nOF'`;
+  20e review).
+- Global aliases on special tokens are looked up only where par_simple
+  and par_sublist expand aliases, not wherever zsh's lexer meets the
+  token (20f review): `alias -g '>=X'; eval 'echo a > /dev/null'` (zsh
+  `a X /dev/null`, jfsh nothing); `alias -g ';=;echo S;'` then a `for`
+  loop (zsh a parse error, jfsh runs it); `alias -g '}=X'; eval '{ echo
+  a; }'` (zsh a parse error, jfsh `a`); `alias -g '||=&&'; eval '[[ -n a
+  || -z a ]]'` (zsh status 1, jfsh 0).  And, from before 20f, `alias
+  x='echo $(x)'; eval x`: zsh an empty line, jfsh `parse error near )`.
+- Locale variables from the environment pass through their setters in
+  environment order (zsh's createparamtable); jfsh applies
+  setlocale(LC_ALL, "") once plus a fixed LC_NUMERIC fallback, so an
+  unknown name before or after LC_ALL can give a different locale (all
+  categories): `LC_ALL=bogus LC_NUMERIC=de_DE.UTF-8` zsh `1.5`, jfsh
+  `1,5`; `LANG=de_DE.UTF-8 LC_ALL=bogus` zsh `1,5`, jfsh `1.5`;
+  `LC_NUMERIC=bogus LANG=de_DE.UTF-8 LC_ALL=bogus` zsh `1,5`, jfsh
+  `1.5` (printf "%.1f" 1.5); `LANG=en_US.UTF-8 LC_ALL=bogus` and
+  `x=éé; print ${#x}`: zsh 2, jfsh 4, as on main (20f review).
+- print -S with -f prints, as zsh; `-x`/`-X`, `-c`/`-C`, `-l`, `-N` and
+  `-n` mean nothing with a format, as in zsh (not checked beyond that).
+- The rest of 20a's Left list (typeset, parameter expansion, subscripts,
+  command substitution, xtrace, options, V10/V11, C04 autoload paths,
+  V01's module files, the compat corpus's leftovers) and 20c's; CI,
+  benchmarks and packaging, as in the M20 plan.
 
 ### R. System 1 router and LLM agent (jfsh-specific track)
 
