@@ -1,0 +1,121 @@
+# The ztst runner's own rules (../../ztst_runner.cpp): each test's verdict
+# is fixed by ztst.zsh's rules and checked by ZtstHarness.Rules in
+# ../../compat_test.cpp, run under jfsh with --timeout 2 and skip.txt here,
+# and again with --run-skipped.
+
+%prep
+  preparedvar=hello
+
+%test
+
+  print $preparedvar
+0:prep state reaches the tests
+>hello
+
+  print $preparedvar
+0:plain stdout differs
+>bye
+
+  print -u2 oops
+0:plain stderr differs
+?other
+
+  return 3
+0:bad status
+
+  return 3
+-:any status with -
+
+  print x; print -u2 y
+0dD:d and D ignore both outputs
+>a
+?b
+
+  print "a1b"; print -u2 "e22"
+0:patterns match
+*>a<->b
+*?e[0-9]##
+
+  print "a1b"
+0:pattern differs
+*>a<->c
+
+  print one; print two
+0:pattern and plain lines mix
+>one
+*>t?o
+
+  print $preparedvar
+0q:q substitutes expected output
+>$preparedvar
+
+  cat
+0q:q substitutes stdin
+<${preparedvar}!
+>hello!
+
+  cat
+0:stdin without q stays literal
+<$preparedvar
+>$preparedvar
+
+# No code and no status line: the last test's code and status run again
+# (here `cat'), with no message.
+<plain
+>plain
+
+  print foo
+0f:expected to fail, and fails
+>bar
+
+  print foo
+0f:expected to fail, but passes
+>foo
+
+  ZTST_skip="not here"
+0:skips itself, unlisted
+
+  ZTST_skip="not here"
+0:skips itself, listed
+
+  print listed
+0:listed test
+>not run
+
+  /bin/sleep 5
+0:hangs past the timeout
+
+  print after $preparedvar
+0:a restart runs %prep again
+>after hello
+
+  kill -9 $$
+0:the shell dies
+
+  print again $preparedvar
+0:and comes back
+>again hello
+F:a failure note
+
+  # A comment line inside a test is dropped.
+  print "two"
+# a comment in the column before
+  print "lines"
+0:comments are dropped
+>two
+>lines
+
+  print yes
+0:listed to skip itself, but passes
+>yes
+
+  print yes
+0:listed to skip itself, but fails
+>no
+
+  print selected
+0:
+>selected
+
+%clean
+  unset preparedvar

@@ -9071,6 +9071,161 @@ use.
   same prompt, the same completion for a dozen common commands, and the
   same output for the compat corpus.
 
+**Phase 20a — done** (branch `jfsh-m20a-compat`): the compatibility corpus
+and zsh's own test suite, both run by `make test-jfsh`.
+- `tests/compat/`: 19 scripts (grammar, quoting, params, expansion, arith,
+  cond, glob, builtins, functions, traps, redirect, status, exitstatus
+  (ends with `exit 3`), options, errors, aliases, subst, loops, modules)
+  with zsh 5.9's stdout, stderr and
+  exit status beside each (`NAME.out`, `NAME.err`, `NAME.status`).
+  `tests/compat_test.cpp` (`jfsh_compat_tests`, label `compat`) runs each
+  under the jfsh binary as `zsh -f ../NAME.zsh` (argv[0] `zsh`, so error
+  messages carry zsh's prefix without rewriting) in a scratch directory
+  with a plain environment (PATH=/usr/bin:/bin, LC_ALL=C, TZ=UTC, HOME the
+  scratch directory), the scratch path written `$TMP` in both.  `make
+  compat-regen` (`COMPAT_SHELL=/bin/zsh`; not `ZSH`, which oh-my-zsh
+  exports) records zsh's results again, and refuses to write anything for
+  a shell that isn't an executable file or doesn't run.  The scripts avoid
+  what differs today (below), times, pids and host paths.
+- zsh 5.9's `Test/` vendored unmodified in `tests/ztst/zsh-5.9/` (the 64
+  `.ztst` files, ztst.zsh, runtests.zsh, comptest, README, `Misc/
+  globtests*` for D02glob, zsh's LICENCE).
+- `tests/ztst_runner.cpp` (`jfsh_ztst`): a port of ztst.zsh.  The C++ side
+  reads the file as ztst.zsh does (ZTST_getline/getsect/getchunk/getredir,
+  ZTST_test's parsing and its pass/fail rules: status `N`/`-`, flags `d`,
+  `D`, `q`, `f` with XPASS a failure, `<`, `>`, `?`, `*>`/`*?`, `F:`,
+  their quirks kept: comments dropped everywhere, the code kept from one
+  test to the next, `<` substituted by the last status line's flags).  Each
+  file runs in one child of the shell under test, so state carries from
+  `%prep` through the tests as under ztst.zsh: `tests/ztst/driver.zsh`
+  (ztst.zsh's set-up, ZTST_execchunk with its option save/restore, ZTST_
+  test's locals, its `q` substitutions and its pattern diff, kept in the
+  shell) gets each chunk over a pipe and replies with the status and the
+  pattern comparisons; the runner compares plain output byte for byte.
+  ZTST_skip, ZTST_unimplemented, %prep failures (the file's tests counted
+  as not run) and %clean are handled as ztst.zsh does, but every test runs
+  (ZTST_continue), and a test or file that skips itself fails unless the
+  skip list expects it (`self-skip:`, as zsh skips it here too).  A chunk over `--timeout` (15 s) or a shell that dies
+  fails its test; the runner starts a new shell, runs %prep again and goes
+  on.  The child runs in a scratch tree laid out as a zsh build tree
+  (`Test/` with the vendored files, `Src/zsh` the shell as `ZTST_exe=../
+  Src/zsh`, `Misc/`, `Functions/` the shipped library for `$fpath`,
+  `config.h` with PATH_DEV_FD and HAVE_FIFOS; PATH=/usr/bin:/bin:/usr/
+  sbin:/sbin unless `--path` says otherwise), so the tests' own paths
+  (`$ZTST_testdir/../Src/zsh`, `$ZTST_srcdir/comptest`, V10private's
+  rerun of B02typeset through ztst.zsh) work.  Under `--shell /bin/zsh
+  --no-skip-list` zsh 5.9 passes all of it but V01zmodload (needs a
+  build's config.modules), E02xtrace's test 6 (macOS's C locale),
+  V06parameter's tests 1-2 (a build tree's module_path) and the tests it
+  skips itself (the `self-skip:` ones, and V11db_gdbm without gdbm).
+  However the runner ends, the shell's process group and the scratch tree
+  go: a watchdog (`/bin/sh`, started outside the runner's process tree and
+  session) waits for a pipe only the runner holds to close, then kills the
+  last group the runner named and removes the tree, so CTest's timeout
+  (SIGKILL) leaves nothing behind; SIGTERM, SIGINT and SIGHUP also kill
+  the group at once from an async-signal-safe handler.  The runner
+  ignores SIGPIPE (the shell gets it back).
+- `tests/ztst/skip.txt`: the tests not run, `FILE | SELECTOR | REASON`
+  (the test's message, `#N` where it is empty or repeated, `*` for a whole
+  file), each reason starting `M20:` (jfsh differs; `unsupported — X` for
+  a missing feature, else the area and how it fails), `platform:` (zsh
+  fails it here too), `harness:`, or `self-skip:` (run, and expected to
+  skip itself as under zsh 5.9 here: D01's two colour tests under
+  TERM=dumb, P01privileged without root, V09's two strftime-extension
+  tests); "dependent" marks tests that fail only once the tests before
+  them are skipped.  `--emit-skips REASON` prints
+  candidate lines, `--run-skipped` reports listed tests that pass now.
+- CTest: one test per file (`ztst.A01grammar` …, label `ztst`); `make
+  test-jfsh-compat` runs only the `ztst` and `compat` labels, `make ztst
+  ZTST='A01grammar B02typeset' ZTST_ARGS='--no-skip-list'` runs files
+  verbosely with the failures' diffs (`--only '#N'`, `-vv`, `--keep`,
+  `--results` for a line per test).  `ZtstHarness.*` (in
+  `compat_test.cpp`) run the runner on `tests/ztst/selftest/` with its own
+  skip lists and check every verdict and summary.  H01harness: plain and
+  pattern diffs, `d`, `D`, `q` on `<` and `>`, `-`, the code carried over,
+  `f` and XPASS, ZTST_skip listed `self-skip:` and not, `self-skip:` tests
+  that don't skip themselves (judged as usual), tests listed by message
+  and by `#N`, a hang past `--timeout 2` and a shell killed, each followed
+  by a restart that runs %prep again (zsh's own ztst.zsh gives the same
+  verdicts but for the last two, which end it), and with `--run-skipped`
+  the LISTED BUT PASSES line.  H02unimplemented: a %prep setting
+  ZTST_unimplemented fails the file (2 not run) unless listed `* |
+  self-skip:` (2 skipped, passes).  H03prepfail: a failing %prep (2 not
+  run, the file fails).
+- The 64 files take about 45 s of CPU, a few seconds of wall time in
+  `make test-jfsh`'s parallel run (C03traps 10 s, A05execution 7 s,
+  V14system 5 s: their tests sleep); the compat corpus under a second.
+- Results (2110 tests; passed / listed / skipped by the file itself as
+  the skip list expects (`self-skip:`, all of them skipped by zsh 5.9 here
+  too); the pass rate is of the tests passed or listed):
+
+  | | tests | pass | listed | self-skip | pass % |
+  |---|---|---|---|---|---|
+  | A | 371 | 320 | 51 | 0 | 86 |
+  | B | 240 | 204 | 36 | 0 | 85 |
+  | C | 265 | 236 | 29 | 0 | 89 |
+  | D | 484 | 391 | 91 | 2 | 81 |
+  | E | 125 | 96 | 29 | 0 | 77 |
+  | P | 8 | 0 | 0 | 8 (not root) | — |
+  | V | 278 | 202 | 74 | 2 | 73 |
+  | W | 21 | 7 | 14 | 0 | 33 |
+  | X | 115 | 69 | 46 | 0 | 60 |
+  | Y | 182 | 88 | 94 | 0 | 48 |
+  | Z | 21 | 3 | 18 | 0 | 14 |
+  | all | 2110 | 1616 | 482 | 12 | 77 |
+
+  By file, the listed ones: A01 9, A02 10, A03 1, A04 23, A05 5, A06 2,
+  A07 1, B01 2, B02 20, B03 14, C01 5, C02 2, C04 22, D01 2, D03 3, D04
+  25, D06 6, D07 all 50, D08 5, E01 19, E02 6, E03 4, V01 all 40, V04 1,
+  V06 1, V07 all 9, V10 15, V11 7, V14 1, W02 all 11, W03 all 3, X02 32,
+  X03 2, X04 all 12, Y01 21, Y02 30, Y03 43, Z02 all 6, Z03 all 12; every
+  other file passes whole.
+- Found on the way: the driver reads its files with `$(/bin/cat -- …)`,
+  not `$(<file)`, since jfsh runs `$READNULLCMD` for `$(<file)` and E01options
+  sets it (61 more of its 93 tests pass so).
+
+**Left after 20a** (the skip list's classes first, then the rest of M20)
+- LANG and LC_* assignments don't call setlocale, so the tests that look
+  for a UTF-8 locale find none and skip themselves where zsh runs and
+  passes them: D07multibyte (all 50), V07pcre (all 9), X02zlevi's
+  multibyte word motion, X03zlebindkey's two multibyte tests, Y01's
+  multibyte prefix (listed `M20:`).
+- `$(<file)` runs `$READNULLCMD` (zsh reads the file itself; A04 test 39).
+- ALL_EXPORT doesn't export (E01 test 3); RC_QUOTES isn't supported (`''`
+  stays two quotes, also under eval: A03 test 7, E01 test 67).
+- `typeset +g -m` and `typeset -h -m` under NO_GLOB list the parameters
+  instead of making locals, so B02typeset's stress test unsets the
+  globals and the shell's state is lost (B02 tests 37-38, E03 test 1).
+- Unsupported: `functions -M` (C04 tests 7-11, Z02zmathfunc's %prep).
+- An interactive jfsh in a zpty (`-fiV +Z`) draws ZLE (bracketed paste,
+  redraws) where zsh doesn't: W02jobs, W03jobparameters, X04zlehighlight
+  fail whole; comptest's completion listings differ in Y01 (20), Y02 (30),
+  Y03 (43) and vi mode in X02zlevi (31).
+- run-help (Z03, all 12: `shift` errors, `whence` output).
+- Here-documents: `$'…'` and quoted delimiters, line continuation, two
+  here-documents shown by `functions` (A04 tests 9, 10, 16, 17, 73), here-strings
+  under a restrictive umask (76); POSIX_BUILTINS errors for failed
+  redirections and assignments (A04 tests 52-61); input multios (36-37).
+- print/printf: `%n`, `%b` widths, infinity, `%N$` argument numbers (B03,
+  14); typeset output of tied specials, `-T` re-splitting, POSIX
+  `export -p`/`readonly -p` (B02, 20); aliases (A02, 10); parameter
+  expansion (D04, 25), subscripts (D06, 6), command substitution with
+  unmatched parentheses in `case` (D08, 5); xtrace (E02, 6); the other
+  options (E01, 19); zsh/param/private scoping (V10, 15); zsh/db/gdbm
+  (V11, 7); autoload `-d`/`-r`/`-R`/`-X` with paths (C04).
+- V01zmodload needs a `config.modules` and the `.mdd` files: generate them
+  from jfsh's module table.
+- Found writing the compat corpus, left out of it: after a parse error
+  that ends a script zsh exits with the last status (127 after a command
+  not found), jfsh 1; `${(k)builtins[print]}` gives `defined` (zsh
+  `print`); `$'é'` in the C locale is an error in zsh ("character not
+  in range", the script stops), jfsh prints the bytes; `[[ ]]` reports its
+  parse error at another token.
+- The real-world corpus (oh-my-zsh, prezto, starship, powerlevel10k
+  `.zshrc`s parse and start a prompt): 20b.  CI (the matrix, sanitizers,
+  `-Werror`, a calibration run of the ztst runner with `--shell zsh`),
+  benchmarks and packaging, as above.
+
 ### R. System 1 router and LLM agent (jfsh-specific track)
 
 **Routing**
@@ -9120,6 +9275,10 @@ use.
   redirected to temp files); extend it per milestone.
 - A zsh compatibility corpus: `tests/compat/*.zsh` scripts run under both `zsh` and
   `jfsh`, with their outputs compared. Generate expected outputs from zsh in CI.
+  Since 20a: `tests/compat_test.cpp` runs them against zsh 5.9's recorded output
+  (`make compat-regen` records it), and `tests/ztst_runner.cpp` runs zsh 5.9's own
+  `Test/*.ztst` (vendored in `tests/ztst/zsh-5.9/`) with the skip list
+  `tests/ztst/skip.txt`; both in `make test-jfsh`, alone with `make test-jfsh-compat`.
 - Interactive tests: drive the editor through a pty (`forkpty`) and assert on screen
   output. Since M9, `tests/editor_test.cpp` does this in process (an `Editor` on a pty
   plus a small terminal emulator) and `tests/interactive_test.cpp` with the binary.

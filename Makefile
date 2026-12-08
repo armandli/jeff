@@ -6,6 +6,9 @@
 #   make test            build and run all C++ unit tests (tests/ and jfsh/tests/, GoogleTest)
 #   make test-jeff       build and run only the jeff unit tests (tests/)
 #   make test-jfsh       build and run only the jfsh unit tests (jfsh/tests/)
+#   make test-jfsh-compat  run only zsh's test suite (ztst) and the compat corpus
+#   make ztst ZTST=A01grammar  run one zsh test file under jfsh, showing failures' diffs
+#   make compat-regen    record zsh's output for jfsh/tests/compat/*.zsh (COMPAT_SHELL=/bin/zsh)
 #   make jfsh            build the standalone jfsh shell (jfsh/) into build/jfsh-<build_type>
 #   make bash_router ARGS="ls -la"   build, then run a binary with ARGS
 #   make help            list every target and variable
@@ -65,6 +68,7 @@ JFSH_CMAKE_SOURCES := jfsh/CMakeLists.txt $(wildcard jfsh/cmake/*.cmake) \
 
 .DEFAULT_GOAL := all
 .PHONY: all build release debug configure reconfigure routers test test-jeff test-jfsh \
+        test-jfsh-compat ztst compat-regen \
         jfsh $(BINARIES) \
         compile-commands clean distclean rebuild info help
 
@@ -120,6 +124,25 @@ test-jeff: build
 test-jfsh: jfsh
 	ctest --test-dir $(JFSH_BUILD_DIR) --output-on-failure --timeout 300 -j $(JOBS) </dev/null
 
+# zsh 5.9's Test/*.ztst (label ztst, skip list jfsh/tests/ztst/skip.txt) and the
+# compat corpus (label compat).
+test-jfsh-compat: jfsh
+	ctest --test-dir $(JFSH_BUILD_DIR) -L 'ztst|compat' --output-on-failure --timeout 300 \
+	  -j $(JOBS) </dev/null
+
+# One or more zsh test files, verbose; ZTST_ARGS adds jfsh_ztst options
+# (--no-skip-list, --run-skipped, --only '#N', -vv, --shell /bin/zsh, ...).
+ZTST ?= A01grammar
+ZTST_ARGS ?=
+ztst: jfsh
+	$(JFSH_BUILD_DIR)/tests/jfsh_ztst -v $(ZTST_ARGS) $(ZTST) </dev/null
+
+# Rewrites jfsh/tests/compat/*.{out,err,status} from $(COMPAT_SHELL)'s run of each
+# script.  (Not $(ZSH): oh-my-zsh exports ZSH as its install directory.)
+COMPAT_SHELL ?= /bin/zsh
+compat-regen: jfsh
+	JFSH_COMPAT_REGEN=$(COMPAT_SHELL) $(JFSH_BUILD_DIR)/tests/jfsh_compat_tests </dev/null
+
 # `make <binary>` builds that one target; with ARGS set it also runs it.
 $(BINARIES): $(CACHE)
 	$(CMAKE) --build $(BUILD_DIR) -j $(JOBS) --target $@
@@ -162,6 +185,9 @@ help:
 	@echo "  test              build, then run the jeff and jfsh unit tests with ctest"
 	@echo "  test-jeff         build, then run only the jeff unit tests (tests/)"
 	@echo "  test-jfsh         build jfsh, then run only its unit tests (jfsh/tests/)"
+	@echo "  test-jfsh-compat  run zsh's test suite (ztst) and the compat corpus only"
+	@echo "  ztst              run ZTST=<file ...> of zsh's tests verbosely (ZTST_ARGS=...)"
+	@echo "  compat-regen      record COMPAT_SHELL's (/bin/zsh) output for jfsh/tests/compat/*.zsh"
 	@echo "  jfsh              build the standalone jfsh shell into JFSH_BUILD_DIR"
 	@echo "  <binary>          build one of: $(BINARIES)"
 	@echo "                    with ARGS=\"...\" it also runs it, e.g."

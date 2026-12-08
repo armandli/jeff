@@ -1,0 +1,16 @@
+# A file whose %prep sets ZTST_unimplemented: its tests are counted as not
+# run and the file fails, unless the skip list says `* | self-skip:'
+# (ZtstHarness.Rules runs it both ways).
+
+%prep
+  ZTST_unimplemented="not here"
+
+%test
+
+  print a
+0:first
+>a
+
+  print b
+0:second
+>b

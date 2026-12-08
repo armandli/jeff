@@ -1,0 +1,6 @@
+# The skip list for the runner's self-test (H01harness.ztst and the rest).
+H01harness.ztst | skips itself, listed | self-skip: expected to skip itself
+H01harness.ztst | listed test | M20: listed, not run
+H01harness.ztst | listed to skip itself, but passes | self-skip: judged as usual
+H01harness.ztst | listed to skip itself, but fails | self-skip: judged as usual
+H01harness.ztst | #26 | M20: listed by number, passes when run

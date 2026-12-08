@@ -68,3 +68,33 @@ endif()
 
 # No test may hang the suite: each gets two minutes.
 gtest_discover_tests(jfsh_tests PROPERTIES TIMEOUT 120)
+
+# zsh's own test suite (Test/*.ztst, vendored in ztst/zsh-5.9), run by
+# jfsh_ztst (ztst_runner.cpp) with the skip list ztst/skip.txt: one CTest
+# test per file, labelled `ztst'.
+add_executable(jfsh_ztst ztst_runner.cpp)
+target_include_directories(jfsh_ztst PRIVATE ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(jfsh_ztst PRIVATE jfsh_compiler_options)
+add_dependencies(jfsh_ztst jfsh)
+target_compile_definitions(jfsh_ztst PRIVATE JFSH_BINARY="$<TARGET_FILE:jfsh>"
+  JFSH_ZTST_DIR="${CMAKE_CURRENT_SOURCE_DIR}/ztst"
+  JFSH_FUNCTIONS_DIR="${PROJECT_SOURCE_DIR}/share/jfsh/functions")
+file(GLOB JFSH_ZTST_FILES CONFIGURE_DEPENDS
+  ${CMAKE_CURRENT_SOURCE_DIR}/ztst/zsh-5.9/Test/*.ztst)
+foreach(file ${JFSH_ZTST_FILES})
+  get_filename_component(name ${file} NAME_WE)
+  add_test(NAME ztst.${name} COMMAND jfsh_ztst ${name})
+  set_tests_properties(ztst.${name} PROPERTIES LABELS ztst TIMEOUT 300)
+endforeach()
+
+# The zsh compatibility corpus (compat/*.zsh against zsh 5.9's recorded
+# output) and the ztst runner's self-test, labelled `compat'.  `make
+# compat-regen' records zsh's output.
+add_executable(jfsh_compat_tests compat_test.cpp)
+target_link_libraries(jfsh_compat_tests PRIVATE jfsh_exec GTest::gtest_main jfsh_compiler_options)
+add_dependencies(jfsh_compat_tests jfsh jfsh_ztst)
+target_compile_definitions(jfsh_compat_tests PRIVATE JFSH_BINARY="$<TARGET_FILE:jfsh>"
+  JFSH_COMPAT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/compat"
+  JFSH_ZTST="$<TARGET_FILE:jfsh_ztst>" JFSH_ZTST_DIR="${CMAKE_CURRENT_SOURCE_DIR}/ztst")
+target_include_directories(jfsh_compat_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+gtest_discover_tests(jfsh_compat_tests PROPERTIES TIMEOUT 120 LABELS compat)

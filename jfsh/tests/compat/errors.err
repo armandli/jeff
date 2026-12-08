@@ -1,0 +1,9 @@
+../errors.zsh:2: command not found: nosuchcommand_abc
+(eval):1: closing brace expected
+(eval):1: unrecognized modifier `z'
+../errors.zsh:cd:7: no such file or directory: /nonexistent/dir
+../errors.zsh:11: division by zero
+../errors.zsh:14: read-only variable: ro
+../errors.zsh:16: unset_var: custom message
+../errors.zsh:18: unset_var2: parameter not set
+../errors.zsh:20: also_unset: parameter not set
