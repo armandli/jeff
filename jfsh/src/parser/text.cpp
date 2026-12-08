@@ -577,6 +577,7 @@ struct Decompiler : Reader {
 struct Pretty : Reader {
   str          out{};
   vec<HereDoc> docs{};   // here-documents waiting for a newline
+  strv         unit = "\t";   // a level of indentation
 
   void flush_docs() {
     for (auto& d : docs) out += "\n" + d.body + d.end;
@@ -585,7 +586,7 @@ struct Pretty : Reader {
   void nl(int ind) {
     flush_docs();
     out += '\n';
-    out.append(static_cast<s::size_t>(ind), '\t');
+    for (int k = 0; k < ind; ++k) out += unit;
   }
 
   // list* WC_END: the first command where we are, the rest on new lines.
@@ -875,24 +876,24 @@ str list_text(const CompiledProgram& prog, s::size_t pc) {
   return pr.out;
 }
 
-str function_text(strv names, const CompiledProgram& body) {
+str function_text(strv names, const CompiledProgram& body, strv indent) {
   str head = name_text(names);
+  Pretty pr{{body, 0}};
+  pr.unit = indent;
   if (body.redir_body) {
-    Pretty pr{{body, 0}};
     pr.out = head + " () ";
     pr.body(0);
     pr.flush_docs();
     return pr.out;
   }
-  Pretty pr{{body, 0}};
-  pr.out = head + " () {\n\t";
+  pr.out = head + " () {\n" + str(indent);
   // functions -t / -T, as zsh's printshfuncnode notes it.
-  if (body.trace) pr.out += "# traced\n\t";
+  if (body.trace) pr.out += "# traced\n" + str(indent);
   pr.body(1);
   pr.flush_docs();
   // A ksh-style autoload body ends by calling what it defined, as zsh
   // shows it.
-  if (body.run_after) pr.out += "\n\t" + head + " \"$@\"";
+  if (body.run_after) pr.out += "\n" + str(indent) + head + " \"$@\"";
   pr.out += "\n}";
   return pr.out;
 }

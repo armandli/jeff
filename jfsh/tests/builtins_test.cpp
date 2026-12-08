@@ -325,14 +325,14 @@ TEST(Echo, EscapesAndOptions) {
 
 // A failed write is reported with its own errno, lowercased as zsh's, and
 // status 1; nothing stays buffered to come out later.  Output keeps its
-// order with what other commands write.  (zsh is silent, status 0, for a
-// closed stdout: see TODO.md M2.)
+// order with what other commands write.  zsh is silent, status 0, for a
+// stdout closed by the command (see RedirM20e.ClosedStdout).
 TEST(Echo, WriteErrors) {
   Shell sh;
   for (str cmd : {"echo", "print", "printf"}) {
     auto r = sh.run(cmd + " x >&-; echo st=$?");
-    EXPECT_EQ(r.err, "jfsh:" + cmd + ":1: write error: bad file descriptor\n");
-    EXPECT_EQ(r.out, "st=1\n");
+    EXPECT_EQ(r.err, "");
+    EXPECT_EQ(r.out, "st=0\n");
   }
   auto r = sh.run("(trap '' PIPE; sleep 0.2; echo a) | true");
   EXPECT_NE(r.err.find("write error: broken pipe"), str::npos) << r.err;

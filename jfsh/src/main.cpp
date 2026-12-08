@@ -331,7 +331,7 @@ int main(int argc, char* argv[]) {
     // zshexit sees the exit status, not the EXIT trap's (dotrap puts
     // lastval back); after -t ended a script, zsh leaves without it
     // (realexit).
-    if (not ctx.loop.single_done and not ctx.loop.exit_in_editor) {
+    if (not ctx.loop.skip_zshexit and not ctx.loop.exit_in_editor) {
       ctx.last_exit = status;
       jfsh::run_hook(executor, "zshexit");
       if (ctx.exiting) rc = ctx.exit_val;   // an `exit` in it (zsh's exit_val)

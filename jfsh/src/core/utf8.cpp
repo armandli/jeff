@@ -1,5 +1,6 @@
 #include <jfsh/core/utf8.h>
 
+#include <cctype>
 #include <cwchar>
 
 #include <jfsh/core/aliases.h>
@@ -46,6 +47,67 @@ void utf8_append(str& out, char32_t c) {
     out += static_cast<char>(0x80 | ((c >> 6) & 0x3f));
     out += static_cast<char>(0x80 | (c & 0x3f));
   }
+}
+
+// Decodes the body of $'…' (and the (p) flag's separators): C escapes,
+// with zsh's \C-x (control) and \M-x (meta) applying to the next
+// character, however it is written.  With `nul_ends` (POSIX_STRINGS) a
+// NUL ends it, but for one written \u or \U (zsh's getkeystring).
+str c_escapes(strv s, bool nul_ends) {
+  str out;
+  bool ctl = false, meta = false, ended = false;
+  auto emit = [&](char ch) {
+    auto c = static_cast<unsigned char>(ch);
+    if (ctl)  c = c == '?' ? 0x7f : static_cast<unsigned char>(c & 0x9f);
+    if (meta) c = static_cast<unsigned char>(c | 0x80);
+    ctl = meta = false;
+    if (c == 0 and nul_ends) ended = true;
+    else                     out += static_cast<char>(c);
+  };
+  for (s::size_t i = 0; i < s.size() and not ended; ++i) {
+    if (s[i] != '\\' or i + 1 >= s.size()) { emit(s[i]); continue; }
+    char e = s[++i];
+    auto hex = [&](s::size_t max) {
+      s::uint32_t v = 0;
+      s::size_t n = 0;
+      while (n < max and i + 1 < s.size()
+             and s::isxdigit(static_cast<unsigned char>(s[i + 1]))) {
+        char h = s[++i];
+        v = v * 16 + (s::isdigit(static_cast<unsigned char>(h))
+                      ? static_cast<s::uint32_t>(h - '0')
+                      : static_cast<s::uint32_t>(s::tolower(h) - 'a' + 10));
+        ++n;
+      }
+      return v;
+    };
+    switch (e) {
+      case 'a': emit('\a');
+      break; case 'b': emit('\b');
+      break; case 'e': case 'E': emit('\x1b');
+      break; case 'f': emit('\f');
+      break; case 'n': emit('\n');
+      break; case 'r': emit('\r');
+      break; case 't': emit('\t');
+      break; case 'v': emit('\v');
+      break; case 'x': emit(static_cast<char>(hex(2)));
+      break; case 'u': utf8_append(out, hex(4));
+      break; case 'U': utf8_append(out, hex(8));
+      break; case 'C': case 'M': {
+        // With nothing after it, zsh drops it.
+        if (i + 1 < s.size() and s[i + 1] == '-') ++i;
+        (e == 'C' ? ctl : meta) = true;
+      }
+      break; case '0': case '1': case '2': case '3':
+      case '4': case '5': case '6': case '7': {
+        int v = e - '0';
+        for (int n = 0; n < 2 and i + 1 < s.size() and s[i + 1] >= '0' and s[i + 1] <= '7'; ++n)
+          v = v * 8 + (s[++i] - '0');
+        emit(static_cast<char>(v));
+      }
+      break; default: emit(e);
+    }
+  }
+  return out;
 }
 
 namespace {

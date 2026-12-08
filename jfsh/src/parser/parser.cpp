@@ -44,6 +44,7 @@
 #include <vector>
 
 #include <jfsh/core/aliases.h>
+#include <jfsh/core/utf8.h>
 #include <jfsh/lexer/input.h>
 
 namespace jfsh {
@@ -1903,7 +1904,8 @@ opt<vec<s::pair<s::size_t, s::size_t>>> word_spans(strv text, bool comments,
 // Quote removal on a here-doc delimiter, reporting whether any quoting
 // was there (which makes the body literal).  Inside '…' everything is
 // literal; inside "…" a backslash escapes only " $ ` and \; elsewhere
-// it escapes any character.  `'EOF'` → EOF, `E\\OF` → E\OF.
+// it escapes any character; $'…' is decoded (zsh's quotesubst); nothing
+// is expanded.  `'EOF'` → EOF, `E\\OF` → E\OF.
 str heredoc_delimiter(strv raw, bool& quoted) {
   str out;
   quoted = false;
@@ -1920,6 +1922,12 @@ str heredoc_delimiter(strv raw, bool& quoted) {
     } else if (in == '"') {
       if (c == '"') in = 0;
       else          out += c;
+    } else if (c == '$' and i + 1 < raw.size() and raw[i + 1] == '\'') {
+      quoted = true;
+      s::size_t e = i + 2;
+      while (e < raw.size() and raw[e] != '\'') e += raw[e] == '\\' ? 2 : 1;
+      out += c_escapes(raw.substr(i + 2, s::min(e, raw.size()) - i - 2));
+      i = e;
     } else if (c == '\'' or c == '"') {
       quoted = true;
       in = c;
@@ -2009,6 +2017,8 @@ bool Parser::par_redir() {
   if (type == REDIR_HEREDOC or type == REDIR_HEREDOCD) {
     bool quoted = false;
     str delim = heredoc_delimiter(target, quoted);
+    // (zsh's gethere strips `<<-`'s tabs from the delimiter too.)
+    if (type == REDIR_HEREDOCD) delim.erase(0, delim.find_first_not_of('\t'));
     mLex.register_heredoc(delim, type == REDIR_HEREDOCD, not quoted);
     // The lexer reads the body once it reaches the end of this line;
     // parse() adds it after the delimiter as written (split_heredoc).

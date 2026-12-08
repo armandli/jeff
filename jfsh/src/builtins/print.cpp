@@ -198,10 +198,22 @@ bool write_all(int fd, strv data) {
 
 // Written straight to the fd, after what stdio holds, so that a failure
 // is reported with this write's own errno (not an error a failed flush
-// left on stdout), and nothing stays buffered to come out later.
-int emit(strv cmd, int fd, strv data) {
+// left on stdout), and nothing stays buffered to come out later.  What
+// stdout didn't take is also the executor's to tell of after the builtin
+// (ExecContext::stdout_error); a closed stdout (`>&-`) isn't the builtin's
+// error at all (bin_print's CLOSE_CLEANLY).
+int emit(strv cmd, int fd, strv data, ExecContext& ctx) {
   s::clearerr(stdout);
-  if (write_all(fd, data)) return 0;
+  if (write_all(fd, data)) {
+    if (fd == STDOUT_FILENO) ctx.stdout_error = {};
+    return 0;
+  }
+  if (fd == STDOUT_FILENO) {
+    int err = errno;
+    ctx.note_stdout_error(err);
+    errno = err;
+    if (err == EBADF) return 0;
+  }
   // strerror() lowercased, as zsh's %e prints it.
   str text = s::strerror(errno);
   if (text.size() > 1 and not s::isupper(static_cast<unsigned char>(text[1])))
@@ -571,7 +583,7 @@ int builtin_echo(vec<str>& args, ExecContext& ctx) {
     out += escapes ? unescape(args[k], ESC_ECHO, stop) : args[k];
   }
   if (newline and not stop) out += '\n';
-  return emit(args[0], STDOUT_FILENO, out);
+  return emit(args[0], STDOUT_FILENO, out, ctx);
 }
 
 // print [-abcDilmnNoOPrRsSz] [-C cols] [-f fmt] [-u fd] [-v var] [-xX tab]
@@ -658,7 +670,7 @@ int builtin_print(vec<str>& args, ExecContext& ctx) {
       assign(*v, s::move(out));
       return rc;
     }
-    int wrc = emit(cmd, fd, out);
+    int wrc = emit(cmd, fd, out, ctx);
     return rc ? rc : wrc;
   }
   for (s::size_t k = 0; k < words.size(); ++k) {
@@ -724,7 +736,7 @@ int builtin_print(vec<str>& args, ExecContext& ctx) {
       out = expand_tabs(out, static_cast<s::size_t>(n), x == 'X', ctx.opts.multibyte());
     }
   if (auto* v = o.arg('v')) return assign(*v, s::move(out));
-  return emit(cmd, fd, out);
+  return emit(cmd, fd, out, ctx);
 }
 
 // printf [-v var] format [arg …]
@@ -745,7 +757,7 @@ int builtin_printf(vec<str>& args, ExecContext& ctx) {
     (void)ctx.executor->assign_var(*var, s::move(out));
     return rc;
   }
-  int wrc = emit(cmd, STDOUT_FILENO, out);
+  int wrc = emit(cmd, STDOUT_FILENO, out, ctx);
   return rc ? rc : wrc;
 }
 

@@ -619,16 +619,17 @@ int builtin_functions(vec<str>& args, ExecContext& ctx) {
     ctx.autoloads.erase(to);
     return 0;
   }
-  // -x N: N spaces for each level of indentation (0: none), as zsh's
-  // printshfuncexpand.
+  // -x N: N spaces for each level of indentation (0 or less: none), as
+  // zsh's printshfuncexpand.
   opt<s::size_t> indent;
   if (auto* x = o.arg('x')) {
     char* end = nullptr;
     long n = s::strtol(x->c_str(), &end, 10);
-    if (x->empty() or *end != '\0' or n < 0)
-      return builtin_error(a2[0], "number expected after -x");
-    indent = static_cast<s::size_t>(n);
+    if (*end != '\0') return builtin_error(a2[0], "number expected after -x");
+    indent = static_cast<s::size_t>(s::max(n, 0L));
   }
+  str unit = indent ? str(*indent, ' ') : str("\t");
+  // (Only an autoload's stub: function_text indents with `unit`.)
   auto expand = [&](str text) {
     if (not indent) return text;
     str out;
@@ -723,7 +724,7 @@ int builtin_functions(vec<str>& args, ExecContext& ctx) {
       return;
     }
     if (auto fn = ctx.functions.find(name); fn != ctx.functions.end())
-      s::printf("%s\n", expand(function_text(name, *fn->second)).c_str());
+      s::printf("%s\n", function_text(name, *fn->second, unit).c_str());
     else
       s::printf("%s\n", expand(autoload_stub(ctx, name)).c_str());
   };

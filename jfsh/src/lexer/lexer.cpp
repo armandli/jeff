@@ -749,30 +749,39 @@ vec<str> Lexer::take_heredocs() {
 }
 
 // Reads the body of every pending here-document, starting on the line after
-// the one that registered them.
+// the one that registered them, as zsh's gethere: `<<-` strips the tabs
+// starting each line; with an unquoted delimiter a backslash-newline joins
+// two lines (the second keeping its tabs) and a backslash keeps the
+// character after it from doing so.
 void Lexer::read_heredoc_bodies() {
   for (auto& spec : mHeredocQueue) {
     str body;
-    str line_buf;
+    str line;
+    bool line_start = true;
     for (;;) {
       int c = mSrc.next_char();
+      if (line_start and spec.strip_tabs and c == '\t') continue;
+      line_start = false;
+      if (spec.expand and c == '\\') {
+        c = mSrc.next_char();
+        if (c == '\n') continue;
+        line += '\\';
+      }
       if (c != '\n' and c != -1) {
-        line_buf += static_cast<char>(c);
+        line += static_cast<char>(c);
         continue;
       }
-      strv check = line_buf;
-      if (spec.strip_tabs)
-        while (not check.empty() and check.front() == '\t') check.remove_prefix(1);
-      if (check == spec.delim) break;
+      if (line == spec.delim) break;
       if (c == -1) {
         // The input ended without the end line (a last line without its
         // newline counts).
         mIncomplete = true;
-        body += check;
+        body += line;
         break;
       }
-      body += str(check) + '\n';
-      line_buf.clear();
+      body += line + '\n';
+      line.clear();
+      line_start = true;
     }
     mHeredocBodies.push_back(s::move(body));
   }

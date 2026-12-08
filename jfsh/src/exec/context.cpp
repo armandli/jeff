@@ -34,6 +34,24 @@ void ExecContext::assign_failed(const ShellError& e, bool line) {
   abort_line = abort_line or line;
 }
 
+// fd 1's file, or -1s when it is closed.
+static s::pair<s::int64_t, s::int64_t> stdout_file() {
+  struct stat st{};
+  if (::fstat(STDOUT_FILENO, &st) != 0) return {-1, -1};
+  return {static_cast<s::int64_t>(st.st_dev), static_cast<s::int64_t>(st.st_ino)};
+}
+
+void ExecContext::note_stdout_error(int err) {
+  auto [dev, ino] = stdout_file();
+  stdout_error = {err, dev, ino};
+}
+
+bool ExecContext::stdout_still_failing() const {
+  if (not stdout_error.err) return false;
+  auto [dev, ino] = stdout_file();
+  return dev == stdout_error.dev and ino == stdout_error.ino;
+}
+
 AliasTable default_aliases() {
   AliasTable t;
   t.regular["run-help"]      = AliasDef{"man", false};
