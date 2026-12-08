@@ -134,13 +134,25 @@ static bool is_word_break(int c) noexcept {
 }
 
 static bool slurp_nested(InputSource& src, str& text, char open,
-                         char close, bool comments = false, bool dq = false);
+                         char close, bool comments = false, bool dq = false,
+                         bool rc = false);
 
 // Whether the next character is `c`; nothing is consumed.
 static bool next_is(InputSource& src, int c) {
   int n = src.next_char();
   src.unget(n);
   return n == c;
+}
+
+// After the `'` that closes a '…' (already in `text`): with `rc`
+// (RC_QUOTES, zsh's gettokstr) a `'` right after it is one inside the
+// string, kept as `'\''` so that the word expands as written.  True when
+// it was, and the string goes on.
+static bool rc_quote(InputSource& src, str& text, bool rc) {
+  if (not rc or not next_is(src, '\'')) return false;
+  (void)src.next_char();
+  text += "\\''";
+  return true;
 }
 
 // Appends a backquoted command substitution up to and including its closing
@@ -197,7 +209,7 @@ static bool slurp_dquote(InputSource& src, str& text) {
 }
 
 static bool slurp_nested_at(InputSource& src, str& text, char open, char close,
-                            bool comments, bool dq);
+                            bool comments, bool dq, bool rc);
 
 // Appends text up to and including the `close` that balances an `open` the
 // caller has already consumed.  Quotes, backslashes, backquotes and nested
@@ -207,15 +219,17 @@ static bool slurp_nested_at(InputSource& src, str& text, char open, char close,
 // comment inside is dropped: its quotes and braces don't count.
 // With `dq` (a ${…} in double quotes) a `{` inside doesn't pair with a
 // `}` and a `'` is an ordinary character, as in zsh: "${x:-a{b\}c}".
+// With `rc` (RC_QUOTES) `''` in '…' is kept as `'\''` (rc_quote), but not
+// inside a `$(…)`, whose commands are parsed again under the option.
 static bool slurp_nested(InputSource& src, str& text, char open,
-                         char close, bool comments, bool dq) {
+                         char close, bool comments, bool dq, bool rc) {
   // Nesting that would run the stack out ends the word, unclosed.
   if (stack_low()) return false;
-  return slurp_nested_at(src, text, open, close, comments, dq);
+  return slurp_nested_at(src, text, open, close, comments, dq, rc);
 }
 
 static bool slurp_nested_at(InputSource& src, str& text, char open,
-                            char close, bool comments, bool dq) {
+                            char close, bool comments, bool dq, bool rc) {
   int depth = 1;
   for (int c; (c = src.next_char()) != -1;) {
     if (c == '#' and comments and not text.empty()
@@ -231,7 +245,7 @@ static bool slurp_nested_at(InputSource& src, str& text, char open,
     } else if (c == '\'' and not dq) {
       for (int q; (q = src.next_char()) != -1;) {
         text += static_cast<char>(q);
-        if (q == '\'') break;
+        if (q == '\'' and not rc_quote(src, text, rc)) break;
       }
     } else if (c == '"') {
       if (not slurp_dquote(src, text)) return false;
@@ -242,7 +256,8 @@ static bool slurp_nested_at(InputSource& src, str& text, char open,
       if ((n == '(' or n == '{' or n == '[') and (n != open or dq)) {
         text += static_cast<char>(n);
         if (not slurp_nested(src, text, static_cast<char>(n), close_of(n),
-                             n == '(' and not next_is(src, '('), dq and n == '{'))
+                             n == '(' and not next_is(src, '('), dq and n == '{',
+                             rc and n != '('))
           return false;
       } else if (n == '\'' and not dq) {
         // $'…', where `\'` doesn't end it.
@@ -878,7 +893,8 @@ LexToken Lexer::read_token_raw() {
         }
         if (group) {
           str text = "(";
-          if (not slurp_nested(mSrc, text, '(', ')')) mIncomplete = true;
+          if (not slurp_nested(mSrc, text, '(', ')', false, false, option(OPT_RCQUOTES)))
+            mIncomplete = true;
           int after = mSrc.next_char();
           if (after == '(' or (after != -1 and not is_word_break(after)))
             return read_word(after, s::move(text));
@@ -998,6 +1014,7 @@ opt<str> Lexer::read_arith(bool for_parts) {
 }
 
 opt<str> Lexer::read_cond_pattern(str prefix) {
+  bool rc = option(OPT_RCQUOTES);
   int c = mSrc.next_char();
   // Blanks, newlines (as between any parts of a condition), and a
   // backslash-newline, before it.
@@ -1035,9 +1052,11 @@ opt<str> Lexer::read_cond_pattern(str prefix) {
       text += static_cast<char>(n);
     } else if (c == '\'') {
       int q;
-      while ((q = mSrc.next_char()) != -1 and q != '\'') text += static_cast<char>(q);
+      do {
+        while ((q = mSrc.next_char()) != -1 and q != '\'') text += static_cast<char>(q);
+        if (q != -1) text += '\'';
+      } while (q != -1 and rc_quote(mSrc, text, rc));
       if (q == -1) { mIncomplete = true; break; }
-      text += '\'';
     } else if (c == '"') {
       if (not slurp_dquote(mSrc, text)) { mIncomplete = true; break; }
     } else if (c == '`') {
@@ -1047,7 +1066,7 @@ opt<str> Lexer::read_cond_pattern(str prefix) {
       if (n == '(' or n == '{') {
         text += static_cast<char>(n);
         if (not slurp_nested(mSrc, text, static_cast<char>(n), close_of(n),
-                             n == '(' and not next_is(mSrc, '('))) {
+                             n == '(' and not next_is(mSrc, '('), false, rc and n != '(')) {
           mIncomplete = true;
           break;
         }
@@ -1066,6 +1085,7 @@ opt<str> Lexer::read_cond_pattern(str prefix) {
 }
 
 LexToken Lexer::read_word(int first_char, str prefix) {
+  bool rc = option(OPT_RCQUOTES);
   str  text      = s::move(prefix);
   int  c         = first_char;
   int  ln        = mSrc.line();
@@ -1186,7 +1206,8 @@ LexToken Lexer::read_word(int first_char, str prefix) {
           // An array assignment the input ends in goes on on the next line.
           bool array = is_assignment_prefix(text);
           text += '(';
-          if (not slurp_nested(mSrc, text, '(', ')', array) and array) mIncomplete = true;
+          if (not slurp_nested(mSrc, text, '(', ')', array, false, rc) and array)
+            mIncomplete = true;
           all_digits_so_far = false;
           c = mSrc.next_char();
           continue;
@@ -1210,7 +1231,8 @@ LexToken Lexer::read_word(int first_char, str prefix) {
           text += '$';
           text += static_cast<char>(n);
           if (not slurp_nested(mSrc, text, static_cast<char>(n), close_of(n),
-                               n == '(' and not next_is(mSrc, '('), in_double and n == '{'))
+                               n == '(' and not next_is(mSrc, '('), in_double and n == '{',
+                               rc and n != '('))
             mIncomplete = true;
           all_digits_so_far = false;
           c = mSrc.next_char();
@@ -1270,7 +1292,16 @@ LexToken Lexer::read_word(int first_char, str prefix) {
         }
       }
     }
-    if (c == '\'' and not in_double) in_single = not in_single;
+    if (c == '\'' and not in_double) {
+      // RC_QUOTES: `''` inside '…' is a quote in it.
+      if (in_single and rc and next_is(mSrc, '\'')) {
+        (void)mSrc.next_char();
+        text += "'\\''";
+        c = mSrc.next_char();
+        continue;
+      }
+      in_single = not in_single;
+    }
     if (c == '"'  and not in_single) in_double = not in_double;
     if (c == '\\' and not in_single) {
       text += static_cast<char>(c);

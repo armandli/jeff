@@ -35,6 +35,7 @@
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <cwchar>
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/ioctl.h>
@@ -42,6 +43,7 @@
 #include <termios.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <chrono>
 
 #include <jfsh/builtins/builtins.h>
@@ -247,6 +249,7 @@ int builtin_read(vec<str>& args, ExecContext& ctx) {
   bool words = false, line_of = false, number = false;   // -c, -l, -n
   opt<s::size_t> nchars;
   char   delim   = '\n';
+  str    delim_mb;   // a multibyte delimiter: its bytes
   double timeout = -1;
   int    fd      = STDIN_FILENO;
   bool   fd_given = false;
@@ -288,6 +291,9 @@ int builtin_read(vec<str>& args, ExecContext& ctx) {
           }
           if (c == 'd') {
             delim = value.empty() ? '\0' : value[0];
+            // A multibyte character is one delimiter (zsh's bin_read).
+            s::size_t len = value.empty() ? 1 : char_len_at(value, 0, ctx.opts.multibyte());
+            delim_mb = len > 1 ? value.substr(0, len) : str{};
           } else {
             u_value = s::move(value);   // the last one counts, read below
           }
@@ -384,7 +390,11 @@ int builtin_read(vec<str>& args, ExecContext& ctx) {
     s::size_t want = query ? 1 : *nchars;
     str got;
     bool eof = false;
-    while (got.size() < want) {
+    // -k counts characters: a multibyte one is read whole (an invalid byte
+    // counts as one).
+    bool mb = nchars and ctx.opts.multibyte();
+    s::mbstate_t state{};
+    for (s::size_t count = 0; count < want;) {
       char c;
       Got g = read_byte(ctx, fd, timeout, deadline, watch, ready, c);
       if (g == Got::Interrupted) return interrupted_status(ctx);
@@ -394,6 +404,13 @@ int builtin_read(vec<str>& args, ExecContext& ctx) {
         break;
       }
       got += c;
+      if (mb) {
+        wchar_t wc;
+        auto r = s::mbrtowc(&wc, &c, 1, &state);
+        if (r == static_cast<s::size_t>(-2)) continue;
+        if (r == static_cast<s::size_t>(-1)) state = {};
+      }
+      ++count;
     }
     // As in zsh, the end of input still sets the name (`n` for -q, what
     // was read for -k), with status 2 for -q and 1 for -k.
@@ -436,7 +453,7 @@ int builtin_read(vec<str>& args, ExecContext& ctx) {
     if (g == Got::Interrupted) return interrupted_status(ctx);
     if (g == Got::Timeout) return 1;
     if (g == Got::End) { eof = true; break; }
-    if (c == delim and not stacked) break;
+    if (c == delim and not stacked and delim_mb.empty()) break;
     if (c == '\\' and not raw) {
       g = next(c);
       if (g == Got::Interrupted) return interrupted_status(ctx);
@@ -449,6 +466,13 @@ int builtin_read(vec<str>& args, ExecContext& ctx) {
     }
     line += c;
     quoted.push_back(false);
+    if (not delim_mb.empty() and not stacked and line.ends_with(delim_mb)
+        and not s::any_of(quoted.end() - static_cast<s::ptrdiff_t>(delim_mb.size()),
+                          quoted.end(), [](bool q) { return q; })) {
+      line.resize(line.size() - delim_mb.size());
+      quoted.resize(line.size());
+      break;
+    }
   }
   // (-z: the end of the buffer is no failure, an empty one is.)
   if (stacked) eof = stacked->empty();

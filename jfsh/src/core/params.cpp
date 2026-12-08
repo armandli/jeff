@@ -7,12 +7,27 @@
 #include <iterator>
 
 #include <jfsh/core/aliases.h>
+#include <jfsh/core/locale.h>
 #include <jfsh/core/options.h>
 #include <jfsh/core/param.h>
 #include <jfsh/core/utf8.h>
 #include <jfsh/core/warn.h>
 
 namespace jfsh {
+
+namespace {
+
+// The locale's setters run for what the operation it lives through noted,
+// with the values it leaves (ParamTable::flush_locale).
+struct LocaleFlush {
+  explicit LocaleFlush(ParamTable& t) noexcept : table{t} {}
+  ~LocaleFlush() { table.flush_locale(); }
+  LocaleFlush(const LocaleFlush&) = delete;
+  LocaleFlush& operator=(const LocaleFlush&) = delete;
+  ParamTable& table;
+};
+
+}  // namespace
 
 str convbase(s::int64_t v, int base, bool cbases, bool octal_zeroes, int underscore) {
   // zsh's convbase_underscore: `16#FF`, `-2#101`; C_BASES writes `0xFF`
@@ -391,6 +406,7 @@ int ParamTable::local_scope() const noexcept {
 
 Param& ParamTable::assign(
     str name, ParamValue value, s::uint32_t flags) {
+  LocaleFlush flush{*this};
   note_assigned(name);
   if (mScopes.empty()) mScopes.emplace_back();
   auto& scope = mCapture ? *mCapture : mScopes.back();
@@ -428,6 +444,7 @@ static ShellError hidden_error(const Param& p) {
 
 Result<void> ParamTable::set_scalar(
     strv as_named, str value, bool append) {
+  LocaleFlush flush{*this};
   auto found = assign_lookup(as_named);
   if (not found) return s::unexpected(found.error());
   str name = s::move(found->name);
@@ -465,6 +482,9 @@ Result<void> ParamTable::set_scalar(
     if (append)
       value = (p.handlers and p.handlers->get_scalar ? p.handlers->get_scalar() : p.scalar())
             + value;
+    // ALL_EXPORT exports what is assigned (zsh's assignstrvalue).
+    if (all_export() and not p.is_array() and not p.is_hash()) p.flags |= PM_EXPORTED;
+    p.flags &= ~PM_NO_ENV;
     if (p.handlers and p.handlers->set_scalar) {
       // A special that was unset is set again (zsh's assignsparam).
       if (p.flags & PM_SPECIAL) p.flags &= ~PM_UNSET;
@@ -487,7 +507,7 @@ Result<void> ParamTable::set_scalar(
   if (mScopes.empty()) mScopes.emplace_back();
   auto& p = mScopes.front()[str(name)];
   p.name  = name;
-  p.flags = PM_SCALAR;
+  p.flags = PM_SCALAR | new_flags();
   p.scope = 0;
   p.set(s::move(value));
   if (tracks_named_dir(p)) named_dir_hook(p, &s::get<str>(p.value));
@@ -599,6 +619,7 @@ Result<void> ParamTable::set_slice(
 
 Result<void> ParamTable::set_array(
     strv as_named, vec<str> words, bool append) {
+  LocaleFlush flush{*this};
   str name(as_named);
   // Through a named reference: the parameter it stands for (one a local
   // hides keeps its type), or the name to create.  A placeholder takes no
@@ -645,6 +666,9 @@ Result<void> ParamTable::set_array(
           str(name) + ": attempt to assign array value to non-array"});
   }
   note_assigned(name);
+  // The array of a tie gives its scalar a value: in the environment now.
+  if (auto t = mTies.find(name); t != mTies.end())
+    if (auto q = lookup_raw(t->second)) q->get().flags &= ~PM_NO_ENV;
   if (auto existing = existing_param()) {
     Param& p = existing->get();
     if (append) refresh(p);
@@ -716,20 +740,22 @@ Result<void> ParamTable::set_array(
   if (mScopes.empty()) mScopes.emplace_back();
   auto& p = mScopes.front()[str(name)];
   p.name  = name;
-  p.flags = PM_ARRAY;
+  p.flags = PM_ARRAY | new_flags();
   p.scope = 0;
   p.set(s::move(words));
   return {};
 }
 
 Param& ParamTable::declare_local(str name, s::uint32_t flags) {
-  note_assigned(name);
   if (mScopes.empty()) mScopes.emplace_back();
   auto& scope = mScopes[static_cast<s::size_t>(local_scope())];
   auto& p = scope[name];
   p.name  = name;
   p.flags = flags;
   p.scope = local_scope();
+  // Noted once the local hides the parameter: the locale's environment
+  // has it no more (zsh's createparam runs delenv before the setter).
+  note_assigned(name);
   return p;
 }
 
@@ -755,6 +781,7 @@ Result<void> ParamTable::unset_element(strv name, const str& key) {
 }
 
 Result<void> ParamTable::unset(strv name, bool ref) {
+  LocaleFlush flush{*this};
   // A named reference unsets the parameter it stands for, wherever it is
   // (nothing for a placeholder or a name not defined); -n the reference.
   if (auto r = lookup_ref(name); r and (r->get().flags & PM_NAMEREF) and not ref
@@ -775,6 +802,7 @@ Result<void> ParamTable::unset(strv name, bool ref) {
 }
 
 Result<void> ParamTable::unset_param(Param& p) {
+  LocaleFlush flush{*this};
   int i = scope_of(p);
   if (i < 0) return {};
   note_assigned(p.name);
@@ -862,6 +890,7 @@ Result<void> ParamTable::unset_at(int i, HashTable<Param>::iterator it) {
 }
 
 void ParamTable::put_global(Param p) {
+  LocaleFlush flush{*this};
   if (mScopes.empty()) mScopes.emplace_back();
   note_assigned(p.name);
   p.scope = 0;
@@ -870,6 +899,7 @@ void ParamTable::put_global(Param p) {
 }
 
 opt<Param> ParamTable::take_global(strv name) {
+  LocaleFlush flush{*this};
   if (mScopes.empty()) return s::nullopt;
   auto& scope = mScopes.front();
   auto it = scope.find(str(name));
@@ -1022,8 +1052,8 @@ void ParamTable::pop_scope() {
   }
   if (mScopes.back().contains("PATH") or mScopes.back().contains("path"))
     note_assigned("PATH");
-  if (not mPrefixScopes.empty() and mPrefixScopes.back() == current_scope())
-    mPrefixScopes.pop_back();
+  bool prefix = not mPrefixScopes.empty() and mPrefixScopes.back() == current_scope();
+  if (prefix) mPrefixScopes.pop_back();
   // A local named directory goes with its scope; the parameter it hid
   // puts its own back (zsh's unsetparam_pm).
   vec<str> named;
@@ -1035,6 +1065,24 @@ void ParamTable::pop_scope() {
       }
   auto gone = s::move(mScopes.back());
   mScopes.pop_back();
+  // A local of $LANG or an $LC_*: its setter runs with the value restored
+  // (zsh's scanendscope, with the local gone from the environment), then
+  // endparamscope's step.  Not for a hidden one (locale_setter): a
+  // function's local by its own flags, a prefix assignment's by what it
+  // restores.
+  flush_locale();
+  bool locale = false;
+  for (strv v : gone.empty() ? s::span<const strv>{} : locale_variables()) {
+    auto it = gone.find(str(v));
+    if (it == gone.end()) continue;
+    if (prefix ? not locale_setter(v) : not (it->second.flags & PM_ZSH_SPECIAL)) continue;
+    snapshot_locale_environment();
+    for (s::size_t k = 0; k < LOCALE_VARIABLES; ++k)
+      if (locale_variables()[k] == v) mLocaleEnv[k].reset();
+    locale_assigned(*this, v);
+    locale = true;
+  }
+  if (locale) locale_scope_ended(*this);
   for (auto& [name, p] : gone)
     if (p.restore and p.handlers and mTies.contains(name)) put_back(name, p);
   for (const auto& name : named)
@@ -1074,6 +1122,10 @@ void ParamTable::rebind_refs() {
 
 void ParamTable::note_assigned(strv name) {
   if (name == "PATH" or name == "path") ++mPathGen;
+  if (mLocaleSetters and locale_param(name)) {
+    if (mLocalePending.empty()) snapshot_locale_environment();
+    mLocalePending.emplace_back(name);
+  }
   if (mShared.empty()) return;
   mEnvPinned.erase(str(name));
   auto group = mShared.find(str(name));
@@ -1084,6 +1136,40 @@ void ParamTable::note_assigned(strv name) {
     if (other == name) continue;
     auto p = lookup(other);
     if (p and p->get().is_exported() and p->get().is_set()) mEnvPinned.try_emplace(other, value);
+  }
+}
+
+void ParamTable::flush_locale() {
+  if (mLocalePending.empty()) return;
+  for (const auto& name : s::exchange(mLocalePending, {}))
+    if (locale_setter(name)) locale_assigned(*this, name);
+}
+
+bool ParamTable::locale_setter(strv name) {
+  auto p = lookup_noget(name);
+  return not p or locale_setter_of(p->get());
+}
+
+bool ParamTable::locale_setter_of(const Param& p) const noexcept {
+  // A function's local made hidden (`local -h LANG`, or under a global
+  // `typeset -h LANG`) is a plain parameter with no setter, as zsh's
+  // typeset_single makes it.  A prefix assignment's is whatever it
+  // shadows: the special, or such a local.
+  if (p.scope == 0 or (p.flags & PM_ZSH_SPECIAL)) return true;
+  if (not in_prefix_scope(p)) return false;
+  for (int j = scope_of(p) - 1; j >= 0; --j) {
+    const auto& scope = mScopes[static_cast<s::size_t>(j)];
+    if (auto it = scope.find(p.name); it != scope.end()) return locale_setter_of(it->second);
+  }
+  return true;
+}
+
+void ParamTable::snapshot_locale_environment() {
+  auto vars = locale_variables();
+  for (s::size_t k = 0; k < LOCALE_VARIABLES; ++k) {
+    auto p = lookup_noget(vars[k]);
+    mLocaleEnv[k] = p and p->get().is_set() and p->get().is_exported()
+                  ? opt<str>{p->get().scalar()} : s::nullopt;
   }
 }
 
@@ -1107,7 +1193,7 @@ vec<str> ParamTable::make_envp() const {
       env.push_back(p.name + "=" + p.scalar(cbases, ozero));
   }, [](const Param& p) {
     // A tie's scalar follows its array (`unset fpath` unsets $FPATH).
-    if (not p.is_exported()) return false;
+    if (not p.is_exported() or (p.flags & PM_NO_ENV)) return false;
     return p.handlers and p.handlers->tied_set ? p.handlers->tied_set() : p.is_set();
   });
   return env;
@@ -1148,6 +1234,10 @@ str param_type_text(const Param& p) {
   if (p.flags & PM_HIDEVAL)                t += "-hideval";
   if (p.flags & (PM_SPECIAL | PM_PRIVATE)) t += "-special";
   return t;
+}
+
+bool ParamTable::all_export() const noexcept {
+  return opts and opts->get(OPT_ALLEXPORT);
 }
 
 bool ParamTable::tracks_named_dir(const Param& p) const noexcept {

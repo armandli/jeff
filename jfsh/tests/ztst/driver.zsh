@@ -137,13 +137,11 @@ exec {ZTST_fd}>&1
 exec {ZTST_input}<&3 3<&-
 exec {ZTST_output}>&4 4>&-
 
-# $(<file) for the driver's own reads, through /bin/cat: jfsh runs
-# $READNULLCMD for $(<file) (as for `<file' alone, where zsh reads the file
-# itself), which a test setting READNULLCMD (E01options) would otherwise
-# turn on the driver.  Like $(<file) it keeps NULs and drops the trailing
-# newlines.
+# $(<file) for the driver's own reads, as ztst.zsh has them: the shell
+# reads the file itself (no $READNULLCMD, which a test may set), keeping
+# NULs and dropping the trailing newlines.
 ZTST_slurp() {
-  eval "$1=\$(/bin/cat -- \$2)"
+  eval "$1=\$(<\$2)"
 }
 
 ZTST_execchunk() {

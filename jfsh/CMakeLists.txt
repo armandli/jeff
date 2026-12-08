@@ -36,6 +36,7 @@ add_library(jfsh_core STATIC
   src/core/warn.cpp
   src/core/sort.cpp
   src/core/utf8.cpp
+  src/core/locale.cpp
 )
 target_include_directories(jfsh_core PUBLIC include)
 target_link_libraries(jfsh_core PUBLIC jfsh_compiler_options Threads::Threads)

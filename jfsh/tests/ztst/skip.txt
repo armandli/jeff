@@ -42,7 +42,6 @@ A02alias.ztst | unalias -as | M20: aliases — output differs
 A02alias.ztst | printing invalid aliases warns | M20: aliases — output differs
 A02alias.ztst | ALIAS_FUNC_DEF off by default. | M20: aliases — exit status differs
 A02alias.ztst | type -w of alias -g | M20: aliases — output differs
-A03quoting.ztst | Yes RC_QUOTES with single quotes | M20: unsupported — RC_QUOTES
 A04redirect.ztst | Here-documents don't perform shell expansion on the initial word | M20: redirection and here-documents — output differs
 A04redirect.ztst | Here-documents do perform $'...' expansion on the initial word | M20: redirection and here-documents — output differs
 A04redirect.ztst | Line continuation in here-document with unquoted delimiter | M20: redirection and here-documents — output differs
@@ -52,7 +51,6 @@ A04redirect.ztst | '>&-' redirection | M20: redirection and here-documents — e
 A04redirect.ztst | '>&-' with attempt to use closed fd | M20: redirection and here-documents — exit status differs
 A04redirect.ztst | read multio input | M20: redirection and here-documents — output differs
 A04redirect.ztst | read multio input with pipe | M20: redirection and here-documents — output differs
-A04redirect.ztst | null redir in $(...) with NULLCMD unset | M20: $(<file) runs $READNULLCMD (zsh reads the file itself)
 A04redirect.ztst | failed exec redir, no POSIX_BUILTINS | M20: redirection and here-documents — error output differs
 A04redirect.ztst | failed exec redir, POSIX_BUILTINS | M20: redirection and here-documents — error output differs
 A04redirect.ztst | failed special builtin redir, POSIX_BUILTINS | M20: redirection and here-documents — error output differs
@@ -81,8 +79,6 @@ B02typeset.ztst | Simple local declarations | M20: typeset — output differs
 B02typeset.ztst | Equivalence of local and typeset in functions | M20: typeset — output differs
 B02typeset.ztst | Basic equivalence of declare and typeset | M20: typeset — output differs
 B02typeset.ztst | Tied parameters and uniquified arrays with NUL-character as separator | M20: typeset — output differs
-B02typeset.ztst | Stress test: all parameters are local and unset, using -m | M20: typeset +g -m under NO_GLOB lists instead of making locals, so unset -m clears the globals and the shell is lost
-B02typeset.ztst | Parameter hiding and tagging, printing types and values | M20: typeset — the shell dies or loses its state
 B02typeset.ztst | Upper case conversion, does not apply to values used internally | M20: typeset — output differs
 B02typeset.ztst | Lower case conversion, does not apply to values used internally | M20: typeset — output differs
 B02typeset.ztst | readonly with POSIX_BUILTINS | M20: typeset — exit status differs
@@ -172,13 +168,15 @@ D06subscript.ztst | Associative array keys with double quotes | M20: subscripts 
 D06subscript.ztst | More keys with double quotes, used in assignment-expansion | M20: subscripts — output differs
 D06subscript.ztst | Keys with double quotes and the (P) expansion flag | M20: subscripts — output differs
 D06subscript.ztst | Commas inside parentheses do not confuse subscripts | M20: subscripts — exit status differs
-D07multibyte.ztst | * | M20: LANG and LC_* assignments don't call setlocale, so the test finds no UTF-8 locale and skips itself (zsh runs and passes it)
+D07multibyte.ztst | POSIX_IDENTIFIERS option | M20: unsupported — identifiers with multibyte letters (`hähä=3`, `$hähä` without POSIX_IDENTIFIERS): command not found, and the shell exits
+D07multibyte.ztst | error handling in Unicode quoting | M20: `$'\u00e9'` after LC_ALL=C gives é where zsh fails with "character not in range" (the $'é' item of the plan)
+D07multibyte.ztst | Invalid characters in pattern matching | M20: patterns — a byte that starts no character (\xcc) matches the character of its code point in a bracket ([\ucc])
+D07multibyte.ztst | Testing incomplete and invalid multibyte character components | M20: unsupported — the [[:INCOMPLETE:]] and [[:INVALID:]] classes
 D08cmdsubst.ztst | Handling of backslash double quote in parenthesised substitutions | M20: command substitution — output differs
 D08cmdsubst.ztst | Parsing of command substitution with unmatched parentheses: case, basic | M20: command substitution — exit status differs
 D08cmdsubst.ztst | Parsing of command substitution with unmatched parentheses: case with quotes | M20: command substitution — output differs
 D08cmdsubst.ztst | Parsing of command substitution with ummatched parentheses: with frills | M20: command substitution — exit status differs
 D08cmdsubst.ztst | Alias expansion needed in parsing substitutions | M20: command substitution — exit status differs
-E01options.ztst | ALL_EXPORT option | M20: ALL_EXPORT doesn't export (${(t)} shows scalar)
 E01options.ztst | BRACE_CCL option starting from NUL | M20: options — output differs
 E01options.ztst | NO_EXEC does recognize bad substitution syntax | M20: options — exit status differs
 E01options.ztst | KSH_TYPESET option | M20: options — output differs
@@ -188,7 +186,6 @@ E01options.ztst | Fix for race with input multios | M20: options — output diff
 E01options.ztst | PATH_DIRS option | M20: options — output differs
 E01options.ztst | PRINT_EXIT_VALUE option | M20: options — error output differs
 E01options.ztst | PRINT_EXIT_VALUE option for anonymous function | M20: options — error output differs
-E01options.ztst | RC_QUOTES option | M20: unsupported — RC_QUOTES
 E01options.ztst | RESTRICTED option | M20: options — output differs
 E01options.ztst | WARN_CREATE_GLOBAL option | M20: options — error output differs
 E01options.ztst | WARN_NESTED_VAR option | M20: options — error output differs
@@ -203,7 +200,6 @@ E02xtrace.ztst | a function that redefines itself preserves tracing | platform: 
 E02xtrace.ztst | define traced function: anonymous function | M20: xtrace — error output differs
 E02xtrace.ztst | define traced function: named function | M20: xtrace — output differs
 E02xtrace.ztst | define traced function: parse test | M20: xtrace — error output differs
-E03posix.ztst | Parameter hiding and tagging, printing types and values | M20: typeset -h -m makes no locals, so unset -m clears the globals and the shell is lost
 E03posix.ztst | (i) and (I) return nothing for empty array | M20: POSIX emulation — output differs
 E03posix.ztst | KSH_TYPESET option | M20: POSIX emulation — output differs
 E03posix.ztst | All identifiers are variable references in POSIX arithmetic | M20: POSIX emulation — output differs
@@ -211,7 +207,6 @@ P01privileged.ztst | * | self-skip: needs root (or ZSH_TEST_UNPRIVILEGED_UID/GID
 V01zmodload.ztst | * | harness: needs a zsh build tree (config.modules and the Src/*.mdd files); zsh 5.9 fails it here too
 V04features.ztst | Unhidden readonly special can't be assigned to when made local | M20: module features — exit status differs
 V06parameter.ztst | Function tracing | platform: zsh 5.9 fails it here too (module_path=(./Modules) in a build-tree test)
-V07pcre.ztst | * | M20: LANG and LC_* assignments don't call setlocale, so the test finds no UTF-8 locale and skips itself (zsh runs and passes it)
 V09datetime.ztst | alternate format extensions | self-skip: zsh 5.9 skips it here too (macOS strftime lacks the extensions)
 V09datetime.ztst | various extensions | self-skip: zsh 5.9 skips it here too (macOS strftime lacks the extensions)
 V10private.ztst | nested scope with different type, correctly restored | M20: zsh/param/private — output differs
@@ -282,9 +277,6 @@ X02zlevi.ztst | all word with existing selection and mark before cursor | M20: v
 X02zlevi.ztst | in word with existing selection and cursor before mark | M20: vi mode (comptest under zpty) — output differs
 X02zlevi.ztst | in word with existing selection and mark before cursor | M20: vi mode (comptest under zpty) — output differs
 X02zlevi.ztst | in argument for different arguments | M20: vi mode (comptest under zpty) — output differs
-X02zlevi.ztst | word motion with multibyte characters | M20: LANG and LC_* assignments don't call setlocale, so the test finds no UTF-8 locale and skips itself (zsh runs and passes it)
-X03zlebindkey.ztst | in multibyte mode all bytes with bit 7 set start self-insert | M20: LANG and LC_* assignments don't call setlocale, so the test finds no UTF-8 locale and skips itself (zsh runs and passes it)
-X03zlebindkey.ztst | bindkey -s multibyte characters | M20: LANG and LC_* assignments don't call setlocale, so the test finds no UTF-8 locale and skips itself (zsh runs and passes it)
 X04zlehighlight.ztst | region highlight - standout overlapping on other region_highlight entry | M20: region_highlight under zpty — jfsh -fiV +Z draws ZLE output from the start
 X04zlehighlight.ztst | basic region_highlight with 8 colors | M20: region_highlight under zpty — jfsh -fiV +Z draws ZLE output from the start
 X04zlehighlight.ztst | region_highlight memo information round trips | M20: region_highlight under zpty — jfsh -fiV +Z draws ZLE output from the start
@@ -317,7 +309,6 @@ Y01completion.ztst | extra-verbose shows parameter values | M20: completion (com
 Y01completion.ztst | extra-verbose doesn't show special or hidden parameter values | M20: completion (comptest under zpty) — output differs
 Y01completion.ztst | parameter values not shown without extra-verbose | M20: completion (comptest under zpty) — output differs
 Y01completion.ztst |  menu select=long-list starts menu selection for list widgets | M20: completion (comptest under zpty) — output differs
-Y01completion.ztst | remove multibyte character from a prefix | M20: LANG and LC_* assignments don't call setlocale, so the test finds no UTF-8 locale and skips itself (zsh runs and passes it)
 Y02compmatch.ztst | Match Error for "z:" | M20: completion matching (comptest under zpty) — output differs
 Y02compmatch.ztst | Match Error for "m:" | M20: completion matching (comptest under zpty) — output differs
 Y02compmatch.ztst | Match Error for "M:" | M20: completion matching (comptest under zpty) — output differs

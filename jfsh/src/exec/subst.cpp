@@ -41,6 +41,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cwctype>
+#include <fcntl.h>
 #include <pwd.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -60,6 +61,7 @@
 #include <jfsh/glob/glob.h>
 #include <jfsh/lexer/input.h>
 #include <jfsh/lexer/lexer.h>
+#include <jfsh/modules/support.h>
 
 // TODO(subst/param): still missing from ${…}: the (g), (S), (B)/(E)/(N)
 //   match-position flags, and subscript flags on the left of an
@@ -90,11 +92,14 @@ ShellError subst_error(str msg) {
                     "process substitution " + str(text) + " cannot be used here"};
 }
 
+// ASCII only, whatever the locale says of other bytes (zsh's typtab).
 bool is_name_start(char c) noexcept {
-  return s::isalpha(static_cast<unsigned char>(c)) or c == '_';
+  return (s::isalpha(static_cast<unsigned char>(c)) and static_cast<unsigned char>(c) < 0x80)
+      or c == '_';
 }
 bool is_name_char(char c) noexcept {
-  return s::isalnum(static_cast<unsigned char>(c)) or c == '_';
+  return (s::isalnum(static_cast<unsigned char>(c)) and static_cast<unsigned char>(c) < 0x80)
+      or c == '_';
 }
 bool is_special_param(char c) noexcept {
   return strv("?$!#-@*0").find(c) != strv::npos;
@@ -332,11 +337,11 @@ str quote_backslash(strv s, bool mb) {
   return out;
 }
 
-// (qq).
-str quote_single(strv s) {
+// (qq); under RC_QUOTES a quote is `''` (zsh's quotestring).
+str quote_single(strv s, bool rc_quotes) {
   str out = "'";
   for (char c : s) {
-    if (c == '\'') out += "'\\''";
+    if (c == '\'') out += rc_quotes ? "''" : "'\\''";
     else           out += c;
   }
   return out + "'";
@@ -788,10 +793,25 @@ struct ParamFlags {
 
 constexpr s::size_t NONE = static_cast<s::size_t>(-1);
 
+// The delimiter of a flag's argument at f[k]: one character, a multibyte
+// one whole in a multibyte locale (zsh's get_strarg).
+strv delimiter_at(strv f, s::size_t k) {
+  s::size_t len = 1;
+  if (MB_CUR_MAX > 1 and static_cast<unsigned char>(f[k]) >= 0x80) (void)utf8_decode(f, k, len);
+  return f.substr(k, len);
+}
+
 // Reads the delimited argument that starts at f[i + 1] (`:arg:`, `<arg>`,
-// `(arg)`…), leaving `i` on the closing delimiter.
+// `(arg)`…), leaving `i` on (the last byte of) the closing delimiter.
 opt<str> read_delimited(strv f, s::size_t& i) {
   if (i + 1 >= f.size()) return s::nullopt;
+  if (strv mb = delimiter_at(f, i + 1); mb.size() > 1) {
+    auto e = f.find(mb, i + 1 + mb.size());
+    if (e == strv::npos) return s::nullopt;
+    str arg(f.substr(i + 1 + mb.size(), e - i - 1 - mb.size()));
+    i = e + mb.size() - 1;
+    return arg;
+  }
   char open = f[++i];
   char close = open == '(' ? ')' : open == '[' ? ']' : open == '{' ? '}'
              : open == '<' ? '>' : open;
@@ -1644,14 +1664,80 @@ struct Scan {
 
   // `prog`: `src` parsed already (a backquote's).
   Result<void> command_output(strv src, bool dq, const ProgRef& prog = nullptr) {
+    auto file = read_redirected(src, prog);
+    if (not file) return s::unexpected(file.error());
+    if (*file) return put_output(**file, dq);
     auto out = run_command(src, prog);
     if (not out) return s::unexpected(out.error());
+    return put_output(*out, dq);
+  }
+
+  // The output of a command substitution, as its context takes it.
+  Result<void> put_output(str& out, bool dq) {
     if (dq or mode != Mode::Word) {
-      put(*out, true);
+      put(out, true);
       return {};
     }
-    splice_split(*out, not opts().get(OPT_GLOBSUBST));
+    splice_split(out, not opts().get(OPT_GLOBSUBST));
     return {};
+  }
+
+  // `$(<file)`: the file's text, read by the shell itself with no command
+  // run (zsh's getoutput and simple_redir_name); nothing when `src` is
+  // any other command.  An error opening the file is a warning, with
+  // status 1, and the substitution is empty.  (Not inlined: its buffer
+  // would be in the frame of each nested substitution.)
+  [[gnu::noinline]] Result<opt<str>> read_redirected(strv src, const ProgRef& given) {
+    // (What can't be it is run without a parse here: no `<` first.)
+    s::size_t at = src.find_first_not_of(" \t\n");
+    if (at != strv::npos and src[at] == '0') ++at;
+    if (at >= src.size() or src[at] != '<' or at + 1 == src.size()
+        or strv("<>(&").find(src[at + 1]) != strv::npos)
+      return opt<str>{};
+    ProgRef prog = given;
+    if (not prog) {
+      auto parsed = ex.exec().parse_string(src, static_cast<int>(ctx().lineno));
+      if (not parsed) return opt<str>{};   // the subshell reports it
+      prog = *parsed;
+    }
+    // A list, a sublist and a pipeline of one command, `<word` alone:
+    // list* WC_END with one list.
+    const auto& pc = prog->prog;
+    if (pc.size() < 7 or wc_code(pc[0]) != WC_LIST or not (wc_list_flags(pc[0]) & WC_LIST_END)
+        or wc_code(pc[1]) != WC_SUBLIST
+        or (wc_sublist_flags(pc[1]) & ~WC_SUBLIST_SIMPLE) != WC_SUBLIST_END
+        or wc_code(pc[2]) != WC_PIPE or wc_pipe_count(pc[2]) != 1
+        or wc_code(pc[3]) != WC_REDIR or wc_redir_type(pc[3]) != REDIR_READ
+        or wc_redir_varid(pc[3]) or (wc_redir_has_fd(pc[3]) and wc_redir_fd(pc[3]) != 0)
+        or wc_code(pc[4]) != WC_STRING or wc_code(pc[5]) != WC_SIMPLE or wc_data(pc[5]) != 0)
+      return opt<str>{};
+    auto name = ex.scalar(prog->strs[wc_data(pc[4])]);
+    if (not name) return s::unexpected(name.error());
+    int fd = ::open(name->c_str(), O_RDONLY | O_NOCTTY | O_CLOEXEC);
+    if (fd < 0) {
+      zwarn(errno_text(errno) + ": " + *name);
+      ctx().last_exit = 1;
+      ex.note_subst_status(1);
+      return opt<str>{str{}};
+    }
+    str out;
+    char buf[4096];
+    int err = 0;
+    for (;;) {
+      ssize_t r = ::read(fd, buf, sizeof buf);
+      if (r < 0 and errno == EINTR) continue;
+      if (r < 0) err = errno;
+      if (r <= 0) break;
+      out.append(buf, static_cast<s::size_t>(r));
+    }
+    ::close(fd);
+    if (err) {
+      zwarn("error when reading " + *name + ": " + errno_text(err));
+      ctx().last_exit = 1;
+    }
+    ex.note_subst_status(err ? 1 : 0);
+    while (not out.empty() and out.back() == '\n') out.pop_back();
+    return opt<str>{s::move(out)};
   }
 
   // Runs `src` in a subshell and returns its output without trailing
@@ -2060,9 +2146,14 @@ struct Scan {
   // The `)` that ends the flags opened at t[open]: as zsh's flag parser,
   // the delimited arguments of (j) (s) (l) (r) are skipped whole, so a
   // quote or parenthesis in one is just text: ${(s:):)x}, "${(j:':)a}".
-  static s::size_t flags_end(strv t, s::size_t open) {
+  // (Not inlined: its frame would be in each nested ${…}'s.)
+  [[gnu::noinline]] static s::size_t flags_end(strv t, s::size_t open) {
     auto skip_arg = [&](s::size_t k) -> s::size_t {   // k at the opening delimiter
       if (k >= t.size()) return strv::npos;
+      if (strv mb = delimiter_at(t, k); mb.size() > 1) {
+        auto e = t.find(mb, k + mb.size());
+        return e == strv::npos ? e : e + mb.size() - 1;
+      }
       char o = t[k];
       char c = o == '(' ? ')' : o == '[' ? ']' : o == '{' ? '}' : o == '<' ? '>' : o;
       auto e = t.find(c, k + 1);
@@ -2078,9 +2169,9 @@ struct Scan {
         // A width, then optional fill and once arguments with the same
         // delimiter.
         if (k + 1 >= t.size()) return strv::npos;
-        char o = t[k + 1];
+        strv o = delimiter_at(t, k + 1);
         k = skip_arg(k + 1);
-        for (int more = 0; more < 2 and k != strv::npos and k + 1 < t.size() and t[k + 1] == o; ++more)
+        for (int more = 0; more < 2 and k != strv::npos and t.substr(k + 1).starts_with(o); ++more)
           k = skip_arg(k + 1);
         if (k == strv::npos) return k;
       }
@@ -2115,13 +2206,13 @@ struct Scan {
       };
       // (l:n::fill::once:): the optional arguments repeat the delimiter.
       auto padding = [&](ParamFlags::Pad& p) -> Result<void> {
+        strv open = i + 1 < f.size() ? delimiter_at(f, i + 1) : strv{};
         auto w = delimited();
         if (not w) return s::unexpected(w.error());
         p.on = true;
         p.width = *w;
-        char open = f[i - w->size() - 1];
         for (str* arg : {&p.fill, &p.once}) {
-          if (i + 1 >= f.size() or f[i + 1] != open) break;
+          if (not f.substr(i + 1).starts_with(open)) break;
           auto a = delimited();
           if (not a) return s::unexpected(a.error());
           *arg = *a;
@@ -5806,7 +5897,10 @@ struct Scan {
     }
     else if (fl.quote == 1)
       each_but_nul([&](const str& s) { return s.empty() ? str("''") : quote_backslash(s, mb); });
-    else if (fl.quote == 2) each(v, [](const str& s) { return quote_single(s); });
+    else if (fl.quote == 2) {
+      bool rc = opts().get(OPT_RCQUOTES);
+      each(v, [&](const str& s) { return quote_single(s, rc); });
+    }
     else if (fl.quote == 3) each(v, [](const str& s) { return quote_double(s); });
     else if (fl.quote >= 4) each(v, [&](const str& s) { return quote_dollar(s, mb); });
 

@@ -136,11 +136,11 @@ str param(jfsh::ParamTable& params, s::string_view name) {
 }  // namespace
 
 int main(int argc, char* argv[]) {
-  // The line editor measures characters with wcwidth(); sorting follows
-  // the locale's collation, as zsh's does.
-  std::setlocale(LC_CTYPE, "");
-  // Globs and ${(o)a} sort by the locale's collation, as in zsh.
-  std::setlocale(LC_COLLATE, "");
+  // The locale from the environment, as zsh's: the line editor measures
+  // characters with wcwidth(), globs and ${(o)a} sort by its collation.
+  // Numbers are formatted and read in the C locale (core/locale.h).
+  std::setlocale(LC_ALL, "");
+  std::setlocale(LC_NUMERIC, "C");
   auto parsed = jfsh::parse_invocation(vec<str>(argv, argv + argc));
   if (not parsed) {
     s::fprintf(stderr, "%s\n", parsed.error().message.c_str());
@@ -197,6 +197,8 @@ int main(int argc, char* argv[]) {
   // `+p` gives the IDs up, as unsetting it does.
   if (set_id and not opts.get(jfsh::OPT_PRIVILEGED)) (void)jfsh::drop_privileges();
 
+  // (The locale they give is set: zsh runs no setter for them.)
+  params.locale_setters(false);
   for (char** ep = environ; ep and *ep; ++ep) {
     str env(*ep);
     auto eq = env.find('=');
@@ -204,6 +206,7 @@ int main(int argc, char* argv[]) {
     params.assign(env.substr(0, eq), env.substr(eq + 1),
                   jfsh::PM_SCALAR | jfsh::PM_EXPORTED);
   }
+  params.locale_setters(true);
 
   jfsh::Signals.init(interactive, shell_tty);
   // However main returns, the terminal goes back to the process group that
