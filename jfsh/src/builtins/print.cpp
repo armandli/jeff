@@ -403,7 +403,9 @@ struct Printf {
             bool st = false;
             v = unescape(v, ESC_PRINTF_ARG, st);
             if (st) stop = true;
-          } else if (conv == 'q') {
+          } else if (conv == 'q' and a) {
+            // (No argument left: nothing, not `''`; zsh's quotestring of
+            // a null curarg.)
             v = backslash_quote(v, ctx.opts);
           }
           // Width and precision by hand, in characters, as zsh counts
@@ -504,21 +506,34 @@ str columns(const vec<str>& items, s::size_t ncols, bool across, s::size_t width
   return out;
 }
 
-str expand_tabs(strv s, s::size_t tab, bool all) {
+// With `mb` a character takes the columns it is wide (zsh's zexpandtabs
+// under MULTIBYTE); a byte that starts none takes one.
+str expand_tabs(strv s, s::size_t tab, bool all, bool mb) {
   str out;
   s::size_t col = 0;
   bool leading = true;
-  for (char c : s) {
+  for (s::size_t k = 0; k < s.size();) {
+    char c = s[k];
     if (c == '\t' and (all or leading)) {
       s::size_t n = tab - col % tab;
       out += str(n, ' ');
       col += n;
+      ++k;
       continue;
     }
     if (c != '\t' and c != ' ') leading = false;
-    if (c == '\n') { col = 0; leading = true; }
-    else ++col;
-    out += c;
+    s::size_t len = 1;
+    if (c == '\n') {
+      col = 0;
+      leading = true;
+    } else if (mb and static_cast<unsigned char>(c) >= 0x80) {
+      char32_t wc = utf8_decode(s, k, len);
+      col += len > 1 ? static_cast<s::size_t>(s::max(char_width(wc), 0)) : 1;
+    } else {
+      ++col;
+    }
+    out += s.substr(k, len);
+    k += len;
   }
   return out;
 }
@@ -706,7 +721,7 @@ int builtin_print(vec<str>& args, ExecContext& ctx) {
       long n = s::strtol(t->c_str(), &end, 10);
       if (t->empty() or *end != '\0' or n <= 0)
         return builtin_error(cmd, "positive integer expected after -x: " + *t);
-      out = expand_tabs(out, static_cast<s::size_t>(n), x == 'X');
+      out = expand_tabs(out, static_cast<s::size_t>(n), x == 'X', ctx.opts.multibyte());
     }
   if (auto* v = o.arg('v')) return assign(*v, s::move(out));
   return emit(cmd, fd, out);

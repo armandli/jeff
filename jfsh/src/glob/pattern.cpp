@@ -47,6 +47,7 @@
 #include <utility>
 
 #include <jfsh/core/aliases.h>
+#include <jfsh/core/options.h>
 #include <jfsh/core/stack.h>
 #include <jfsh/core/utf8.h>
 
@@ -93,6 +94,9 @@ bool in_shell_chars(strv name, strv dflt, char32_t c) {
 // zsh's IIDENT, ISEP, IWORD (wcsitype) and iwsep; `c` is a code point.
 int is_ident(int c) {
   if (c < 0x80) return s::isalnum(c) or c == '_';
+  // POSIX_IDENTIFIERS: none past ASCII.
+  if (PatternParams and PatternParams->opts and PatternParams->opts->get(OPT_POSIXIDENTIFIERS))
+    return 0;
   return ::iswalnum(static_cast<wint_t>(c));
 }
 int is_ifs(int c) {

@@ -219,6 +219,9 @@ int typeset_one(strv cmd, strv arg, const TypesetAttrs& attrs, ExecContext& ctx)
                and not ctx.params.lookup_local(name);
   auto failures = ctx.params.lookup_failures;
   int rc = typeset_one_param(cmd, arg, attrs, ctx);
+  // A value it wrote, or a local it made, of $LANG or an $LC_*: its
+  // setter runs now (zsh's typeset_single assigns through it).
+  ctx.params.flush_locale();
   if (new_local and ctx.params.lookup_failures != failures and ctx.lookup_failing())
     ctx.params.lookup_failures = failures;
   return rc;
@@ -749,6 +752,18 @@ static int typeset_one_param(strv cmd, strv arg, const TypesetAttrs& attrs,
       }
   }
   p->flags = (p->flags | attrs.on) & ~attrs.off;
+  // ALL_EXPORT: what typeset makes is exported (zsh's createparam), and
+  // what it gives a value (assignstrvalue), +x or not.
+  if (ctx.params.all_export()
+      and (created or (has_value and not p->is_array() and not p->is_hash())))
+    p->flags |= PM_EXPORTED;
+  // One it made with no value isn't in the environment until assigned
+  // (zsh's export_param); a later typeset of it puts it there.  (Not a
+  // special's.  A tie's scalar until its array is assigned: set_array.)
+  if (created and not has_value and p->is_exported() and not p->handlers)
+    p->flags |= PM_NO_ENV;
+  else
+    p->flags &= ~PM_NO_ENV;
   // -L/-R/-Z N set the width; a new parameter without N has none until a
   // value gives it its length (zsh's typeset_setwidth, assignstrvalue).
   if (attrs.on & PM_PADDED) {
@@ -1041,7 +1056,10 @@ int typeset_tie(strv cmd, const vec<str>& names, const TypesetAttrs& attrs, Exec
   auto p = ctx.params.lookup_raw(scalar);
   if (not p) return 1;
   ctx.params.tie(p->get(), array, sep);
-  if (eq != str::npos) p->get().handlers->set_scalar(names[0].substr(eq + 1));
+  if (eq != str::npos) {
+    p->get().handlers->set_scalar(names[0].substr(eq + 1));
+    p->get().flags &= ~PM_NO_ENV;
+  }
   if (attrs.on & PM_READONLY) {
     p->get().flags |= PM_READONLY;
     if (auto a = ctx.params.lookup_raw(array)) a->get().flags |= PM_READONLY;
@@ -1272,21 +1290,54 @@ int typeset_common(vec<str>& args, ExecContext& ctx, strv implied) {
       return builtin_error(cmd, "-m not allowed with -n");
     }
   }
-  // `typeset -m -x 'a*'`: the attributes go to every parameter that
-  // matches.
-  if (attrs.pattern and not attrs.print and plus.empty() and not names.empty()
-      and (attrs.on or attrs.off or attrs.type)) {
-    int rc = 0;
-    for (const auto& pat : names) {
-      auto cp = CompiledPattern::compile(pat);
-      vec<str> matched;
-      ctx.params.for_each([&](const Param& p) {
-        if (p.is_set() and cp.matches(p.name)) matched.push_back(p.name);
-      });
-      for (const auto& n : matched)
-        if (typeset_one(cmd, n, attrs, ctx) != 0) rc = 1;
+  // -m: each name is a pattern (`pattern=value` too) for the parameters
+  // set that match it, which typeset then takes as if each were named
+  // (zsh's bin_typeset and typeset_single): `typeset -m -x 'a*'`, or
+  // `typeset +g -m 'a*'` making a local of each in a function.  With no
+  // attribute, value or local to make they are shown (with -g not), as
+  // `+m` lists their names (with +g none).  A
+  // pattern that doesn't compile is a warning and status 1, the others
+  // go on.
+  int pattern_rc = 0;
+  if (attrs.pattern and not attrs.print and not names.empty()) {
+    vec<str> good;
+    for (auto& name : names) {
+      str pat = name.substr(0, name.find('='));
+      if (CompiledPattern::compile(pat).bad()) {
+        zwarnnamf(cmd, "bad pattern : %s", pat.c_str());
+        pattern_rc = 1;
+      } else {
+        good.push_back(s::move(name));
+      }
     }
-    return rc;
+    names = s::move(good);
+    if (names.empty()) return pattern_rc;
+    bool values = s::any_of(names.begin(), names.end(),
+                            [](const str& n) { return n.find('=') != str::npos; });
+    bool plus_m  = plus.find('m') != str::npos;
+    bool minus_g = given.find('g') != str::npos and not plus_g;
+    // zsh's PM_LOCAL for -m: +g, or no -g under NO_GLOBAL_EXPORT.
+    bool local  = plus_g or (not minus_g and not ctx.opts.get(OPT_GLOBALEXPORT));
+    bool change = attrs.on or attrs.off or attrs.type or attrs.off_array or local or values;
+    if (change and not (plus_m and not values)) {
+      attrs.global = not local;
+      int rc = pattern_rc;
+      for (const auto& name : names) {
+        auto eq = name.find('=');
+        auto cp = CompiledPattern::compile(name.substr(0, eq));
+        str value = eq == str::npos ? str{} : name.substr(eq);
+        vec<str> matched;
+        ctx.params.for_each([&](const Param& p) {
+          if (p.is_set() and cp.matches(p.name)) matched.push_back(p.name);
+        });
+        for (const auto& n : matched)
+          if (typeset_one(cmd, n + value, attrs, ctx) != 0) rc = 1;
+      }
+      return rc;
+    }
+    // (With +g, zsh's scanmatchtable takes PM_LOCAL among the flags to
+    // match, which no parameter keeps: nothing is listed.)
+    if ((minus_g and not plus_m) or (plus_m and local)) return pattern_rc;
   }
   if (names.empty() and attrs.no_list) return 0;
   if (names.empty() or attrs.pattern) {
@@ -1300,7 +1351,7 @@ int typeset_common(vec<str>& args, ExecContext& ctx, strv implied) {
     if (attrs.tie) attrs.on |= PM_TIED;
     // `export -p` lists the exported parameters as `export X=…`; plain
     // `export` lists them as `X=…`.
-    return typeset_list(attrs, names, ctx);
+    return typeset_list(attrs, names, ctx) | pattern_rc;
   }
   if (attrs.tie) return typeset_tie_assign(cmd, names, attrs, ctx);
   if (attrs.off & PM_TIED) {

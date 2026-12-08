@@ -41,6 +41,7 @@ add_executable(jfsh_tests
   prompt_test.cpp
   prompt_themes_test.cpp
   realworld_m20b_test.cpp
+  locale_options_m20c_test.cpp
   signals_test.cpp
   startup_test.cpp
   subst_m13_test.cpp

@@ -60,6 +60,7 @@ inline str slurp(s::FILE* f) {
 
 // A fresh shell state with $PATH exported from the test's environment.
 struct Shell {
+  str         saved_locale{s::setlocale(LC_ALL, nullptr)};
   ParamTable  params;
   OptionState opts;
   JobTable    jobs;
@@ -77,8 +78,11 @@ struct Shell {
     ctx.source_name = ctx.script_name = "jfsh";
   }
   // Traps live in the process-wide Signals: don't let one test's traps
-  // reach the next.
-  ~Shell() { Signals.reset_traps(); }
+  // reach the next.  Nor the locale an assignment to $LANG or $LC_* sets.
+  ~Shell() {
+    Signals.reset_traps();
+    s::setlocale(LC_ALL, saved_locale.c_str());
+  }
 
   // Runs src with fds 1 and 2 captured.  Child processes inherit the
   // redirected fds, so their output is captured too.

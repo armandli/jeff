@@ -9189,13 +9189,16 @@ and zsh's own test suite, both run by `make test-jfsh`.
   for a UTF-8 locale find none and skip themselves where zsh runs and
   passes them: D07multibyte (all 50), V07pcre (all 9), X02zlevi's
   multibyte word motion, X03zlebindkey's two multibyte tests, Y01's
-  multibyte prefix (listed `M20:`).
+  multibyte prefix (listed `M20:`).  Done in 20c (D07 but four, listed).
 - `$(<file)` runs `$READNULLCMD` (zsh reads the file itself; A04 test 39).
+  Done in 20c.
 - ALL_EXPORT doesn't export (E01 test 3); RC_QUOTES isn't supported (`''`
-  stays two quotes, also under eval: A03 test 7, E01 test 67).
+  stays two quotes, also under eval: A03 test 7, E01 test 67).  Done in
+  20c.
 - `typeset +g -m` and `typeset -h -m` under NO_GLOB list the parameters
   instead of making locals, so B02typeset's stress test unsets the
   globals and the shell's state is lost (B02 tests 37-38, E03 test 1).
+  Done in 20c.
 - Unsupported: `functions -M` (C04 tests 7-11, Z02zmathfunc's %prep).
   Done in 20b.
 - An interactive jfsh in a zpty (`-fiV +Z`) draws ZLE (bracketed paste,
@@ -9414,6 +9417,105 @@ but for two listed differences (both prezto's).
   sanitizers, `-Werror`, a ztst calibration run with `--shell zsh`, and
   this corpus with a fetch), benchmarks beyond the start times above, and
   packaging, as in the M20 plan.
+
+**Phase 20c — done** (branch `jfsh-m20c-locale-options`): the first
+classes of 20a's skip list.  zsh's Test/ suite: 1693 of 2110 passing
+(80%), 405 listed, 12 skipping themselves as under zsh (1627 before);
+D07multibyte (46 of 50), V07pcre (9), X02zlevi's and X03zlebindkey's
+multibyte tests, Y01's multibyte prefix, A03 test 7, A04 test 39, B02
+tests 37-38, E01 tests 3 and 67 and E03 test 1 are off the list.  Tests
+`…M20c` in `tests/locale_options_m20c_test.cpp`.
+- `$LANG`, `$LC_ALL` and `$LC_COLLATE`/`CTYPE`/`MESSAGES`/`NUMERIC`/`TIME`
+  set the locale as zsh's setters do (`core/locale.h`, `src/core/
+  locale.cpp`: params.c's setlang, lc_allsetfn, langsetfn, lcsetfn,
+  scanendscope and endparamscope), each as its change is made, with the
+  value then: the parameter table notes an assignment or unset
+  (`note_assigned`) and runs the setter as the operation ends
+  (`flush_locale`; typeset calls it once it has written; a new local is
+  noted once it hides the exported one, as zsh's createparam runs delenv
+  first); at the end of a scope with a local of one (a prefix assignment's
+  too) the setter runs with the value restored, the local gone from the
+  environment, then endparamscope's step (`f() { local
+  LC_CTYPE=en_US.UTF-8 }` leaves UTF-8 with LANG unset, as zsh); within
+  one command too (`LANG=… x=${#y}`, `${LANG::=…}`).  `setlocale(LC_ALL,
+  "")` reads the environment as zsh's is when its setter runs (the
+  exported values before the change: `unset LANG` of an exported LANG
+  keeps its locale, as in zsh).  The environment's own values set no
+  setter at the start.  The shell starts with `setlocale(LC_ALL, "")` (it
+  set only LC_CTYPE and LC_COLLATE); LC_NUMERIC stays C, where jfsh
+  formats and reads numbers (zsh's `printf %f` under a `,` locale prints
+  `1,5`, jfsh `1.5`: a deliberate difference, as before).  The fixture's
+  Shell puts the test process's locale back.  A function's hidden local
+  (`local -h LANG`, or `local LANG` under a global `typeset -h LANG`) is
+  a plain parameter, as zsh's typeset_single makes it: no setter runs as
+  it is made, assigned, unset or ends (`ParamTable::locale_setter`: a
+  local runs it only with PM_ZSH_SPECIAL; a prefix assignment's
+  parameter is special as what it shadows is, so `LANG=C cmd` over a
+  hidden local runs none, made or ended).
+  (LocaleM20c.AssignmentsSetTheLocale, LocaleM20c.FromTheEnvironment)
+- What is multibyte follows: `read -d` takes a multibyte delimiter whole
+  and `read -k N` counts characters; `print -X`/`-x` count columns by
+  character width (zsh's zexpandtabs); the delimiters of `${(r£5££X£)x}`
+  and the other flags' arguments may be multibyte (get_strarg);
+  `[[:IDENT:]]` has no character past ASCII under POSIX_IDENTIFIERS
+  (wcsitype); a byte past ASCII is no letter of a name whatever the
+  locale says (`$\xe9` stays text, as zsh's typtab; macOS's isalpha()
+  takes Latin-1 letters in a UTF-8 locale); `printf %q` with no argument
+  left prints nothing, not `''`.  (`read -d €` of `a\€b€`: jfsh's
+  backslash quotes the whole character, `a€b`; zsh's quotes its first
+  byte and loses its last, `a\342\202b`.  Left as it is.)
+  (LocaleM20c.MultibyteFollowsTheLocale)
+- `$(<file)`, `$(0<file)`: the shell reads the file itself when the
+  substitution is that one redirection alone (zsh's getoutput and
+  simple_redir_name), with no `$READNULLCMD`; the name is expanded as one
+  word; a file it can't open is `no such file or directory: f` and
+  status 1, else the status stays and an assignment's is 0.  The ztst
+  driver's `ZTST_slurp` reads with `$(<file)` again, as ztst.zsh.
+  (CommandSubstM20c.ReadsTheFile)
+- ALL_EXPORT exports what is made (zsh's createparam: arrays and
+  associations get the attribute, the environment only scalars) and what
+  an assignment sets (assignstrvalue), typeset's too, after its `+x`.
+  What typeset makes exported with no value (`typeset -x y`, ALL_EXPORT's
+  `typeset y`, `local -x z`, a tie's scalar until its array is assigned)
+  is in the environment only once assigned or typeset again (PM_NO_ENV;
+  zsh's export_param).  (OptionsM20c.AllExport)
+- RC_QUOTES: `''` inside `'…'` is a `'`, as zsh's lexer reads it, in a
+  word, `${…}`, a case pattern in parentheses, a condition's pattern and
+  so under eval; kept as `'\''` in the word, so `functions` shows
+  `'in'\''fn'` where zsh shows `'in'fn'` (its own output doesn't read
+  back).  A `$(…)`'s text is kept as written (parsed again under the
+  option: its here-documents keep `''`).  `${(qq)x}` quotes a `'` as `''`
+  (zsh's quotestring).  (OptionsM20c.RcQuotes)
+- typeset -m as zsh's bin_typeset: `pattern=value` assigns, each
+  parameter that matches goes through typeset as if named, a local made
+  for each with `+g` (or without `-g` under NO_GLOBAL_EXPORT), with or
+  without `-h`; with nothing to change they are shown, with `-g` not; `+m`
+  lists names (with `+g` none, as zsh's scanmatchtable looks for
+  PM_LOCAL); a pattern that doesn't compile is `bad pattern : [` and
+  status 1, the others go on.  (TypesetM20c.PatternLocals)
+
+**Left after 20c**
+- D07multibyte, listed: identifiers with multibyte letters (`hähä=3`,
+  `$hähä` without POSIX_IDENTIFIERS: the lexer, the parser and the
+  expansion take ASCII names only); `$'é'` after `LC_ALL=C` (with the
+  `$'é'` item above); a byte that starts no character matches the
+  character of its code point in a bracket (`[[ $'\xcc' = [$'\ucc'] ]]`);
+  `[[:INCOMPLETE:]]` and `[[:INVALID:]]`.
+- Under RC_QUOTES zsh's `${x/''''/Q}` matches no `'` (its pattern text,
+  `'` among quotes, is read again); jfsh's does.  With the `functions`
+  difference above.
+- A read-only local of a special in a function (`readonly LANG=C`,
+  `local -r HISTSIZE=1`, `typeset -r TERM=x`) is zsh's "read-only
+  variable" error, which ends the function; jfsh makes it and goes on.
+- Under RC_QUOTES zsh's listings quote a `'` as `''` (quotedzputs:
+  `typeset -p`, `alias`, `set`, an association's keys and values); jfsh's
+  `shell_quote` still writes `'\''` (it reads back the same).  It takes
+  no options: its 50-odd callers would pass RC_QUOTES.
+- Y01completion's tests 3, 5, 6, 9, 17, 20-23 and 25-27 and X02zlevi's
+  test 49 pass under `--run-skipped` here (their reasons are the zpty
+  ones above); not looked at in this phase.
+- The rest of 20a's Left list; CI, benchmarks and packaging, as in the
+  M20 plan.
 
 ### R. System 1 router and LLM agent (jfsh-specific track)
 

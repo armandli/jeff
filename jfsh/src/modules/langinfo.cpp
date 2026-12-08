@@ -36,8 +36,8 @@
 #include <jfsh/exec/executor.h>
 
 // zsh/langinfo: `$langinfo`, nl_langinfo(3) by item name, as zsh's
-// getlanginfo and scanlanginfo.  Each read asks the C library, after
-// bringing its locale up to $LANG / $LC_*, so the value follows them.
+// getlanginfo and scanlanginfo.  Each read asks the C library, whose
+// locale follows $LANG / $LC_* (core/locale.h).
 
 namespace jfsh {
 
@@ -64,25 +64,6 @@ constexpr Item ITEMS[] = {
 str param_text(const ParamTable& params, const char* name) {
   auto p = params.lookup(name);
   return p and p->get().is_set() ? p->get().scalar() : str{};
-}
-
-// The locale zsh's LANG, LC_ALL and LC_* setters leave each category in:
-// a non-empty $LC_ALL, else a non-empty $LC_<category>, else a non-empty
-// $LANG; with none, the category stays as it is.  (LC_NUMERIC is left in
-// the C locale jfsh formats numbers in.)
-void sync_locale(const ParamTable& params) {
-  constexpr s::pair<const char*, int> CATEGORIES[] = {
-    {"LC_COLLATE", LC_COLLATE}, {"LC_CTYPE", LC_CTYPE},
-    {"LC_MESSAGES", LC_MESSAGES}, {"LC_TIME", LC_TIME},
-  };
-  str all = param_text(params, "LC_ALL"), lang = param_text(params, "LANG");
-  for (const auto& [name, category] : CATEGORIES) {
-    str want = not all.empty() ? all : param_text(params, name);
-    if (want.empty()) want = lang;
-    if (want.empty()) continue;
-    const char* now = std::setlocale(category, nullptr);
-    if (not now or want != now) (void)std::setlocale(category, want.c_str());
-  }
 }
 
 // One item.  RADIXCHAR and THOUSEP come from the LC_NUMERIC locale the
@@ -116,14 +97,12 @@ void register_langinfo_module(ModuleManager& mm) {
     p.handlers = s::make_unique<ParamHandlers>();
     ParamTable* params = &ctx.params;
     p.handlers->get_hash = [params] {
-      sync_locale(*params);
       umap<str, str> h;
       for (const auto& e : ITEMS)
         if (const char* v = item_text(*params, e.code)) h[e.name] = v;
       return h;
     };
     p.handlers->get_elem = [params](const str& key) -> opt<str> {
-      sync_locale(*params);
       for (const auto& e : ITEMS)
         if (key == e.name)
           if (const char* v = item_text(*params, e.code)) return str(v);

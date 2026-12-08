@@ -9,6 +9,7 @@
 #include <cctype>
 #include <cstdint>
 
+#include <array>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -20,6 +21,7 @@
 #include <vector>
 
 #include <jfsh/core/aliases.h>
+#include <jfsh/core/locale.h>
 #include <jfsh/core/nameddir.h>
 #include <jfsh/core/types.h>
 
@@ -81,6 +83,10 @@ enum ParamFlags : s::uint32_t {
   // newspecial: the parameter it hides special and not hidden, no -h):
   // it keeps the special's type.  Independent of PM_HIDE, which +h clears.
   PM_ZSH_SPECIAL = 0x1000'0000,
+  // Exported, but not in the environment until a value is assigned: what
+  // typeset -x (or ALL_EXPORT) makes with no value (zsh's export_param
+  // runs only on an assignment, or a later typeset of it).
+  PM_NO_ENV    = 0x2000'0000,
 };
 
 using ParamValue = s::variant<
@@ -210,27 +216,27 @@ struct Param {
 
   void set(str s) noexcept {
     value = s::move(s);
-    flags = (flags & ~(PM_DEFAULTED | PM_INTEGER | PM_FLOAT | PM_ARRAY | PM_HASH))
+    flags = (flags & ~(PM_DEFAULTED | PM_NO_ENV | PM_INTEGER | PM_FLOAT | PM_ARRAY | PM_HASH))
           | PM_SCALAR;
   }
   void set(s::int64_t i) noexcept {
     value = i;
-    flags = (flags & ~(PM_DEFAULTED | PM_SCALAR | PM_FLOAT | PM_ARRAY | PM_HASH))
+    flags = (flags & ~(PM_DEFAULTED | PM_NO_ENV | PM_SCALAR | PM_FLOAT | PM_ARRAY | PM_HASH))
           | PM_INTEGER;
   }
   void set(double f) noexcept {
     value = f;
-    flags = (flags & ~(PM_DEFAULTED | PM_SCALAR | PM_INTEGER | PM_ARRAY | PM_HASH))
+    flags = (flags & ~(PM_DEFAULTED | PM_NO_ENV | PM_SCALAR | PM_INTEGER | PM_ARRAY | PM_HASH))
           | PM_FLOAT;
   }
   void set(vec<str> a) noexcept {
     value = s::move(a);
-    flags = (flags & ~(PM_DEFAULTED | PM_SCALAR | PM_INTEGER | PM_FLOAT | PM_HASH))
+    flags = (flags & ~(PM_DEFAULTED | PM_NO_ENV | PM_SCALAR | PM_INTEGER | PM_FLOAT | PM_HASH))
           | PM_ARRAY;
   }
   void set(umap<str, str> h) noexcept {
     value = s::move(h);
-    flags = (flags & ~(PM_DEFAULTED | PM_SCALAR | PM_INTEGER | PM_FLOAT | PM_ARRAY))
+    flags = (flags & ~(PM_DEFAULTED | PM_NO_ENV | PM_SCALAR | PM_INTEGER | PM_FLOAT | PM_ARRAY))
           | PM_HASH;
   }
 };
@@ -426,6 +432,19 @@ struct ParamTable {
   // that keep its text, so the command hash can be dropped on each, as zsh
   // does.
   s::uint64_t path_generation() const noexcept { return mPathGen; }
+  // Runs the locale's setters (core/locale.h) for the assignments and
+  // unsets of $LANG, $LC_ALL and $LC_* noted (note_assigned) and done
+  // since: the table's own operations end with it, typeset calls it once
+  // it has written a value.
+  void flush_locale();
+  // The exported values of the locale's variables (locale_variables(),
+  // in its order) before the change a setter runs for: zsh's environment
+  // then, which an assignment or unset updates only after it.
+  const s::array<opt<str>, LOCALE_VARIABLES>& locale_environment() const noexcept {
+    return mLocaleEnv;
+  }
+  // Off while the environment is imported: zsh runs no setter for it.
+  void locale_setters(bool on) noexcept { mLocaleSetters = on; }
   // For a caller that stores into a Param itself (typeset): counts the
   // assignment to `name`.
   void note_assigned(strv name);
@@ -467,6 +486,11 @@ struct ParamTable {
   // Whether assigning or unsetting `p` concerns a named directory: one it
   // stands for, or any under AUTO_NAME_DIRS in an interactive shell.
   bool tracks_named_dir(const Param& p) const noexcept;
+  // ALL_EXPORT: what is created or assigned is exported (zsh's
+  // createparam and assignstrvalue).
+  bool all_export() const noexcept;
+  // The attributes a parameter made by an assignment starts with.
+  s::uint32_t new_flags() const noexcept { return all_export() ? +PM_EXPORTED : 0; }
 
 protected:
   // What a reference finds of a name (upscope): `param`, and whether
@@ -508,8 +532,16 @@ protected:
   }
   // pop_scope(): the references bound to the scope that ended.
   void rebind_refs();
+  // Takes locale_environment() from the exported parameters.
+  void snapshot_locale_environment();
+  // Whether what `name` finds runs the locale's setter: not a function's
+  // hidden local of it (zsh's typeset_single makes that a plain one).
+  bool locale_setter(strv name);
 
 private:
+  // locale_setter for the parameter `p`.
+  bool locale_setter_of(const Param& p) const noexcept;
+
   // mScopes[0] = global; mScopes.back() = innermost local
   vec<HashTable<Param>> mScopes;
   vec<int>              mPrefixScopes;   // indexes of prefix scopes, ascending
@@ -518,12 +550,15 @@ private:
   umap<str, s::pair<vec<str>, str>> mShared;   // share_string: name → (group, storage)
   HashTable<Param>*     mCapture = nullptr;
   s::uint64_t           mPathGen = 0;
+  vec<str>              mLocalePending;   // noted, for flush_locale
+  s::array<opt<str>, LOCALE_VARIABLES> mLocaleEnv;   // see locale_environment
   s::uint64_t           mPrivates = 0;   // live PM_PRIVATE parameters
   // References bound to a scope inside their own (zsh's scoperefs): bound
   // again when that scope ends.  Each is (base, scope index, name).
   vec<s::tuple<int, int, str>> mScopeRefs;
   NamedDirs             mNamedDirs;
   int                   mNoRefs = 0;     // NoRefs alive
+  bool                  mLocaleSetters = true;   // see locale_setters
 };
 
 // The type text ${(t)name} and $parameters give: "scalar", "array-local",
