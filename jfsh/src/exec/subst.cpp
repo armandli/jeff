@@ -698,6 +698,7 @@ struct ParamFlags {
   bool tok_join = false, tok_split = false;   // (j), (s) read after (~)
   bool count_c = false;        // (c): length in characters (after flags)
   bool count_w = false;        // (w): ${#…} counts words
+  bool as_name = false;        // read for (P): no padding or case mapping
   bool count_W = false;        // (W): and empty words too
   bool dirabbr = false;        // (D): abbreviate $HOME as ~ in result
   bool match_mode = false;     // (M): invert `:#pat` filter to keep matches
@@ -2008,10 +2009,17 @@ struct Scan {
     } else if (param.is_array()) {
       v.make_array(param.array());
     } else {
-      // typeset -L/-R/-Z pad the value a substitution gives.
+      // typeset -L/-R/-Z pad the value a substitution gives, then -u
+      // and -l map its case (zsh's getstrvalue with VALFLAG_SUBST); the
+      // name ${(P)n} reads is the value as it is.
       bool cbases = opts().get(OPT_CBASES);
-      v.make_scalar(padded_value(param, param.scalar(cbases, opts().get(OPT_OCTALZEROES)),
-                                 opts().multibyte(), cbases));
+      str value = param.scalar(cbases, opts().get(OPT_OCTALZEROES));
+      if (not fl.as_name) {
+        value = padded_value(param, s::move(value), opts().multibyte(), cbases);
+        if (param.flags & (PM_UPPER | PM_LOWER))
+          value = map_case(value, (param.flags & PM_UPPER) ? 'U' : 'L', opts().multibyte());
+      }
+      v.make_scalar(s::move(value));
     }
     return v;
   }
@@ -4839,7 +4847,9 @@ struct Scan {
       if (not rebuilt.empty() and i < name_end and t.substr(i).starts_with("[]"))
         return s::unexpected(subst_error("invalid subscript"));
       if (fl.indirect) {
-        v = get_param(name, ParamFlags{});
+        ParamFlags as_name;
+        as_name.as_name = true;
+        v = get_param(name, as_name);
       } else if (fl.type) {
         v.set = true;
         v.make_scalar(type_of(name));

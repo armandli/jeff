@@ -9215,8 +9215,8 @@ and zsh's own test suite, both run by `make test-jfsh`.
   input multios (36-37).  Done in 20e.
 - print/printf: `%n`, `%b` widths, infinity, `%N$` argument numbers (B03,
   14; done in 20f); typeset output of tied specials, `-T` re-splitting,
-  POSIX `export -p`/`readonly -p` (B02, 20); aliases (A02, 10; done in
-  20f); parameter
+  POSIX `export -p`/`readonly -p` (B02, 20; done in 20g); aliases (A02,
+  10; done in 20f); parameter
   expansion (D04, 25), subscripts (D06, 6), command substitution with
   unmatched parentheses in `case` (D08, 5); xtrace (E02, 6); the other
   options (E01, 19); zsh/param/private scoping (V10, 15); zsh/db/gdbm
@@ -9846,6 +9846,98 @@ BuiltinsM7Review.BuiltinsAsZshC runs in a UTF-8 LC_CTYPE, as zsh did.
   command substitution, xtrace, options, V10/V11, C04 autoload paths,
   V01's module files, the compat corpus's leftovers) and 20c's; CI,
   benchmarks and packaging, as in the M20 plan.
+
+**Phase 20g — done** (branch `jfsh-m20g-typeset`): the typeset class of
+20a's skip list.  zsh's Test/ suite: 1924 of 2110 passing (91%), 174
+listed, 12 skipping themselves (1906 before); B02typeset (79) passes
+whole, and V10private 24 (B02 run again with zsh/param/private loaded)
+is off the list too: 18 fewer.  Tests `TypesetM20g.*` in
+`tests/typeset_m20g_test.cpp`, run with init_shell_params's tied
+specials.
+- `typeset -m`/`+m` list each pattern's parameters in turn (bin_typeset
+  scans the table once a pattern; within one, still sorted, not zsh's
+  hash order).  (TypesetM20g.PatternsListedInTurn)
+- -u and -l keep the value as assigned and map its case where zsh's
+  getstrvalue does with VALFLAG_SUBST: in a substitution, after the -L/-R/-Z
+  padding (map_case, multibyte), and byte by byte in the environment
+  (copyenvstr); typeset -p, ${(P)name}'s name (neither padded nor
+  mapped now) and arithmetic read the value.
+  (TypesetM20g.CaseMappedWhereRead)
+- Ties: a NUL join character prints as `''`; tying again with another
+  join character splits the array joined with it (`typeset -T VAR=a+b
+  var; typeset -T VAR var +` gives `a b`; with a value the old one
+  stays); a scalar of the scope that isn't tied keeps its value, split
+  into the array, and its export but with +x (a read-only one's goes
+  in too, then zsh's zerr); a user's tie finds its array in the scalar's scope or the
+  nearest outside it (`typeset +x -T` of a local is global, so the array
+  is), and that array is unset when the local scalar's scope ends (not
+  a local array of the scope; a local tie keeps the pair entries it
+  replaced, `mTieShadows`, and puts them back at the scope's end, so
+  `typeset -T X x; f() { local -T Y x; }` leaves X and x tied).
+  (TypesetM20g.NulJoinCharacterShownEmpty, TieReSplitWithNewJoinCharacter,
+  TiedScalarKeepsValueAndExport)
+- Tied specials: a function's local of $PATH (or another tied scalar)
+  stays tied (`typeset -T PATH path=(…)`); a local of the array ($path,
+  which has no getter of its own) is a tied special array, empty unless
+  the scalar's local of the scope holds the pair's value, not made
+  unique when created; so `typeset MANPATH; manpath=(/ /); typeset -UT
+  MANPATH manpath` in a function works.  $ZSH_EVAL_CONTEXT and
+  $zsh_eval_context are tied (zsh emulation), `readonly tied …` in +m.
+  (TypesetM20g.TiedSpecialLocals, EvalContextIsTied)
+- A special counts as read-only by design (typeset -p leaves it out) by
+  PM_RO_BY_DESIGN ($PPID now has it) or as a getter with no setter, not
+  for being read-only: `readonly PATH` in sh shows `export -r PATH=/bin`.
+  POSIX `export -p`/`readonly -p` list arrays and associations only with
+  -a or -A, as `NAME=( … )`.  Under POSIX_BUILTINS typeset of a read-only
+  parameter without -r (but export, and a change of type) is zsh's zerr
+  "read-only variable", also `typeset ro` with no options.
+  (TypesetM20g.SpecialMadeReadonlyShown, PosixListingWithArrays,
+  PosixBuiltinsReadonlyRedeclared)
+- `enable -r`/`disable -r` (with -m, and listings, sorted) turn reserved
+  words on and off: the keyword table's, the typeset family's (then a
+  builtin's name, its words split), `[[`, `!`, `{`, `}` and `nocorrect`.
+  The reserved word typeset runs its builtin even when that is disabled,
+  and never a function of its name.  With -m (builtins and functions
+  too) the status is 1 when no pattern matched anything or one doesn't
+  compile ("bad pattern : [", zsh's bin_enable).
+  (TypesetM20g.DisabledReservedWord, DisabledSyntaxWords)
+
+**Left after 20g**
+- 20f's leftovers, above: 20e's (with 20d's), the pending stdout error on
+  reopening fd 1, the backslash-newline in a here-document's delimiter,
+  global aliases on special tokens and `alias x='echo $(x)'`, locale
+  variables in environment order, print -f's other options.
+- Line numbers (`$LINENO`, error messages) after an alias whose text
+  contains a newline are one lower than zsh's (zsh counts the alias
+  text's newlines): `alias nl=$'echo a\necho b'; nl; nonexist` in a
+  script, zsh `:4:`, jfsh `:3:`; same on main (20f review).
+- `typeset() { … }` (the reserved word typeset before `()`) is a parse
+  error in jfsh; zsh defines the function (which the reserved word never
+  runs).
+- Tie lifetimes still differing from zsh (also on main): a nested
+  `typeset +x -T` (`f() { local BAR=a:b; typeset +x -T BAR bar; g;
+  typeset -p bar }; g() { local BAR=c:d; typeset +x -T BAR bar; }`: zsh's
+  bar is unset in f after g, jfsh's `( c d )`); `typeset -T BAR
+  bar=(1); f() { local BAR=a:b; typeset +x -T BAR bar; }; f` (zsh leaves
+  both unset, jfsh the global BAR tied to `( a b )`); `unset -v bar;
+  bar=(n)` in such a function (jfsh keeps `( n )` after it returns, zsh
+  unsets it); `a=(1 2); typeset -T A a` (zsh empties a, jfsh keeps it).
+- -u and -l map the case before a subscript's (i), (I), (r), (R) search
+  the value; zsh searches the value as it is: `typeset -u x=abc; print
+  ${x[(i)B]} ${x[(i)b]} ${x[(I)b]}` zsh `4 2 2`, jfsh `2 4 0` (plain
+  ranges agree).
+- `zsh -f -c 'readonly A=a:b; typeset -T A a'` exits 0, jfsh 1 (as a
+  script file both 1): a zsh quirk.
+- `typeset -m` within one pattern lists sorted, not in zsh's hash table
+  order (Y01 test 24 depends on it).  `local PATH; typeset -U path` in a
+  function: jfsh's local path is `( )`, zsh's `( '' )` (the empty local
+  scalar's value split, one store).  With `env -i`, zsh -f's $path
+  has its built-in default (`/bin /usr/bin /usr/ucb /usr/local/bin`),
+  jfsh's is empty.
+- The rest of 20a's Left list (parameter expansion, subscripts, command
+  substitution, xtrace, options, V10/V11, C04 autoload paths, V01's
+  module files, the compat corpus's leftovers) and 20c's; CI, benchmarks
+  and packaging, as in the M20 plan.
 
 ### R. System 1 router and LLM agent (jfsh-specific track)
 

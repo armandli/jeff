@@ -704,6 +704,11 @@ void Lexer::disable_reserved_word(strv word) {
   if (s::find(words.begin(), words.end(), word) == words.end()) words.emplace_back(word);
 }
 
+void Lexer::enable_reserved_word(strv word) {
+  auto& words = disabled_reserved_words();
+  s::erase(words, word);
+}
+
 bool Lexer::reserved_word_disabled(strv word) noexcept {
   const auto& off = disabled_reserved_words();
   return s::find(off.begin(), off.end(), word) != off.end();
@@ -872,7 +877,7 @@ LexToken Lexer::read_token_raw() {
         mSrc.unget(n);
         // After the command word `!(…)` is one word (a pattern), as in zsh.
         bool group = n == '(' and (mFlags & LEX_ARGPAREN);
-        if (not group and (n == -1 or is_word_break(n)))
+        if (not group and (n == -1 or is_word_break(n)) and not reserved_word_disabled("!"))
           return {TokType::TK_BANG, "!", mSrc.line()};
         return read_word(c);
       }
@@ -882,7 +887,7 @@ LexToken Lexer::read_token_raw() {
       case '}': {
         int n = mSrc.next_char();
         mSrc.unget(n);
-        if (n == -1 or is_word_break(n))
+        if ((n == -1 or is_word_break(n)) and not reserved_word_disabled(c == '{' ? "{" : "}"))
           return c == '{' ? LexToken{TokType::TK_LBRACE, "{", mSrc.line()}
                           : LexToken{TokType::TK_RBRACE, "}", mSrc.line()};
         return read_word(c);
