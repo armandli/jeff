@@ -455,6 +455,28 @@ TEST(OptionsM20j, RmStarWaitInterrupted) {
   EXPECT_TRUE(sf::exists(dir.path / "a"));
 }
 
+// A trap for the ^C runs at the question, before the key is read (M20k,
+// from 20j's review); with the signal trapped the answer stands.
+TEST(OptionsM20j, RmStarWaitTrapRunsAtTheQuestion) {
+  TempDir dir;
+  for (const char* name : {"a", "b"})
+    dir.file(name, "", sf::perms::owner_read | sf::perms::owner_write);
+  Pty sh("/nonexistent/jfsh-test-zdotdir", "+Z");
+  ASSERT_TRUE(sh.expect("% ")) << sh.out;
+  sh.line("cd " + dir.path.string());
+  ASSERT_TRUE(sh.expect("% ")) << sh.out;
+  sh.line("trap 'print TRAPPED' INT; setopt rmstarwait; rm *");
+  ASSERT_TRUE(sh.expect("? (waiting ten seconds)")) << sh.out;
+  sh.send("\x03");
+  ASSERT_TRUE(sh.expect(" [yn]? \aTRAPPED\r\n", Pty::Ms{15000})) << sh.out;
+  sh.send("y");
+  ASSERT_TRUE(sh.expect("y\r\n")) << sh.out;
+  ASSERT_TRUE(sh.expect("% ")) << sh.out;
+  sh.line("print rc=$?");
+  ASSERT_TRUE(sh.expect("rc=0")) << sh.out;
+  EXPECT_FALSE(sf::exists(dir.path / "a"));
+}
+
 // Not in a shell that isn't interactive, nor without the `*` token.
 TEST(OptionsM20j, RmStarNotAskedOtherwise) {
   expect_in_dir("touch a b; rm *; print $? *(N)\n"

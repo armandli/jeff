@@ -766,12 +766,13 @@ MathNum Arith::setmathvar(Entry& e, MathNum v, bool plain) {
         if (param.is_integer() and param.base == 0 and lastbase >= 2) param.base = lastbase;
       };
       // As zsh's setnparam: an array or association.  `=` replaces an
-      // ordinary one with a number; a tied or special array takes the
-      // value as its one element, as does any array with `+=`, `++` …,
+      // ordinary one with a number; a tied, special or private array takes
+      // the value as its one element, as does any array with `+=`, `++` …,
       // which leave an association as it is.
       if (set and (p->get().is_array() or p->get().is_hash())) {
         Param& param = p->get();
-        bool special = param.handlers or (param.flags & PM_TIED);
+        // (A private one is special: zsh's makeprivate.)
+        bool special = param.handlers or (param.flags & (PM_TIED | PM_PRIVATE));
         if (param.is_array() and (special or not plain)) {
           check(params.set_array(name, {format_math(v)}));
           return v;

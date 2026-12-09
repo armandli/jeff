@@ -177,9 +177,10 @@ struct Param {
   bool is_readonly() const noexcept { return flags & PM_READONLY; }
   bool is_array()    const noexcept { return flags & PM_ARRAY; }
   bool is_hash()     const noexcept { return flags & PM_HASH; }
-  // A special that holds no array (zsh refuses an array for it).
+  // A special that holds no array (zsh refuses an array for it); a
+  // private parameter is one too (zsh's makeprivate makes it PM_SPECIAL).
   bool scalar_special() const noexcept {
-    return (flags & PM_SPECIAL) and not (flags & (PM_ARRAY | PM_HASH))
+    return (flags & (PM_SPECIAL | PM_PRIVATE)) and not (flags & (PM_ARRAY | PM_HASH))
        and not (handlers and (handlers->set_array or handlers->set_hash));
   }
   bool is_integer()  const noexcept { return flags & PM_INTEGER; }
@@ -419,7 +420,10 @@ struct ParamTable {
 
   // `filter`, when given, picks the parameters first: the others are
   // neither refreshed nor passed to `fn`.
-  void for_each(func<void(const Param&)> fn, func<bool(const Param&)> filter = {}) const;
+  // `privates`: a caller's private parameters count too (the environment:
+  // zsh keeps an exported private in it while it lives).
+  void for_each(func<void(const Param&)> fn, func<bool(const Param&)> filter = {},
+                bool privates = false) const;
 
   int current_scope() const noexcept {
     return static_cast<int>(mScopes.size()) - 1;
@@ -569,6 +573,9 @@ private:
   bool locale_setter_of(const Param& p) const noexcept;
   // check_warn's work, with an option on.
   void warn_assign(strv name, const char* kind, bool nested);
+  // Records the parameter seen from here as the last writer of `name`
+  // (mEnvOwner).
+  void note_env_owner(strv name);
 
   // mScopes[0] = global; mScopes.back() = innermost local
   vec<HashTable<Param>> mScopes;
@@ -585,6 +592,10 @@ private:
   vec<str>              mLocalePending;   // noted, for flush_locale
   s::array<opt<str>, LOCALE_VARIABLES> mLocaleEnv;   // see locale_environment
   s::uint64_t           mPrivates = 0;   // live PM_PRIVATE parameters
+  // While private parameters live: the scope of the parameter that last
+  // wrote each name (note_assigned), which decides its environment entry
+  // as zsh's one environ entry per name does (make_envp).
+  HashTable<int>        mEnvOwner;
   // References bound to a scope inside their own (zsh's scoperefs): bound
   // again when that scope ends.  Each is (base, scope index, name).
   vec<s::tuple<int, int, str>> mScopeRefs;

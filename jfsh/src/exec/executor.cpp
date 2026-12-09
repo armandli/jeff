@@ -803,8 +803,24 @@ int Executor::exec_simple_command(vec<str>&         args,
       if (a.array) {
         // A special scalar can't take an array: a new local of the name
         // would change its type (zsh's typeset_single).
-        if (auto p = mCtx.params.lookup(a.name); p and p->get().scalar_special() and not a.append) {
+        // (Not a new local -h makes plain: `local -h -a SECONDS=(1 2)`.)
+        auto plain_local = [&] {
+          if (mCtx.func_depth == 0 or args.empty() or mCtx.params.lookup_local(a.name))
+            return false;
+          bool hide = false;
+          for (s::size_t i = 1; i < args.size(); ++i) {
+            const str& o = args[i];
+            if (o.size() < 2 or (o[0] != '-' and o[0] != '+') or o == "--") break;
+            if (o[0] == '-' and o.find('g') != str::npos) return false;
+            if (o.find('h') != str::npos) hide = o[0] == '-';
+          }
+          return hide;
+        };
+        if (auto p = mCtx.params.lookup(a.name);
+            p and p->get().scalar_special() and not a.append and not plain_local()) {
+          // (Not over a private one: zsh's makeprivate made it special.)
           bool local = mCtx.func_depth > 0 and not args.empty()
+                   and not (p->get().flags & PM_PRIVATE)
                    and (args[0] == "local" or not mCtx.params.lookup_local(a.name));
           zwarnnamf(args.empty() ? strv("typeset") : strv(args[0]), "%s: %s",
                     a.name.c_str(), local ? "can't change type of a special parameter"
@@ -4473,6 +4489,9 @@ bool Executor::check_rm_all(str dir) {
   }
   put(" [yn]? ");
   beep();
+  // A trap for a signal that came during the wait runs now, before the key
+  // is read (zsh's queued signals, let go at the question).
+  if (mCtx.signals.has_pending()) handle_signals();
   // zsh's getquery("ny", 1): what was typed ahead goes (noquery's purge),
   // then one key, unechoed.
   termios saved{};
