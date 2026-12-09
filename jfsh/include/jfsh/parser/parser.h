@@ -101,7 +101,7 @@ protected:
   // `opened`: the `{` was taken already (split_open_brace).
   bool par_cursh(bool opened = false);
   bool par_funcdef();
-  bool par_anon_function(bool keyword);
+  bool par_anon_function(bool keyword, WordCode traced = 0);
   bool split_open_brace();
   bool eat_open_brace();
   void split_array_span(strv text, s::size_t open);
@@ -116,7 +116,8 @@ protected:
   // The code from `from` on (redirections only), taken out.
   LeadRedirs take_lead_redirs(s::size_t from);
   void       put_lead_redirs(const LeadRedirs& lead);
-  bool par_funcdef_body(vec<str> names, bool keyword = false, const LeadRedirs* lead = nullptr);
+  bool par_funcdef_body(vec<str> names, bool keyword = false, const LeadRedirs* lead = nullptr,
+                        WordCode traced = 0);
   // `{ list }`, or any single command (`f() echo hi`); after `function`
   // (`keyword`) a list of one sublist or none.  `anon`: the redirections
   // after `}` are the call's; for a named function they become part of
@@ -159,8 +160,10 @@ protected:
   // `do list done`, `{ list }`, `list end` for foreach (`csh`) or under
   // CSH_JUNKIE_LOOPS, or with SHORT_LOOPS a single sublist.
   bool par_loop_body(bool repeat = false, bool csh = false);
-  // One sublist wrapped as a body (`f() cmd`, `for x (a b) cmd`).
+  // One sublist wrapped as a body (`function f cmd`, `for x (a b) cmd`).
   bool par_sublist_body();
+  // One command wrapped as a body (`f() cmd`).
+  bool par_command_body();
   // `for`/`select` after the keyword: names, then the value list.
   bool par_loop_names(vec<str>& names, bool one);
   bool par_for_words(s::size_t head, WordCode op, bool csh = false);

@@ -322,6 +322,9 @@ inline constexpr WordCode WC_FUNCDEF_ANON  = 1u;
 // … } redirs` compiles to: the redirections are the function's, printed
 // after its `}` (zsh's shf->redir).
 inline constexpr WordCode WC_FUNCDEF_REDIRS = 2u;
+// Added to either for `function -T`: the function is traced as after
+// `functions -T` (zsh's do_tracing word).
+inline constexpr WordCode WC_FUNCDEF_TRACED = 4u;
 
 // Header of a compound command (see the layout above).
 constexpr WordCode make_wc_cmd(WordCode op, WordCode type, WordCode skip) noexcept {

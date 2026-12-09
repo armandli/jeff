@@ -416,7 +416,6 @@ static bool slurp_nested_at(LexInput& src, str& text, char open,
   return false;
 }
 
-
 // After a `<` inside a word: reads the rest of a zsh numeric glob `<lo-hi>`
 // (either bound optional) into `text`.  On anything else nothing is
 // consumed and false is returned.
@@ -1028,7 +1027,9 @@ LexToken Lexer::read_token_raw() {
       }
       case '|': {
         int n = mSrc.next_char();
-        if (n == '|') return {TokType::TK_PIPEPIPE, "||", mSrc.line()};
+        // (Two `|`s in a case pattern, an empty alternative: `a||b)`.)
+        if (n == '|' and not (mFlags & LEX_CASEPAT))
+          return {TokType::TK_PIPEPIPE, "||", mSrc.line()};
         if (n == '&') return {TokType::TK_PIPEAMP,  "|&", mSrc.line()};
         mSrc.unget(n);
         return {TokType::TK_PIPE, "|", mSrc.line()};
@@ -1041,7 +1042,13 @@ LexToken Lexer::read_token_raw() {
         bool group = n == '(' and (mFlags & LEX_ARGPAREN);
         if (not group and (n == -1 or is_word_break(n)) and not reserved_word_disabled("!"))
           return {TokType::TK_BANG, "!", mSrc.line()};
-        return read_word(c);
+        if (n != '}') return read_word(c);
+        // `!}` is `!` and the `}` (zsh's lexer splits a word's last `}`
+        // off before it looks for a reserved word): `{!}`.
+        LexToken t = read_word(c);
+        if (t.type == TokType::TK_WORD and t.text == "!" and not reserved_word_disabled("!"))
+          t.type = TokType::TK_BANG;
+        return t;
       }
       // `{` and `}` are reserved only as words of their own; otherwise they
       // start a word (`{a,b}`, `{1..3}`, `{}`) for brace expansion.

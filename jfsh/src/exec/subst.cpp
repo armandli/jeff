@@ -245,6 +245,9 @@ s::size_t find_close(strv w, s::size_t open, bool dq) {
   bool singles = o != '[' and not (dq and o == '{');
   int depth = 1;
   s::size_t i = open + 1;
+  // (Something never closed in it leaves it unclosed, but for a parsed
+  // `$(…)`, where the quote may be a comment's.)
+  bool closed = false;
   for (; i < w.size(); ++i) {
     char ch = w[i];
     if (ch == '\\') { ++i; continue; }
@@ -252,18 +255,18 @@ s::size_t find_close(strv w, s::size_t open, bool dq) {
       // $'…', where `\'` doesn't end it.
       for (i += 2; i < w.size() and w[i] != '\''; ++i)
         if (w[i] == '\\') ++i;
-      if (i >= w.size()) return strv::npos;
+      if (i >= w.size()) break;
       continue;
     }
     if (ch == '\'' and singles) {
       auto e = w.find('\'', i + 1);
-      if (e == strv::npos) return e;
+      if (e == strv::npos) break;
       i = e;
     } else if (ch == '"' and o != '[') {
       // (A subscript's or `$[…]`'s `"` is a character, as zsh's
       // parse_subscript reads it: `$h["]"]` is $h["] and `"]`.)
       auto e = dquote_end(w, i);
-      if (e == strv::npos) return e;
+      if (e == strv::npos) break;
       i = e;
     } else if (ch == '`') {
       for (++i; i < w.size() and w[i] != '`'; ++i)
@@ -273,14 +276,16 @@ s::size_t find_close(strv w, s::size_t open, bool dq) {
                and (w[i + 1] != o or (dq and o == '{')
                     or (o == '(' and not (i + 2 < w.size() and w[i + 2] == '(')))) {
       auto e = find_close(w, i + 1, w[i + 1] == '{' and dq and o == '{');
-      if (e == strv::npos) return e;
+      if (e == strv::npos) break;
       i = e;
     } else if (ch == o and not (dq and o == '{')) {
       ++depth;
     } else if (ch == c and --depth == 0) {
+      closed = true;
       break;
     }
   }
+  if (not closed and CloseTooDeep) return strv::npos;
   // A `$(…)` (or `<(…)`, `>(…)`, a word's `=(…)`) is parsed, as the lexer
   // read it, where its text could hold a `)` that doesn't end it (a case
   // pattern's, a comment's, a here-document's); one that doesn't parse is
@@ -288,13 +293,13 @@ s::size_t find_close(strv w, s::size_t open, bool dq) {
   if (o == '(' and open > 0 and open + 1 < w.size() and w[open + 1] != '('
       and (w[open - 1] == '$' or w[open - 1] == '<' or w[open - 1] == '>'
            or (open == 1 and w[0] == '='))) {
-    strv inner = w.substr(open + 1, i < w.size() ? i - open : strv::npos);
+    strv inner = w.substr(open + 1, closed ? i - open : strv::npos);
     if (may_hide_close(inner)) {
       if (s::size_t e = cmdsubst_close(w.substr(open + 1)); e != strv::npos)
         return open + 1 + e;
     }
   }
-  return i < w.size() ? i : strv::npos;
+  return closed ? i : strv::npos;
 }
 
 namespace {
@@ -1702,8 +1707,18 @@ struct Scan {
     return param(expr, dq);
   }
 
-  // `prog`: `src` parsed already (a backquote's).
-  Result<void> command_output(strv src, bool dq, const ProgRef& prog = nullptr) {
+  // `prog`: `src` parsed already (a backquote's).  Otherwise it is parsed
+  // here, as zsh's getoutput does: one that doesn't parse ends the
+  // expansion (`echo $(if)`), though the lexer read it whole.
+  Result<void> command_output(strv src, bool dq, ProgRef prog = nullptr) {
+    if (not prog) {
+      auto parsed = ex.exec().parse_string(src, static_cast<int>(ctx().lineno));
+      if (not parsed) {
+        ex.exec().report_parse_error(parsed.error());
+        return s::unexpected(subst_error("parse error in command substitution"));
+      }
+      prog = s::move(*parsed);
+    }
     auto file = read_redirected(src, prog);
     if (not file) return s::unexpected(file.error());
     if (*file) return put_output(**file, dq);
@@ -6751,14 +6766,35 @@ struct Scan {
       out.emplace_back("((");
       return {raw, inner, false};
     }
+    // The three expressions, as zsh's lexer reads them: the first two each
+    // up to a `;` outside parentheses (a backslash quotes the next
+    // character, a quote is a character; a `$(…)` is read whole), the
+    // third the rest.
     auto parts = [&](strv text) {
       out.emplace_back("((");
-      while (not text.empty()) {
+      for (int k = 0; k < 3; ++k) {
         while (not text.empty() and strv(" \t\n").find(text[0]) != strv::npos)
           text.remove_prefix(1);
         if (text.empty()) break;
-        auto semi = text.find(';');
-        s::size_t n = semi == strv::npos ? text.size() : semi + 1;
+        s::size_t n = text.size();
+        int depth = 0;
+        for (s::size_t j = 0; k < 2 and j < text.size(); ++j) {
+          char c = text[j];
+          if (c == '\\') {
+            ++j;
+          } else if (c == '$' and j + 2 < text.size() and text[j + 1] == '('
+                     and text[j + 2] != '(') {
+            if (s::size_t e = cmdsubst_close(text.substr(j + 2)); e != strv::npos) j += 2 + e;
+            else ++depth;
+          } else if (c == '(') {
+            ++depth;
+          } else if (c == ')') {
+            --depth;
+          } else if (c == ';' and depth <= 0) {
+            n = j + 1;
+            break;
+          }
+        }
         out.emplace_back(text.substr(0, n));
         text.remove_prefix(n);
       }

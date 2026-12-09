@@ -9220,7 +9220,8 @@ and zsh's own test suite, both run by `make test-jfsh`.
   10; done in 20f); parameter
   expansion (D04, 25; done in 20h), subscripts (D06, 6; done in 20l),
   command substitution with unmatched parentheses in `case` (D08, 5; done
-  in 20l); xtrace (E02, 6); the other
+  in 20l); xtrace (E02, 6; done in 20m, but #6, listed as platform); the
+  other
   options (E01, 19; done in 20j); zsh/param/private scoping (V10, 15; done
   in 20k); zsh/db/gdbm
   (V11, 7); autoload `-d`/`-r`/`-R`/`-X` with paths (C04; done in 20i).
@@ -10638,6 +10639,148 @@ whole: their 11 entries off the list (D06 #34 passed already).  Tests
 - The rest of 20a's Left list (xtrace, V11, V01's module files, the
   compat corpus's leftovers) and 20c's; CI, benchmarks and packaging, as
   in the M20 plan.
+
+**Phase 20m — done** (branch `jfsh-m20m-grammar-xtrace`): the grammar and
+xtrace classes of 20a's skip list.  zsh's Test/ suite: 2017 of 2110
+passing (96%), 81 listed, 12 skipping themselves (2004 before);
+A01grammar (107) passes whole, E02xtrace but #6 (listed as platform:
+zsh 5.9 fails it here too): their 12 entries off the list (E02 "Trace
+output with sourcefile and line number" passed already), and E03 #7
+(KSH_TYPESET), which passed already on main.  Tests `GrammarXtraceM20m.*`
+in `tests/grammar_xtrace_m20m_test.cpp`.
+- `!}` is `!` and `}` (A01 #15: `{!}` negates nothing, status 1), as
+  zsh's lexer splits a word's last `}` off before it looks for a reserved
+  word; jfsh ran a command `!`.
+- `-` puts a `-` before argv[0] for any external command (A01 #17; only
+  `exec -l` did), and `exec -a`'s value is argv[0] as it is: expanded but
+  not globbed, as zsh's execcmd_getargs reads it (A01 #23: `exec -a foo*`
+  was globbed), and an empty one too (it was ignored).  The name is a
+  `ProgramName` (exec -a's value or the dash) that exec_replace and
+  run_external's child apply, and command_not_found_handler's `$1` gets
+  it (`- nosuch` gives `-nosuch`, `exec -a foo nosuch` `foo`: from 20l's
+  Left list).
+- select's menu is laid out as zsh's selectlist (A01 #50): columns down
+  then across, as many as $COLUMNS allows, padded to the same width, at
+  most $LINES - 2 rows at a time, an empty line showing the next rows
+  (jfsh filled 80 columns across with two blanks between items).
+- A `$(…)` whose text has a quote never closed, a comment's, is parsed
+  at expansion too (A01 #79: `$(# it's⏎echo v)`): find_close gave up at
+  the quote before it tried cmdsubst_close.
+- In a case pattern `||` is two `|`s, an empty alternative between them
+  (A01 #100: `a||b)`, `||b)`; zsh's lexer has no DBAR under incasepat);
+  after `|` or `|&` a `;` is skipped as a newline is (A01 #102: `echo a |
+  ; cat`, zsh's par_pline skips SEPER).
+- xtrace of what a builtin runs goes to the stderr the builtin was traced
+  to, from before its redirections (E02 #1: `. ./file 2>log` traced the
+  file's commands into log): while a builtin runs with XTRACE on, the
+  shell's fd 2 is dupped as zsh's xtrerr is (`xtrace_fd()` in warn.h,
+  which every trace writes to), even through an `exec 2>file` in it; a
+  function's body traces to its own fd 2 again (zsh's execshfunc).
+- `function -T` (with `--` after it) defines a function traced as after
+  `functions -T`, named or anonymous (E02 #7-#9: the flag was read and
+  dropped): `WC_FUNCDEF_TRACED` in the definition's type.  A traced
+  function that redefines itself stays traced (zsh's execfuncdef).
+  `functions -W`'s flag no longer lists a function as `# traced`.
+- From 20l's review:
+  - the body of `name() cmd` (and `() cmd`) is the one command, as zsh's
+    par_simple calls par_cmd: a `&&`, `||` or `|` after it is the
+    definition's (`f() echo f && echo after` prints `after` at once),
+    and `() ! { … }` and `() coproc { … }` are parse errors near the
+    word (from 20l's Left list).  `function f cmd` keeps a sublist.
+  - a `$(…)` is parsed when it runs, in the shell (zsh's getoutput):
+    one that doesn't parse then is `parse error in command substitution`,
+    which ends the command line with status 1 (`echo a; echo $(if); echo
+    b` stops after `a`); the child runs the parsed program.
+  - (z) of `for ((…))` keeps a `$(…)`'s `;` in its part.
+  - `[[ a == $(…) ]]` whose `$(…)` doesn't parse is zsh's `parse error:
+    condition expected: a`, after the commands' error (par_cond_2 calls
+    par_cond_double when its third word is a LEXERR); for `<` and `>`
+    and a first word that is an option, as before.
+  - the blank line after slurp_nested_at.
+- Review round 1:
+  - an anonymous function's body traces to its own fd 2 too (`eval '() {
+    echo an }' 2>log` puts `+(anon):0> echo an` in log).
+  - `[[ a == "$(|||)" ]]` stays `unmatched "`: the condition error
+    replaces only a word error that names the word.
+  - a file autoloaded as just `function -T name { … }` is its body alone
+    (zsh's stripkshdef drops do_tracing): load_autoload clears
+    WC_FUNCDEF_TRACED there, so the function isn't traced (also from a
+    .zwc).  Under -k or KSH_AUTOLOAD the file runs, and -T counts.
+  - (z) of `for ((…))` reads its parts as zsh's lexer does: the first two
+    each up to a `;` outside parentheses (`$((1;2))` is whole) and not
+    after a backslash (`a=\;;`), a quote a character, the third the rest
+    (`a=";` `"; (1;2); b`).
+  - none of exec's option words is globbed: `exec -a*` gives argv[0] `*`
+    (`Naming::MoreOption`: a word starting with `-` where exec's options
+    may go, after `exec`, an option or -a's value, is expanded without
+    GLOB; round 2 added the place after -a's value: `exec -a zz -c*`).
+  - an exported $ARGV0 is the program's argv[0] (after exec -a's value,
+    before `-`'s dash) and isn't passed on to it, but under RESTRICTED
+    (zsh's execute: `ARGV0=zz sh -c 'echo $0'` gives `zz`); the
+    command_not_found_handler gets it too.
+  - an error that stops the EXIT trap (`$(if)`, `$((1/0))`, a readonly
+    assignment) makes a `-c` string or a subshell that ran off its end
+    exit 1, as zsh's errflag, still set as execlist leaves, does; after
+    `exit N`, N (run_exit_trap's `error_fails`, from main's -c path and
+    exit_child).  A script file, stdin (`-s`) or an interactive shell
+    leaves through zexit with the status from before the trap (round 2:
+    round 1 made them 1 too).
+- Review round 2 (from the probes of the review):
+  - a function's EXIT trap that an error stops (`$((1/0))`, `$(if)`) makes
+    the function's status 1, as zsh's lastval after errflag (`f() { trap
+    "echo \$((1/0))" EXIT; return 3; }; f` gives 1); the caller goes on.
+  - xtrace shows each value a `for`/`foreach` variable takes, `name=value`
+    unquoted (zsh's execfor: `+zsh:1> j=a b`).
+- (BangBeforeAClosingBrace, ProgramNames, SelectMenuColumns,
+  QuoteInACommentInACommandSubstitution, EmptyAlternativesAndSemicolons,
+  XtraceOfWhatABuiltinRuns, FunctionDashT, ShortFunctionBodyIsOneCommand,
+  CommandSubstitutionParsedWhenRun, ForPartsAndConditionErrors,
+  AutoloadedFunctionDashTIsNotTraced, ErrorInTheExitTrap,
+  XtraceOfForVariables)
+
+**Left after 20m**
+- 20l's leftovers, above, but for `() ! { … }` and `() coproc { … }`
+  and command_not_found_handler's `$1` (done in 20m), and xtrace in the
+  rest of 20a's Left list.
+- From 20l's review: a `$(…)` whose `case` comes from an alias is cut at
+  the case pattern's `)` at expansion (`alias zq_c='case'; eval 'echo
+  $(zq_c a in a) echo g;; esac)'` gives zsh `g`, jfsh a parse error and
+  the rest printed): find_close and cmdsubst_close look at the text
+  without aliases.  zsh's word keeps the lexer's tokens, which mark the
+  `)`; jfsh would have to record each `$(…)`'s end when the word is
+  read.  A subscript holding `$(case …)` is read as zsh's
+  parse_subscript reads it, counting parentheses, only where jfsh's
+  find_close does (not checked further).
+- A `<(…)`, `>(…)` or `=(…)` that doesn't parse when run is zsh's `parse
+  error in process substitution`, which ends the command line; jfsh's
+  child reports the commands' error and the command runs (`cat <(if);
+  echo after` goes on).  (The same parse-in-the-parent as `$(…)`, in
+  procsubst_in/out/eq and their redirection callers.)
+- A parse error in a short `name()` body on its first line has no line
+  number in zsh (par_simple leaves lineno at the body's 0: `(eval): parse
+  error near `!'`); jfsh names the line.  `if true⏎then⏎ |⏎fi` is zsh's
+  parse error near `fi`, jfsh's near `|` (as on main).
+- select with $COLUMNS unset or 0 (a non-interactive zsh without a
+  terminal): zsh lays the menu out for the width its terminal database
+  gives (10-column cells for `one two three` here), jfsh for 80.
+- E02 #6 (listed as platform): beyond zsh's own failure, a function name
+  with a NUL is cut at it in jfsh's `which` and `functions` (`$'ba\0z'`
+  prints `'ba`; zsh `$'ba\C-@z'`), and in the C locale (LC_ALL=C on the
+  command) jfsh prints a name's UTF-8 bytes raw where zsh quotes them
+  as `$'\M-…'` (text.cpp's name_text, not quotedzputs).
+- With `--run-skipped`, V06 #1 (listed as platform: zsh 5.9 fails it
+  here) passes in jfsh; left listed.
+- An error in an arithmetic operand of `[[ ]]` (`-eq` and the like) at the
+  top of a `-c` string: zsh's shell then exits 0 (`false; [[ 1 -eq
+  $((1/0)) ]]`, also with `$(if)` or `"$(if)"`), jfsh 1, as on main; in
+  an eval both give 1.  zsh's unknown exec flag message shows a pattern
+  character as its token (`-\M-G` for `-*`), jfsh as written.
+- Whether a word where exec's options may go is one is decided on the word
+  as written (it starts with `-`), not on what it expands to: `x=-c; exec
+  $x* /bin/echo hi` globs `$x*` in jfsh (as on main), where zsh expands
+  it without globbing and refuses the flag.  Deciding after the
+  expansion needs the word expanded without GLOB first and globbed only
+  when it doesn't start with `-`.
 
 ### R. System 1 router and LLM agent (jfsh-specific track)
 

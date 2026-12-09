@@ -23,13 +23,6 @@
 #   jfsh_ztst --emit-skips REASON [--skip-list this-file] FILE...
 # and find listed tests that pass now with --run-skipped.
 
-A01grammar.ztst | exclamation marks without following commands | M20: grammar — error output differs
-A01grammar.ztst | `-' precommand modifier | M20: grammar — exit status differs
-A01grammar.ztst | rationalisation of arguments to exec -a | M20: grammar — output differs
-A01grammar.ztst | `select' loop | M20: grammar — error output differs
-A01grammar.ztst | comments within $(...) | M20: grammar — output differs
-A01grammar.ztst |  case with no opening parentheses and empty string  | M20: grammar — exit status differs
-A01grammar.ztst | semicolon is equivalent to newline | M20: grammar — exit status differs
 A05execution.ztst | path (3) | M20: execution — exit status differs
 A05execution.ztst | path (4) | M20: execution — exit status differs
 A05execution.ztst | 'wait' exit status and warning for unknown ID | M20: execution — error output differs
@@ -56,14 +49,8 @@ D07multibyte.ztst | POSIX_IDENTIFIERS option | M20: unsupported — identifiers 
 D07multibyte.ztst | error handling in Unicode quoting | M20: `$'\u00e9'` after LC_ALL=C gives é where zsh fails with "character not in range" (the $'é' item of the plan)
 D07multibyte.ztst | Invalid characters in pattern matching | M20: patterns — a byte that starts no character (\xcc) matches the character of its code point in a bracket ([\ucc])
 D07multibyte.ztst | Testing incomplete and invalid multibyte character components | M20: unsupported — the [[:INCOMPLETE:]] and [[:INVALID:]] classes
-E02xtrace.ztst | xtrace with and without redirection | M20: xtrace — output differs
-E02xtrace.ztst | Trace output with sourcefile and line number. | M20: xtrace — error output differs
 E02xtrace.ztst | a function that redefines itself preserves tracing | platform: zsh 5.9 fails it on macOS too (the C locale prints 0xE3 raw)
-E02xtrace.ztst | define traced function: anonymous function | M20: xtrace — error output differs
-E02xtrace.ztst | define traced function: named function | M20: xtrace — output differs
-E02xtrace.ztst | define traced function: parse test | M20: xtrace — error output differs
 E03posix.ztst | (i) and (I) return nothing for empty array | M20: POSIX emulation — output differs
-E03posix.ztst | KSH_TYPESET option | M20: POSIX emulation — output differs
 E03posix.ztst | All identifiers are variable references in POSIX arithmetic | M20: POSIX emulation — output differs
 P01privileged.ztst | * | self-skip: needs root (or ZSH_TEST_UNPRIVILEGED_UID/GID), as under zsh 5.9
 V01zmodload.ztst | * | harness: needs a zsh build tree (config.modules and the Src/*.mdd files); zsh 5.9 fails it here too

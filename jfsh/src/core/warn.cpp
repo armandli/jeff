@@ -106,8 +106,9 @@ str nice(strv text) {
 
 str ShellName = "jfsh";
 
-// See xtrace_pending().
+// See xtrace_pending() and xtrace_fd().
 str PendingTrace;
+int TraceFd = -1;
 
 void put(const str& text) {
   if (Silent) return;
@@ -172,13 +173,16 @@ str nice_format(strv text) { return nice(text); }
 
 str& xtrace_pending() noexcept { return PendingTrace; }
 
+int& xtrace_fd() noexcept { return TraceFd; }
+
 void flush_xtrace_pending() noexcept {
   if (PendingTrace.empty()) return;
   str text = s::move(PendingTrace);
   PendingTrace.clear();
   s::fflush(stderr);
+  int fd = TraceFd >= 0 ? TraceFd : STDERR_FILENO;
   for (s::size_t done = 0; done < text.size();) {
-    auto n = ::write(STDERR_FILENO, text.data() + done, text.size() - done);
+    auto n = ::write(fd, text.data() + done, text.size() - done);
     if (n < 0 and errno == EINTR) continue;
     if (n <= 0) break;
     done += static_cast<s::size_t>(n);

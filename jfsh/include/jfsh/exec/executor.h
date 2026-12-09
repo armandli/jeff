@@ -604,6 +604,17 @@ struct FpathFunction {
   int     ksh = 1;
 };
 
+// The argv[0] a program gets for the command name `cmd` (zsh's execute):
+// `exec -a`'s or $ARGV0's (Executor::program_name), else with a `-` before
+// it under `-` or `exec -l`.
+struct ProgramName {
+  opt<str> value;
+  bool     dash = false;
+
+  bool renames() const noexcept { return value or dash; }
+  str  argv0(const str& cmd) const { return value ? *value : dash ? "-" + cmd : cmd; }
+};
+
 struct Executor {
   explicit Executor(ExecContext& ctx);
   ~Executor();
@@ -820,8 +831,11 @@ struct Executor {
   // Runs the EXIT trap once, as the shell exits with `status`; returns the
   // status to exit with (the trap may call `exit`).  `ran_off`: a -c
   // string that ended by itself, where zsh lets an `exit` in a signal trap
-  // end the EXIT trap at once.
-  int  run_exit_trap(int status, bool ran_off = false);
+  // end the EXIT trap at once.  `error_fails`: an error that stops the
+  // trap makes the status 1 (zsh's errflag, still set as a -c string or a
+  // subshell leaves; a script, stdin or an interactive shell leaves
+  // through zexit, with its status from before the trap).
+  int  run_exit_trap(int status, bool ran_off = false, bool error_fails = false);
   // Sets $COLUMNS and $LINES from the terminal.
   void update_window_size();
   // What prompt expansion needs from this shell: PROMPT_SUBST's
@@ -945,23 +959,31 @@ protected:
     const vec<Redirection>& redirs,
     ExecFlags flags,
     const str* traced = nullptr,
-    const Result<str>* lookup = nullptr);
+    const Result<str>* lookup = nullptr,
+    const ProgramName* name = nullptr);
   // A command `args` that wasn't found (`error`): runs
   // command_not_found_handler, when there is one and the name has no
   // slash, in this process, with the command line as its arguments and
   // $0 the command's name (zsh's commandnotfound); its status, or what
-  // an `exit` in it gave.  Nullopt when it doesn't run.
-  opt<int> run_not_found_handler(const vec<str>& args, const ShellError& error);
+  // an `exit` in it gave.  Nullopt when it doesn't run.  (`name` changes
+  // the first argument: `- cmd` gives `-cmd`.)
+  opt<int> run_not_found_handler(const vec<str>& args, const ShellError& error,
+                                 const ProgramName* name = nullptr);
   // The child's side of run_external: applies the redirections, makes the
   // assignments, finds the command (unless `found` already has) and execs.
   void leave_shell(bool explicit_exec);
+  // The name a program gets (see ProgramName), and its environment
+  // without the $ARGV0 that gave it.
+  ProgramName program_name(const ProgramName* name) const;
+  static void drop_argv0(vec<str>& env, const OptionState& opts);
   [[noreturn]] void exec_external_child(
     const vec<str>&         args,
     vec<Assignment>         assigns,
     const vec<Redirection>& redirs,
     opt<Result<str>>        found,
     const str*              traced,
-    ExecFlags               flags);
+    ExecFlags               flags,
+    const ProgramName*      name);
   // Forks the process of a command that runs in one of its own (an
   // external command, a subshell).  As the last stage of a pipeline
   // (EF_PIPELAST) it joins the pipeline's process group.
@@ -1048,7 +1070,7 @@ protected:
   // The precommand modifiers of a command (see parse_precommands).
   struct Precommands {
     enum class Only : s::uint8_t { Any, Builtin, External };
-    str  argv0;               // exec -a / -l
+    ProgramName name;         // exec -a, -l, `-`
     str  error;               // exec's bad option, for exec_simple to report
     s::size_t first  = 0;     // the index of the word after the modifiers
     Only only        = Only::Any;
@@ -1066,7 +1088,11 @@ protected:
   // What the words so far of a command name (see name_command).
   // (ExecNoCommand, ExecNoParameter: exec's option words are followed by
   // one that gave nothing, zsh's errors.)
-  enum class Naming : s::uint8_t { More, Plain, Magic, ExecNoCommand, ExecNoParameter };
+  // (MoreValue: More, the next word exec -a's value; MoreOption: More, the
+  // next word maybe one of exec's options.)
+  enum class Naming : s::uint8_t {
+    More, MoreValue, MoreOption, Plain, Magic, ExecNoCommand, ExecNoParameter
+  };
   Naming name_command(const vec<str>& words, const vec<bool>& tokens,
                       const vec<s::size_t>& empties) const;
   // What a command of only `redirs` runs ($NULLCMD, $READNULLCMD, `:`), or
@@ -1151,7 +1177,7 @@ protected:
   // with the status the shell then exits with.
   // `traced` is as for run_external, printed to `trace_to`.
   int  exec_replace(const vec<str>& args, vec<Assignment> assigns,
-                    const str& argv0, bool clear_env, const str* traced,
+                    const ProgramName& name, bool clear_env, const str* traced,
                     int trace_to);
   // What exec_string does once the code has run: a top-level `return` and
   // an aborted line end the string.

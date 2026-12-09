@@ -316,7 +316,7 @@ int main(int argc, char* argv[]) {
   // the logout files nor the hook after a trap's `exit` at the prompt).  $? in
   // the logout files is still the last command's; an `exit` there sets the
   // shell's status.
-  auto finish = [&](int rc, bool ran_off = false) {
+  auto finish = [&](int rc, bool ran_off = false, bool error_fails = false) {
     ctx.loop.shell_exiting = true;
     if (ctx.exiting) rc = ctx.exit_val;
     write_history();
@@ -326,7 +326,7 @@ int main(int argc, char* argv[]) {
     rc = ctx.exit_val;
     ctx.last_exit = rc;
     int status = rc;
-    rc = executor.run_exit_trap(rc, ran_off);
+    rc = executor.run_exit_trap(rc, ran_off, error_fails);
     ctx.exiting = false;
     // zshexit sees the exit status, not the EXIT trap's (dotrap puts
     // lastval back); after -t ended a script, zsh leaves without it
@@ -356,7 +356,7 @@ int main(int argc, char* argv[]) {
     // Its last command may run in place of the shell (zsh's execstring
     // with `exiting`).
     int rc = executor.exec_string(*inv.command, false, 1, false, true);
-    return finish(rc, not ctx.exiting);
+    return finish(rc, not ctx.exiting, true);
   }
 
   if (inv.script) {
