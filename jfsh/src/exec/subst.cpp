@@ -2121,6 +2121,15 @@ struct Scan {
                           or (ctx().zsh_params and (name == "ARGC" or name == "argv"
                                                     or name == "status" or name == "pipestatus")));
     if (not set and not always) return {};
+    // A function's local made plain (with -h, or anew by a change of
+    // type: `local -h SECONDS; SECONDS=(1)`) is a parameter like any other.
+    if (sp and set and p->get().scope > 0
+        and not (p->get().flags & (PM_SPECIAL | PM_ZSH_SPECIAL))) {
+      const Param& lp = p->get();
+      strv type = lp.is_hash() ? "association" : lp.is_array() ? "array"
+                : lp.is_integer() ? "integer" : lp.is_float() ? "float" : "scalar";
+      if ((lp.flags & PM_HIDE) or not strv(sp->type).starts_with(type)) sp = nullptr;
+    }
     if (not sp) return param_type_text(p->get());
     const Param* param = set ? &p->get() : nullptr;
     str t(sp->type);

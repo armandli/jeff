@@ -82,20 +82,6 @@ V04features.ztst | Unhidden readonly special can't be assigned to when made loca
 V06parameter.ztst | Function tracing | platform: zsh 5.9 fails it here too (module_path=(./Modules) in a build-tree test)
 V09datetime.ztst | alternate format extensions | self-skip: zsh 5.9 skips it here too (macOS strftime lacks the extensions)
 V09datetime.ztst | various extensions | self-skip: zsh 5.9 skips it here too (macOS strftime lacks the extensions)
-V10private.ztst | nested scope with different type, correctly restored | M20: zsh/param/private — output differs
-V10private.ztst | type of private may not be changed by assignment | M20: zsh/param/private — exit status differs
-V10private.ztst | associative array fields may not be private | M20: zsh/param/private — error output differs
-V10private.ztst | privates may hide tied parameters | M20: zsh/param/private — output differs
-V10private.ztst | private hides value from surrounding scope in nested scope | M20: zsh/param/private — output differs
-V10private.ztst | exported private behaves like a local, part 1 | M20: zsh/param/private — output differs
-V10private.ztst | exported private behaves like a local, part 2 (arrays do not export) | M20: zsh/param/private — output differs
-V10private.ztst | exported private behaves like a local, part 3 (export does not change scope) | M20: zsh/param/private — output differs
-V10private.ztst | privates are not visible in anonymous functions, part 1 | M20: zsh/param/private — output differs
-V10private.ztst | privates are not visible in anonymous functions, part 2 | M20: zsh/param/private — output differs
-V10private.ztst | privates are not visible in anonymous functions, part 3 | M20: zsh/param/private — exit status differs
-V10private.ztst | privates are not visible in anonymous functions, part 4 | M20: zsh/param/private — output differs
-V10private.ztst | privates are not visible in anonymous functions, part 5 | M20: zsh/param/private — output differs
-V10private.ztst | private parameter may hide a special parameter | M20: zsh/param/private — exit status differs
 V11db_gdbm.ztst | read-only open non-existent database | M20: zsh/db/gdbm — exit status differs
 V11db_gdbm.ztst | Append with +=( ), also with existing data, also (kv) scan | M20: zsh/db/gdbm — output differs
 V11db_gdbm.ztst | Type of tied parameter, with local parameter already existing | M20: zsh/db/gdbm — output differs

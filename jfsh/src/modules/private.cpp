@@ -37,36 +37,117 @@
 
 namespace jfsh {
 
+s::size_t option_words(const vec<str>& args) noexcept {
+  s::size_t n = 0;
+  for (s::size_t i = 1; i < args.size(); ++i, ++n) {
+    const str& a = args[i];
+    if (a.size() < 2 or (a[0] != '-' and a[0] != '+') or a == "--"
+        or s::isdigit(static_cast<unsigned char>(a[1])))
+      break;
+  }
+  return n;
+}
+
 namespace {
 
+// An option letter that takes a number (zsh's `:%`), the rest of its word
+// when that starts with a digit.  (-p takes none in private's options.)
+bool takes_number(char c) noexcept { return strv("EFLRZi").find(c) != strv::npos; }
+
+// Option word `a` without its P (what private stands for), a number given
+// to a letter kept as it is (`-L3P` is a bad width, `3P`).
+str without_p(const str& a) {
+  str o(1, a[0]);
+  for (s::size_t k = 1; k < a.size(); ++k) {
+    if (s::isdigit(static_cast<unsigned char>(a[k])) and takes_number(a[k - 1])) {
+      o.append(a, k);
+      break;
+    }
+    if (a[k] != 'P') o += a[k];
+  }
+  return o;
+}
+
+// private's options checked as zsh's execbuiltin and bin_private check
+// them, named as typed (`local` for `local -P`): a letter it doesn't
+// take, a digit that follows none taking a number (`-P3`: `bad option:
+// -3`), a number that isn't one (`-L3P`), and -T.
+bool check_options(const vec<str>& args, s::size_t end) {
+  for (s::size_t i = 1; i <= end; ++i) {
+    const str& a = args[i];
+    for (s::size_t k = 1; k < a.size(); ++k) {
+      char c = a[k];
+      if (s::isdigit(static_cast<unsigned char>(c))) {
+        if (not takes_number(a[k - 1])) {
+          zwarnnamf(args[0], "bad option: %c%c", a[0], c);
+          return false;
+        }
+        strv digits = strv(a).substr(k);
+        if (digits.find_first_not_of("0123456789") != strv::npos) {
+          char l = a[k - 1];
+          strv what = l == 'i' ? "bad base value: " : l == 'E' or l == 'F'
+                    ? "bad precision value: " : "bad width value: ";
+          zwarnnamf(args[0], "%s%s", str(what).c_str(), str(digits).c_str());
+          return false;
+        }
+        break;
+      }
+      if (PRIVATE_OPTIONS.find(c) == strv::npos) {
+        zwarnnamf(args[0], "bad option: %c%c", a[0], c);
+        return false;
+      }
+    }
+  }
+  for (s::size_t i = 1; i <= end; ++i)
+    if (args[i].find('T') != str::npos) {
+      zwarn("bad option: -T");
+      return false;
+    }
+  return true;
+}
+
+}  // namespace
+
 int builtin_private(vec<str>& args, ExecContext& ctx) {
-  // At the top level it is typeset (bin_private's locallevel 0).
+  s::size_t end = option_words(args);
+  if (not check_options(args, end)) return 1;
+  // At the top level it is typeset (bin_private's locallevel 0), warned of
+  // under WARN_CREATE_GLOBAL.
   if (ctx.params.local_scope() == 0) {
-    vec<str> typeset_args = args;
-    typeset_args[0] = "typeset";
-    return builtin_typeset(typeset_args, ctx);
+    if (ctx.opts.get(OPT_WARNCREATEGLOBAL))
+      zwarnnamf(args[0], "invalid local scope, using globals");
+    vec<str> typeset_args{"private"};
+    for (s::size_t i = 1; i < args.size(); ++i) {
+      str o = i <= end ? without_p(args[i]) : args[i];
+      if (o.size() > 1 or i > end) typeset_args.push_back(s::move(o));
+    }
+    return builtin_local(typeset_args, ctx);
   }
   // The names, before `local` sees (and may rewrite) the arguments.
-  vec<str> local_args{"local"}, names;
-  bool options = true, listing = false;
+  vec<str> local_args{"private"}, names;
+  bool options = true, listing = false, hide = false;
   int rc = 0;
   for (s::size_t i = 1; i < args.size(); ++i) {
     const str& a = args[i];
     if (options and a == "--") { options = false; local_args.push_back(a); continue; }
     if (options and not a.empty() and (a[0] == '-' or a[0] == '+')) {
       if (a.find_first_of("pm") != str::npos or a == "+") listing = true;
-      local_args.push_back(a);
+      if (a.find('h') != str::npos) hide = a[0] == '-';
+      // ±P (`local -P`) is what private stands for.  (A bare `+` or `-`
+      // stays: it is no -P.)
+      str o = without_p(a);
+      if (o.size() > 1 or a.size() == 1) local_args.push_back(s::move(o));
       continue;
     }
     options = false;
     auto eq = a.find('=');
     str name = a.substr(0, eq);
     if (not name.empty() and name.back() == '+') name.pop_back();
-    // makeprivate: a parameter of this scope already, or a special one,
-    // keeps its scope.
+    // makeprivate: a parameter of this scope already, or a special one
+    // (that -h doesn't hide), keeps its scope.
     if (not listing) {
       auto here = ctx.params.lookup_local(name);
-      auto seen = ctx.params.lookup_raw(name);
+      auto seen = hide ? s::nullopt : ctx.params.lookup_raw(name);
       if (here or (seen and (seen->get().flags & PM_SPECIAL))) {
         zwarnnamf("private", "can't change scope of existing param: %s",
                   name.c_str());
@@ -79,17 +160,12 @@ int builtin_private(vec<str>& args, ExecContext& ctx) {
   }
   // Every name refused: nothing to declare (nor to list).
   if (names.empty() and rc) return rc;
-  if (listing) {
-    local_args[0] = "private";
-    return builtin_local(local_args, ctx);
-  }
+  if (listing) return builtin_local(local_args, ctx);
   if (int r = builtin_local(local_args, ctx); r != 0) return r;
   for (const auto& n : names)
     if (auto p = ctx.params.lookup_local(n)) ctx.params.mark_private(p->get());
   return rc;
 }
-
-}  // namespace
 
 void register_private_module(ModuleManager& mm) {
   mm.register_builtin_module("zsh/param/private", [](ModuleFeatures& out, ExecContext&) {

@@ -494,11 +494,13 @@ Result<void> ParamTable::set_scalar(
           "read-only variable: " + str(name)});
     // A special or tied array takes it as its one element ($dirstack=x,
     // `path=` is `path=('')`; zsh's assignsparam keeps their type).
-    if (p.is_array() and (p.flags & (PM_SPECIAL | PM_TIED)) and not p.handlers and not append)
+    // A private one keeps its type as a special does.
+    if (p.is_array() and (p.flags & (PM_SPECIAL | PM_TIED | PM_PRIVATE)) and not p.handlers
+        and not append)
       return set_array(name, {s::move(value)});
-    // A table with handlers of its own ($aliases, $options …) takes no
-    // scalar (zsh's setstrvalue on a special hash).
-    if (p.is_hash() and p.handlers)
+    // A table with handlers of its own ($aliases, $options …), or a
+    // private one, takes no scalar (zsh's setstrvalue on a special hash).
+    if (p.is_hash() and (p.handlers or (p.flags & PM_PRIVATE)))
       return s::unexpected(ShellError{ErrorKind::ExecError,
           str(name) + ": attempt to set slice of associative array"});
     if (p.handlers and not p.handlers->set_scalar) {
@@ -516,6 +518,11 @@ Result<void> ParamTable::set_scalar(
     if (append)
       value = (p.handlers and p.handlers->get_scalar ? p.handlers->get_scalar() : p.scalar())
             + value;
+    // An array or association becomes a new scalar: -h goes (zsh's
+    // assignsparam makes it anew).
+    if ((p.is_array() or p.is_hash()) and not (p.flags & (PM_SPECIAL | PM_TIED | PM_PRIVATE))
+        and not append)
+      p.flags &= ~PM_HIDE;
     // ALL_EXPORT exports what is assigned (zsh's assignstrvalue).
     if (all_export() and not p.is_array() and not p.is_hash()) p.flags |= PM_EXPORTED;
     p.flags &= ~PM_NO_ENV;
@@ -746,7 +753,8 @@ Result<void> ParamTable::set_array(
     // A scalar becomes a new array (zsh's assignaparam): of its
     // attributes only -U stays.
     if (not p.is_array() and not (p.flags & (PM_SPECIAL | PM_TIED))) {
-      p.flags &= ~(PM_UPPER | PM_LOWER | PM_PADDED | PM_TAGGED | PM_HIDEVAL | PM_EXPORTED);
+      p.flags &= ~(PM_UPPER | PM_LOWER | PM_PADDED | PM_TAGGED | PM_HIDEVAL | PM_EXPORTED
+                   | PM_HIDE);
       p.width = 0;
     }
     if (append) {
@@ -1113,6 +1121,13 @@ void ParamTable::pop_scope() {
     if ((p.flags & PM_PRIVATE) and mPrivates > 0) --mPrivates;
     if (p.restore and p.handlers and not mTies.contains(name)) put_back(name, p);
   }
+  // The writers of this scope go with it (the innermost then decides).
+  if (mPrivates == 0) {
+    mEnvOwner.clear();
+  } else {
+    int popped = current_scope();
+    s::erase_if(mEnvOwner, [popped](const auto& e) { return e.second >= popped; });
+  }
   if (mScopes.back().contains("PATH") or mScopes.back().contains("path"))
     note_assigned("PATH");
   bool prefix = not mPrefixScopes.empty() and mPrefixScopes.back() == current_scope();
@@ -1128,6 +1143,10 @@ void ParamTable::pop_scope() {
       }
   auto gone = s::move(mScopes.back());
   mScopes.pop_back();
+  // What a prefix assignment hid is assigned back (zsh's restore_params):
+  // the last write of its name.
+  if (prefix and mPrivates > 0)
+    for (const auto& [name, p] : gone) note_env_owner(name);
   // A local of $LANG or an $LC_*: its setter runs with the value restored
   // (zsh's scanendscope, with the local gone from the environment), then
   // endparamscope's step.  Not for a hidden one (locale_setter): a
@@ -1213,8 +1232,28 @@ void ParamTable::rebind_refs() {
   }
 }
 
+void ParamTable::note_env_owner(strv name) {
+  str key(name);
+  int owner = 0;
+  for (int i = static_cast<int>(mScopes.size()) - 1; i > 0; --i) {
+    auto it = mScopes[static_cast<s::size_t>(i)].find(key);
+    if (it != mScopes[static_cast<s::size_t>(i)].end()
+        and not hidden_private(it->second, i, local_scope())) {
+      owner = i;
+      break;
+    }
+  }
+  mEnvOwner[key] = owner;
+}
+
 void ParamTable::note_assigned(strv name) {
   if (name == "PATH" or name == "path") ++mPathGen;
+  // zsh keeps one environment entry per name, the last written: while a
+  // private parameter lives that may be a parameter other than the
+  // innermost (an outer one written in a function the private is hidden
+  // from).  The parameter written is the innermost one seen from here;
+  // none is the global made.
+  if (mPrivates > 0) note_env_owner(name);
   if (mLocaleSetters and locale_param(name)) {
     if (mLocalePending.empty()) snapshot_locale_environment();
     mLocalePending.emplace_back(name);
@@ -1271,7 +1310,9 @@ void ParamTable::share_string(vec<str> names, str storage) {
 }
 
 // The innermost definition of a name decides whether, and with which value,
-// it is exported; outer definitions it shadows are skipped.
+// it is exported; outer definitions it shadows are skipped.  A caller's
+// private parameter counts: it is hidden, not gone.  While private
+// parameters live, the one that last wrote the name decides instead.
 vec<str> ParamTable::make_envp() const {
   // Only exported parameters are refreshed: refreshing every special
   // ($userdirs reads the user database) cost each external command about
@@ -1279,7 +1320,19 @@ vec<str> ParamTable::make_envp() const {
   vec<str> env;
   bool cbases = opts and opts->get(OPT_CBASES);
   bool ozero  = opts and opts->get(OPT_OCTALZEROES);
-  for_each([&](const Param& p) {
+  // The parameter whose value the entry for `p`'s name has: the one that
+  // wrote it last, while private parameters live (see note_assigned).
+  auto source = [this](const Param& p) -> const Param& {
+    if (mEnvOwner.empty()) return p;
+    auto o = mEnvOwner.find(p.name);
+    if (o == mEnvOwner.end() or o->second >= static_cast<int>(mScopes.size())) return p;
+    const auto& sc = mScopes[static_cast<s::size_t>(o->second)];
+    auto it = sc.find(p.name);
+    return it == sc.end() ? p : it->second;
+  };
+  for_each([&](const Param& c) {
+    const Param& p = source(c);
+    if (&p != &c) refresh(const_cast<Param&>(p));
     if (auto pin = mEnvPinned.find(p.name); pin != mEnvPinned.end())
       env.push_back(p.name + "=" + pin->second);
     else if (p.is_scalar() or p.is_integer() or p.is_float()) {   // integers in their base
@@ -1293,20 +1346,21 @@ vec<str> ParamTable::make_envp() const {
         }
       env.push_back(p.name + "=" + value);
     }
-  }, [](const Param& p) {
+  }, [&](const Param& c) {
+    const Param& p = source(c);
     // A tie's scalar follows its array (`unset fpath` unsets $FPATH).
     if (not p.is_exported() or (p.flags & PM_NO_ENV)) return false;
     return p.handlers and p.handlers->tied_set ? p.handlers->tied_set() : p.is_set();
-  });
+  }, true);
   return env;
 }
 
 void ParamTable::for_each(func<void(const Param&)> fn,
-                          func<bool(const Param&)> filter) const {
+                          func<bool(const Param&)> filter, bool privates) const {
   HashTable<const Param*> seen;
   for (int i = static_cast<int>(mScopes.size()) - 1; i >= 0; --i) {
     for (auto const& [name, p] : mScopes[static_cast<s::size_t>(i)]) {
-      if (hidden_private(p, i, local_scope())) continue;
+      if (not privates and hidden_private(p, i, local_scope())) continue;
       if (not seen.count(name)) {
         seen[name] = &p;
         if (filter and not filter(p)) continue;

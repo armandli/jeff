@@ -8843,7 +8843,8 @@ and $nameddirs' order and the shell's name in a message).
 - `typeset -p` shows no `-h` (zsh 5.9 has no letter for it; zsh master's
   `typeset -hn ref`, `typeset -h var`, and `typeset -hn p=val` for a
   private reference): K01's "hidden global" and "hidden special" cases,
-  V10private's `-hn` lines; V10private's `local -P` is zsh 5.10's too.
+  V10private's `-hn` lines.  (V10private's `local -P` is zsh 5.9's with
+  the module loaded: done in 20k.)
 - Found on the way, not done: `typeset -u x; x=ab; typeset -p x` shows
   `x=AB` (zsh 5.9 keeps `ab`, upper-casing as it reads it); zsh 5.9's
   `private` isn't parsed as an assignment builtin (`private -a a=(1 2)` is
@@ -9219,7 +9220,8 @@ and zsh's own test suite, both run by `make test-jfsh`.
   10; done in 20f); parameter
   expansion (D04, 25; done in 20h), subscripts (D06, 6), command substitution with
   unmatched parentheses in `case` (D08, 5); xtrace (E02, 6); the other
-  options (E01, 19; done in 20j); zsh/param/private scoping (V10, 15); zsh/db/gdbm
+  options (E01, 19; done in 20j); zsh/param/private scoping (V10, 15; done
+  in 20k); zsh/db/gdbm
   (V11, 7); autoload `-d`/`-r`/`-R`/`-X` with paths (C04; done in 20i).
 - V01zmodload needs a `config.modules` and the `.mdd` files: generate them
   from jfsh's module table.
@@ -10299,6 +10301,162 @@ passing since 20i).  Tests `OptionsM20j.*` in
   class): left listed.
 - The rest of 20a's Left list (subscripts, command substitution, xtrace,
   V10/V11, V01's module files, the compat corpus's leftovers) and 20c's;
+  CI, benchmarks and packaging, as in the M20 plan.
+
+**Phase 20k — done** (branch `jfsh-m20k-private`): the zsh/param/private
+class of 20a's skip list.  zsh's Test/ suite: 1993 of 2110 passing (94%),
+105 listed, 12 skipping themselves (1979 before); V10private (24, its
+last test B02typeset again with the module loaded) passes whole: its 14
+entries off the list.  Tests `PrivateM20k.*` in
+`tests/private_m20k_test.cpp`.
+- `local -P` (V10 #5, #17-#21): zsh's module takes `local` over while it
+  is loaded (setup_ gives it bin_private and private's options), so
+  `local -P` declares private parameters; jfsh said `bad option: -P`.
+  builtin_local hands a ±P to builtin_private when the module is loaded
+  (only a word with a P pays for the look).  private's options are its
+  own (`AEFHLPRTUZahilmnprtux`: no -g, `bad option: -T` for ±T as
+  bin_private says it; -n kept, the named references being zsh
+  master's), its messages named `private` (they said `local`), at the top
+  level too (typeset there, -P dropped).  (LocalMinusPIsPrivate)
+- A private parameter is special (makeprivate's PM_SPECIAL; V10 #6): an
+  assignment can't change its type.  `Param::scalar_special` counts
+  PM_PRIVATE, so a scalar, integer or float one refuses an array (`a=(…)`,
+  `a+=(…)`, `${(A)a::=…}`, a slice, `typeset -a a=(…)` and `local -a`
+  with zsh's `can't assign array value to non-array special`); an array
+  one takes a scalar as its one element and an association refuses it
+  (`attempt to set slice of associative array`).  (PrivateKeepsItsType)
+- `private h[k]` (V10 #7) is refused by typeset with private's name.  On
+  the way: `typeset h[k]` with no value sets the element empty (zsh's
+  assignsparam of ""), where jfsh said `inconsistent array element or
+  slice assignment`.  (ElementsAreNotPrivate)
+- `private -h` (V10 #10, #23): makeprivate refuses a special only when the
+  new local is special, which -h prevents, so `private -h path`, `-h
+  PATH` and `-h SECONDS` make plain privates; jfsh refused every special.
+  `${(t)}` of a function's local that -h made plain (`local -h SECONDS`)
+  is its own type, `scalar-local-hide` (it was the special's,
+  `integer-local-special`).  (PrivateMayHideASpecial)
+- Exported privates (V10 #14, #16): an exported private stays in the
+  environment of the commands run by the functions it is hidden from
+  (zsh keeps its environ entry while it lives); `make_envp` counts a
+  caller's private parameters (`ParamTable::for_each(…, privates)`), a
+  local further in still deciding.  (ExportedPrivateIsInTheEnvironment)
+- V10 #11 (`private -p`, `private +`) passes with the options and name
+  fixes above.  Lookups pay nothing new: the checks are flag bits in
+  masks already tested, and `local` looks the module up only for a -P
+  (or, for an option that isn't local's, an -m).
+- From 20j's review: with an INT trap, ^C during RM_STAR_WAIT runs the
+  trap right after ` [yn]? `, before the key is read, as zsh does (it ran
+  after the answer).  (OptionsM20j.RmStarWaitTrapRunsAtTheQuestion)
+- Review round 1: zsh keeps one environment entry per name, the last
+  written, so an outer parameter assigned (or exported with a value) in a
+  function a private is hidden from decides the entry, also once the
+  private is seen again (`() { private G=x; () { G=mod; e }; e }` gives
+  `mod` twice; the private's value was taken).  While privates live,
+  `note_assigned` records the scope of the parameter written
+  (`ParamTable::mEnvOwner`, cleared with the last private, a popped
+  scope's entries dropped) and `make_envp` takes that one; with no
+  private nothing is recorded.  (A hidden exported private with the
+  outer one written makes zsh 5.9 abort at the scope's end: jfsh goes on
+  with the last write.)  A bare `+` (or `-`) given to private stays
+  (`private +` lists names only again).  A private keeps whatever type
+  it has through typeset too (`private -a a; typeset -a a` is fine, `-F`
+  of a private integer or `-i` of a float refused; it refused every type
+  for an array or association).  A new local -h makes plain takes any
+  type, also with an array value (`private -h -A path`, `local -h -i
+  PS1`, `local -h -a SECONDS=(1 2)`; refused before, also on main).
+  While the module is loaded `local` takes private's options: -m makes
+  locals of what matches (zsh's `*name == 'l'`), `private -m` doesn't under
+  GLOBAL_EXPORT.  private's options are checked as zsh's execbuiltin
+  does, named as typed: a digit after a letter that takes no number is
+  `bad option: -3` (`local -P3`), a number that isn't one a bad value
+  (`local -L3P` is `bad width value: 3P`; P was taken out of the number).
+  At the top level private warns `invalid local scope, using globals`
+  under WARN_CREATE_GLOBAL.  Arithmetic gives a private array the value
+  as its one element and leaves a private association as it is (zsh's
+  setnparam on a special; it was `can't change parameter attribute`).
+  The option words are read by one helper (`option_words`) and private's
+  letters kept once (`PRIVATE_OPTIONS`).  (EnvironmentHasTheLastWrite,
+  BarePlusStays, TypesOfPrivatesAndPlainLocals, PrivatesOptions,
+  ArithmeticKeepsAPrivatesType)
+- Review round 2: what a prefix assignment hid is assigned back when its
+  scope ends (zsh's restore_params), so it is the name's last writer
+  (`() { private G=pv; () { G=pre :; e }; e }` keeps the exported global
+  for `e`; the private's absence had decided).  private's -p takes no
+  number (`-p3` is `bad option: -3`), nor `local`'s while the module is
+  loaded.  A private's type can't be taken away either (`typeset +i`,
+  `+a`; +E of a -F one leaves it a float).  Every option letter given
+  with both signs counts as last given (zsh's one sign per letter: `local
+  +h -h -a SECONDS=(1 2)` is a plain array, `-u +u -l` lower case); a
+  plain local made anew by a change of type, by assignment or typeset,
+  loses -h (`local -h x; x=(a)` is `array-local`), and `${(t)}` of a
+  function's local whose type isn't its special's is its own
+  (`local -h SECONDS; SECONDS=(1 2)` is `array-local`).
+  (EnvironmentHasTheLastWrite, TypeTakenAwayAndLastSign)
+
+**Left after 20k**
+- 20h's leftovers, above.
+- Out of command position zsh's lexer reads `(` as a word even before a
+  blank (`() { echo $1 } ( y|z)*` is a glob in zsh, a parse error in
+  jfsh, as for any argument); a parse error after a loop's `done` or an
+  `if`'s `fi` names the whole word in zsh (`` `(y)' ``), jfsh its `(`.
+- zsh refuses a negated or coproc body after `()` outright: `() ! {
+  echo a }` is its parse error near `` `!' ``, `() coproc { … }` near
+  `` `coproc' ``; jfsh runs them.
+- `autoload ''` lists its stub as `'' () {` in zsh, ` () {` in jfsh.
+- command_not_found_handler's `$1` is argv[0] as given: `- nosuch` gives
+  `-nosuch` in zsh and `exec -a foo nosuch` `foo`; jfsh passes `nosuch`.
+- `}<(x)` (a process substitution stuck to `}`) is one word in zsh
+  (parse error near `` `}<(x)' ``), `}` and `<(x)` in jfsh.
+- Without IGNORE_(CLOSE_)BRACES, `echo b >}` is zsh's ``parse error near
+  `}'``, jfsh's ``expected target after `>'``; `[[ } == } ]]` errors
+  near `==` in zsh, near `}` in jfsh (as on main).
+- %x and %I of an autoload's first run under -d or -X: zsh's frame has
+  the stub's file from before the load, so `fpath=($PWD/fk); autoload -d
+  /nonexist/zs; zs` shows %x `/nonexist/zs` in zsh (whence -v then the
+  real `…/fk/zs`), jfsh the real file; `zs() { autoload -X }; zs` shows
+  %x `zsh` and %I 2 in zsh, jfsh the file and 1; `f() { autoload -X
+  $PWD/fk }; functions -c f zs; zs` %I 2 in zsh, 1 in jfsh.  (jfsh loads
+  before the call's frame is made; matching needs the pre-load file and
+  the stub's line base kept for that frame.)
+- `x=}()` is zsh's parse error near `` `()' ``, jfsh's near `` `}' ``
+  (`echo a}()` is near `` `}' `` in both).
+- zsh's %I in an eval decrements $LINENO as a side effect (prompt.c), so
+  a later `%i` in the same prompt reads one less; jfsh doesn't.
+- Under NO_EXEC zsh's `${x?}` on an unset x stops the command's
+  expansion silently (paramsubst returns NULL without an error), so a
+  later error in the same command isn't reported; jfsh expands on.
+- WARN_CREATE_GLOBAL and WARN_NESTED_VAR aren't checked for the module
+  builtins that set parameters (zpty, sysread, zstat, zparseopts, ztcp
+  …: zsh's setsparam warns there), nor for `typeset name[k]=v`.
+- RESTRICTED: `jobs -Z` isn't implemented at all (zsh: "-Z is
+  restricted"); ARGV0 isn't supported, so not refused either.  zsh's
+  `PATH=x cmd` aborts (134) where jfsh fails the command with 1.
+- A process substitution's child reports an error at line 1 of its
+  text (`print\n: <(: ${$y})` says `:1:`; zsh `:2:`, the line it is on).
+- With `--run-skipped`, D06 #34 and Y01 #26 pass, also on main (Y01's is
+  listed as dependent on tests the list skips; D06's is out of 20j's
+  class): left listed.
+- Found in 20k, as on main: at the top level `typeset -h PS1` (-h not
+  hiding the special there) gives `${(t)PS1}` `scalar-hide-special` in
+  zsh, `scalar-special` in jfsh.  zsh 5.9 reads `private` as a typeset
+  word only in what is parsed after the module is loaded (`zsh -c
+  'zmodload zsh/param/private; () { private -a a=(1 2) }'` is a glob
+  qualifier error there); jfsh always does (also 19d's note).
+- zsh/param/private where zsh 5.9's own state goes wrong, left as jfsh
+  has it: an exported private hidden while the outer parameter is written
+  or exported (zsh aborts when the scope ends; before that `export G`
+  without a value puts the outer value in the environment, jfsh keeps the
+  private's); `f() { private a=p; g; print $a }` with g assigning the
+  global `a=(x y)` shows the global's array in f in zsh (its pm->old
+  chain loses the private), `p` in jfsh.  `private -n` and `local -n`
+  are taken (zsh 5.9 has no -n; jfsh's references are zsh master's).
+- Found in 20k's review, as on main: a typeset word's array value is
+  checked before its options, so `local -hg -a SECONDS=(1)` is `can't
+  change type of a special parameter` where zsh says `bad option: -g`;
+  `local LANG` (and -h) in a function gives `${(t)}` `scalar-local`,
+  zsh `scalar-local-special` (`scalar-local-hide-special`).
+- The rest of 20a's Left list (subscripts, command substitution, xtrace,
+  V11, V01's module files, the compat corpus's leftovers) and 20c's;
   CI, benchmarks and packaging, as in the M20 plan.
 
 ### R. System 1 router and LLM agent (jfsh-specific track)

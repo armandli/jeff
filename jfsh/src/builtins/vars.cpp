@@ -14,6 +14,7 @@
 #include <jfsh/exec/executor.h>
 #include <jfsh/exec/subst.h>
 #include <jfsh/glob/glob.h>
+#include <jfsh/modules/private.h>
 
 namespace jfsh {
 
@@ -263,7 +264,8 @@ static int typeset_one_param(strv cmd, strv arg, const TypesetAttrs& attrs,
     const Assignment* array = ctx.typeset_array ? ctx.typeset_array->value : nullptr;
     if (array and attrs.type and attrs.type != 'a')
       return builtin_error(cmd, name + ": inconsistent type for assignment");
-    if ((attrs.type and not array) or (not has_value and not array))
+    // (With no value it is set empty: zsh's assignsparam of "".)
+    if (attrs.type and not array)
       return builtin_error(cmd, name + ": inconsistent array element or slice assignment");
     Assignment a;
     if (array) {
@@ -419,10 +421,11 @@ static int typeset_one_param(strv cmd, strv arg, const TypesetAttrs& attrs,
   // Taking its type away (+i, +F, +E, +a, +A) makes the parameter anew
   // (zsh's typeset_single), in the scope it had: a scalar, which keeps the
   // value of a number when none is given, still read-only and exported.
-  // A special's type stays.  An array value makes a number an array; an
-  // array or association it can't take once +a or +A took the type.
+  // A special's type stays, a private one's too (zsh's makeprivate makes
+  // it special).  An array value makes a number an array; an array or
+  // association it can't take once +a or +A took the type.
   if (ep and ep->is_set() and not attrs.type and (attrs.off_types & type_bits(*ep))) {
-    if (ep->flags & PM_SPECIAL)
+    if (ep->flags & (PM_SPECIAL | PM_PRIVATE))
       return builtin_error(cmd, name + ": can't change type of a special parameter");
     if (array_value and (attrs.off_types & type_bits(*ep) & (PM_ARRAY | PM_HASH)))
       return builtin_error(cmd, name + ": inconsistent type for assignment");
@@ -547,17 +550,25 @@ static int typeset_one_param(strv cmd, strv arg, const TypesetAttrs& attrs,
   // A special keeps its type (zsh's typeset_single): no special becomes an
   // array, a string one ($PS1, $histchars) no number either, and an
   // integer one (but $SECONDS) no float.
-  if (attrs.type) {
+  // A new local that -h makes plain takes any type (zsh's typeset_single
+  // makes no special of it).
+  bool plain_local = not existing and (attrs.on & PM_HIDE) and not attrs.global
+                     and ctx.params.local_scope() > 0;
+  if (attrs.type and not plain_local) {
     auto sp = existing ? existing : tried ? ctx.params.lookup_raw(name) : ctx.params.lookup(name);
     bool string = sp and not sp->get().is_integer() and not sp->get().is_float();
-    // A private parameter is a special one in zsh (makeprivate).
-    bool special = sp and (sp->get().scalar_special() or (sp->get().flags & PM_PRIVATE));
+    bool special = sp and sp->get().scalar_special();
     bool integer = sp and sp->get().is_integer() and name != "SECONDS";
     // A special array ($path, $argv, $pipestatus) stays an array.
     bool array = sp and (sp->get().flags & PM_SPECIAL) and sp->get().is_array();
+    // A private parameter is a special one in zsh (makeprivate): it keeps
+    // its type, whatever that is.
+    const Param* pp = sp and (sp->get().flags & PM_PRIVATE) ? &sp->get() : nullptr;
+    char now = not pp ? 0 : pp->is_array() ? 'a' : pp->is_hash() ? 'A'
+             : pp->is_integer() ? 'i' : pp->is_float() ? 'F' : 0;
     if ((special and (attrs.type == 'a' or attrs.type == 'A' or string
                       or (integer and attrs.type == 'F')))
-        or (array and attrs.type != 'a'))
+        or (array and attrs.type != 'a') or (pp and attrs.type != now))
       return builtin_error(cmd, name + ": can't change type of a special parameter");
     // One of zsh's specials jfsh keeps as a plain parameter keeps zsh's
     // type: a string one takes none, an integer one -i only (but a local
@@ -692,12 +703,13 @@ static int typeset_one_param(strv cmd, strv arg, const TypesetAttrs& attrs,
     p->set(str{});
   }
   // A change of type makes a new parameter (zsh's typeset_single): the
-  // attributes not given now go, but read-only and exported.
+  // attributes not given now go (-h too), but read-only and exported.
   if (not created and not (p->flags & PM_SPECIAL)
       and ((attrs.type == 'a' and not p->is_array()) or (attrs.type == 'A' and not p->is_hash())
            or (attrs.type == 'i' and not p->is_integer())
            or (attrs.type == 'F' and not p->is_float()))) {
-    p->flags &= ~(PM_UPPER | PM_LOWER | PM_UNIQUE | PM_PADDED | PM_TAGGED | PM_HIDEVAL);
+    p->flags &= ~(PM_UPPER | PM_LOWER | PM_UNIQUE | PM_PADDED | PM_TAGGED | PM_HIDEVAL
+                  | (attrs.on & PM_HIDE ? 0 : +PM_HIDE));
     p->width = 0;
   }
   // (-u and -l map the case of what a substitution reads, not the value:
@@ -1201,6 +1213,7 @@ static strv typeset_letters(strv cmd) noexcept {
   if (cmd == "export")   return "EFHLRTUZafhilprtu";
   if (cmd == "readonly") return "AEFHLRTUZafghilptux";
   if (cmd == "local")    return "AEFHLRTUZahilnprtux";
+  if (cmd == "private")  return PRIVATE_OPTIONS;   // (its -P taken off before)
   if (cmd == "integer")  return "HLRZghilprtux";
   if (cmd == "float")    return "EFHLRZghlprtux";
   if (cmd == "declare")  return "AEFHLRTUZafghiklmnprtuxz";
@@ -1222,6 +1235,12 @@ int typeset_common(vec<str>& args, ExecContext& ctx, strv implied) {
   bool minus_m = false;
   str  given;   // the option letters given, either way
   auto apply = [&](char c, bool on) {
+    // A letter given again with the other sign: the last one counts, as
+    // zsh's option parsing keeps one sign per letter.
+    auto flag = [&](s::uint32_t f) {
+      (on ? attrs.on : attrs.off) |= f;
+      (on ? attrs.off : attrs.on) &= ~f;
+    };
     if (c == 'x') x_given = true;
     if (c == 'g' and not on) plus_g = true;
     if (strv("aAiFE").find(c) != strv::npos) {
@@ -1249,18 +1268,18 @@ int typeset_common(vec<str>& args, ExecContext& ctx, strv implied) {
       case 'm': attrs.pattern = true; minus_m |= on; return true;
       case 'f': attrs.functions = true; attrs.names_only |= not on; return true;
       case 'T': attrs.tie = on; if (not on) attrs.off |= PM_TIED; return true;
-      case 'x': (on ? attrs.on : attrs.off) |= PM_EXPORTED; return true;
-      case 'r': (on ? attrs.on : attrs.off) |= PM_READONLY; return true;
-      case 'u': (on ? attrs.on : attrs.off) |= PM_UPPER;    return true;
-      case 'l': (on ? attrs.on : attrs.off) |= PM_LOWER;    return true;
-      case 'U': (on ? attrs.on : attrs.off) |= PM_UNIQUE;   return true;
-      case 'H': (on ? attrs.on : attrs.off) |= PM_HIDEVAL;  return true;
-      case 'h': (on ? attrs.on : attrs.off) |= PM_HIDE;     return true;
-      case 'L': (on ? attrs.on : attrs.off) |= PM_LEFT;     return true;
-      case 'R': (on ? attrs.on : attrs.off) |= PM_RIGHT_B;  return true;
-      case 'Z': (on ? attrs.on : attrs.off) |= PM_RIGHT_Z;  return true;
-      case 't': (on ? attrs.on : attrs.off) |= PM_TAGGED;   return true;
-      case 'n': (on ? attrs.on : attrs.off) |= PM_NAMEREF;  return true;
+      case 'x': flag(PM_EXPORTED); return true;
+      case 'r': flag(PM_READONLY); return true;
+      case 'u': flag(PM_UPPER);    return true;
+      case 'l': flag(PM_LOWER);    return true;
+      case 'U': flag(PM_UNIQUE);   return true;
+      case 'H': flag(PM_HIDEVAL);  return true;
+      case 'h': flag(PM_HIDE);     return true;
+      case 'L': flag(PM_LEFT);     return true;
+      case 'R': flag(PM_RIGHT_B);  return true;
+      case 'Z': flag(PM_RIGHT_Z);  return true;
+      case 't': flag(PM_TAGGED);   return true;
+      case 'n': flag(PM_NAMEREF);  return true;
       // Accepted, no effect: -k and -z are for functions.
       case 'k': case 'z': attrs.no_list = on; return true;
       default:  return false;
@@ -1282,7 +1301,12 @@ int typeset_common(vec<str>& args, ExecContext& ctx, strv implied) {
     for (s::size_t k = a[0] == '-' and a[1] == '-' ? 2 : 1; k < a.size(); ++k) {
       if (a[0] == '+') plus += a[k];
       given += a[k];
-      if (typeset_letters(cmd).find(a[k]) == strv::npos or not apply(a[k], a[0] == '-')) {
+      // While zsh/param/private is loaded `local` takes private's options
+      // (its setup_), -m among them.
+      bool letter = typeset_letters(cmd).find(a[k]) != strv::npos
+                 or (a[k] == 'm' and cmd == "local"
+                     and ctx.modules.is_loaded("zsh/param/private"));
+      if (not letter or not apply(a[k], a[0] == '-')) {
         zwarnnamf(cmd, "bad option: %c%c", a[0], a[k]);
         return 1;
       }
@@ -1291,6 +1315,10 @@ int typeset_common(vec<str>& args, ExecContext& ctx, strv implied) {
       // the next word when that does (the rest of this one then goes).
       // It must be all digits.
       if (strv("pFELRZi").find(a[k]) == strv::npos) continue;
+      // (Not private's -p, which `local` has while the module is loaded.)
+      if (a[k] == 'p' and (cmd == "private"
+                           or (cmd == "local" and ctx.modules.is_loaded("zsh/param/private"))))
+        continue;
       str digits = a.substr(k + 1);
       if (not digit(digits)) {
         if (i + 1 >= args.size() or not digit(args[i + 1])) continue;
@@ -1355,7 +1383,7 @@ int typeset_common(vec<str>& args, ExecContext& ctx, strv implied) {
   // (zsh's bin_typeset), unless +g.
   if (x_given and not plus_g and not cmd.starts_with('l') and ctx.opts.get(OPT_GLOBALEXPORT))
     attrs.global = true;
-  if (cmd == "local") attrs.global = false;
+  if (cmd == "local" or cmd == "private") attrs.global = false;
   vec<str> names(args.begin() + static_cast<s::ptrdiff_t>(i), args.end());
   // Under POSIX_BUILTINS `export` and `readonly` ignore -p with names, as
   // bash and ksh do (zsh's bin_typeset).
@@ -1421,7 +1449,9 @@ int typeset_common(vec<str>& args, ExecContext& ctx, strv implied) {
     bool plus_m  = plus.find('m') != str::npos;
     bool minus_g = given.find('g') != str::npos and not plus_g;
     // zsh's PM_LOCAL for -m: +g, or no -g under NO_GLOBAL_EXPORT.
-    bool local  = plus_g or (not minus_g and not ctx.opts.get(OPT_GLOBALEXPORT));
+    // (And for `local`: zsh's `*name == 'l'`.)
+    bool local  = plus_g or cmd == "local"
+               or (not minus_g and not ctx.opts.get(OPT_GLOBALEXPORT));
     bool change = attrs.on or attrs.off or attrs.type or attrs.off_array or local or values;
     if (change and not (plus_m and not values)) {
       attrs.global = not local;
@@ -1605,7 +1635,17 @@ int typeset_common(vec<str>& args, ExecContext& ctx, strv implied) {
 }
 
 int builtin_typeset(vec<str>& args, ExecContext& ctx) { return typeset_common(args, ctx, ""); }
-int builtin_local  (vec<str>& args, ExecContext& ctx) { return typeset_common(args, ctx, ""); }
+// With zsh/param/private loaded `local -P` (or +P) declares private
+// parameters (the module's bin_private takes `local` over, as its setup_
+// does).
+// (Its other options are then private's too: typeset_common.)
+int builtin_local(vec<str>& args, ExecContext& ctx) {
+  s::size_t end = option_words(args);
+  for (s::size_t i = 1; i <= end; ++i)
+    if (args[i].find('P') != str::npos and ctx.modules.is_loaded("zsh/param/private"))
+      return builtin_private(args, ctx);
+  return typeset_common(args, ctx, "");
+}
 int builtin_declare(vec<str>& args, ExecContext& ctx) { return typeset_common(args, ctx, ""); }
 int builtin_integer(vec<str>& args, ExecContext& ctx) { return typeset_common(args, ctx, "i"); }
 // zsh's `float` is `typeset -E`.
