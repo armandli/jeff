@@ -10627,15 +10627,15 @@ whole: their 11 entries off the list (D06 #34 passed already).  Tests
   `"` or `'` is a character (`$(( ##" ))` is 34), and as a command
   substitution when that fails (cmd_or_math); jfsh's lexer reads its
   quotes as quotes (`bad pattern`) and takes `$((` as arithmetic when the
-  next character is `(`.  What a `$(…)`'s lexer read ahead from an
-  alias's text past the `)` is dropped (zsh keeps it, INP_RAW_KEEP).  A
-  `<(…)`, `>(…)` or `=(…)` among the elements of `name=(…)` is still read
-  by counting parentheses (`f=(=(case a in a) echo z;; esac))` is a parse
-  error in jfsh).  Parsing each `$(…)` costs: `jfsh -n` of 150k
-  substitutions takes about twice main's time, 400 nested `$(echo …)`
-  0.48s run (main 0.30s, zsh 0.55s).
-  `unset 'h[k]'` doesn't read its subscript as getarg does (not checked
-  against zsh beyond `\[`).
+  next character is `(` (done in 20n).  What a `$(…)`'s lexer read ahead
+  from an alias's text past the `)` is dropped (zsh keeps it,
+  INP_RAW_KEEP).  A `<(…)`, `>(…)` or `=(…)` among the elements of
+  `name=(…)` is still read by counting parentheses (`f=(=(case a in a)
+  echo z;; esac))` is a parse error in jfsh).  Parsing each `$(…)` costs:
+  `jfsh -n` of 150k substitutions takes about twice main's time, 400
+  nested `$(echo …)` 0.48s run (main 0.30s, zsh 0.55s).  `unset 'h[k]'`
+  doesn't read its subscript as getarg does (not checked against zsh
+  beyond `\[`).
 - The rest of 20a's Left list (xtrace, V11, V01's module files, the
   compat corpus's leftovers) and 20c's; CI, benchmarks and packaging, as
   in the M20 plan.
@@ -10781,6 +10781,165 @@ in `tests/grammar_xtrace_m20m_test.cpp`.
   it without globbing and refuses the flag.  Deciding after the
   expansion needs the word expanded without GLOB first and globbed only
   when it doesn't start with `-`.
+
+**Phase 20n — done** (branch `jfsh-m20n-arith-execution`): the arithmetic
+and execution classes of 20a's skip list.  zsh's Test/ suite: 2029 of
+2110 passing (96%), 69 listed, 12 skipping themselves (2017 before);
+C01arith (73) and A05execution (37) pass whole: their 10 entries off the
+list, and A07 #1 (the `print -1` fix below covers it) and E03 #16 (it
+passed already, since 20m's exported $ARGV0).  Tests `ArithExecutionM20n.*`
+in `tests/arith_execution_m20n_test.cpp`.
+- `$((` is read as zsh's cmd_or_math reads it (C01 #59, #62): its text up
+  to a `)` outside parentheses, brackets, `${…}` and backquotes, as
+  dquote_parse reads arithmetic (a quote a character but a `"` in `${…}`,
+  a `)` or `]` closing nothing not arithmetic), is arithmetic when another
+  `)` follows; otherwise the whole is a command substitution whose
+  commands start with `(`, parsed (`$((case foo in foo) print OK;; esac))`,
+  `$((echo a) | cat)`).  The lexer's read_dollar_paren (words, double
+  quotes, `${…}`, conditions) and the expander's math_close (and
+  find_close for a `$((`) decide alike; nested past the stack the
+  parentheses are counted as before.  From 20l's Left list: `$(( ##" ))`
+  is 34.
+- A float parameter that is infinite or NaN reads `Inf`, `-Inf`, `NaN`
+  (C01 #51: `(( b = 1e500 )); echo $b` gave `inf`), as zsh's convfloat.
+- A word like `-2` is an argument, not options, for every builtin that
+  parses its options with parse_options (C01 #69: `print $(( -2#101-16#f ))`
+  was `bad option: -2`; A07 #1: `print $?` after a `return -1`),
+  as zsh's execbuiltin without BINF_KEEPNUM; fc and zle's -digit callers
+  had it already.
+- Under POSIX_IDENTIFIERS a parameter that arithmetic creates is a
+  scalar, in the format `[#base]` gives (C01 #67; zsh's setnparam).
+- A `#!` line the system can't run is run by the shell as zsh's zexecve
+  does (A05 #4, #5): an interpreter without a slash is looked for along
+  $PATH (pathprog: any file there that is no directory), the rest of the
+  line after its first space one argument, then the script and its
+  arguments; the line ends at the newline less its trailing blanks; one
+  not found, or a line with no newline (`exec format error`, 126), is
+  `bad interpreter`.  The ENOEXEC case runs a `#!` interpreter as named.
+- `wait`, `fg` … for `%%`, `%+`, `%-` (A05 #33, #34): jfsh's current and
+  previous job numbers now go where zsh's curjob and prevjob do:
+  - a current or previous number on a slot a running pipeline holds is
+    `%%: no such job` (zsh's bin_fg: not in use, or STAT_NOPRINT); with
+    no job named, `no current job` as before;
+  - a function call (named or anonymous) or `{ … }` alone in a pipeline,
+    not the outermost one, gives up its slot as it starts (zsh's
+    execshfunc and execcursh: deletejob), so what runs in it takes its
+    jobs' numbers from there; a simple sublist (an assignment, a function
+    definition, an anonymous function without words or redirections)
+    takes no slot, and none is the running pipeline's while it runs
+    (execsimple: thisjob -1; JobTable::reserve_none);
+  - a command waited for without a job (no job control) moves the marks
+    off its slot as printjob deletes zsh's job for it (shuffle_marks);
+  - in a subshell job 1, its own, is in use for setprevjob too, so a
+    current number left on it is that job; `wait` for it returns 0 and
+    deletes it (`wait %1` twice: 0, then `%1: no such job`), and `jobs
+    %1`/`kill %1` find it, also without job control (zsh: 0, silent),
+    but for a command the subshell runs itself (round 2).
+- `repeat`'s count is its word expanded as one, quotes removed, then
+  arithmetic (A05 #36: `repeat '?' echo y`; zsh's execrepeat: singsub,
+  then mathevali).
+- From 20m's review:
+  - under -t an error that stops the EXIT trap exits 1 (zsh's loop then
+    realexit), for a script, standard input and the interactive shell
+    (main's -t path passes error_fails); after `exit N`, N.
+  - tests pin a function's failing EXIT trap under ERR_EXIT (`set -e; f;
+    echo no` stops with 1), ERR_RETURN, `f || echo or $?` (`or 1`) and
+    `f && …` (status 1).
+- Review round 1:
+  - listings (`typeset -p`, `typeset`, `set`, `export -p`) print an
+    infinite or NaN float as `inf`, `-inf`, `nan`, as convfloat's fprintf
+    branch (param_value_text); its value as a string stays `Inf`.
+  - nested `$((…) )` that are commands no longer cost a parse for each
+    level around them (100 levels took 8 s): reading ahead to decide on a
+    `$((`, one nested in it that is commands is read to its end counting
+    parentheses (MathReadAhead; the text is parsed when it is read again),
+    and the expander's find_close reads a `$((` that isn't arithmetic as
+    any `$(…)`, parsing it only where its text may hide a `)` (a case
+    pattern, a comment, a here-document).  (Reworked in round 2.)
+  - vared reads a parameter's name from the front of its word as zsh's
+    fetchvalue does: one with more after it is ``not an identifier:
+    `-1'`` (`-1` is $- and `1`; a number is a positional parameter).
+  - `jobs -1` is a job spec, `wait -1` and `wait 1-2` a pid as atoi reads
+    digits and minuses (zsh's isanum), `popd -1` with an empty stack `no
+    such entry in dir stack` (the entry is looked for first; `popd +0`
+    changes to the current directory again).
+  - a backslash before the end character of arithmetic (`)` in `$((…))`,
+    `]` or a bracket in `$[…]`) goes when it is expanded, as zsh's Bnull
+    (`$(( \) ))` is ``operand expected at `) '``, `$[ #\) ]` `unexpected
+    ')'`; was `illegal character: \` and 41).
+  - tests for a `#!` interpreter that is a script (ENOEXEC: run as named,
+    `#!bin/…` from the current directory).
+- Review round 2:
+  - reading ahead, a nested `$((` that is commands is read on from where
+    what read_math read stands as commands (shell_state: quotes,
+    backquotes, `$'…'`, comments, its own nested substitutions skipped),
+    not counted on from the middle of a quote (`$(( $(echo $((echo "a)";
+    echo 3) | tail -1)) ))` was a parse error; zsh and main 3).  Where
+    each such `$((` starts in the input (LexInput::pos) is kept while the
+    outermost one is read (MathCommands), and when the text is parsed
+    after all it is taken as commands at once, nothing given back to the
+    input (each level read through the one around it: still quadratic).
+    The expander keeps math_close's and find_close's answers for the
+    `$((`s of the word one outermost call looks at (MathCloses), reads a
+    nested `$((` through find_close, and looks for what may hide a `)`
+    once for the word.  `echo $((echo …) )` nested: 200 levels 0.19 s
+    (main 0.14 s), 400 0.49 s (0.28 s), `-n` of 800 0.04 s; 3000 levels
+    are zsh's parse error at once (main: 0.71 s, an error in the
+    substitution).
+  - ArithEnd is set only while the arithmetic text is expanded, not while
+    it is evaluated: a math function's `let`/`(( ))` reads its own
+    backslashes (`let "z = #\\)"` in one gave an error).
+  - `%1` doesn't name a subshell's own job while the subshell runs a
+    command itself (zsh's getjob: `jobnum != thisjob`): a pipeline's stage
+    (`jobs %1 | cat`: `%1: no such job`, 127) or a simple command put in
+    the background (`jobs %1 &`; JobTable::reserve_own holds job 1 for
+    it); `( jobs %1 ) | cat` and `{ jobs %1 } &` still find it.
+  - vared leaves a name with a subscript after it (`a[1]`) to the lookup.
+- (ArithmeticOrCommandSubstitution, InfinityAndNaNInParameters,
+  NegativeNumbersAreArguments, PosixIdentifiersMakeScalars,
+  ShebangInterpreterAlongThePath, WaitForJobsThatArentThere,
+  RepeatCountIsAWordFirst, ErrorInAFunctionsExitTrap; a -t case in
+  GrammarXtraceM20m.ErrorInTheExitTrap)
+
+**Left after 20n**
+- 20m's Left list, above, as it stands, and 20l's leftovers but for
+  `$(( ##" ))` (done in 20n).
+- Found in 20n: the continuation prompt inside `$((` is zsh's
+  `mathsubst>`/`cmdsubst>` (%_), jfsh's `>` (D01's `%_` entry, listed).
+  A parse error inside a multi-line `name=( … )` is named by the line its
+  element started on in jfsh, by the line the error was found on in zsh
+  (`codes=( 'a' '⏎sleep 1 & …' )`: zsh 15, jfsh 13; not checked further).
+  Deeply nested arithmetic `$((…))` still costs time quadratic in the
+  depth (as on main: 5000 levels 0.34 s, main 0.22 s); nested `$((…) )`
+  that are commands, run, about twice main's time (400 levels 0.49 s,
+  main 0.28 s), parsing about linear in the depth; nested `$(echo …)`
+  parse quadratic in the depth (from 20l: 800 levels 1.5 s `-n`).  The
+  job-slot model doesn't
+  reset for a sourced file, whose pipelines zsh makes outermost again
+  (execlist's pline_level = 0 under `.`; not checked against zsh).
+- Found in 20n's review, as on main: `echo $((echo $((echo $((echo a)
+  )) )) )` is zsh's `parse error near )'`, `a` in jfsh (two levels agree;
+  a quirk of zsh's ungetting the text it read ahead, not followed).  `$((
+  #\] ))` (a `]` closing nothing: commands) is zsh's ``parse error near
+  `\n'`` before the line's, jfsh's near `(`.  `(( x = #\) ))` is zsh's
+  `unexpected ')'`, a parse error near `=` in jfsh (the `((` lookahead
+  counts the escaped parenthesis).  `popd word` (no `±N`) is a silent
+  no-op with status 0 in zsh (cd_get_dest pushes the word and pops it),
+  `bad argument` (or `directory stack empty`) in jfsh.  `typeset -F`
+  lists the `-E` floats too in jfsh, only `-F` ones in zsh.
+- Found in 20n's round 2 review, as on main: `read -1` is `bad option:
+  -1` (zsh: `not an identifier: -1`, 1) and `limit -1` `bad option` (zsh:
+  `no such resource: -1`): their own option loops don't stop at a digit.
+  `x=; echo $(( ${x:-\)} ))` is `illegal character: \` (zsh: ``operand
+  expected at `) '``: the backslash in `${…}`'s word inside arithmetic).
+  `a=(1 2 3); echo $(( a[\)] ))` is a math error (zsh: `invalid
+  subscript`).  `echo $(( $(echo $((echo 3) | case 3 in 3) cat;; esac))
+  ))` is a parse error (zsh: 3): reading ahead, a nested `$((` that is
+  commands is counted, not parsed, so a case pattern's `)` in it ends it.
+  vared doesn't edit an element (`vared 'a[1]'`: `no such variable`; zsh
+  edits it).  `(( zq_y = 4 \] 2 ))` (a `]` closing nothing) is a
+  subshell in zsh (`command not found: zq_y`), arithmetic in jfsh (`((`'s
+  lookahead counts only parentheses; with `(( x = #\) ))`, above).
 
 ### R. System 1 router and LLM agent (jfsh-specific track)
 

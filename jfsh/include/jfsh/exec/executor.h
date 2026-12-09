@@ -1000,6 +1000,10 @@ protected:
   // Whether the pipeline running now keeps its processes' times.
   // The job slot the running pipeline holds, or 0 (see mSlots).
   int held_slot() const noexcept { return mSlots.empty() ? 0 : mSlots.back(); }
+  // zsh's execshfunc and execcursh: a pipeline that is a function call or
+  // `{ … }` alone, not the outermost one, gives up its slot as it starts
+  // (deletejob), so the commands in it take their jobs' numbers from it.
+  void free_command_slot() noexcept;
   // Notes $PWD as the directory job `jid` runs in (`jobs -d`).
   void note_job_pwd(int jid) {
     auto j = mCtx.jobs.get(jid);
@@ -1283,6 +1287,9 @@ private:
   // that command (exec_simple_command takes it) has no fds of its own to
   // put back, as zsh's forked execcmd_exec.
   bool           mForkedSimple = false;
+  // A simple command put in the background alone: the pipeline the child
+  // runs it in is the child's own job 1 (zsh's thisjob there).
+  bool           mOwnJob = false;
   // The child fork_command makes next is a `( … )` that keeps job control
   // (POSIX_JOBS); enter_child takes it.
   bool           mKeepJobControl = false;

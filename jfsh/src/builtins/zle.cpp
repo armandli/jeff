@@ -932,7 +932,7 @@ int builtin_zle(vec<str>& args, ExecContext& ctx) {
 
   OptParse o;
   // (A word like -1 ends the options: execbuiltin without BINF_KEEPNUM.)
-  if (not parse_options(args, "aAcCDfFgGIKlLmMNrRTUw", "", o, false, true)) return 1;
+  if (not parse_options(args, "aAcCDfFgGIKlLmMNrRTUw", "", o)) return 1;
   vec<str> argv(args.begin() + static_cast<s::ptrdiff_t>(o.next), args.end());
   struct Op { char o; int min, max; };
   static constexpr Op ops[] = {
@@ -1135,6 +1135,31 @@ int builtin_vared(vec<str>& args, ExecContext& ctx) {
   if ((o.has('a') or o.has('A')) and not o.has('c'))
     builtin_error(cmd, o.has('a') ? "-a ignored" : "-A ignored");
   auto p = ctx.params.lookup(name);
+  // zsh's fetchvalue reads a parameter's name from the front of the word
+  // (`-1` is $- and a `1`; a number is a positional parameter, and a
+  // special's name is always there): one with more after it is no
+  // identifier.
+  if (not p and not is_identifier(name) and not name.empty()) {
+    auto ident = [](char c) { return s::isalnum(static_cast<unsigned char>(c)) or c == '_'; };
+    s::size_t n = 0;
+    bool found = false;
+    if (s::isdigit(static_cast<unsigned char>(name[0]))) {
+      while (n < name.size() and s::isdigit(static_cast<unsigned char>(name[n]))) ++n;
+      found = true;
+    } else if (strv("-?#$!@*").find(name[0]) != strv::npos) {
+      n = 1;
+      found = true;   // (the shell's own, always there)
+    } else {
+      while (n < name.size() and ident(name[n])) ++n;
+    }
+    if (not found and n > 0) {
+      auto q = ctx.params.lookup(name.substr(0, n));
+      found = q and q->get().is_set();
+    }
+    // (A subscript after it names an element: left to the lookup.)
+    if (found and n < name.size() and name[n] != '[')
+      return builtin_error(cmd, "not an identifier: `" + name + "'");
+  }
   bool array = (o.has('c') and (o.has('a') or o.has('A'))) or (p and p->get().is_array());
   str initial;
   if (p and p->get().is_set()) {

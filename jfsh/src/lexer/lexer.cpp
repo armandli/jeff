@@ -304,6 +304,270 @@ static bool read_cmdsubst(LexInput& src, str& text, bool comments) {
   return r != Lexer::Cmdsubst::ENDED;
 }
 
+static bool slurp_dquote(LexInput& src, str& text);
+static bool slurp_nested_at(LexInput& src, str& text, char open, char close,
+                            bool comments, bool dq, bool rc, int depth = 1);
+static bool read_dollar_paren(LexInput& src, str& text, bool comments);
+
+// zsh's dquote_parse for arithmetic (`endchar` `)` after `$((`, `]` after
+// `$[`): appends what it reads up to the `endchar` that ends it, outside
+// parentheses, brackets, `${…}` and backquotes, which it appends too.  A
+// quote is a character (but a `"` in `${…}`), and so is a `)` or `]` with
+// none open, which makes it no arithmetic: 1 then, -1 when the input ends
+// first, else 0.
+// `spans` gets where each `$(…)` and `$[…]` nested in it is in `text`.
+using TextSpans = vec<s::pair<s::size_t, s::size_t>>;
+
+static int read_math(LexInput& src, str& text, char endchar, TextSpans* spans = nullptr) {
+  int pct = 0, brct = 0, bct = 0;
+  bool tick = false;
+  for (;;) {
+    int c = src.next_char();
+    if (c == -1) return -1;
+    text += static_cast<char>(c);
+    if (c == endchar and bct == 0 and pct == 0 and brct == 0 and not tick) return 0;
+    switch (c) {
+      case '\\': {
+        // A backslash-newline goes; a backslash keeps `$`, `\`, `endchar`,
+        // `` ` `` (`}` in `${…}`, and a bracket in `$[…]`); any other
+        // character after it is read as it would be without it.
+        int n = src.next_char();
+        if (n == -1) return -1;
+        if (n == '\n') {
+          text.pop_back();
+        } else if (n == '$' or n == '\\' or n == endchar or n == '`'
+                   or (n == '}' and not tick and bct > 0)
+                   or (endchar == ']' and strv("[](){}").find(static_cast<char>(n))
+                                              != strv::npos)) {
+          text += static_cast<char>(n);
+        } else {
+          src.unget(n);
+        }
+        break;
+      }
+      case '$': {
+        if (tick) break;
+        int n = src.next_char();
+        s::size_t from = text.size() - 1;
+        if (n == '(') {
+          text += '(';
+          if (not read_dollar_paren(src, text, true)) return -1;
+          if (spans) spans->emplace_back(from, text.size());
+        } else if (n == '[') {
+          text += '[';
+          // (Nested too deeply for the stack, the brackets are counted.)
+          if (stack_low()) {
+            if (not slurp_nested_at(src, text, '[', ']', false, false, false)) return -1;
+          } else if (int r = read_math(src, text, ']', spans); r != 0) {
+            return r;
+          }
+          if (spans) spans->emplace_back(from, text.size());
+        } else if (n == '{') {
+          text += '{';
+          ++bct;
+        } else if (n == '$') {
+          text += '$';
+        } else {
+          src.unget(n);
+        }
+        break;
+      }
+      case '}':
+        if (not tick and bct > 0) --bct;
+        break;
+      case '`':
+        tick = not tick;
+        break;
+      case '(':
+        if (bct == 0) ++pct;
+        break;
+      case ')':
+        if (bct == 0 and pct-- == 0) return 1;
+        break;
+      case '[':
+        if (bct == 0) ++brct;
+        break;
+      case ']':
+        if (bct == 0 and brct-- == 0) return 1;
+        break;
+      case '"':
+        if (not tick and bct > 0 and not slurp_dquote(src, text)) return -1;
+        break;
+      default:
+        break;
+    }
+  }
+}
+
+// Reading ahead to see whether a `$((` is arithmetic (MathReadAhead): one
+// nested in it that is commands is read on to its end counting
+// parentheses, from where what it read stands as commands (shell_state:
+// quotes and all), and where its text starts in the input (LexInput::pos)
+// is kept in MathCommands while the outermost one is read, so that when
+// that text is read again, parsed, it is taken as commands at once,
+// nothing given back to the input: each level is read a few times, not
+// once for each level around it.
+static thread_local bool MathReadAhead = false;
+
+namespace {
+struct MathCommands {
+  s::size_t        floor = 0;   // where the outermost one's text starts
+  uset<s::size_t>  at;
+};
+}  // namespace
+static thread_local MathCommands* MathCommandsSeen = nullptr;
+
+// How the text a `$((` read ahead (from its `(`) stands when it is read
+// as commands, as slurp_nested_at reads them: the parentheses open (the
+// `$(`'s own counted), the quote it ends inside (`'`, `"`, `` ` ``, `$`
+// for `$'…'`, `#` for a comment), and where it closes when it does
+// (npos if not); the `$(…)` and `$[…]` in `spans` are skipped whole.
+namespace {
+struct ShellState {
+  int       depth = 1;
+  char      quote = 0;
+  s::size_t closed = strv::npos;
+};
+}  // namespace
+
+static ShellState shell_state(strv t, const TextSpans& spans) {
+  ShellState st;
+  s::size_t next_span = 0;
+  for (s::size_t i = 0; i < t.size(); ++i) {
+    while (next_span < spans.size() and spans[next_span].first < i) ++next_span;
+    if (next_span < spans.size() and spans[next_span].first == i and st.quote != '\''
+        and st.quote != '$' and st.quote != '#') {
+      i = spans[next_span++].second - 1;
+      continue;
+    }
+    char c = t[i];
+    switch (st.quote) {
+      case '\'':
+        if (c == '\'') st.quote = 0;
+        continue;
+      case '$': case '"': case '`':
+        if (c == '\\') ++i;
+        else if (c == (st.quote == '$' ? '\'' : st.quote)) st.quote = 0;
+        continue;
+      case '#':
+        if (c == '\n') st.quote = 0;
+        continue;
+      default:
+        break;
+    }
+    if (c == '\\') {
+      ++i;
+    } else if (c == '\'' or c == '"' or c == '`') {
+      st.quote = c;
+    } else if (c == '$' and i + 1 < t.size() and t[i + 1] == '\'') {
+      st.quote = '$';
+      ++i;
+    } else if (c == '#' and i > 0 and (t[i - 1] == ' ' or t[i - 1] == '\t' or t[i - 1] == '\n')) {
+      st.quote = '#';
+    } else if (c == '(') {
+      ++st.depth;
+    } else if (c == ')' and --st.depth == 0) {
+      st.closed = i;
+      return st;
+    }
+  }
+  return st;
+}
+
+// Reads on to the end of the quote (or comment) shell_state found open;
+// false when the input ends first.
+static bool finish_quote(LexInput& src, str& text, char quote) {
+  if (quote == '"') return slurp_dquote(src, text);
+  if (quote == '`') return slurp_backquote(src, text);
+  if (quote == 0) return true;
+  for (int c; (c = src.next_char()) != -1;) {
+    text += static_cast<char>(c);
+    if (quote == '#' and c == '\n') return true;
+    if (quote == '\'' and c == '\'') return true;
+    if (quote == '$' and c == '\'') return true;
+    if (quote == '$' and c == '\\') {
+      int e = src.next_char();
+      if (e == -1) return false;
+      text += static_cast<char>(e);
+    }
+  }
+  return false;
+}
+
+// After `$(` (in `text`): a `$((` is arithmetic when, read as zsh's
+// cmd_or_math reads it, a `)` that ends its text is followed by another;
+// otherwise it is a command substitution whose commands start with `(`
+// (`$((echo a) | cat)`, `$((case a in a) echo;; esac))`).  Appends the
+// arithmetic or the commands, and their `)`; false when the input ends
+// first.
+static bool read_dollar_paren(LexInput& src, str& text, bool comments) {
+  if (not next_is(src, '(')) return read_cmdsubst(src, text, comments);
+  // (Nested too deeply for the stack, the parentheses are counted, as for
+  // all of them before.)
+  if (stack_low()) return slurp_nested_at(src, text, '(', ')', false, false, false);
+  // (Where its text starts, the `(` not read yet; text from an alias's
+  // has no place of its own in the input.)
+  s::size_t at = src.pos();
+  MathCommands outermost;
+  bool first = not MathCommandsSeen;
+  if (first) {
+    outermost.floor = at;
+    MathCommandsSeen = &outermost;
+  }
+  struct Seen {
+    bool first;
+    ~Seen() { if (first) MathCommandsSeen = nullptr; }
+  } seen{first};
+  bool known = not src.in_alias() and at > MathCommandsSeen->floor;
+  if (known and MathCommandsSeen->at.contains(at)) {
+    // (Read again, so that nothing is given back to the input: each level
+    // would read through the one around it.)
+    if (MathReadAhead) return slurp_nested_at(src, text, '(', ')', true, false, false);
+    return read_cmdsubst(src, text, comments);
+  }
+  str ahead(1, static_cast<char>(src.next_char()));
+  {
+    int r;
+    TextSpans spans;
+    {
+      struct Ahead {
+        bool saved = s::exchange(MathReadAhead, true);
+        ~Ahead() { MathReadAhead = saved; }
+      } ahead_scope;
+      r = read_math(src, ahead, ')', ahead_scope.saved ? &spans : nullptr);
+    }
+    if (r < 0) {
+      text += ahead;
+      return false;
+    }
+    if (r == 0) {
+      int c = src.next_char();
+      if (c == ')') {
+        text += ahead;
+        text += ')';
+        return true;
+      }
+      src.unget(c);
+    }
+    if (known) MathCommandsSeen->at.insert(at);
+    if (MathReadAhead) {
+      // Read ahead: counted on from where the text stands, read as
+      // commands (quotes and all), its nested substitutions not read again.
+      ShellState st = shell_state(ahead, spans);
+      if (st.closed != strv::npos) {
+        src.push_back_text(ahead.substr(st.closed + 1));
+        text.append(ahead, 0, st.closed + 1);
+        return true;
+      }
+      text += ahead;
+      return finish_quote(src, text, st.quote)
+         and slurp_nested_at(src, text, '(', ')', true, false, false, st.depth);
+    }
+  }
+  src.push_back_text(s::move(ahead));
+  return read_cmdsubst(src, text, comments);
+}
+
 // The bracket that closes `$(`, `${` or `$[`.
 static char close_of(int open) {
   return open == '(' ? ')' : open == '{' ? '}' : ']';
@@ -324,10 +588,10 @@ static bool slurp_dquote(LexInput& src, str& text) {
       slurp_backquote(src, text);
     } else if (c == '$') {
       int n = src.next_char();
-      if (n == '(' and not next_is(src, '(')) {
+      if (n == '(') {
         text += '(';
-        if (not read_cmdsubst(src, text, true)) return false;
-      } else if (n == '(' or n == '{' or n == '[') {
+        if (not read_dollar_paren(src, text, true)) return false;
+      } else if (n == '{' or n == '[') {
         text += static_cast<char>(n);
         if (not slurp_nested(src, text, static_cast<char>(n), close_of(n), false, n == '{'))
           return false;
@@ -338,9 +602,6 @@ static bool slurp_dquote(LexInput& src, str& text) {
   }
   return false;
 }
-
-static bool slurp_nested_at(LexInput& src, str& text, char open, char close,
-                            bool comments, bool dq, bool rc);
 
 // Appends text up to and including the `close` that balances an `open` the
 // caller has already consumed.  Quotes, backslashes, backquotes and nested
@@ -360,8 +621,7 @@ static bool slurp_nested(LexInput& src, str& text, char open,
 }
 
 static bool slurp_nested_at(LexInput& src, str& text, char open,
-                            char close, bool comments, bool dq, bool rc) {
-  int depth = 1;
+                            char close, bool comments, bool dq, bool rc, int depth) {
   for (int c; (c = src.next_char()) != -1;) {
     if (c == '#' and comments and not text.empty()
         and (text.back() == ' ' or text.back() == '\t' or text.back() == '\n')) {
@@ -384,9 +644,11 @@ static bool slurp_nested_at(LexInput& src, str& text, char open,
       slurp_backquote(src, text);
     } else if (c == '$') {
       int n = src.next_char();
-      if (n == '(' and not next_is(src, '(')) {
+      // (A `$((` is counted where the stack runs low, and reading ahead.)
+      if (n == '(' and not (open == '(' and (stack_low() or MathReadAhead)
+                            and next_is(src, '('))) {
         text += '(';
-        if (not read_cmdsubst(src, text, true)) return false;
+        if (not read_dollar_paren(src, text, true)) return false;
       } else if ((n == '(' or n == '{' or n == '[') and (n != open or dq)) {
         text += static_cast<char>(n);
         if (not slurp_nested(src, text, static_cast<char>(n), close_of(n), false,
@@ -1271,10 +1533,9 @@ opt<str> Lexer::read_cond_pattern(str prefix) {
       int n = mSrc.next_char();
       if (n == '(' or n == '{') {
         text += static_cast<char>(n);
-        bool closed = n == '(' and not next_is(mSrc, '(')
-                    ? read_cmdsubst(mSrc, text, true)
-                    : slurp_nested(mSrc, text, static_cast<char>(n), close_of(n), false, false,
-                                   rc and n != '(');
+        bool closed = n == '(' ? read_dollar_paren(mSrc, text, true)
+                               : slurp_nested(mSrc, text, static_cast<char>(n), close_of(n),
+                                              false, false, rc);
         if (not closed) {
           mIncomplete = true;
           break;
@@ -1451,10 +1712,9 @@ LexToken Lexer::read_word(int first_char, str prefix) {
           if (n == '(' and not in_double) (void)drop_continuation(mSrc);
           // (In (z)'s words, LEX_ACTIVE, comments only with (Z:c:).)
           bool comments = not (mFlags & LEX_ACTIVE) or (mFlags & LEX_SKIPCOMMENTS);
-          bool cmd = n == '(' and not next_is(mSrc, '(');
-          if (cmd ? not read_cmdsubst(mSrc, text, comments)
-                  : not slurp_nested(mSrc, text, static_cast<char>(n), close_of(n), false,
-                                     in_double and n == '{', rc and n != '('))
+          if (n == '(' ? not read_dollar_paren(mSrc, text, comments)
+                       : not slurp_nested(mSrc, text, static_cast<char>(n), close_of(n), false,
+                                          in_double and n == '{', rc))
             mIncomplete = true;
           all_digits_so_far = false;
           c = mSrc.next_char();

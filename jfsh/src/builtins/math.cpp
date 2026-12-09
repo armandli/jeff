@@ -72,6 +72,7 @@ MathOptions math_options(const OptionState& opts) noexcept {
   m.no_unset           = not opts.get(OPT_UNSET);
   m.multibyte          = opts.multibyte();
   m.sh_emulation       = opts.emulation() == OptionState::Emulation::SH;
+  m.posix_identifiers  = opts.get(OPT_POSIXIDENTIFIERS);
   return m;
 }
 
@@ -788,7 +789,13 @@ MathNum Arith::setmathvar(Entry& e, MathNum v, bool plain) {
       }
       // (A special that was unset is set through its setter below.)
       if (not p or (not p->get().is_set() and not p->get().handlers)) {
-        // A new parameter takes the type of the value, as in zsh.
+        // A new parameter takes the type of the value, as in zsh, but under
+        // POSIX_IDENTIFIERS is a scalar (zsh's setnparam).
+        if (opts.posix_identifiers) {
+          check(params.set_scalar(name, format_math(v, scratch.output, opts.c_bases,
+                                                    opts.octal_zeroes)));
+          return v;
+        }
         if (auto r = params.set_scalar(name, {}); not r) { fail(r.error().message); return v; }
         Param& param = params.lookup(name)->get();
         if (v.is_float) param.set(v.d);

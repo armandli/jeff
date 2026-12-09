@@ -193,9 +193,13 @@ void JobTable::remove(int job_id, bool shuffle) noexcept {
   free_sub_slot(sub);
   // Trailing free slots go, so the next job id is the lowest free one.
   while (mTable.size() > 1 and mTable.back().job_id == 0) mTable.pop_back();
+  if (shuffle) shuffle_marks(job_id);
+}
+
+void JobTable::shuffle_marks(int job_id) noexcept {
   // As zsh's printjob deletes a job: the previous job becomes current, and
   // a new previous one is picked.
-  if (not shuffle) return;
+  if (job_id == 0) return;
   if (job_id == mCurrent) {
     mCurrent  = mPrevious;
     mPrevious = job_id;
@@ -209,7 +213,8 @@ int JobTable::pick(int except, int running) const noexcept {
   // A foreground job being waited for is never current or previous; the
   // slot a running pipeline holds may be, and is gone once it is done.
   // `running` (`fg` or `bg` of it) counts as one in the background.
-  // (A superjob's own job's slot, zsh's subjob, never is.)
+  // (A superjob's own job's slot, zsh's subjob, never is; a subshell's
+  // own job 1 is in use.)
   int self = held();
   auto eligible = [&](const Job& j) {
     return j.job_id != 0 and j.job_id != except and j.job_id != self
@@ -222,7 +227,7 @@ int JobTable::pick(int except, int running) const noexcept {
   for (int h : mHeld) top = s::max(top, h);
   for (int id = top; id > 0; --id) {
     if (live(id) ? eligible(mTable[static_cast<s::size_t>(id)])
-                 : id != except and id != self and holds(id))
+                 : id != except and id != self and (holds(id) or own_slot(id)))
       return id;
   }
   return 0;
@@ -234,7 +239,7 @@ void JobTable::check_current() noexcept {
   // (In a subshell job 1, the subshell's own, counts as there; the slot
   // of the pipeline being run doesn't, as zsh's thisjob.)
   auto gone = [&](int k) {
-    return (not live(k) and not holds(k) and not (mSubshell and k == 1))
+    return (not live(k) and not holds(k) and not own_slot(k))
         or (k != 0 and k == held());
   };
   for (int i = 0; i < 2 and mCurrent != 0 and gone(mCurrent); ++i) {
@@ -253,6 +258,16 @@ int JobTable::reserve() noexcept {
   int id = find_free_slot();
   mHeld.push_back(id);
   return id;
+}
+
+int JobTable::reserve_own() noexcept {
+  mHeld.push_back(1);
+  return 1;
+}
+
+int JobTable::reserve_none() noexcept {
+  mHeld.push_back(0);
+  return 0;
 }
 
 void JobTable::release(int slot) noexcept {
@@ -493,14 +508,17 @@ Result<int> JobTable::find(strv spec) const {
   auto shown = [&](int k) {
     return live(k) and not (mTable[static_cast<s::size_t>(k)].flags & JOB_SUBSLOT);
   };
-  if (s.empty() or s == "%" or s == "+") {
-    if (not shown(mCurrent)) return fail("no current job");
-    return mCurrent;
-  }
-  if (s == "-") {
-    if (not shown(mPrevious)) return fail("no previous job");
-    return mPrevious;
-  }
+  // The current or previous job's number may be a slot no job is in, but
+  // one a running pipeline holds (as zsh's curjob is left where a job was
+  // when a pipeline took its slot after it): no such job then, unless it
+  // is a subshell's own (zsh's bin_fg on a job not in use, or STAT_NOPRINT).
+  auto named = [&](int k, const char* none) -> Result<int> {
+    if (k == 0) return fail(none);
+    if (not shown(k) and not own_slot(k)) return fail(str(spec) + ": no such job");
+    return k;
+  };
+  if (s.empty() or s == "%" or s == "+") return named(mCurrent, "no current job");
+  if (s == "-") return named(mPrevious, "no previous job");
   if (s::all_of(s.begin(), s.end(),
                 [](char c) { return s::isdigit(static_cast<unsigned char>(c)); })) {
     int n = 0;

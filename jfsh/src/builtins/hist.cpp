@@ -188,7 +188,7 @@ int fc_common(vec<str>& args, ExecContext& ctx, bool list_mode) {
   // zsh names fc in these messages, for history and r too.
   strv cmd = "fc";
   OptParse o;
-  if (not parse_options(args, "lnrdfiDEILmsRWAPap", "et", o, false, true)) return 1;
+  if (not parse_options(args, "lnrdfiDEILmsRWAPap", "et", o)) return 1;
   if (o.has('p')) return fc_push(args, o, ctx);
   if (o.has('P')) {
     if (o.next < args.size()) return builtin_error(cmd, "too many arguments");

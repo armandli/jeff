@@ -144,6 +144,12 @@ struct JobTable {
   // inside a running loop, `{ }` or function is numbered after it (`f() {
   // sleep 1 & }; f` is job 2).  release gives it up.
   int  reserve() noexcept;
+  // No slot, for what runs without a job (zsh's execsimple): while it is
+  // held, no slot is the running pipeline's (held() is 0).  Returns 0.
+  int  reserve_none() noexcept;
+  // A subshell's own job 1, for the pipeline the subshell is (a simple
+  // command forked into the background alone).  Returns 1.
+  int  reserve_own() noexcept;
   void release(int slot) noexcept;
   // A superjob takes slot `to` (a free one, or the top pipeline's held
   // one), with its marks, and its own slot `from` stays taken until its
@@ -165,6 +171,10 @@ struct JobTable {
   // report (Job::timing) goes to on_remove first.  `disown` doesn't
   // shuffle (zsh's deletejob alone): the job builtins' check_current does.
   void remove(int job_id, bool shuffle = true) noexcept;
+  // A job done in slot `job_id` moves the current and previous marks off
+  // it, as zsh's printjob when it deletes the job (remove's `shuffle`);
+  // also for a command waited for without a job here (wait_command).
+  void shuffle_marks(int job_id) noexcept;
   // Forgets every job (a forked subshell starts with none).
   void clear() noexcept {
     mTable.clear();
@@ -173,7 +183,7 @@ struct JobTable {
     mChildEvents = 0;
     mHeld.clear();
     mExpected.clear();
-    mSubshell = false;
+    mSubshell = mOwnWaited = false;
   }
   // A forked subshell's table, as zsh's clearjobtab leaves it: no jobs,
   // job 1 taken by the subshell itself (its own jobs count from 2), the
@@ -185,7 +195,8 @@ struct JobTable {
     mChildEvents = 0;
     mHeld.clear();
     mExpected.clear();
-    mSubshell = true;
+    mSubshell  = true;
+    mOwnWaited = false;
   }
   // A copy of the table shows a job a forked shell goes on after as zsh's
   // oldjobtab has it: that shell's job, the stages of the pipeline it ran
@@ -193,8 +204,15 @@ struct JobTable {
   void as_superjobs();
   // Job 1 of a subshell, the subshell's own (enter_subshell): `wait %1`,
   // and under job control (POSIX_JOBS) `jobs %1` and `kill %1`, name it
-  // and find nothing in it (zsh's getjob on its thisjob).
-  bool own_slot(int id) const noexcept { return mSubshell and id == 1; }
+  // and find nothing in it (zsh's getjob on its thisjob), until a `wait`
+  // has waited for it (zsh's zwaitjob deletes it: own_slot_waited).  Not
+  // while the subshell runs a command itself, outside any pipeline of its
+  // own (a pipeline's stage, a command put in the background): job 1 is
+  // then zsh's thisjob, which getjob doesn't name.
+  bool own_slot(int id) const noexcept {
+    return mSubshell and id == 1 and not mOwnWaited and held() > 1;
+  }
+  void own_slot_waited() noexcept { mOwnWaited = true; }
   bool empty() const noexcept {
     return s::none_of(mTable.begin(), mTable.end(), [](const Job& j) {
       return j.job_id != 0 and not (j.flags & JOB_SUBSLOT);
@@ -317,6 +335,7 @@ private:
   int      mChildEvents = 0;   // see take_child_events
   s::uint32_t mSerials = 0;    // the last Job::serial given
   bool     mSubshell = false;  // see enter_subshell
+  bool     mOwnWaited = false; // see own_slot
 };
 
 extern JobTable Jobs;

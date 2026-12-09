@@ -109,6 +109,11 @@ bool is_special_param(char c) noexcept {
 // Set when find_close() gave up because the stack ran low.
 thread_local bool CloseTooDeep = false;
 
+// The character that ends the arithmetic being expanded (`)` for `$((…))`,
+// `]` for `$[…]`), 0 elsewhere: a backslash before it, or before a
+// bracket in `$[…]`, goes, as zsh's dquote_parse makes it a Bnull.
+thread_local char ArithEnd = 0;
+
 // The error for a `${` that find_close() found unclosed.
 ShellError unclosed_error() {
   bool deep = s::exchange(CloseTooDeep, false);
@@ -231,15 +236,154 @@ static bool may_hide_close(strv t) noexcept {
   return false;
 }
 
+// zsh's dquote_parse for arithmetic, as the lexer's read_math: in `w`
+// from `i`, the index of the `endchar` (`)` or `]`) that ends the text, at
+// no depth of parentheses, brackets, `${…}` or backquotes; npos where a
+// `)` or `]` closes none (no arithmetic) or the text ends first.  A quote
+// is a character (but a `"` in `${…}`).
+static s::size_t math_text_end(strv w, s::size_t i, char endchar) {
+  if (stack_low()) { CloseTooDeep = true; return strv::npos; }
+  int pct = 0, brct = 0, bct = 0;
+  bool tick = false;
+  for (; i < w.size(); ++i) {
+    char c = w[i];
+    if (c == endchar and bct == 0 and pct == 0 and brct == 0 and not tick) return i;
+    switch (c) {
+      case '\\': {
+        char n = i + 1 < w.size() ? w[i + 1] : 0;
+        if (n == '\n' or n == '$' or n == '\\' or n == endchar or n == '`'
+            or (n == '}' and not tick and bct > 0)
+            or (endchar == ']' and n != 0 and strv("[](){}").find(n) != strv::npos))
+          ++i;
+        break;
+      }
+      case '$': {
+        char n = not tick and i + 1 < w.size() ? w[i + 1] : 0;
+        if (n == '(') {
+          s::size_t e = find_close(w, i + 1);
+          if (e == strv::npos) return e;
+          i = e;
+        } else if (n == '[') {
+          s::size_t e = math_text_end(w, i + 2, ']');
+          if (e == strv::npos) return e;
+          i = e;
+        } else if (n == '{') {
+          ++bct;
+          ++i;
+        } else if (n == '$') {
+          ++i;
+        }
+        break;
+      }
+      case '}':
+        if (not tick and bct > 0) --bct;
+        break;
+      case '`':
+        tick = not tick;
+        break;
+      case '(':
+        if (bct == 0) ++pct;
+        break;
+      case ')':
+        if (bct == 0 and pct-- == 0) return strv::npos;
+        break;
+      case '[':
+        if (bct == 0) ++brct;
+        break;
+      case ']':
+        if (bct == 0 and brct-- == 0) return strv::npos;
+        break;
+      case '"':
+        if (not tick and bct > 0) {
+          i = dquote_end(w, i);
+          if (i == strv::npos) return i;
+        }
+        break;
+      default:
+        break;
+    }
+  }
+  return strv::npos;
+}
+
+// For `$((` at w[open - 1]: the index of the second `)` of the `))` that
+// ends it when it is arithmetic, as zsh's cmd_or_math decides (a `)` that
+// ends its text followed by another); npos when it is a command
+// substitution whose commands start with `(`.
+// (The answers for the `$((`s nested in the word the outermost call looks
+// at are kept while it runs: each is worked out once, not once for each
+// level around it.)
+namespace {
+struct MathCloses {
+  const char*                data;
+  s::size_t                  size;
+  umap<s::size_t, s::size_t> at;       // math_close's
+  umap<s::size_t, s::size_t> closes;   // find_close's, for a `$((`
+  int                        hides = -1;   // may_hide_close of all of it
+};
+}  // namespace
+static thread_local MathCloses* MathClosesKnown = nullptr;
+
+static s::size_t math_close(strv w, s::size_t open) {
+  auto work = [&] {
+    s::size_t e = math_text_end(w, open + 2, ')');
+    return e != strv::npos and e + 1 < w.size() and w[e + 1] == ')' ? e + 1 : strv::npos;
+  };
+  MathCloses* known = MathClosesKnown;
+  if (not known) {
+    MathCloses mine{w.data(), w.size(), {}, {}, -1};
+    MathClosesKnown = &mine;
+    s::size_t e = work();
+    MathClosesKnown = nullptr;
+    return e;
+  }
+  if (known->data != w.data() or known->size != w.size()) return work();
+  if (auto it = known->at.find(open); it != known->at.end()) return it->second;
+  s::size_t e = work();
+  if (not CloseTooDeep) known->at.emplace(open, e);
+  return e;
+}
+
 // Index of the character that closes the bracket at w[open], skipping
 // quoted text and nested substitutions; npos when it is never closed.
 // `dq`: a ${…} in double quotes, where, as in zsh, a `{` inside does not
 // pair with a `}` ("${x:-a{b\}c}") and a `'` is an ordinary character:
 // "${y:-'}'}" ends at the first `}`.
+static s::size_t count_close(strv w, s::size_t open, bool dq);
+
 s::size_t find_close(strv w, s::size_t open, bool dq) {
   // Nesting past what the stack holds counts as never closed, and the
   // caller says why (unclosed_error()).
   if (stack_low()) { CloseTooDeep = true; return strv::npos; }
+  // `$((`: arithmetic, or else commands that start with `(`, read as any
+  // `$(…)` is (count_close).
+  if (w[open] == '(' and open > 0 and w[open - 1] == '$' and open + 1 < w.size()
+      and w[open + 1] == '(') {
+    MathCloses* known = MathClosesKnown;
+    if (not known) {
+      MathCloses mine{w.data(), w.size(), {}, {}, -1};
+      MathClosesKnown = &mine;
+      s::size_t e = math_close(w, open);
+      if (e == strv::npos and not CloseTooDeep) e = count_close(w, open, dq);
+      MathClosesKnown = nullptr;
+      return e;
+    }
+    if (known->data != w.data() or known->size != w.size()) {
+      s::size_t e = math_close(w, open);
+      return e == strv::npos and not CloseTooDeep ? count_close(w, open, dq) : e;
+    }
+    if (auto it = known->closes.find(open); it != known->closes.end()) return it->second;
+    s::size_t e = math_close(w, open);
+    if (e == strv::npos and not CloseTooDeep) e = count_close(w, open, dq);
+    if (not CloseTooDeep) known->closes.emplace(open, e);
+    return e;
+  }
+  return count_close(w, open, dq);
+}
+
+// find_close's reading of the text: brackets counted, quotes and nested
+// substitutions skipped, a `$(…)` whose text may hide a `)` parsed.
+static s::size_t count_close(strv w, s::size_t open, bool dq) {
   char o = w[open];
   char c = o == '(' ? ')' : o == '{' ? '}' : ']';
   bool singles = o != '[' and not (dq and o == '{');
@@ -273,8 +417,7 @@ s::size_t find_close(strv w, s::size_t open, bool dq) {
         if (w[i] == '\\') ++i;
     } else if (ch == '$' and i + 1 < w.size()
                and (w[i + 1] == '(' or w[i + 1] == '{')
-               and (w[i + 1] != o or (dq and o == '{')
-                    or (o == '(' and not (i + 2 < w.size() and w[i + 2] == '(')))) {
+               and (w[i + 1] != o or (dq and o == '{') or o == '(')) {
       auto e = find_close(w, i + 1, w[i + 1] == '{' and dq and o == '{');
       if (e == strv::npos) break;
       i = e;
@@ -290,11 +433,16 @@ s::size_t find_close(strv w, s::size_t open, bool dq) {
   // read it, where its text could hold a `)` that doesn't end it (a case
   // pattern's, a comment's, a here-document's); one that doesn't parse is
   // read as it nests.
-  if (o == '(' and open > 0 and open + 1 < w.size() and w[open + 1] != '('
-      and (w[open - 1] == '$' or w[open - 1] == '<' or w[open - 1] == '>'
-           or (open == 1 and w[0] == '='))) {
+  if (o == '(' and open > 0 and open + 1 < w.size()
+      and (w[open - 1] == '$' or (w[open + 1] != '('
+                                  and (w[open - 1] == '<' or w[open - 1] == '>'
+                                       or (open == 1 and w[0] == '='))))) {
     strv inner = w.substr(open + 1, closed ? i - open : strv::npos);
-    if (may_hide_close(inner)) {
+    // (Where none of the word could, no part of it can: looked at once.)
+    MathCloses* known = MathClosesKnown;
+    if (known and (known->data != w.data() or known->size != w.size())) known = nullptr;
+    if (known and known->hides < 0) known->hides = may_hide_close(w);
+    if ((not known or known->hides) and may_hide_close(inner)) {
       if (s::size_t e = cmdsubst_close(w.substr(open + 1)); e != strv::npos)
         return open + 1 + e;
     }
@@ -1499,9 +1647,12 @@ struct Scan {
         // In arithmetic a `"` is a character (zsh's dquote_parse), one the
         // math lexer skips; `\"` keeps its backslash.
         bool sub = mode == Mode::Subscript;
+        bool end = mode == Mode::Arith and ArithEnd and i + 1 < w.size()
+                   and (w[i + 1] == ArithEnd
+                        or (ArithEnd == ']' and strv("[](){}").find(w[i + 1]) != strv::npos));
         if (c == '\\' and i + 1 < w.size()
             and (strv("$`\\\n").find(w[i + 1]) != strv::npos
-                 or (dq and w[i + 1] == '"')
+                 or (dq and w[i + 1] == '"') or end
                  or (sub and strv("[](){}").find(w[i + 1]) != strv::npos))) {
           // (In a subscript a backslash it gives is one for a search's
           // pattern to read again, as zsh's getarg reads the text twice.)
@@ -1511,8 +1662,12 @@ struct Scan {
           continue;
         }
         if (c == '$' or c == '`') {
-          // (A subscript's values are pattern text where glob_values says.)
-          if (auto r = substitution(w, i, not sub); not r) return cut(r);
+          // (A subscript's values are pattern text where glob_values says.
+          // What is nested in arithmetic text is not that arithmetic's.)
+          char arith_end = s::exchange(ArithEnd, 0);
+          auto r = substitution(w, i, not sub);
+          ArithEnd = arith_end;
+          if (not r) return cut(r);
           // After a failed autoload the rest of the word is dropped (zsh's
           // stringsubst stops at errflag).
           if (ctx().lookup_failing()) return {};
@@ -1653,22 +1808,25 @@ struct Scan {
     char c = w[n];
     if (c == '(') {
       CloseTooDeep = false;
+      // $((expr)) — but $( (subshell) ) and $((a) | b) are commands.
+      if (n + 1 < w.size() and w[n + 1] == '(') {
+        if (s::size_t m = math_close(w, n); m != strv::npos) {
+          i = m + 1;
+          return arithmetic(w.substr(n + 2, m - n - 3), dq, ')');
+        }
+      }
       s::size_t e = find_close(w, n);
       // Unclosed, `$(` is text; nested past the stack, an error.
       if (e == strv::npos and CloseTooDeep) return s::unexpected(unclosed_error());
       if (e == strv::npos) { put('$', true); ++i; return {}; }
       i = e + 1;
-      // $((expr)) — but $( (subshell) ) and $((a) | b) are commands.
-      if (n + 1 < e and w[n + 1] == '(' and w[e - 1] == ')'
-          and find_close(w, n + 1) == e - 1)
-        return arithmetic(w.substr(n + 2, e - n - 3), dq);
       return command_output(w.substr(n + 1, e - n - 1), dq);
     }
     if (c == '[') {
       s::size_t e = find_close(w, n);
       if (e == strv::npos) { put('$', true); ++i; return {}; }
       i = e + 1;
-      return arithmetic(w.substr(n + 1, e - n - 1), dq);
+      return arithmetic(w.substr(n + 1, e - n - 1), dq, ']');
     }
     if (c == '{') {
       CloseTooDeep = false;
@@ -1881,10 +2039,16 @@ struct Scan {
   // Quotes come off before the arithmetic, as in zsh: (( "5" > x )).
   // Without `expand` the text is already expanded.
   // `out`, when given, gets the format `[#base]` asked for.
-  Result<MathNum> math(strv expr, MathOutput* out = nullptr, bool expand = true) {
+  // `end`: the character that ends the text (ArithEnd), 0 for none.
+  Result<MathNum> math(strv expr, MathOutput* out = nullptr, bool expand = true,
+                       char end = 0) {
     // Text with nothing to expand (`i++`, `i < n`) is evaluated as it is.
     str expanded;
     if (expand and expr.find_first_of("\"\\$`") != strv::npos) {
+      struct Arith {
+        char saved;
+        ~Arith() { ArithEnd = saved; }
+      } arith{s::exchange(ArithEnd, end)};
       auto text = expand_scalar(expr, Mode::Arith);
       if (not text) return s::unexpected(text.error());
       // A failed autoload in it: nothing is evaluated (zsh's matheval does
@@ -1930,11 +2094,11 @@ struct Scan {
     return v->as_int();
   }
 
-  Result<void> arithmetic(strv expr, bool dq) {
+  Result<void> arithmetic(strv expr, bool dq, char end) {
     // Under NO_EXEC it isn't evaluated (zsh's stringsubst).
     if (not opts().get(OPT_EXEC)) return {};
     MathOutput out;
-    auto v = math(expr, &out);
+    auto v = math(expr, &out, true, end);
     if (not v) return s::unexpected(v.error());
     put(format_math(*v, out, opts().get(OPT_CBASES), opts().get(OPT_OCTALZEROES)), true);
     (void)dq;

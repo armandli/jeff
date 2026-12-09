@@ -36,6 +36,7 @@
 #include <cwctype>
 
 #include <algorithm>
+#include <cmath>
 
 #include <jfsh/core/aliases.h>
 #include <jfsh/core/utf8.h>
@@ -312,7 +313,14 @@ str param_value_text(const Param& p) {
     return out + " )";
   }
   if (p.is_integer()) return s::to_string(p.integer());
-  if (p.is_float()) return p.scalar();
+  if (p.is_float()) {
+    // Listings print through convfloat's fprintf branch: `inf`, `-inf`,
+    // `nan` (the value as a string is `Inf`, `-Inf`, `NaN`).
+    double d = p.floatv();
+    if (s::isnan(d)) return "nan";
+    if (s::isinf(d)) return d < 0 ? "-inf" : "inf";
+    return p.scalar();
+  }
   return shell_quote(p.scalar());
 }
 

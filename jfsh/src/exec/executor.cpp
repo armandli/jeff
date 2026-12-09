@@ -1154,6 +1154,7 @@ int Executor::exec_simple_command(vec<str>&         args,
       // Its body traces to its fd 2, and so does what follows it in a
       // builtin that traced elsewhere (zsh's execshfunc sets xtrerr).
       xtrace_fd() = -1;
+      free_command_slot();
       rc = call_function(body, args);
     } else {
       mTrapReturned = false;
@@ -1419,6 +1420,7 @@ int Executor::exec_list(ExecState& es, ExecFlags flags) {
             else                                    break;
           mForkedSimple = pc < code.size() and (wc_code(code[pc]) == WC_SIMPLE
                                                 or wc_code(code[pc]) == WC_TYPESET);
+          mOwnJob = mForkedSimple;
         }
         exit_child(exec_sublist(se, static_cast<ExecFlags>(
                                       EF_NOERRCHECK | EF_EXITING | (lone ? +EF_NOFORK : 0))));
@@ -1658,7 +1660,12 @@ int Executor::exec_pline(ExecState& es, ExecFlags flags) {
       ex.mSlots.pop_back();
     }
   } slot{*this};
-  mSlots.push_back(mCtx.jobs.reserve());
+  // A simple sublist (an assignment, a function definition, an anonymous
+  // function) runs as zsh's execsimple: with no job, and no slot of the
+  // pipeline being run meanwhile (thisjob -1).
+  mSlots.push_back(mSimpleSublist                ? mCtx.jobs.reserve_none()
+                   : s::exchange(mOwnJob, false) ? mCtx.jobs.reserve_own()
+                                                 : mCtx.jobs.reserve());
   if (mPlineDepth == 1) {
     mTopProg  = es.prog;
     mTopPc    = es.pc;
@@ -1691,6 +1698,14 @@ int Executor::exec_pline(ExecState& es, ExecFlags flags) {
     _exit(mCtx.exiting ? mCtx.exit_val : 0);
   }
   return rc;
+}
+
+void Executor::free_command_slot() noexcept {
+  int slot = held_slot();
+  auto outermost = s::find_if(mSlots.begin(), mSlots.end(), [](int k) { return k != 0; });
+  // (Not in a pipeline's last stage, zsh's list_pipe, nor with a job in it.)
+  if (slot == 0 or &*outermost == &mSlots.back() or mPipeLast or mCtx.jobs.get(slot)) return;
+  mCtx.jobs.release(slot);
 }
 
 bool Executor::stops_inside() const noexcept {
@@ -1756,7 +1771,8 @@ opt<bool> Executor::fork_rest(int jid) {
   // A pipeline whose last stage the shell ran: its other processes go
   // with the shell, stopped meanwhile (zsh's list_pipe_job), and it is no
   // job of its own any more.
-  int top = mSlots.empty() ? 0 : mSlots.front();
+  auto outermost = s::find_if(mSlots.begin(), mSlots.end(), [](int k) { return k != 0; });
+  int top = outermost == mSlots.end() ? 0 : *outermost;
   bool piped = false;
   if (mCtx.pipeline_jid and mCtx.pipeline_jid != jid) {
     if (auto outer = mCtx.jobs.get(mCtx.pipeline_jid)) {
@@ -2326,6 +2342,7 @@ int Executor::exec_compound(ExecState& es, ExecFlags flags, bool simple) {
     }
     case WC_CURSH: {
       s::size_t end = es.pc + wc_cmd_skip(head);
+      free_command_slot();
       int rc = exec_list(es, exiting ? EF_EXITING : EF_NONE);
       es.pc = end;
       return rc;
@@ -2869,11 +2886,13 @@ int Executor::exec_select(ExecState& es, WordCode head) {
 }
 
 // repeat := WC_REPEAT(0, skip) WC_STRING(count) body; the count is an
-// arithmetic expression.
+// arithmetic expression, the word expanded as one first, quotes removed
+// (zsh's execrepeat: singsub, then mathevali: `repeat '?'` is $? times).
 int Executor::exec_repeat(ExecState& es, WordCode head) {
   s::size_t end = es.pc + wc_cmd_skip(head);
   Expander ex{*this, mCtx};
-  auto count = ex.arith(es.fetch_str());
+  auto text = ex.scalar(es.fetch_str());
+  Result<MathNum> count = text ? ex.eval_math(*text) : s::unexpected(text.error());
   if (not count) {
     zwarn(count.error().message);
     mCtx.aborting = mCtx.abort_line = true;
@@ -2887,7 +2906,7 @@ int Executor::exec_repeat(ExecState& es, WordCode head) {
   s::size_t body = es.pc;
   int rc = 0;
   ++mCtx.loop_depth;
-  for (s::int64_t i = 0; i < *count; ++i) {
+  for (s::int64_t i = 0, n = count->as_int(); i < n; ++i) {
     es.pc = body;
     rc = exec_list(es, EF_NONE);
     if (loop_done()) break;
@@ -2974,6 +2993,7 @@ int Executor::exec_funcdef(ExecState& es, WordCode head) {
       trace_text(traced);
     }
     xtrace_fd() = -1;   // its body traces to its fd 2, as a function's does
+    free_command_slot();   // (zsh runs it through execshfunc too)
     int rc = call_function(body, *args);
     // PRINT_EXIT_VALUE, as zsh's execfuncdef (in a subshell too).
     if (rc != 0 and not mCtx.exiting) print_exit_value(rc, true);
@@ -6139,13 +6159,26 @@ static str errno_text(int err) {
   return text;
 }
 
+// zsh's pathprog: the first file along `params`' $PATH named `prog` that
+// is no directory (executable or not).
+static opt<str> path_program(strv prog, const ParamTable& params) {
+  for (const auto& dir : path_dirs(params)) {
+    str candidate = dir + "/" + str(prog);
+    struct stat st{};
+    if (stat(candidate.c_str(), &st) == 0 and not S_ISDIR(st.st_mode)) return candidate;
+  }
+  return s::nullopt;
+}
+
 // Runs `path` in place of this process, as zsh's zexecve does: a file that
 // is neither a binary (no NUL in its first bytes) nor a `#!` script runs
-// under /bin/sh, and a `#!` line naming a missing interpreter says so.
-// Returns only on failure, after the message, with the status: 126 for a
-// file that can't be run, 127 for anything else.
+// under /bin/sh, and a `#!` line the system can't run is run by the shell:
+// an interpreter without a slash is looked for along `params`' $PATH (`#!sh`),
+// with the line's rest after its first blank as one argument, and one not
+// found says so.  Returns only on failure, after the message, with the
+// status: 126 for a file that can't be run, 127 for anything else.
 static int exec_program(const str& path, vec<str> argv, vec<str>& env,
-                        const str& name) {
+                        const str& name, const ParamTable& params) {
   auto av = c_strings(argv);
   auto ev = c_strings(env);
   execve(path.c_str(), av.data(), ev.data());
@@ -6159,19 +6192,34 @@ static int exec_program(const str& path, vec<str> argv, vec<str>& env,
     }
     strv head(buf, n > 0 ? static_cast<s::size_t>(n) : 0);
     if (head.starts_with("#!")) {
-      if (err == ENOENT) {
-        // The interpreter is the first word of a whole line, as zsh has it.
-        strv interp = head.substr(2);
-        if (auto nl = interp.find('\n'); nl != strv::npos) {
-          interp = interp.substr(0, nl);
-          interp.remove_prefix(s::min(interp.find_first_not_of(' '), interp.size()));
-          interp = interp.substr(0, interp.find_first_of(" \t"));
-        }
+      auto bad = [&](strv interp) {
         zwarnf("%s: bad interpreter: %.*s: %s", path.c_str(),
-               static_cast<int>(interp.size()), interp.data(),
-               errno_text(err).c_str());
-        return 127;
+               static_cast<int>(interp.size()), interp.data(), errno_text(err).c_str());
+        return err == ENOEXEC ? 126 : 127;
+      };
+      auto nl = head.find('\n');
+      if (nl == strv::npos) return bad(head.substr(2));
+      // The line without the blanks at its end; the interpreter is its
+      // first word, up to a space, and the rest after that space is one
+      // argument.
+      strv line = head.substr(2, nl - 2);
+      while (not line.empty() and (line.back() == ' ' or line.back() == '\t'))
+        line.remove_suffix(1);
+      line.remove_prefix(s::min(line.find_first_not_of(' '), line.size()));
+      s::size_t sp = line.find(' ');
+      str interp(line.substr(0, sp));
+      vec<str> run{interp};
+      if (sp != strv::npos) run.emplace_back(line.substr(sp + 1));
+      run.push_back(path);
+      run.insert(run.end(), argv.begin() + 1, argv.end());
+      auto run_argv = c_strings(run);
+      if (err == ENOENT) {
+        if (not interp.starts_with('/'))
+          if (auto prog = path_program(interp, params))
+            execve(prog->c_str(), run_argv.data(), ev.data());
+        return bad(interp);
       }
+      execve(interp.c_str(), run_argv.data(), ev.data());
     } else if (err == ENOEXEC and n >= 0 and head.find('\0') == strv::npos) {
       vec<str> sh{"sh", path};
       sh.insert(sh.end(), argv.begin() + 1, argv.end());
@@ -6314,6 +6362,9 @@ int Executor::wait_command(pid_t pid) {
       return 128 + SIGHUP;
   }
   drop_trap_signals();
+  // zsh's job for it, in the pipeline's slot, is deleted as printjob does
+  // (a current job number left on the slot goes).
+  mCtx.jobs.shuffle_marks(held_slot());
   if (WIFEXITED(status))   return WEXITSTATUS(status);
   if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
   return 1;
@@ -6368,11 +6419,11 @@ void Executor::exec_external_child(const vec<str>&         args,
   }
   vec<str> env = mCtx.params.make_envp();
   put_underscore(env, **found);
-  if (not named.renames()) _exit(exec_program(**found, args, env, args[0]));
+  if (not named.renames()) _exit(exec_program(**found, args, env, args[0], mCtx.params));
   drop_argv0(env, mCtx.opts);
   vec<str> argv = args;
   argv[0] = named.argv0(args[0]);
-  _exit(exec_program(**found, s::move(argv), env, args[0]));
+  _exit(exec_program(**found, s::move(argv), env, args[0], mCtx.params));
 }
 
 // What names the program: exec -a's value, else an exported $ARGV0 (zsh's
@@ -6463,7 +6514,7 @@ int Executor::exec_replace(const vec<str>& args, vec<Assignment> assigns,
     sigemptyset(&dfl.sa_mask);
     if (::sigaction(sig, &dfl, nullptr) == 0) changed.emplace_back(sig, old);
   }
-  int rc = exec_program(*path, s::move(argv_s), env, args[0]);
+  int rc = exec_program(*path, s::move(argv_s), env, args[0], mCtx.params);
   for (auto& [sig, old] : changed) ::sigaction(sig, &old, nullptr);
   return fail(rc);
 }
@@ -7541,7 +7592,10 @@ int Executor::run_exit_trap(int status, bool ran_off, bool error_fails) {
   Trap trap = mCtx.signals.traps().get(SIGEXIT);
   mCtx.signals.set_trap(SIGEXIT, TrapAction::Default);
   bool was_exiting = mCtx.exiting;
-  bool ended       = was_exiting or mTopReturn;   // `exit N`, a top `return N`
+  // -t ended the input (skip_zshexit; zsh's loop then runs the trap and
+  // realexit): no `exit` was called, and an error fails as for -c.
+  bool single      = mCtx.loop.skip_zshexit;
+  bool ended       = (was_exiting and not single) or mTopReturn;   // `exit N`, a top `return N`
   int  was_val     = mCtx.exit_val;
   mCtx.exiting = mCtx.returning = mCtx.aborting = mCtx.exit_now = false;
   mCtx.return_line = false;
@@ -7576,8 +7630,8 @@ int Executor::run_exit_trap(int status, bool ran_off, bool error_fails) {
   // (zsh's errflag), one that called `exit N` with N.  An autoloaded
   // parameter its module didn't define counts anywhere; any other error
   // (`$((1/0))`, `$(if)`) as a -c string or a subshell leaves
-  // (`error_fails`).
-  bool error = s::exchange(mCtx.lookup_error, false) or (error_fails and mCtx.aborting);
+  // (`error_fails`), or as anything -t ended.
+  bool error = s::exchange(mCtx.lookup_error, false) or ((error_fails or single) and mCtx.aborting);
   if (error and not ended) status = 1;
   mCtx.exiting  = was_exiting;
   mCtx.exit_val = was_val;
