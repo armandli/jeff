@@ -5535,8 +5535,8 @@ zsh (main 832), lines 121193 of 122902 (main 94099), no regression.
 Left after the M13 review:
 - Associative array keys keep their quoting in zsh (`h["a"]=1` is the key
   `"a"`, `h[\*]` is `\*`, `$h["a"]` finds it); jfsh removes it (D06's quoted
-  key tests).  `${h[(i)pat][1]}` is `1` in zsh (jfsh: the key's first
-  character).
+  key tests; done in 20l).  `${h[(i)pat][1]}` is `1` in zsh (jfsh: the
+  key's first character).
 - `"${(#)a}"` of an array in double quotes is `"` in zsh.  `(l<5><->)`:
   zsh's lexer makes `<->` a token there.  `${a[(e)@]}`'s message is the
   math evaluator's `illegal character: @` (zsh: `operand expected at @`).
@@ -9218,8 +9218,9 @@ and zsh's own test suite, both run by `make test-jfsh`.
   14; done in 20f); typeset output of tied specials, `-T` re-splitting,
   POSIX `export -p`/`readonly -p` (B02, 20; done in 20g); aliases (A02,
   10; done in 20f); parameter
-  expansion (D04, 25; done in 20h), subscripts (D06, 6), command substitution with
-  unmatched parentheses in `case` (D08, 5); xtrace (E02, 6); the other
+  expansion (D04, 25; done in 20h), subscripts (D06, 6; done in 20l),
+  command substitution with unmatched parentheses in `case` (D08, 5; done
+  in 20l); xtrace (E02, 6); the other
   options (E01, 19; done in 20j); zsh/param/private scoping (V10, 15; done
   in 20k); zsh/db/gdbm
   (V11, 7); autoload `-d`/`-r`/`-R`/`-X` with paths (C04; done in 20i).
@@ -10039,13 +10040,13 @@ D04parameter (226) passes whole: 24 fewer listed.  Tests
   `` `\M-e' `` for a lone 0xa5, jfsh `` `\M-C' ``, `` `\M-%' ``).
 - (z) of `$(case a in a) echo;; esac)` and of an array assignment with a
   `$(…)` that doesn't parse (`a=(1 $(|||) 2) b`) still differ from zsh,
-  as on main.
+  as on main.  (Done in 20l.)
 - A quoted subject that isn't a substitution, `${(s.:.)"$x"}` or
   `${#"x"}`, is zsh's "bad substitution"; jfsh expands it.  A
   backslash-newline inside `${…}` before `(`/`{` (`${x:-$\⏎(cmd)}`) is
   left to the expander, which doesn't drop it.  `$(…)` whose commands
   don't parse is still an error only when run, not at parse time (zsh:
-  `echo $(|||)` is a parse error of the line).
+  `echo $(|||)` is a parse error of the line; done in 20l).
 - With `--run-skipped`, C04 #27, #32, #34, #39, D06 #34 and Y01 #26 pass,
   also on main (C04's and Y01's are listed as dependent on tests the
   list skips; D06's is out of 20h's class): left listed.
@@ -10453,11 +10454,190 @@ entries off the list.  Tests `PrivateM20k.*` in
 - Found in 20k's review, as on main: a typeset word's array value is
   checked before its options, so `local -hg -a SECONDS=(1)` is `can't
   change type of a special parameter` where zsh says `bad option: -g`;
-  `local LANG` (and -h) in a function gives `${(t)}` `scalar-local`,
-  zsh `scalar-local-special` (`scalar-local-hide-special`).
+  `local LANG` in a function gives `${(t)}` `scalar-local`, zsh
+  `scalar-local-special`.
 - The rest of 20a's Left list (subscripts, command substitution, xtrace,
   V11, V01's module files, the compat corpus's leftovers) and 20c's;
   CI, benchmarks and packaging, as in the M20 plan.
+
+**Phase 20l — done** (branch `jfsh-m20l-subscript-cmdsubst`): the
+subscript and command-substitution classes of 20a's skip list.  zsh's
+Test/ suite: 2004 of 2110 passing (95%), 94 listed, 12 skipping
+themselves (1993 before); D06subscript (36) and D08cmdsubst (25) pass
+whole: their 11 entries off the list (D06 #34 passed already).  Tests
+`SubscriptCmdsubstM20l.*` in `tests/subscript_cmdsubst_m20l_test.cpp`.
+- The commands of a `$(…)` are parsed (D08 #19-#21), as zsh's skipcomm
+  parses them (parse_event(OUTPAR)): a case pattern's `)`, a comment's
+  or a here-document's no longer ends the substitution, which the lexer
+  had found by counting parentheses.  The lexer reads a `$(` (also
+  `<(`, `>(`, `=(`, and one inside `${…}`, `$((…))`, `"…"`, `name=(…)`
+  or an assignment's subscript) with a nested Lexer and Parser on the
+  same input, recording what they read (`RecordingInput`), so the word
+  keeps the text as written, aliases unexpanded (the parser installs the
+  hook, `Lexer::set_cmdsubst_parser`; the lexer reading a token is the
+  one whose options and aliases count).  Only the outermost `$(…)`
+  records (one nested in it stands as `$()` in the discarded word of its
+  own lexer), and a nested lexer reads straight from the source when the
+  lexers between have nothing pushed back (`InputSource::source()`), so
+  each character is read through a fixed number of layers.  The input
+  ending in it is incomplete (an interactive `echo $(case x in` reads
+  on), and otherwise zsh's parse error, named from what encloses the `$(`
+  (its text, which a comment may close, isn't scanned again): `echo
+  $(echo a # x)` is ``parse error near `$(echo a # x)'``, `echo $(case x
+  in` adds the parser's ``near `in'``, and `echo $(cat <<E⏎x⏎E)` (the
+  end line with the `)` after it) never ends.  `((` (its lookahead for
+  `))` and read_arith), the parts of `for ((…))` and the right side of a
+  `[[ ]]` comparison read a `$(…)` as one too (`(( v = $(case …) ))` was
+  two subshells running `v`).  At expansion `find_close` parses a `$(…)`
+  whose text has a `case` word, a `#` starting a word or a `<<`
+  (`cmdsubst_close`, the last 8 answers kept), and counts otherwise; a
+  nested `$(` inside `(…)` is read as one.  The text keeps its comments
+  (they were dropped).
+- A `$(…)` whose commands don't parse is the line's parse error (the
+  leftover of 20h): zsh's message, then what encloses the `$(`, never
+  closed (`unmatched "`, `closing brace expected`, or `parse error near`
+  the word, which takes the rest of the input as zsh's does: `echo
+  $(|||); echo after` names `` `$(|||); echo after' ``); nothing of the
+  line runs; an interactive line is complete.  In (z)'s words the rest of
+  the text is the word, after an array's elements before it too
+  (`a=(1 $(|||) 2) b` gives `a=(`, `1` and `$(|||) 2) b`, as zsh).
+  Backquotes are still parsed when run, as zsh's are.
+- After `&&` or `||` separators are skipped and the end of a list leaves
+  the rest out, as zsh's par_sublist does: `(echo a &&)`, `{ b || }`,
+  `$(true &&)`, `echo a &&` at the end of the input, `false && ; echo b`
+  (which is `false && echo b`); jfsh refused them, and with `$(…)` now
+  parsed that refused the whole line.  The line editor still reads on
+  after `echo a &&`.
+- Review round 1: the mutable namespace-scope names are UpperCamelCase
+  (`CmdsubstParserHook`, `CurrentLexer`, `CmdsubstRecording`).
+- An alias whose text is a group's closing word (`}`, `fi`, `};`) closes
+  it after a separator too (D08 #25: `par_list` and `par_list1` expand
+  aliases before looking for the end of the list).
+- In arithmetic a `"` is a character, which the evaluator skips, and
+  `\"` keeps its backslash (D08 #18: `$(( ##\" ))` is 34, the code of
+  `"`; jfsh removed the quotes as in a word, so `##\` read a space).
+- An association's subscript is read as zsh's getarg reads it (D06 #11,
+  #15, #17-#19): quotes are characters and a backslash quotes only `$ \
+  ` [ ] ( ) { }`, so `A[\*]` is the key `\*`, `A["e"]` the key `"e"`,
+  `A[o\ p]` `o\ p`, `A[i\\j]` `i\j` (jfsh removed quoting as in a
+  word); in double quotes `\"` is `"` (zsh's SCANPM_DQUOTED), also in the
+  text of what is nested in it.  A new scan mode (`Mode::Subscript`)
+  reads keys for lookups, `name[key]=` (`Expander::subscript`) and
+  typeset's `'name[key]'=v`, which is expanded again as in zsh
+  (`typeset 'h[$k]'=v` is $k's key).  A search's pattern takes a
+  backslash left in the text as zshtokenize does: it quotes a pattern
+  character after it and is itself one otherwise (`(r)one\"two` finds
+  `one\"two`, also in double quotes).  ${${(P)n}[k]}'s rebuilt name no
+  longer escapes the quotes of its subscripts.
+- A subscript's end is found with its `"` a character, as zsh's
+  parse_subscript does (`$A["]"]` is `$A["]` and `"]`).  An index stops
+  at a character no expression takes, unread (zsh's mathevalarg:
+  `MathOptions::arg`), so `$a[2\,3]` is a range again with the backslash
+  kept, `$a[2@]` is `$a[2]`, and `a[\2]=X` and `$a['2']` are `operand
+  expected` as in zsh (`illegal character` before); an escaped comma
+  makes a range in an expansion too, an escaped bracket counts no depth.
+- From 20k's review: a typeset test outside privates pinning the
+  last-sign rule (`typeset +x -x a=5` exports; `typeset -x +x b`
+  doesn't).  (TypesetLastSignWins)
+- (IncompleteCommandSubstitution, CommandSubstitutionIsParsed,
+  CommandSubstitutionThatDoesNotParse, AliasClosesAGroup,
+  QuoteInArithmetic, KeysKeepTheirQuoting, DoubleQuotedKeys,
+  SearchPatterns, SubscriptEndsAndIndexes,
+  InputEndingInsideACommandSubstitution,
+  CommandSubstitutionInArithmeticAndConditions,
+  ConnectorBeforeTheEndOfAList)
+
+**Left after 20l**
+- 20h's leftovers, above, but for (z) of `$(case a in a) echo;; esac)`
+  and of `a=(1 $(|||) 2) b`, and `$(…)` whose commands don't parse being
+  an error only when run (done in 20l).
+- Out of command position zsh's lexer reads `(` as a word even before a
+  blank (`() { echo $1 } ( y|z)*` is a glob in zsh, a parse error in
+  jfsh, as for any argument); a parse error after a loop's `done` or an
+  `if`'s `fi` names the whole word in zsh (`` `(y)' ``), jfsh its `(`.
+- zsh refuses a negated or coproc body after `()` outright: `() ! {
+  echo a }` is its parse error near `` `!' ``, `() coproc { … }` near
+  `` `coproc' ``; jfsh runs them.
+- `autoload ''` lists its stub as `'' () {` in zsh, ` () {` in jfsh.
+- command_not_found_handler's `$1` is argv[0] as given: `- nosuch` gives
+  `-nosuch` in zsh and `exec -a foo nosuch` `foo`; jfsh passes `nosuch`.
+- `}<(x)` (a process substitution stuck to `}`) is one word in zsh
+  (parse error near `` `}<(x)' ``), `}` and `<(x)` in jfsh.
+- Without IGNORE_(CLOSE_)BRACES, `echo b >}` is zsh's ``parse error near
+  `}'``, jfsh's ``expected target after `>'``; `[[ } == } ]]` errors
+  near `==` in zsh, near `}` in jfsh (as on main).
+- %x and %I of an autoload's first run under -d or -X: zsh's frame has
+  the stub's file from before the load, so `fpath=($PWD/fk); autoload -d
+  /nonexist/zs; zs` shows %x `/nonexist/zs` in zsh (whence -v then the
+  real `…/fk/zs`), jfsh the real file; `zs() { autoload -X }; zs` shows
+  %x `zsh` and %I 2 in zsh, jfsh the file and 1; `f() { autoload -X
+  $PWD/fk }; functions -c f zs; zs` %I 2 in zsh, 1 in jfsh.  (jfsh loads
+  before the call's frame is made; matching needs the pre-load file and
+  the stub's line base kept for that frame.)
+- `x=}()` is zsh's parse error near `` `()' ``, jfsh's near `` `}' ``
+  (`echo a}()` is near `` `}' `` in both).
+- zsh's %I in an eval decrements $LINENO as a side effect (prompt.c), so
+  a later `%i` in the same prompt reads one less; jfsh doesn't.
+- Under NO_EXEC zsh's `${x?}` on an unset x stops the command's
+  expansion silently (paramsubst returns NULL without an error), so a
+  later error in the same command isn't reported; jfsh expands on.
+- WARN_CREATE_GLOBAL and WARN_NESTED_VAR aren't checked for the module
+  builtins that set parameters (zpty, sysread, zstat, zparseopts, ztcp
+  …: zsh's setsparam warns there), nor for `typeset name[k]=v`.
+- RESTRICTED: `jobs -Z` isn't implemented at all (zsh: "-Z is
+  restricted"); ARGV0 isn't supported, so not refused either.  zsh's
+  `PATH=x cmd` aborts (134) where jfsh fails the command with 1.
+- A process substitution's child reports an error at line 1 of its
+  text (`print\n: <(: ${$y})` says `:1:`; zsh `:2:`, the line it is on).
+- With `--run-skipped`, Y01 #26 passes, also on main (listed as
+  dependent on tests the list skips): left listed.
+- Found in 20k, as on main: at the top level `typeset -h PS1` (-h not
+  hiding the special there) gives `${(t)PS1}` `scalar-hide-special` in
+  zsh, `scalar-special` in jfsh.  zsh 5.9 reads `private` as a typeset
+  word only in what is parsed after the module is loaded (`zsh -c
+  'zmodload zsh/param/private; () { private -a a=(1 2) }'` is a glob
+  qualifier error there); jfsh always does (also 19d's note).
+- zsh/param/private where zsh 5.9's own state goes wrong, left as jfsh
+  has it: an exported private hidden while the outer parameter is written
+  or exported (zsh aborts when the scope ends; before that `export G`
+  without a value puts the outer value in the environment, jfsh keeps the
+  private's); `f() { private a=p; g; print $a }` with g assigning the
+  global `a=(x y)` shows the global's array in f in zsh (its pm->old
+  chain loses the private), `p` in jfsh.  `private -n` and `local -n`
+  are taken (zsh 5.9 has no -n; jfsh's references are zsh master's).
+- Found in 20k's review, as on main: a typeset word's array value is
+  checked before its options, so `local -hg -a SECONDS=(1)` is `can't
+  change type of a special parameter` where zsh says `bad option: -g`;
+  `local LANG` in a function gives `${(t)}` `scalar-local`, zsh
+  `scalar-local-special`.  `f(){ local -h IFS; IFS=(a b); IFS=x; print
+  -r ${(t)IFS} }` gives `scalar-local` in zsh, `scalar-local-special` in
+  jfsh (a flag bit for "made plain by -h" would fix it).  `zmodload
+  zsh/param/private; export G=glob; () { private G=pv; () { unset G;
+  G=pre :; echo rc=$? } }` gives `rc=0` in zsh, `can't change parameter
+  attribute` in jfsh.  A hidden IFS still drives word splitting: `f(){
+  local -h IFS=x; a="1x2 3"; print -l $=a }` gives `1x2` and `3` in zsh,
+  `1` and `2 3` in jfsh.
+- Found in 20l: a `$(…)` that doesn't parse over several lines has its
+  commands' error named by its own line in zsh (`echo $(|||) x` on line
+  2 of 3: `:2:` then `:3:`), by the line the input ended on in jfsh (one
+  `ShellError` has one line).  In an interactive shell without
+  INTERACTIVE_COMMENTS a `#` in `$(…)` is a word in zsh, a comment in
+  jfsh (as on main).  zsh reads `$((…))` as arithmetic first, where a
+  `"` or `'` is a character (`$(( ##" ))` is 34), and as a command
+  substitution when that fails (cmd_or_math); jfsh's lexer reads its
+  quotes as quotes (`bad pattern`) and takes `$((` as arithmetic when the
+  next character is `(`.  What a `$(…)`'s lexer read ahead from an
+  alias's text past the `)` is dropped (zsh keeps it, INP_RAW_KEEP).  A
+  `<(…)`, `>(…)` or `=(…)` among the elements of `name=(…)` is still read
+  by counting parentheses (`f=(=(case a in a) echo z;; esac))` is a parse
+  error in jfsh).  Parsing each `$(…)` costs: `jfsh -n` of 150k
+  substitutions takes about twice main's time, 400 nested `$(echo …)`
+  0.48s run (main 0.30s, zsh 0.55s).
+  `unset 'h[k]'` doesn't read its subscript as getarg does (not checked
+  against zsh beyond `\[`).
+- The rest of 20a's Left list (xtrace, V11, V01's module files, the
+  compat corpus's leftovers) and 20c's; CI, benchmarks and packaging, as
+  in the M20 plan.
 
 ### R. System 1 router and LLM agent (jfsh-specific track)
 

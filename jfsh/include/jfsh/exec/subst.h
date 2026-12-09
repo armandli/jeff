@@ -116,6 +116,10 @@ struct Expander {
   // A here-document body: substitutions and backslash before $ ` \ and
   // newline only; quotes are ordinary characters.
   Result<str> heredoc(strv body);
+  // The subscript of `name[sub]=…` (or a typeset argument's) expanded as
+  // zsh's getarg reads it: quotes are ordinary characters, a backslash
+  // quotes only `$ \ ` [ ] ( ) { }`.
+  Result<str> subscript(strv text);
 
   // A pattern for `case`, `[[ = ]]` and ${x#pat}: expansions done, and
   // characters that were quoted come back backslash-escaped.  For the

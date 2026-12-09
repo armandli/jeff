@@ -368,10 +368,11 @@ struct Arith {
 
   // zsh's matheval on `text`: an empty text is 0, and anything left over
   // is an illegal character.
-  MathNum eval_text(strv text);
+  // With `index`, a subscript's (MathOptions::arg).
+  MathNum eval_text(strv text, bool index = false);
 
   // The integer `text` gives as a subscript.
-  s::int64_t eval_index(strv text) { return eval_text(text).as_int(); }
+  s::int64_t eval_index(strv text) { return eval_text(text, true).as_int(); }
 
   // ---------------------------------------------------------------------
   // Parameters.
@@ -503,9 +504,11 @@ struct Arith {
   // A variable brought in a module that didn't define it: zsh's errflag
   // is set, and no binary operator after it assigns (see op()).
   bool                                 halted = false;
+  // A subscript's index (MathOptions::arg).
+  bool                                 arg    = false;
 };
 
-MathNum Arith::eval_text(strv text) {
+MathNum Arith::eval_text(strv text, bool index) {
   if (text.empty()) return MathNum::of(s::int64_t{0});
   if (level + 1 >= MAX_LEVEL) {
     fail("math recursion limit exceeded: " + str(text));
@@ -513,6 +516,7 @@ MathNum Arith::eval_text(strv text) {
   }
   if (stack_low()) { fail("stack overflow"); return {}; }
   Arith sub{text, params, opts, funcs, scratch, level + 1};
+  sub.arg = index;
   MathNum v = sub.matheval();
   if (sub.failed()) fail(s::move(sub.err));
   return v;
@@ -1499,8 +1503,9 @@ void Arith::mathparse(int top_pc) {
         s::size_t optr = pos;
         mtok = lex();
         // An empty expression (or one starting with an illegal
-        // character, which the caller reports).
-        if (frames.v.back().pc == top_prec() and mtok == T_EOI) {
+        // character, which the caller reports); a subscript's wants an
+        // operand there (zsh's mathevalarg, MPREC_ARG).
+        if (frames.v.back().pc == top_prec() and mtok == T_EOI and not arg) {
           step = Step::Return;
           break;
         }
@@ -1622,7 +1627,8 @@ MathNum Arith::mathevall(int pc) {
 MathNum Arith::matheval() {
   if (s.empty()) return MathNum::of(s::int64_t{0});
   MathNum v = mathevall(top_prec());
-  if (pos < s.size() and not failed()) bad("illegal character: " + nice_char(s[pos]));
+  if (pos < s.size() and not failed() and not arg)
+    bad("illegal character: " + nice_char(s[pos]));
   return v;
 }
 
@@ -1700,6 +1706,7 @@ Result<MathNum> math_eval(strv expr, ParamTable& params, const MathOptions& opts
                                     "math recursion limit exceeded: " + str(expr)});
   ++scratch.depth;
   Arith a{expr, params, opts, funcs, scratch, 0};
+  a.arg = opts.arg;
   MathNum v = a.matheval();
   scratch.last = v;
   --scratch.depth;

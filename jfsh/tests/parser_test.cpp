@@ -176,8 +176,11 @@ TEST(Parser, RejectsLeftoverAndMisplacedTokens) {
   EXPECT_EQ(listing("fi"),      "error: parse error near `fi'");
   // `a ; ;` is an empty command after the first, as in zsh; `;;` is not.
   EXPECT_EQ(listing("a ;;"),    "error: parse error near `;;'");
-  // At the end of the input zsh names the last token.
-  EXPECT_EQ(listing("a &&"),    "error: parse error near `&&'");
+  // At the end of the input zsh names the last token.  (After `&&` the
+  // end of the input leaves the rest out, as zsh's par_sublist does.)
+  EXPECT_EQ(listing("a |"),     "error: parse error near `|'");
+  EXPECT_EQ(listing("a &&"),
+            "LIST end skip=4\nSUBLIST - skip=3\nPIPE 1\nSIMPLE 1\nSTRING \"a\"\nEND\n");
 }
 
 // `coproc` (M19a) marks its sublist, as `!` does, and not with `!`; with

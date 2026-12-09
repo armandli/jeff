@@ -18,6 +18,8 @@
 
 namespace jfsh {
 
+struct AliasTable;
+
 enum class TokType : s::uint16_t {
   TK_NULL = 0,
   TK_EOF,
@@ -101,6 +103,10 @@ struct InputSource {
   // How far into its text reading has got (for word spans); 0 when the
   // source can't say.
   virtual s::size_t pos() const noexcept { return 0; }
+  // What reading from it reads from now: a LexInput with nothing pushed
+  // back passes reading to its own source, so a lexer nested in another
+  // (a `$(…)`'s) needn't go through each one in between.
+  virtual InputSource& source() noexcept { return *this; }
 };
 
 // The lexer's input: the source, with alias text pushed in front of it.
@@ -115,6 +121,7 @@ struct LexInput : InputSource {
   // The source's position less what was read ahead and pushed back but
   // not read again (alias text has no position of its own).
   s::size_t pos() const noexcept override;
+  InputSource& source() noexcept override { return mPushed.empty() ? mRaw.source() : *this; }
 
   // `blank_end`: once read past, the next word is an alias candidate.
   void push(str text, sptr<const vec<str>> names, bool alias = true, bool blank_end = false);
@@ -123,6 +130,9 @@ struct LexInput : InputSource {
   void push_back_text(str text);
   // The aliases of the text being read now; null when reading the source.
   const sptr<const vec<str>>& current_aliases() const noexcept;
+  // The source text read ahead and given back but not read again, taken
+  // off (alias text is dropped).
+  str take_unread();
   // An alias text ending in a blank was read past since the last call.
   bool take_blank_flag() noexcept { return s::exchange(mBlankDone, false); }
   // The next word read is an alias candidate, as after such a text.
@@ -226,6 +236,24 @@ struct Lexer {
 
   void set_alias_expansion(bool on) noexcept { mAliasExpand = on; }
   bool alias_expansion() const noexcept { return mAliasExpand; }
+  // The aliases the parser expands, for the commands of a `$(…)`.
+  void set_aliases(const AliasTable* aliases) noexcept { mAliases = aliases; }
+  const AliasTable* aliases() const noexcept { return mAliases; }
+
+  // How the commands of a `$(…)` parsed.
+  enum class Cmdsubst : s::uint8_t { PARSED, BAD, ENDED };
+  // Parses the commands of a `$(…)` read from `src` with `outer`'s
+  // options and aliases (`comments`: recognizing comments) up to the `)`
+  // that ends them, as zsh's skipcomm does (parse_event(OUTPAR)), with
+  // `unread` what was read past the `)`; ENDED when the input ended first.
+  // The parser installs it; without one the text is read as it nests.
+  // For BAD, `error` is the parser's; for ENDED, its lexer's, if any.
+  using CmdsubstParser = Cmdsubst (*)(const Lexer& outer, InputSource& src, bool comments,
+                                      str& unread, ShellError& error);
+  static void set_cmdsubst_parser(CmdsubstParser fn) noexcept;
+  // The source text read ahead and given back but not read again, taken
+  // off.
+  str take_unread() { return mSrc.take_unread(); }
 
   // Reads `text` before the rest of the input: the expansion of alias
   // `names.back()`, with `names` the aliases being expanded, which don't
@@ -280,6 +308,15 @@ struct Lexer {
   // `closing brace expected`, …), with the line it ended on; none when it
   // ended in no such word (a here-document, a backslash-newline).
   const opt<ShellError>& word_error() const noexcept { return mWordError; }
+  // That error is a `$(…)`'s whose commands don't parse, which ends the
+  // input (zsh's skipcomm): no more input would continue it.
+  bool cmdsubst_failed() const noexcept { return mCmdsubstFailed; }
+  // That error is a `$(…)`'s, whose word it names last.
+  bool cmdsubst_noted() const noexcept { return mCmdsubstNoted; }
+  // Notes `error`, of the `$(…)` that word `text` has at `open` (past its
+  // `$(`), whose commands don't parse (`failed`, as cmdsubst_failed() says)
+  // or that the input ends inside.
+  void note_cmdsubst_error(const ShellError& error, strv text, s::size_t open, bool failed);
   // Inside a function definition's body zsh counts that error's line from
   // the line the body starts on (par_funcdef sets lineno to 0); -1 outside.
   int  func_line() const noexcept { return mFuncLine; }
@@ -318,6 +355,7 @@ private:
   vec<s::pair<s::size_t, s::size_t>>* mSpans = nullptr;
   s::size_t            mTokBegin = 0;
   const OptionState*   mOpts     = nullptr;
+  const AliasTable*    mAliases  = nullptr;
   vec<LexFlags>        mStateStack;
   vec<HeredocSpec>     mHeredocQueue;
   vec<str>             mHeredocBodies;
@@ -329,6 +367,8 @@ private:
   bool                 mTokInAlias    = false;   // (spans) it began in alias text
   bool                 mAliasExpand   = true;
   bool                 mIncomplete    = false;
+  bool                 mCmdsubstFailed = false;
+  bool                 mCmdsubstNoted  = false;
   bool                 mLastInout     = false;   // the last token was the `(` of `()`
 };
 
