@@ -23,21 +23,10 @@
 #   jfsh_ztst --emit-skips REASON [--skip-list this-file] FILE...
 # and find listed tests that pass now with --run-skipped.
 
-A05execution.ztst | path (3) | M20: execution — exit status differs
-A05execution.ztst | path (4) | M20: execution — exit status differs
-A05execution.ztst | 'wait' exit status and warning for unknown ID | M20: execution — error output differs
-A05execution.ztst | 'wait' exit status for unknown ID (POSIX mode) | M20: execution — output differs
-A05execution.ztst | 'repeat' loop can use lastval in the count | M20: execution — exit status differs
 A06assign.ztst | add scalar to array with ksharrays set | M20: assignment — output differs
 A06assign.ztst | insert array using negative range | M20: assignment — output differs
-A07control.ztst | Passing of return values back through functions | M20: control flow — output differs
 B01cd.ztst | #4 | M20: cd — error output differs
 B01cd.ztst | Implicit cd with unset HOME. | M20: cd — exit status differs
-C01arith.ztst | Overflow to infinity | M20: arithmetic — output differs
-C01arith.ztst | Non-arithmetic subst with command substitution parse from hell | M20: arithmetic — exit status differs
-C01arith.ztst | Would-be math expansion with extra parenthesis making it a cmd subst | M20: arithmetic — exit status differs
-C01arith.ztst | type of variable when created in arithmetic context | M20: arithmetic — output differs
-C01arith.ztst |  Unary minus doesn't apply to base but to number as a whole. | M20: arithmetic — exit status differs
 C02cond.ztst | -v cond with array | M20: conditions — exit status differs
 D01prompt.ztst | `%_' prompt escape | M20: prompt expansion — error output differs
 D01prompt.ztst | Equivalence of terminal colour settings (foreground colour) | self-skip: zsh 5.9 skips it here too (TERM=dumb has no colours)
@@ -51,7 +40,6 @@ D07multibyte.ztst | Invalid characters in pattern matching | M20: patterns — a
 D07multibyte.ztst | Testing incomplete and invalid multibyte character components | M20: unsupported — the [[:INCOMPLETE:]] and [[:INVALID:]] classes
 E02xtrace.ztst | a function that redefines itself preserves tracing | platform: zsh 5.9 fails it on macOS too (the C locale prints 0xE3 raw)
 E03posix.ztst | (i) and (I) return nothing for empty array | M20: POSIX emulation — output differs
-E03posix.ztst | All identifiers are variable references in POSIX arithmetic | M20: POSIX emulation — output differs
 P01privileged.ztst | * | self-skip: needs root (or ZSH_TEST_UNPRIVILEGED_UID/GID), as under zsh 5.9
 V01zmodload.ztst | * | harness: needs a zsh build tree (config.modules and the Src/*.mdd files); zsh 5.9 fails it here too
 V04features.ztst | Unhidden readonly special can't be assigned to when made local | M20: module features — exit status differs

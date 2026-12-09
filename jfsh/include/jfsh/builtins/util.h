@@ -75,13 +75,14 @@ struct OptParse {
 };
 
 // Parses the options of `args[0]`.  Prints `bad option` / `argument
-// expected` and returns false on an error.  With `numbers`, a word like
-// `-2` is an argument, not options (fc's event numbers).  As zsh's
+// expected` and returns false on an error.  With `numbers` (the default,
+// as zsh's execbuiltin without BINF_KEEPNUM), a word like `-2` is an
+// argument, not options (`print -20`, fc's event numbers).  As zsh's
 // execbuiltin, `--x` is `-x`, and a `-` among the option letters, for a
 // command whose `letters` have it (print), ends the options after its
 // word.
 bool parse_options(const vec<str>& args, strv letters, strv with_arg,
-                   OptParse& out, bool plus = false, bool numbers = false);
+                   OptParse& out, bool plus = false, bool numbers = true);
 
 // zsh's struct options as execbuiltin fills it from a builtin's option
 // string ("nqrs:": letters, `:` after one that takes an argument): ind[c]

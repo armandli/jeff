@@ -24,12 +24,6 @@ namespace jfsh {
 
 namespace {
 
-bool all_digits(strv s) noexcept {
-  return not s.empty() and s::all_of(s.begin(), s.end(), [](char c) {
-    return s::isdigit(static_cast<unsigned char>(c));
-  });
-}
-
 str trap_function_name(int sig) {
   return str("TRAP") + SignalTable::sig_to_name(sig);
 }
@@ -61,9 +55,11 @@ void for_each_named(const char* name, vec<str> specs, ExecContext& ctx, int& rc,
   for (const auto& spec : specs) {
     auto id = (table ? *table : ctx.jobs).find(spec);
     if (not id) {
-      // Under POSIX_BUILTINS without a word (zsh's getjob).
+      // Under POSIX_BUILTINS without a word (zsh's getjob); with no job
+      // named, bin_fg's own `no current job`.
       if (not ctx.opts.get(OPT_POSIXBUILTINS))
-        zwarnnam(name, id.error().message);
+        zwarnnam(name, implicit and id.error().message.ends_with(": no such job")
+                           ? str("no current job") : id.error().message);
       rc = implicit ? 1 : 127;
       continue;
     }
@@ -181,6 +177,8 @@ int builtin_jobs(vec<str>& args, ExecContext& ctx) {
   s::size_t i = 1;
   for (; i < args.size() and args[i].size() > 1 and args[i][0] == '-'; ++i) {
     if (args[i] == "--") { ++i; break; }
+    // A digit after the `-` is no option (zsh's execbuiltin).
+    if (s::isdigit(static_cast<unsigned char>(args[i][1]))) break;
     for (char c : strv(args[i]).substr(1)) {
       switch (c) {
         case 'l': long_fmt = true;
@@ -228,7 +226,8 @@ int builtin_jobs(vec<str>& args, ExecContext& ctx) {
   };
   if (i < args.size()) {
     vec<str> specs{args.begin() + static_cast<s::ptrdiff_t>(i), args.end()};
-    if (ctx.opts.monitor())
+    // (The subshell's own job, where specs name its jobs: nothing listed.)
+    if (ctx.opts.monitor() or not ctx.jobs_copied)
       s::erase_if(specs, [&](const str& spec) { return names_own_slot(ctx, spec); });
     if (specs.empty()) return 0;
     for_each_named("jobs", s::move(specs), ctx, rc, list, &named);
@@ -367,8 +366,9 @@ static int wait_for(vec<str>& args, ExecContext& ctx) {
   int rc = 0;
   for (s::size_t i = 1; i < args.size(); ++i) {
     const str& arg = args[i];
-    if (all_digits(arg)) {
-      Pid pid = static_cast<Pid>(s::strtol(arg.c_str(), nullptr, 10));
+    // Digits and minuses are a pid, as atoi reads it (zsh's isanum).
+    if (not arg.empty() and arg.find_first_not_of("0123456789-") == str::npos) {
+      Pid pid = static_cast<Pid>(s::atoi(arg.c_str()));
       int jid = 0;
       s::size_t idx = 0;
       for (int id : ctx.jobs.ids()) {
@@ -389,7 +389,7 @@ static int wait_for(vec<str>& args, ExecContext& ctx) {
         rc = *st;
       } else {
         if (not ctx.opts.get(OPT_POSIXBUILTINS))
-          zwarnnamf("wait", "pid %s is not a child of this shell", arg.c_str());
+          zwarnnamf("wait", "pid %ld is not a child of this shell", static_cast<long>(pid));
         rc = 127;
       }
       continue;
@@ -401,15 +401,19 @@ static int wait_for(vec<str>& args, ExecContext& ctx) {
       zwarnnamf("wait", "can't manipulate jobs in subshell");
       return 1;
     }
-    if (names_own_slot(ctx, arg)) {
-      rc = 0;
-      continue;
-    }
-    auto id = ctx.jobs.find(arg.starts_with('%') ? arg : "%" + arg);
+    auto id = names_own_slot(ctx, arg) ? Result<int>{1}
+                                        : ctx.jobs.find(arg.starts_with('%') ? arg : "%" + arg);
     if (not id) {
       if (not ctx.opts.get(OPT_POSIXBUILTINS))
         zwarnnamf("wait", "%s", id.error().message.c_str());
       rc = 127;
+      continue;
+    }
+    // The subshell's own job (`%1`, or a current job left there): nothing
+    // to wait for, and gone after (zsh's zwaitjob deletes it).
+    if (ctx.jobs.own_slot(*id) and not ctx.jobs.get(*id)) {
+      ctx.jobs.own_slot_waited();
+      rc = 0;
       continue;
     }
     rc = wait_job(ctx, *id);
@@ -655,8 +659,9 @@ int builtin_kill(vec<str>& args, ExecContext& ctx) {
     if (target.starts_with('%')) {
       // In a subshell the parent's jobs are found (zsh's selectjobtab),
       // but what zsh's killjb signals then is the subshell's own job of
-      // that number: none.  Under job control `%1` is its own job.
-      if (ctx.opts.monitor() and names_own_slot(ctx, target)) continue;
+      // that number: none.  Under job control, or where specs name the
+      // subshell's jobs, `%1` is its own job.
+      if ((ctx.opts.monitor() or not ctx.jobs_copied) and names_own_slot(ctx, target)) continue;
       bool parents = ctx.jobs_copied;
       auto id = (parents ? ctx.parent_jobs : ctx.jobs).find(target);
       if (id and parents) continue;

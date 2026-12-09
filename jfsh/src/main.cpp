@@ -759,7 +759,7 @@ int main(int argc, char* argv[]) {
       // (zsh's loop: dotrap, realexit), without the rest of zexit.
       if (opts.get(jfsh::OPT_SINGLECOMMAND)) {
         ctx.loop.shell_exiting = true;
-        int rc = executor.run_exit_trap(ctx.last_exit);
+        int rc = executor.run_exit_trap(ctx.last_exit, false, true);
         s::fflush(nullptr);
         return rc;
       }

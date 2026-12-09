@@ -1,4 +1,5 @@
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 
@@ -63,6 +64,9 @@ str Param::scalar() const noexcept {
   if (auto* s = s::get_if<str>(&value)) return *s;
   if (auto* i = s::get_if<s::int64_t>(&value)) return convbase(*i, base);
   if (auto* f = s::get_if<double>(&value)) {
+    // zsh's convfloat names the non-finite values its own way.
+    if (s::isinf(*f)) return *f < 0 ? "-Inf" : "Inf";
+    if (s::isnan(*f)) return "NaN";
     int digits = base > 0 ? base : 10;
     char buf[400];
     if (flags & PM_EFLOAT) s::snprintf(buf, sizeof buf, "%.*e", digits - 1, *f);

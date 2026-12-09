@@ -212,8 +212,13 @@ TEST(GrammarXtraceM20m, ErrorInTheExitTrap) {
              + jfsh + "-c 'trap false EXIT' 2>/dev/null; echo $?\n"
              + jfsh + "-c '(trap \"echo \\$((1/0))\" EXIT; true); echo sub $?' 2>/dev/null\n"
              + jfsh + file.string() + " 2>/dev/null; echo $?\n"
-             + jfsh + "-s <" + file.string() + " 2>/dev/null; echo $?\n",
-         "body\n1\n1\n3\n0\nsub 1\nbody\n0\nbody\n0\n");
+             + jfsh + "-s <" + file.string() + " 2>/dev/null; echo $?\n"
+             // -t (SINGLE_COMMAND): zsh's loop runs the trap and realexit.
+             + "print -rl -- 'trap \"echo \\$((1/0))\" EXIT; true' 'echo no' | "
+             + jfsh + "-t 2>/dev/null; echo $?\n"
+             + "print -rl -- 'trap \"echo \\$((1/0))\" EXIT; exit 5' 'echo no' | "
+             + jfsh + "-t 2>/dev/null; echo $?\n",
+         "body\n1\n1\n3\n0\nsub 1\nbody\n0\nbody\n0\n1\n5\n");
   expect("f() { trap \"echo \\$((1/0))\" EXIT; return 3; }; f; echo $?\n"
          "g() { trap \"echo \\$(if)\" EXIT; }; g && echo and; echo after\n"
          "h() { trap false EXIT; return 3; }; h; echo $?\n",

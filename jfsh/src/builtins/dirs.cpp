@@ -340,15 +340,21 @@ int builtin_popd(vec<str>& args, ExecContext& ctx) {
   if (ctx.opts.get(OPT_RESTRICTED)) return builtin_error(cmd, "restricted");
   CdOptions o;
   s::size_t i = cd_options(args, o);
-  if (ctx.dirstack.empty()) return builtin_error(cmd, "directory stack empty");
+  // (An entry `±N` names is looked for first: zsh's cd_get_dest.)
+  opt<s::size_t> n;
+  if (i < args.size())
+    n = stack_index(args[i], ctx.dirstack.size() + 1, ctx.opts.get(OPT_PUSHDMINUS));
+  if (not n and ctx.dirstack.empty()) return builtin_error(cmd, "directory stack empty");
   s::size_t idx = 0;
   if (i < args.size()) {
-    auto n = stack_index(args[i], ctx.dirstack.size() + 1, ctx.opts.get(OPT_PUSHDMINUS));
     if (not n) return builtin_error(cmd, "bad argument: " + args[i]);
     if (*n == s::size_t(-1)) return builtin_error(cmd, "no such entry in dir stack");
     idx = *n;
   }
-  if (idx == 0) {
+  if (idx == 0 and ctx.dirstack.empty()) {
+    // `popd +0` alone: the current directory, changed to again.
+    if (not change_dir(cmd, current_dir(ctx.params), o, ctx)) return 1;
+  } else if (idx == 0) {
     str next = ctx.dirstack.front();
     if (not change_dir(cmd, next, o, ctx)) return 1;
     ctx.dirstack.erase(ctx.dirstack.begin());
