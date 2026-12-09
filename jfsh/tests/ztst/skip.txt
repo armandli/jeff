@@ -68,30 +68,6 @@ D01prompt.ztst | Equivalence of terminal colour settings (background colour) | s
 D03procsubst.ztst |  Graceful handling of bad substitution in enclosed context | M20: process substitution — error output differs
 D03procsubst.ztst | external command with =(...) on LHS of pipeline cleans up its tempfiles | M20: passes where zsh 5.9 marks the test as failing (f flag)
 D03procsubst.ztst | regression test: race condition with pipe and procsubst | M20: process substitution — error output differs
-D04parameter.ztst | ${##} is length of $#, and other tales of hash horror | M20: parameter expansion — exit status differs
-D04parameter.ztst | globsubst together with nested quoted expansion | M20: parameter expansion — output differs
-D04parameter.ztst | SH_WORD_SPLIT inside $(...) inside ${...} | M20: parameter expansion — output differs
-D04parameter.ztst | ${(z)...} and ${(Q)...} for some hard to parse cases | M20: parameter expansion — output differs
-D04parameter.ztst | $($(z)} with parse error in command substitution. | M20: parameter expansion — output differs
-D04parameter.ztst | Regression test of ${=1+"$@"} bug and some related expansions | M20: parameter expansion — output differs
-D04parameter.ztst | More bourne-shell-compatible nested word-splitting with wildcards and ~ | M20: parameter expansion — output differs
-D04parameter.ztst | Unsetting and recreation of tied normal parameters | M20: parameter expansion — output differs
-D04parameter.ztst | Bash-style offsets, scalar | M20: parameter expansion — exit status differs
-D04parameter.ztst | Bash-style offsets, quoted array | M20: parameter expansion — output differs
-D04parameter.ztst | Regression test for missing length after offset | M20: parameter expansion — exit status differs
-D04parameter.ztst | Nularg removed from split empty string | M20: parameter expansion — output differs
-D04parameter.ztst | SHLVL appears sensible when about to exit shell | M20: parameter expansion — output differs
-D04parameter.ztst | SHLVL decremented upon implicit exec optimisation | M20: parameter expansion — output differs
-D04parameter.ztst | SHLVL not decremented upon exec in subshells | M20: parameter expansion — output differs
-D04parameter.ztst | We Love SH_WORD_SPLIT Day celebrated with space at start of internal subst | M20: parameter expansion — output differs
-D04parameter.ztst | Local special variables with loose typing | M20: parameter expansion — output differs
-D04parameter.ztst | (Z) flag splitting with $( closed after embedded newline | M20: parameter expansion — output differs
-D04parameter.ztst | (z) flag with CSH_JUNKIE_QUOTES | M20: parameter expansion — output differs
-D04parameter.ztst | broken length in ${name:offset:length} (workers/45843#1) | M20: parameter expansion — error output differs
-D04parameter.ztst | regression test for workers/45843#2: escaped newline in command substitution start token | M20: parameter expansion — error output differs
-D04parameter.ztst | Normal command substitution with escaped newline | M20: parameter expansion — exit status differs
-D04parameter.ztst | Normal math eval with escaped newline after $ | M20: parameter expansion — exit status differs
-D04parameter.ztst | Normal math eval with escaped newline after $( | M20: parameter expansion — output differs
 D06subscript.ztst | Associative array assignment | M20: subscripts — output differs
 D06subscript.ztst | Associative array keys interpreted as patterns | M20: subscripts — output differs
 D06subscript.ztst | Associative array keys with double quotes | M20: subscripts — output differs

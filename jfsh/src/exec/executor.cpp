@@ -5132,8 +5132,10 @@ static Result<void> assign_one(ExecContext& ctx, const Assignment& a) {
       return {};
     }
   }
-  // (One TYPESET_TO_UNSET left unset keeps its type.)
-  if (auto p = ctx.params.lookup(a.name); p and (p->get().is_set() or p->get().is_defaulted())) {
+  // (One TYPESET_TO_UNSET left unset keeps its type, as does a special:
+  // `unset SHLVL; SHLVL=2` is an integer.)
+  if (auto p = ctx.params.lookup(a.name);
+      p and (p->get().is_set() or p->get().is_defaulted() or (p->get().flags & PM_SPECIAL))) {
     Param& old = p->get();
     if (old.is_integer() or old.is_float()) return set_numeric(ctx, old, a);
     if (a.append and old.is_array())

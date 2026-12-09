@@ -756,9 +756,12 @@ static int typeset_one_param(strv cmd, strv arg, const TypesetAttrs& attrs,
           else                 p->set(v.as_float());
         } else if (created and p->is_array() and (p->flags & PM_SPECIAL)) {
           // A new local of a special array ($argv, $pipestatus) keeps its
-          // type: the value is its one element.
-          if (p->handlers and p->handlers->set_array) p->handlers->set_array({value});
-          p->set(vec<str>{s::move(value)});
+          // type: the value is its one element, none when it is empty
+          // (zsh's typeset_single: `local path=` is `local path=()`).
+          vec<str> words;
+          if (not value.empty()) words.push_back(s::move(value));
+          if (p->handlers and p->handlers->set_array) p->handlers->set_array(words);
+          p->set(s::move(words));
         } else if (p->is_array() or p->is_hash()) {
           zwarnnamf(cmd, "%s: inconsistent type for assignment", name.c_str());
           return 1;
