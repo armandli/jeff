@@ -645,7 +645,8 @@ bool Parser::par_pline(WordCode timed_first) {
     if (at(TokType::TK_PIPEAMP) and n - 1 < WC_DATA - WC_PIPE_COUNT_BITS)
       stderr_mask |= (1u << (n - 1));
     mLex.consume();
-    skip_newlines();
+    // (A `;` too, as zsh's par_pline skips SEPER: `echo a | ; cat`.)
+    while (eat(TokType::TK_NEWLINE) or eat(TokType::TK_SEMI)) {}
   }
   patch(head, make_wc_pipe(n, stderr_mask));
   return true;
@@ -1272,6 +1273,22 @@ bool Parser::par_sublist_body() {
   return true;
 }
 
+// list sublist pipe command END, the command one of its own: no `!`, no
+// pipeline, nothing after it (`f() nocorrect` is an error in zsh).
+bool Parser::par_command_body() {
+  s::size_t list = emit(make_wc_list(0, 0));
+  s::size_t sub  = emit(make_wc_sublist(0, 0));
+  emit(make_wc_pipe(1, 0));
+  mCmplx = false;
+  if (not par_cmd()) return false;
+  if (s::exchange(mNull, false)) return error_near(mLex.peek());
+  WordCode simple = mCmplx ? 0 : WC_SUBLIST_SIMPLE;
+  patch(sub, make_wc_sublist(WC_SUBLIST_END | simple, words_after(sub)));
+  patch(list, make_wc_list(WC_LIST_END, words_after(list)));
+  emit(make_wc(WC_END, 0));
+  return true;
+}
+
 // while := WC_WHILE(WHILE|UNTIL, skip) body(cond) body
 bool Parser::par_while() {
   WordCode type = at(TokType::TK_UNTIL) ? WC_WHILE_UNTIL : WC_WHILE_WHILE;
@@ -1605,7 +1622,7 @@ bool Parser::par_cursh(bool opened) {
 // come among the arguments (zsh's par_simple); they are the call's, as
 // any command's, so they go in front of it.  `keyword`: written with
 // `function`, whose body may be a short list.
-bool Parser::par_anon_function(bool keyword) {
+bool Parser::par_anon_function(bool keyword, WordCode traced) {
   s::size_t head = emit(make_wc_cmd(WC_FUNCDEF, WC_FUNCDEF_ANON, 0));
   if (not par_function_body(keyword, true)) return false;
   vec<str>         args;
@@ -1638,7 +1655,7 @@ bool Parser::par_anon_function(bool keyword) {
   }
   if (not args.empty()) mCmplx = true;   // zsh's par_funcdef
   emit_words(s::move(args));
-  patch(head, make_wc_cmd(WC_FUNCDEF, WC_FUNCDEF_ANON, words_after(head)));
+  patch(head, make_wc_cmd(WC_FUNCDEF, WC_FUNCDEF_ANON | traced, words_after(head)));
   if (not redirs.empty()) {
     s::size_t mid = mProg->prog.size();
     mProg->prog.insert(mProg->prog.end(), redirs.begin(), redirs.end());
@@ -1654,7 +1671,12 @@ bool Parser::par_anon_function(bool keyword) {
 bool Parser::par_funcdef() {
   LeadRedirs lead = s::exchange(mLeadRedirs, {});
   mLex.consume();  // function
-  if (at(TokType::TK_WORD) and mLex.peek().text == "-T") mLex.consume();
+  // `-T`, then `--`, before the names (zsh's par_funcdef).
+  WordCode traced = 0;
+  if (at(TokType::TK_WORD) and mLex.peek().text == "-T") {
+    traced = WC_FUNCDEF_TRACED;
+    mLex.consume();
+  }
   if (at(TokType::TK_WORD) and mLex.peek().text == "--") mLex.consume();
   vec<str> names;
   while (at_word() and not at(TokType::TK_LBRACE)) {
@@ -1666,16 +1688,17 @@ bool Parser::par_funcdef() {
     // before it the call's.
     put_lead_redirs(lead);
     if (eat(TokType::TK_LPAREN) and not expect(TokType::TK_RPAREN)) return false;
-    return par_anon_function(true);
+    return par_anon_function(true, traced);
   }
   if (eat(TokType::TK_LPAREN) and not expect(TokType::TK_RPAREN)) return false;
-  return par_funcdef_body(s::move(names), true, lead.code.empty() ? nullptr : &lead);
+  return par_funcdef_body(s::move(names), true, lead.code.empty() ? nullptr : &lead, traced);
 }
 
 // funcdef := WC_FUNCDEF(NAMED, skip) words(names) body, with
 // WC_FUNCDEF_REDIRS in the type when the body is the `{ … } redirs` of
 // `f() { … } redirs`.
-bool Parser::par_funcdef_body(vec<str> names, bool keyword, const LeadRedirs* lead) {
+bool Parser::par_funcdef_body(vec<str> names, bool keyword, const LeadRedirs* lead,
+                              WordCode traced) {
   s::size_t head = emit(make_wc_cmd(WC_FUNCDEF, WC_FUNCDEF_NAMED, 0));
   emit_words(s::move(names));
   bool wrapped = false;
@@ -1683,7 +1706,7 @@ bool Parser::par_funcdef_body(vec<str> names, bool keyword, const LeadRedirs* le
   // A `(` right after the body is zsh's parse error near it, as after
   // any command.
   if (at(TokType::TK_LPAREN)) return error_near(mLex.peek());
-  WordCode type = wrapped ? WC_FUNCDEF_NAMED | WC_FUNCDEF_REDIRS : WC_FUNCDEF_NAMED;
+  WordCode type = (wrapped ? WC_FUNCDEF_NAMED | WC_FUNCDEF_REDIRS : WC_FUNCDEF_NAMED) | traced;
   patch(head, make_wc_cmd(WC_FUNCDEF, type, words_after(head)));
   return true;
 }
@@ -1736,15 +1759,14 @@ bool Parser::par_function_body_inner(bool keyword, bool anon, const LeadRedirs* 
     return anon or wrap_body_redirs(start, lead);
   }
   // After `function` a short body is a list of one sublist or none,
-  // under SHORT_LOOPS (zsh's par_funcdef); after `()` it must be a
-  // command: `f() nocorrect` is an error in zsh (par_simple).
+  // under SHORT_LOOPS (zsh's par_funcdef); after `()` it is one command,
+  // so a `&&` or `|` after it is the definition's (par_simple's par_cmd).
   if (keyword and not mLex.option(OPT_SHORTLOOPS)) return error_near(mLex.peek());
   s::size_t start = mProg->prog.size();
   mAnonBody = anon and not keyword;
-  bool parsed = par_sublist_body();
+  bool parsed = keyword ? par_sublist_body() : par_command_body();
   mAnonBody = false;
   if (not parsed) return false;
-  if (not keyword and mProg->prog.size() == start + 1) return error_near(mLex.peek());
   // Its command has no line of its own: it runs with the $LINENO of the
   // line that calls the function (zsh's par_simple gives it line 0).
   for (s::size_t k = start; k < mProg->prog.size(); ++k) {
@@ -2032,6 +2054,22 @@ bool Parser::par_cond_primary() {
   } else {
     w3 = mLex.peek().text;
     mLex.consume();
+  }
+  // A `$(…)` there that doesn't parse is no word, so zsh's par_cond_2
+  // wants a condition of w1 (`[[ a == $(|||) ]]`): its error after the
+  // commands' in place of the one naming the word.  (Not where the word
+  // is something else never closed: `"$(|||)"` is `unmatched "`.)
+  if (mLex.cmdsubst_noted() and mLex.word_error() and not dash(w1) and w2 != "<"
+      and w2 != ">") {
+    ShellError e = *mLex.word_error();
+    auto nl = e.message.rfind('\n');
+    s::size_t last = nl == str::npos ? 0 : nl + 1;
+    if (strv(e.message).substr(last).starts_with("parse error near")) {
+      e.message.resize(last);
+      e.message += "parse error: condition expected: " + w1;
+      mError = s::move(e);
+      return false;
+    }
   }
   skip_newlines();
   if (at_cond_word() and w2 != "<" and w2 != ">") {

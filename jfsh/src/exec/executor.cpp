@@ -859,7 +859,7 @@ int Executor::exec_simple_command(vec<str>&         args,
   bool  clear_env   = pc.clear_env;
   bool  command_p   = pc.command_p;
   bool  via_command = pc.via_command;
-  str   argv0       = s::move(pc.argv0);
+  ProgramName name = s::move(pc.name);
   // A command of nothing but redirections runs $NULLCMD (cat) with them,
   // or $READNULLCMD (more) for a lone `<file`; under SH_NULLCMD it is `:`.
   // With CSH_NULLCMD, an empty $NULLCMD or after a precommand modifier it
@@ -924,12 +924,12 @@ int Executor::exec_simple_command(vec<str>&         args,
       // Not even a builtin: the child says so, after the redirections,
       // or runs command_not_found_handler (zsh's execute()).
       if (not finish_typeset(STDERR_FILENO)) return typeset_failed;
-      return run_external(args, assigns, redirs, flags, child_trace, &path);
+      return run_external(args, assigns, redirs, flags, child_trace, &path, &name);
     }
     if (not path) {
       // `exec command -p name`: the handler runs in the shell, which
       // exits with its status (as exec_replace).
-      if (auto rc = run_not_found_handler(args, path.error())) {
+      if (auto rc = run_not_found_handler(args, path.error(), &name)) {
         s::fflush(nullptr);
         ::_exit(*rc & 0xff);
       }
@@ -1018,14 +1018,14 @@ int Executor::exec_simple_command(vec<str>&         args,
     if (not redirs.empty() and not apply_redirects(redirs, saved, flags))
       return exec_failed(not via_command);
     if (not finish_typeset(trace_fd(saved))) return typeset_failed;
-    int rc = exec_replace(args, s::move(assigns), argv0, clear_env, child_trace,
+    int rc = exec_replace(args, s::move(assigns), name, clear_env, child_trace,
                           trace_fd(saved));
     saved.commit();
     return rc;
   }
   if (only == Only::External) {
     if (not finish_typeset(STDERR_FILENO)) return typeset_failed;
-    return run_external(args, assigns, redirs, flags, child_trace);
+    return run_external(args, assigns, redirs, flags, child_trace, nullptr, &name);
   }
 
   // Functions come before builtins; an autoloaded one is loaded on its
@@ -1074,7 +1074,7 @@ int Executor::exec_simple_command(vec<str>&         args,
   }
   if (not fn_body and not defp) {
     if (not finish_typeset(STDERR_FILENO)) return typeset_failed;
-    return run_external(args, assigns, redirs, flags, child_trace);
+    return run_external(args, assigns, redirs, flags, child_trace, nullptr, &name);
   }
 
   auto posix_fatal = [&] {
@@ -1151,6 +1151,9 @@ int Executor::exec_simple_command(vec<str>&         args,
     } else if (is_fn) {
       ProgRef body = fn_body;  // the function may redefine itself
       if (fake_exec) mFakeExec = true;
+      // Its body traces to its fd 2, and so does what follows it in a
+      // builtin that traced elsewhere (zsh's execshfunc sets xtrerr).
+      xtrace_fd() = -1;
       rc = call_function(body, args);
     } else {
       mTrapReturned = false;
@@ -1165,6 +1168,25 @@ int Executor::exec_simple_command(vec<str>&         args,
       for (s::size_t k = 0; k < typeset_arrays.size(); ++k)
         arrays.push_back({&typeset_arrays[k], typeset_array_tail[k]});
       auto outer_arrays = s::exchange(mCtx.typeset_arrays, s::move(arrays));
+      // What it runs (`.`, eval) traces where it was traced, even after an
+      // `exec 2>file` (zsh's execcmd_exec dups stderr to xtrerr before the
+      // redirections).
+      struct TraceTo {
+        int fd = -1;
+        ~TraceTo() {
+          if (fd < 0) return;
+          xtrace_fd() = -1;
+          forget_shell_fd(fd);
+          ::close(fd);
+        }
+      } trace_to;
+      if (tracing and xtrace_fd() < 0) {
+        trace_to.fd = ::fcntl(trace_fd(saved), F_DUPFD_CLOEXEC, 10);
+        if (trace_to.fd >= 0) {
+          note_shell_fd(trace_to.fd);
+          xtrace_fd() = trace_to.fd;
+        }
+      }
       rc = mod_def ? BuiltinFn(defp->fn)(args, mCtx) : defp->fn(args, mCtx);
       mCtx.typeset_arrays = s::move(outer_arrays);
       // Output that couldn't be written to stdout (print's to a closed
@@ -2482,8 +2504,12 @@ int Executor::exec_for(ExecState& es, WordCode head, bool exiting) {
   ++mCtx.loop_depth;
   for (s::size_t i = 0; i < values.size(); i += names.size()) {
     bool ok = true;
-    for (s::size_t k = 0; k < names.size() and ok; ++k)
-      ok = loop_var(names[k], i + k < values.size() ? values[i + k] : str{});
+    for (s::size_t k = 0; k < names.size() and ok; ++k) {
+      const str& value = i + k < values.size() ? values[i + k] : str{};
+      // Traced as `name=value`, unquoted (zsh's execfor).
+      if (mCtx.opts.xtrace()) trace_text(names[k] + "=" + value);
+      ok = loop_var(names[k], value);
+    }
     if (not ok) {
       rc = 1;
       break;
@@ -2771,25 +2797,45 @@ int Executor::exec_select(ExecState& es, WordCode head) {
     es.pc = end;
     return 0;
   }
-  auto show_menu = [&] {
+  // The menu in columns down then across, as wide as $COLUMNS allows and
+  // $LINES - 2 rows at a time from row `start`; the row to go on from, 0
+  // when all are shown (zsh's selectlist).
+  auto show_menu = [&](s::size_t start) {
+    auto number = [&](strv name, long dflt) {
+      auto p = mCtx.params.lookup(name);
+      long n = p and p->get().is_set() ? s::strtol(p->get().scalar().c_str(), nullptr, 10) : 0;
+      return n > 0 ? static_cast<s::size_t>(n) : static_cast<s::size_t>(dflt);
+    };
+    s::size_t columns = number("COLUMNS", 80), lines = number("LINES", 24);
+    s::size_t longest = 1, count = values.size();
+    for (const str& v : values) longest = s::max(longest, v.size());
+    ++longest;
+    for (s::size_t n = count; n; n /= 10) ++longest;
+    s::size_t across = (columns - 1) / (longest + 3), width = 0;
+    if (across == 0) across = 1;
+    else             width  = (columns - 1) / across;
+    s::size_t rows = (count + across - 1) / across;
+    // (zsh compares with an unsigned difference: LINES=1 has no limit.)
+    s::size_t page = static_cast<s::size_t>(static_cast<long>(lines) - 2);
     str menu;
-    s::size_t width = 0;
-    for (s::size_t i = 0; i < values.size(); ++i) {
-      str item = s::to_string(i + 1) + ") " + values[i] + "  ";
-      if (width > 0 and width + item.size() > 80) {
-        menu += '\n';
-        width = 0;
+    s::size_t row = start;
+    for (; row != rows and row - start < page; ++row) {
+      for (s::size_t i = row; i < count; i += rows) {
+        str item = s::to_string(i + 1) + ") " + values[i];
+        menu += item;
+        if (item.size() < width) menu.append(width - item.size(), ' ');
       }
-      menu += item;
-      width += item.size();
+      menu += '\n';
     }
-    s::fprintf(stderr, "%s\n", menu.c_str());
+    s::fputs(menu.c_str(), stderr);
+    return row < rows ? row : 0;
   };
   ++mCtx.loop_depth;
-  bool menu = true;
+  s::size_t more = show_menu(0);
+  bool menu = false;
   SelectInput input;
   for (;;) {
-    if (menu) show_menu();
+    if (menu) more = show_menu(more);
     auto ps3 = mCtx.params.lookup("PS3");
     str prompt = expand_prompt((ps3 and ps3->get().is_set()) ? ps3->get().scalar() : "?# ");
     s::fprintf(stderr, "%s", prompt.c_str());
@@ -2891,10 +2937,13 @@ int Executor::exec_funcdef(ExecState& es, WordCode head) {
   s::uint32_t eval_line =
       not mCtx.funcstack.empty() and mCtx.funcstack.back().kind == ExecContext::Frame::Eval
       ? mCtx.funcstack.back().fline : 0;
-  if (wc_cmd_type(head) == WC_FUNCDEF_ANON) {
+  // `function -T`: traced as after `functions -T`.
+  s::uint8_t traced = (wc_cmd_type(head) & WC_FUNCDEF_TRACED) ? FN_TRACED_LOCAL : 0;
+  if (wc_cmd_type(head) & WC_FUNCDEF_ANON) {
     s::size_t begin = es.pc;
     es.pc = body_end(*es.prog, begin);
     ProgRef body = extract_body(*es.prog, begin, es.pc);
+    body->trace     = traced;
     body->line_base = def_line;
     body->eval_line = eval_line;
     body->sticky    = mCtx.sticky;
@@ -2924,6 +2973,7 @@ int Executor::exec_funcdef(ExecState& es, WordCode head) {
       for (const auto& w : *args) traced += (traced.empty() ? "" : " ") + trace_quote(w);
       trace_text(traced);
     }
+    xtrace_fd() = -1;   // its body traces to its fd 2, as a function's does
     int rc = call_function(body, *args);
     // PRINT_EXIT_VALUE, as zsh's execfuncdef (in a subshell too).
     if (rc != 0 and not mCtx.exiting) print_exit_value(rc, true);
@@ -2946,7 +2996,16 @@ int Executor::exec_funcdef(ExecState& es, WordCode head) {
   body->sticky    = mCtx.sticky;   // zsh's shfunc_set_sticky
   body->keeps_patterns = true;
   body->redir_body = (wc_cmd_type(head) & WC_FUNCDEF_REDIRS) != 0;
+  body->trace = traced;
+  // A traced function that redefines itself stays traced (zsh's
+  // execfuncdef).
+  const ExecContext::Frame* running =
+      mCtx.funcstack.empty() or mCtx.funcstack.back().kind != ExecContext::Frame::Function
+      ? nullptr : &mCtx.funcstack.back();
   for (auto& name : *names) {
+    if (running and running->name == name)
+      if (auto old = mCtx.functions.find(name); old != mCtx.functions.end())
+        body->trace |= old->second->trace & (FN_TRACED | FN_TRACED_LOCAL);
     // TRAPINT() { … } is the trap for SIGINT, and so on.
     if (name.starts_with("TRAP"))
       if (auto sig = SignalTable::name_to_sig(strv(name).substr(4));
@@ -4346,15 +4405,24 @@ bool Executor::expand_command(vec<str>& args,
     ex.typeset_words(false);
   }
   s::size_t i = 0;
+  // exec's option words and -a's value aren't globbed (zsh's
+  // execcmd_getargs): the word is -a's value, or may be an option.
+  bool value = false, option = false;
   for (; i < args.size() and (counts or not named); ++i) {
     s::size_t before = all.size();
+    bool unglobbed = value or (option and args[i].size() > 1 and args[i][0] == '-');
+    bool globbing = unglobbed and mCtx.opts.get(OPT_GLOB);
+    if (globbing) mCtx.opts.unset(OPT_GLOB);
     auto r = ex.words_into(s::span<const str>(&args[i], 1), all, false, named ? nullptr : &tokens);
+    if (globbing) mCtx.opts.set(OPT_GLOB);
     if (not r) return fail(r.error());
     if (counts) counts->push_back(all.size() - before);
     if (named) continue;
     if (all.size() == before) empties.push_back(before);
     auto naming = name_command(all, tokens, empties);
-    if (naming == Naming::More) continue;
+    value  = naming == Naming::MoreValue;
+    option = naming == Naming::MoreOption;
+    if (naming == Naming::More or value or option) continue;
     if (naming == Naming::ExecNoCommand or naming == Naming::ExecNoParameter)
       return fail(ShellError{ErrorKind::ExecError, naming == Naming::ExecNoCommand
                                                        ? "exec requires a command to execute"
@@ -4583,14 +4651,23 @@ Executor::Naming Executor::name_command(const vec<str>& w, const vec<bool>& toke
         return s::find(empties.begin(), empties.end(), at) != empties.end();
       };
       if (empty(k)) return Naming::Plain;
+      if (k == w.size()) return Naming::MoreOption;
+      bool dashes = false;   // `--` ended them
       for (; k < w.size() and w[k].size() > 1 and w[k][0] == '-'; ++k) {
         bool takes = w[k] != "--" and exec_option_takes_word(w[k]);
         if (empty(k + 1)) return Naming::ExecNoCommand;
-        if (w[k] == "--") { ++k; break; }
+        if (w[k] == "--") {
+          ++k;
+          dashes = true;
+          break;
+        }
         if (takes and ++k < w.size() and empty(k + 1)) return Naming::ExecNoParameter;
+        if (takes and k == w.size()) return Naming::MoreValue;
       }
-      if (k > w.size() or (k == w.size() and w.back().size() > 1 and w.back()[0] == '-'))
-        return Naming::More;   // (options still to come)
+      // (Options still to come, after an option or -a's value; not after
+      // `--`.)
+      if (k == w.size()) return dashes ? Naming::More : Naming::MoreOption;
+      if (k > w.size()) return Naming::More;
       if (mCtx.opts.get(OPT_POSIXBUILTINS)) return Naming::Plain;
     } else if (x == "command") {
       for (; k < w.size() and w[k].size() > 1 and w[k][0] == '-'; ++k) {
@@ -4686,7 +4763,7 @@ Executor::Precommands Executor::parse_precommands(const vec<str>& args, bool nog
             dash = true;
           } else if (f == 'a') {
             if (k + 1 < letters.size()) {
-              pc.argv0 = str(letters.substr(k + 1));
+              pc.name.value = str(letters.substr(k + 1));
               break;
             }
             if (i + 1 >= args.size()) {
@@ -4694,14 +4771,14 @@ Executor::Precommands Executor::parse_precommands(const vec<str>& args, bool nog
               pc.error_fatal = true;
               return pc;
             }
-            pc.argv0 = args[i++];
+            pc.name.value = args[i++];
           } else {
             pc.error = str("unknown exec flag -") + f;
             return pc;
           }
         }
       }
-      if (dash and pc.argv0.empty()) pc.argv0 = "-";
+      if (dash) pc.name.dash = true;
       at = i;
       pc.replace = true;
       continue;
@@ -4715,7 +4792,7 @@ Executor::Precommands Executor::parse_precommands(const vec<str>& args, bool nog
       continue;
     }
     if (w == "-" and pc.only != Only::External) {
-      pc.argv0 = "-";
+      pc.name.dash = true;
       ++at;
       pc.prefixed = true;
       continue;
@@ -5618,8 +5695,9 @@ static str trace_assigns(const vec<Assignment>& assigns) {
 }
 
 // xtrace goes to the shell's stderr from before the command's own
-// redirections, as zsh's does.
+// redirections, as zsh's does (or where a builtin running it traces).
 static int trace_fd(const SavedFds& saved) {
+  if (xtrace_fd() >= 0) return xtrace_fd();
   for (const auto& e : saved.entries)
     if (e.dst == STDERR_FILENO and e.backup >= 0) return e.backup;
   return STDERR_FILENO;
@@ -5646,6 +5724,7 @@ static void write_trace(str line, int fd) {
   }
   line += '\n';
   s::fflush(stderr);
+  if (fd == STDERR_FILENO and xtrace_fd() >= 0) fd = xtrace_fd();
   for (s::size_t done = 0; done < line.size();) {
     auto n = ::write(fd, line.data() + done, line.size() - done);
     if (n < 0 and errno == EINTR) continue;
@@ -5927,8 +6006,9 @@ int Executor::call_function(const ProgRef& body,
     auto exit = s::tuple{mCtx.exiting, mCtx.exit_val, mCtx.exit_now};
     if (mCtx.exiting) mCtx.last_exit = 0;
     mCtx.exiting = mCtx.exit_now = false;
-    // A failed autoload in it makes the function's status 1 (zsh's
-    // lastval after the trap's errflag); the caller's line goes on.
+    // A failed autoload or another error in it makes the function's
+    // status 1 (zsh's lastval after the trap's errflag); the caller's line
+    // goes on.
     bool erred = false;
     {
       TrapErrorScope scope{mCtx};
@@ -5948,7 +6028,8 @@ int Executor::call_function(const ProgRef& body,
         }
       }
       --mTrapDepth;
-      erred = mCtx.lookup_failing();
+      // So does any error that stopped it (`$((1/0))`).
+      erred = mCtx.lookup_failing() or (mCtx.aborting and not scope.was_aborting);
     }
     if (not mCtx.exiting) {
       s::tie(mCtx.exiting, mCtx.exit_val, mCtx.exit_now) = exit;
@@ -6140,7 +6221,8 @@ int Executor::run_external(const vec<str>& args,
                            const vec<Redirection>& redirs,
                            ExecFlags flags,
                            const str* traced,
-                           const Result<str>* lookup) {
+                           const Result<str>* lookup,
+                           const ProgramName* name) {
   // The shell looks the command up (and hashes it) in its own $PATH; with
   // a PATH= in front the child searches that one instead.
   // (It is hashed even then.)
@@ -6162,12 +6244,12 @@ int Executor::run_external(const vec<str>& args,
     // The shell itself becomes the command: its signals as a forked
     // command's (zsh's entersubsh with ESUB_FAKE).
     if (not (flags & EF_NOFORK)) enter_child(ChildKind::Other);
-    exec_external_child(args, assigns, redirs, s::move(found), traced, flags);
+    exec_external_child(args, assigns, redirs, s::move(found), traced, flags, name);
   }
 
   pid_t pid = fork_command(flags, ChildKind::Other);
   if (pid < 0) return 1;
-  if (pid == 0) exec_external_child(args, assigns, redirs, s::move(found), traced, flags);
+  if (pid == 0) exec_external_child(args, assigns, redirs, s::move(found), traced, flags, name);
   return wait_command(pid);
 }
 
@@ -6246,7 +6328,8 @@ void Executor::exec_external_child(const vec<str>&         args,
                                    const vec<Redirection>& redirs,
                                    opt<Result<str>>        found,
                                    const str*              traced,
-                                   ExecFlags               flags) {
+                                   ExecFlags               flags,
+                                   const ProgramName*      name) {
   SavedFds saved;
   saved.permanent = true;
   if (not redirs.empty() and not apply_redirects(redirs, saved, flags)) _exit(1);
@@ -6271,10 +6354,11 @@ void Executor::exec_external_child(const vec<str>&         args,
     zwarn(args[0] + ": restricted");
     _exit(1);
   }
+  ProgramName named = program_name(name);
   if (not found) found = find_command(args[0]);
   if (not *found) {
     // Its status is the command's (zsh's _realexit: no EXIT trap).
-    if (auto rc = run_not_found_handler(args, found->error())) {
+    if (auto rc = run_not_found_handler(args, found->error(), &named)) {
       s::fflush(nullptr);
       _exit(*rc & 0xff);
     }
@@ -6284,10 +6368,31 @@ void Executor::exec_external_child(const vec<str>&         args,
   }
   vec<str> env = mCtx.params.make_envp();
   put_underscore(env, **found);
-  _exit(exec_program(**found, args, env, args[0]));
+  if (not named.renames()) _exit(exec_program(**found, args, env, args[0]));
+  drop_argv0(env, mCtx.opts);
+  vec<str> argv = args;
+  argv[0] = named.argv0(args[0]);
+  _exit(exec_program(**found, s::move(argv), env, args[0]));
 }
 
-opt<int> Executor::run_not_found_handler(const vec<str>& args, const ShellError& error) {
+// What names the program: exec -a's value, else an exported $ARGV0 (zsh's
+// execute; not under RESTRICTED), else `name`'s dash.
+ProgramName Executor::program_name(const ProgramName* name) const {
+  ProgramName named = name ? *name : ProgramName{};
+  if (named.value or mCtx.opts.get(OPT_RESTRICTED)) return named;
+  if (auto p = mCtx.params.lookup("ARGV0"); p and p->get().is_set() and p->get().is_exported())
+    named.value = p->get().scalar();
+  return named;
+}
+
+// $ARGV0 named the program and isn't passed on to it (zsh's execute).
+void Executor::drop_argv0(vec<str>& env, const OptionState& opts) {
+  if (opts.get(OPT_RESTRICTED)) return;
+  s::erase_if(env, [](const str& e) { return e.starts_with("ARGV0="); });
+}
+
+opt<int> Executor::run_not_found_handler(const vec<str>& args, const ShellError& error,
+                                         const ProgramName* name) {
   if (error.kind != ErrorKind::FileNotFound
       or (args[0].find('/') != str::npos and not path_dirs_name(args[0], mCtx.opts))
       or mCtx.disabled_functions.contains("command_not_found_handler"))
@@ -6296,6 +6401,7 @@ opt<int> Executor::run_not_found_handler(const vec<str>& args, const ShellError&
   if (not handler) return s::nullopt;
   vec<str> argv{"command_not_found_handler"};
   argv.insert(argv.end(), args.begin(), args.end());
+  if (name) argv[1] = name->argv0(args[0]);
   int rc = call_function(handler, argv, nullptr, &args[0]);
   return mCtx.exiting ? mCtx.exit_val : rc;
 }
@@ -6303,7 +6409,7 @@ opt<int> Executor::run_not_found_handler(const vec<str>& args, const ShellError&
 // ---- exec, source, autoload, the command hash --------------------------------
 
 int Executor::exec_replace(const vec<str>& args, vec<Assignment> assigns,
-                           const str& argv0, bool clear_env, const str* traced,
+                           const ProgramName& name, bool clear_env, const str* traced,
                            int trace_to) {
   bool scoped = not assigns.empty();
   auto fail = [&](int rc) {
@@ -6325,11 +6431,12 @@ int Executor::exec_replace(const vec<str>& args, vec<Assignment> assigns,
     if (traced) write_trace(ps4 + trace_assigns(assigns) + *traced, trace_to);
     if (rc != 0) return fail(rc);
   }
+  ProgramName named = program_name(&name);
   auto path = find_command(args[0]);
   if (not path) {
     // command_not_found_handler runs in the shell, which then exits with
     // its status, without the EXIT trap (zsh's execute(), _realexit).
-    if (auto rc = run_not_found_handler(args, path.error())) {
+    if (auto rc = run_not_found_handler(args, path.error(), &named)) {
       s::fflush(nullptr);
       ::_exit(*rc & 0xff);
     }
@@ -6340,9 +6447,9 @@ int Executor::exec_replace(const vec<str>& args, vec<Assignment> assigns,
   // `exec -c`: an empty environment, without even the assignments.
   vec<str> env = clear_env ? vec<str>{} : mCtx.params.make_envp();
   if (not clear_env) put_underscore(env, *path);
+  drop_argv0(env, mCtx.opts);
   vec<str> argv_s = args;
-  if (argv0 == "-")        argv_s[0] = "-" + argv_s[0];
-  else if (not argv0.empty()) argv_s[0] = argv0;
+  argv_s[0] = named.argv0(args[0]);
   s::fflush(nullptr);
   // The new program starts with the shell's caught signals at their
   // defaults (ignored ones stay ignored); put back if exec fails.
@@ -6548,7 +6655,8 @@ opt<FpathFunction> Executor::find_fpath_function(const str& name, bool aliases, 
 static bool is_definition_file(const CompiledProgram& prog, const str& name) {
   const auto& code = prog.prog;
   if (code.size() <= 5 or wc_code(code[3]) != WC_FUNCDEF
-      or wc_cmd_type(code[3]) != WC_FUNCDEF_NAMED or wc_code(code[4]) != WC_WORDS
+      or (wc_cmd_type(code[3]) & ~WC_FUNCDEF_TRACED) != WC_FUNCDEF_NAMED
+      or wc_code(code[4]) != WC_WORDS
       or wc_code(code[5]) != WC_STRING)
     return false;
   s::size_t after = 4 + wc_cmd_skip(code[3]);
@@ -6603,7 +6711,12 @@ bool Executor::load_autoload(const str& name) {
   // The style zcompile -k / -z recorded comes before autoload's.
   bool ksh_style = found->ksh == 1 ? has('k') or (ksh_autoload and not has('z'))
                                    : found->ksh == 2;
-  if (not ksh_style) ksh_style = is_definition_file(*prog, name);
+  if (not ksh_style and is_definition_file(*prog, name)) {
+    ksh_style = true;
+    // As zsh's stripkshdef keeps only the body, a `function -T` there
+    // traces nothing.
+    prog->prog[3] &= ~make_wc(0, WC_FUNCDEF_TRACED);
+  }
   // Ksh style: the file is the body, run in the call's frame, which then
   // runs what it defined (call_function); the autoload stays until it
   // has (zsh's execautofn).
@@ -6760,7 +6873,7 @@ void Executor::exit_child(int rc) {
   // An `exit` in a function that the parent's EXIT trap ran here gives the
   // status, as zsh's exit_pending.
   if (mExitFromTrap >= 0) rc = mExitFromTrap;
-  rc = run_exit_trap(rc);
+  rc = run_exit_trap(rc, false, true);
   s::fflush(nullptr);
   _exit(rc);
 }
@@ -7422,7 +7535,7 @@ bool Executor::end_prompt_trap() noexcept {
   return true;
 }
 
-int Executor::run_exit_trap(int status, bool ran_off) {
+int Executor::run_exit_trap(int status, bool ran_off, bool error_fails) {
   if (mExitTrapRan or not mCtx.signals.traps().trapped(SIGEXIT)) return status;
   mExitTrapRan = true;
   Trap trap = mCtx.signals.traps().get(SIGEXIT);
@@ -7459,10 +7572,13 @@ int Executor::run_exit_trap(int status, bool ran_off) {
   mExitEndsExitTrap = false;
   if (mCtx.exiting) return mCtx.exit_val;   // the trap called `exit`
   if (mExitFromTrap >= 0) return mExitFromTrap;
-  // An autoloaded parameter its module didn't define stopped the trap: the
-  // shell that ran off its end exits 1 (zsh's errflag), one that called
-  // `exit N` with N.
-  if (s::exchange(mCtx.lookup_error, false) and not ended) status = 1;
+  // An error stopped the trap: the shell that ran off its end exits 1
+  // (zsh's errflag), one that called `exit N` with N.  An autoloaded
+  // parameter its module didn't define counts anywhere; any other error
+  // (`$((1/0))`, `$(if)`) as a -c string or a subshell leaves
+  // (`error_fails`).
+  bool error = s::exchange(mCtx.lookup_error, false) or (error_fails and mCtx.aborting);
+  if (error and not ended) status = 1;
   mCtx.exiting  = was_exiting;
   mCtx.exit_val = was_val;
   return status;

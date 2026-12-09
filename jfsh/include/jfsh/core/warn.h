@@ -75,6 +75,12 @@ str nice_format(strv text);
 str& xtrace_pending() noexcept;
 void flush_xtrace_pending() noexcept;
 
+// Where xtrace writes instead of fd 2, or -1 for fd 2 (zsh's xtrerr): while
+// a builtin with xtrace on runs, the shell's stderr from before its
+// redirections, so what `. file 2>log` or `eval … 2>log` runs is traced
+// where the command is; a function's body is traced to its fd 2 again.
+int& xtrace_fd() noexcept;
+
 }  // namespace jfsh
 
 #endif  // JFSH_CORE_WARN_H

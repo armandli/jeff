@@ -469,8 +469,8 @@ struct Verifier {
       case WC_TRY:
         return then_body(body(pc, end, depth));
       case WC_FUNCDEF:
-        if ((type & ~WC_FUNCDEF_REDIRS) == WC_FUNCDEF_NAMED) return then_body(words(pc, end, 1));
-        if (type == WC_FUNCDEF_ANON) {
+        if (not (type & WC_FUNCDEF_ANON)) return then_body(words(pc, end, 1));
+        if ((type & ~WC_FUNCDEF_TRACED) == WC_FUNCDEF_ANON) {
           auto b = body(pc, end, depth);
           auto args = b ? words(*b, end) : s::nullopt;
           return args and *args == end;

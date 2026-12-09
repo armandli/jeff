@@ -55,7 +55,7 @@ static const char* cmd_type_name(WordCode op, WordCode type) noexcept {
       return type < s::size(kArms) ? kArms[type] : "?";
     }
     case WC_FUNCDEF:
-      return type == WC_FUNCDEF_ANON ? "anon" : "named";
+      return (type & WC_FUNCDEF_ANON) ? "anon" : "named";
     case WC_COND: {
       static const char* const kConds[] = {"not", "and", "or", "unary", "binary", "str"};
       return type < s::size(kConds) ? kConds[type] : "?";
@@ -547,7 +547,7 @@ struct Decompiler : Reader {
       }
       break; case WC_FUNCDEF: {
         // A definition's body is left out.
-        if (type == WC_FUNCDEF_ANON) {
+        if (type & WC_FUNCDEF_ANON) {
           out = "() { ... }";
         } else {
           out = words();
@@ -767,7 +767,7 @@ struct Pretty : Reader {
         nl(ind);
         out += "}";
       break; case WC_FUNCDEF:
-        if (type == WC_FUNCDEF_ANON) {
+        if (type & WC_FUNCDEF_ANON) {
           out += "() {";
           nl(ind + 1);
           body(ind + 1);
@@ -888,7 +888,7 @@ str function_text(strv names, const CompiledProgram& body, strv indent) {
   }
   pr.out = head + " () {\n" + str(indent);
   // functions -t / -T, as zsh's printshfuncnode notes it.
-  if (body.trace) pr.out += "# traced\n" + str(indent);
+  if (body.trace & (FN_TRACED | FN_TRACED_LOCAL)) pr.out += "# traced\n" + str(indent);
   pr.body(1);
   pr.flush_docs();
   // A ksh-style autoload body ends by calling what it defined, as zsh
