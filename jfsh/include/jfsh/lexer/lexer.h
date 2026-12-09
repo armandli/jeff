@@ -173,6 +173,7 @@ struct Lexer {
   // does: zsh's init_builtins does it for `repeat` when the shell starts in
   // an emulation other than zsh.
   static void disable_reserved_word(strv word);
+  static void enable_reserved_word(strv word);
   static bool reserved_word_disabled(strv word) noexcept;
 
   // The shell's options, read as the text is lexed and parsed (SH_GLOB,

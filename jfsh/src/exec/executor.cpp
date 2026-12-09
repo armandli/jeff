@@ -992,9 +992,12 @@ int Executor::exec_simple_command(vec<str>&         args,
 
   // Functions come before builtins; an autoloaded one is loaded on its
   // first call.  Aliases were expanded by the parser.  After `command`
-  // (POSIX_BUILTINS) functions aren't looked for.
+  // (POSIX_BUILTINS) functions aren't looked for, nor for a reserved
+  // word typeset, which runs its builtin even when that is disabled
+  // (zsh's WC_TYPESET).
   ProgRef fn_body;
-  if (only == Only::Any and not via_command and not mCtx.disabled_functions.contains(args[0])) {
+  if (only == Only::Any and not via_command and not typeset_cmd
+      and not mCtx.disabled_functions.contains(args[0])) {
     auto fn = mCtx.functions.find(args[0]);
     if (fn == mCtx.functions.end() and mCtx.autoloads.contains(args[0])) {
       if (mCtx.autoloads[args[0]].failed) {
@@ -1012,7 +1015,7 @@ int Executor::exec_simple_command(vec<str>&         args,
     }
     if (fn != mCtx.functions.end()) fn_body = fn->second;
   }
-  bool disabled = mCtx.disabled_builtins.contains(args[0]);
+  bool disabled = mCtx.disabled_builtins.contains(args[0]) and not typeset_cmd;
   auto def = not fn_body and not disabled ? Builtins.find(args[0]) : s::nullopt;
   // A loaded module may have contributed the builtin; fall through to that
   // before trying an external command.

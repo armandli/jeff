@@ -392,6 +392,10 @@ struct ParamTable {
   // array with `sep`, assigning it splits the text into the array.  Both
   // get PM_TIED.
   void tie(Param& scalar, str array, char sep);
+  // Marks the global specials `scalar` and `array`, which keep their own
+  // getters, as tied (PM_TIED, each the other's partner): $ZSH_EVAL_CONTEXT
+  // and $zsh_eval_context.
+  void tie_names(const str& scalar, const str& array);
   // Ends the user's tie `p` is one side of (zsh's resetparam): `p` stays
   // where it is, a plain parameter with no handlers, and the other side is
   // unset; refused (nothing changed) when the other side is read-only.
@@ -551,6 +555,10 @@ private:
   vec<int>              mPrefixScopes;   // indexes of prefix scopes, ascending
   umap<str, str>        mEnvPinned;   // environment entries kept as they were
   HashTable<str>        mTies;        // each side of a tie → the other side
+  // The mTies entries a function's tie replaced (a local `typeset -T Y x`
+  // over the global X and x): its scope, the name and the old partner,
+  // put back when the scope ends.
+  vec<s::tuple<int, str, str>> mTieShadows;
   umap<str, s::pair<vec<str>, str>> mShared;   // share_string: name → (group, storage)
   HashTable<Param>*     mCapture = nullptr;
   s::uint64_t           mPathGen = 0;

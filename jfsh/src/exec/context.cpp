@@ -340,7 +340,7 @@ void install_special_params(ExecContext& ctx) {
 
   // $PPID is the shell's parent when it started, also in subshells.
   params.assign("PPID", static_cast<s::int64_t>(::getppid()),
-                PM_INTEGER | PM_READONLY | PM_SPECIAL);
+                PM_INTEGER | PM_READONLY | PM_SPECIAL | PM_RO_BY_DESIGN);
 
   // $signals: the signal names by number from 0 (EXIT), then ZERR and
   // DEBUG.
@@ -372,9 +372,12 @@ void install_special_params(ExecContext& ctx) {
       return out;
     },
   }, /*import=*/false);
-  if (ctx.zsh_params) special(params, "zsh_eval_context", vec<str>{}, PM_ARRAY | PM_READONLY, {
-    .get_array = [&ctx] { return vec<str>(ctx.eval_context.begin(), ctx.eval_context.end()); },
-  }, /*import=*/false);
+  if (ctx.zsh_params) {
+    special(params, "zsh_eval_context", vec<str>{}, PM_ARRAY | PM_READONLY, {
+      .get_array = [&ctx] { return vec<str>(ctx.eval_context.begin(), ctx.eval_context.end()); },
+    }, /*import=*/false);
+    params.tie_names("ZSH_EVAL_CONTEXT", "zsh_eval_context");
+  }
 
   // $argv is the positional parameters.
   // (Unset, it empties them too.)

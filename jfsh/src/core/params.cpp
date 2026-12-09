@@ -491,11 +491,6 @@ Result<void> ParamTable::set_scalar(
       p.handlers->set_scalar(s::move(value));   // read back when next looked up
       return {};
     }
-    // typeset -u / -l stay in force.
-    if (p.flags & PM_UPPER)
-      for (char& ch : value) ch = static_cast<char>(s::toupper(static_cast<unsigned char>(ch)));
-    if (p.flags & PM_LOWER)
-      for (char& ch : value) ch = static_cast<char>(s::tolower(static_cast<unsigned char>(ch)));
     // typeset -L/-R/-Z with no width take the length of the first value
     // assigned whole (zsh's assignstrvalue; not `+=`).
     if ((p.flags & PM_PADDED) and p.width == 0 and not append)
@@ -913,12 +908,16 @@ opt<Param> ParamTable::take_global(strv name) {
 Param* ParamTable::tied_array(const str& array, bool special, int scope) noexcept {
   // A special's array is found as a name is, past a local made with -h
   // (`local -h fpath` hides it from $FPATH); a user's tie (typeset -T) is
-  // to the array of its own scope, which a later local doesn't replace.
+  // to the array of its own scope, which a later local doesn't replace,
+  // or of the nearest scope outside it (`typeset +x -T` of a local makes
+  // a global array).
   if (not special) {
     if (scope < 0 or scope >= static_cast<int>(mScopes.size())) return nullptr;
-    auto& sc = mScopes[static_cast<s::size_t>(scope)];
-    auto it = sc.find(array);
-    return it == sc.end() ? nullptr : &it->second;
+    for (int i = scope; i >= 0; --i) {
+      auto& sc = mScopes[static_cast<s::size_t>(i)];
+      if (auto it = sc.find(array); it != sc.end()) return &it->second;
+    }
+    return nullptr;
   }
   for (int i = static_cast<int>(mScopes.size()) - 1; i >= 0; --i) {
     auto& sc = mScopes[static_cast<s::size_t>(i)];
@@ -997,8 +996,20 @@ void ParamTable::tie(Param& scalar, str array, char sep) {
                | PM_SCALAR | PM_TIED;
   scalar.value = scalar.handlers->get_scalar();
   if (Param* a = find()) a->flags |= PM_TIED;
+  // (A local tie keeps the entries of the pair it replaces for its end.)
+  if (scope > 0)
+    for (const str& n : {scalar.name, array})
+      if (auto t = mTies.find(n); t != mTies.end())
+        mTieShadows.emplace_back(scope, n, t->second);
   mTies[scalar.name] = array;
   mTies[array]       = scalar.name;
+}
+
+void ParamTable::tie_names(const str& scalar, const str& array) {
+  for (const str* n : {&scalar, &array})
+    if (auto p = lookup_raw(*n)) p->get().flags |= PM_TIED;
+  mTies[scalar] = array;
+  mTies[array]  = scalar;
 }
 
 Result<void> ParamTable::untie(Param& p) {
@@ -1085,6 +1096,36 @@ void ParamTable::pop_scope() {
   if (locale) locale_scope_ended(*this);
   for (auto& [name, p] : gone)
     if (p.restore and p.handlers and mTies.contains(name)) put_back(name, p);
+  // A user's tie of a local scalar to an outer array (`typeset +x -T` in
+  // a function) ends with the scalar, the array unset (zsh's unsetfn); not
+  // a tie to a local array of the scope (`local -T Y x`).
+  int popped = static_cast<int>(mScopes.size());
+  for (auto& [name, p] : gone) {
+    if ((p.flags & (PM_TIED | PM_SPECIAL)) != PM_TIED or not p.is_scalar()) continue;
+    auto t = mTies.find(name);
+    if (t == mTies.end()) continue;
+    if (auto g = gone.find(t->second); g != gone.end() and (g->second.flags & PM_TIED)) continue;
+    auto outer = lookup_raw(name);
+    auto a = lookup_raw(t->second);
+    if ((outer and (outer->get().flags & PM_TIED)) or not a or not (a->get().flags & PM_TIED))
+      continue;
+    str array = t->second;
+    mTies.erase(array);
+    mTies.erase(name);
+    a->get().flags &= ~PM_TIED;
+    (void)unset(array);
+  }
+  // The scope's ties go; the pairs they replaced come back.
+  if (not mTies.empty())
+    for (auto& [name, p] : gone)
+      if ((p.flags & (PM_TIED | PM_SPECIAL)) == PM_TIED)
+        if (auto outer = lookup_raw(name); not outer or not (outer->get().flags & PM_TIED))
+          mTies.erase(name);
+  while (not mTieShadows.empty() and s::get<0>(mTieShadows.back()) >= popped) {
+    auto& [scope, name, partner] = mTieShadows.back();
+    mTies[name] = partner;
+    mTieShadows.pop_back();
+  }
   for (const auto& name : named)
     if (auto outer = lookup_noget(name); outer and (outer->get().flags & PM_NAMEDDIR)
                                          and outer->get().is_set() and outer->get().is_scalar())
@@ -1189,8 +1230,17 @@ vec<str> ParamTable::make_envp() const {
   for_each([&](const Param& p) {
     if (auto pin = mEnvPinned.find(p.name); pin != mEnvPinned.end())
       env.push_back(p.name + "=" + pin->second);
-    else if (p.is_scalar() or p.is_integer() or p.is_float())   // integers in their base
-      env.push_back(p.name + "=" + p.scalar(cbases, ozero));
+    else if (p.is_scalar() or p.is_integer() or p.is_float()) {   // integers in their base
+      // typeset -u / -l map the case of what goes in the environment, a
+      // byte at a time (zsh's copyenvstr); the value keeps its own.
+      str value = p.scalar(cbases, ozero);
+      if (p.flags & (PM_UPPER | PM_LOWER))
+        for (char& ch : value) {
+          auto u = static_cast<unsigned char>(ch);
+          ch = static_cast<char>((p.flags & PM_LOWER) ? s::tolower(u) : s::toupper(u));
+        }
+      env.push_back(p.name + "=" + value);
+    }
   }, [](const Param& p) {
     // A tie's scalar follows its array (`unset fpath` unsets $FPATH).
     if (not p.is_exported() or (p.flags & PM_NO_ENV)) return false;

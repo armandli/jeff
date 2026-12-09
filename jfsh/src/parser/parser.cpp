@@ -594,7 +594,7 @@ opt<bool> Parser::par_compound() {
       // `{cmd …}`: in command position a `{` opens a group even with the
       // word stuck to it, as in zsh.
       if (split_open_brace()) return par_cursh(true);
-      if (mLex.peek().text == "[[") return par_cond();
+      if (mLex.peek().text == "[[" and not Lexer::reserved_word_disabled("[[")) return par_cond();
       return s::nullopt;
     // (`{name}>file` too: the group runs `name`.)
     case TokType::TK_REDIR:
@@ -916,7 +916,7 @@ bool Parser::par_simple() {
     // `nocorrect` is a reserved word before the command word, any number
     // of times and among the assignments, as zsh's par_simple takes it.
     if (words.empty() and not typeset and tok.type == TokType::TK_WORD
-        and tok.text == "nocorrect") {
+        and tok.text == "nocorrect" and not Lexer::reserved_word_disabled("nocorrect")) {
       mLex.consume();
       nocorrect = true;
       mCmplx = true;
@@ -953,7 +953,9 @@ bool Parser::par_simple() {
           ++nassign;
         }
       } else {
-        if (words.empty() and is_typeset_command(tok.text)) typeset = true;
+        if (words.empty() and is_typeset_command(tok.text)
+            and not Lexer::reserved_word_disabled(tok.text))
+          typeset = true;
         words.push_back(tok.text);
         if (typeset) items.push_back({tok.text});
       }

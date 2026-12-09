@@ -751,8 +751,15 @@ int builtin_functions(vec<str>& args, ExecContext& ctx) {
 // enable/disable [-afmprs] [name …]: builtins (the default) and, with -f,
 // shell functions are skipped by command lookup while disabled; -m takes
 // patterns.  With no names, the disabled (enabled) ones are listed.
-// With -p, pattern characters (zsh's pat_enables); aliases (-a, -s) and
-// reserved words (-r) can't be disabled yet.
+// With -p, pattern characters (zsh's pat_enables), with -r reserved
+// words (listed sorted); aliases (-a, -s) can't be disabled yet.
+// enable/disable -m's warning for a pattern that doesn't compile (zsh's
+// bin_enable): status 1, the others go on.
+static int bad_enable_pattern(strv cmd, const str& pat) {
+  zwarnnamf(cmd, "bad pattern : %s", pat.c_str());
+  return 1;
+}
+
 static int enable_common(vec<str>& args, ExecContext& ctx, bool on) {
   strv cmd = args[0];
   OptParse o;
@@ -788,7 +795,42 @@ static int enable_common(vec<str>& args, ExecContext& ctx, bool on) {
     }
     return rc;
   }
-  if (o.has('a') or o.has('s') or o.has('r')) {
+  // -r: reserved words, read as plain words while disabled (zsh's
+  // reswdtab).
+  if (o.has('r')) {
+    vec<strv> words(reserved_words().begin(), reserved_words().end());
+    s::sort(words.begin(), words.end());
+    if (names.empty()) {
+      for (strv w : words)
+        if (Lexer::reserved_word_disabled(w) != on)
+          s::printf("%.*s\n", static_cast<int>(w.size()), w.data());
+      return 0;
+    }
+    int rc = 0;
+    bool matched = false;
+    for (const auto& name : names) {
+      bool any = false;
+      auto pat = o.has('m') ? opt<CompiledPattern>(CompiledPattern::compile(name)) : s::nullopt;
+      if (pat and pat->bad()) {
+        rc = bad_enable_pattern(cmd, name);
+        continue;
+      }
+      for (strv w : words) {
+        if (pat ? not pat->matches(w) : w != name) continue;
+        any = matched = true;
+        if (on) Lexer::enable_reserved_word(w);
+        else    Lexer::disable_reserved_word(w);
+      }
+      if (not any and not pat) {
+        zwarnnamf(cmd, "no such hash table element: %s", name.c_str());
+        rc = 1;
+      }
+    }
+    // (With -m, patterns that match nothing at all are status 1, as zsh's
+    // bin_enable.)
+    return o.has('m') and not matched ? 1 : rc;
+  }
+  if (o.has('a') or o.has('s')) {
     if (on or names.empty()) return 0;
     return builtin_error(cmd, "only builtins and functions can be disabled");
   }
@@ -808,12 +850,18 @@ static int enable_common(vec<str>& args, ExecContext& ctx, bool on) {
     return 0;
   }
   int rc = 0;
+  bool matched = false;
   for (const auto& name : names) {
     vec<str> hits;
     if (o.has('m')) {
       auto pat = CompiledPattern::compile(name);
+      if (pat.bad()) {
+        rc = bad_enable_pattern(cmd, name);
+        continue;
+      }
       for (const auto& n : all)
         if (pat.matches(n)) hits.push_back(n);
+      matched |= not hits.empty();
     } else if (s::binary_search(all.begin(), all.end(), name)) {
       hits.push_back(name);
     } else {
@@ -825,7 +873,7 @@ static int enable_common(vec<str>& args, ExecContext& ctx, bool on) {
       else    set.insert(h);
     }
   }
-  return rc;
+  return o.has('m') and not matched ? 1 : rc;
 }
 
 int builtin_enable(vec<str>& args, ExecContext& ctx)  { return enable_common(args, ctx, true); }

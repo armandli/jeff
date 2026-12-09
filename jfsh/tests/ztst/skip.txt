@@ -40,23 +40,6 @@ A06assign.ztst | insert array using negative range | M20: assignment — output 
 A07control.ztst | Passing of return values back through functions | M20: control flow — output differs
 B01cd.ztst | #4 | M20: cd — error output differs
 B01cd.ztst | Implicit cd with unset HOME. | M20: cd — exit status differs
-B02typeset.ztst | Report types for global variables | M20: typeset — output differs
-B02typeset.ztst | Simple local declarations | M20: typeset — output differs
-B02typeset.ztst | Equivalence of local and typeset in functions | M20: typeset — output differs
-B02typeset.ztst | Basic equivalence of declare and typeset | M20: typeset — output differs
-B02typeset.ztst | Tied parameters and uniquified arrays with NUL-character as separator | M20: typeset — output differs
-B02typeset.ztst | Upper case conversion, does not apply to values used internally | M20: typeset — output differs
-B02typeset.ztst | Lower case conversion, does not apply to values used internally | M20: typeset — output differs
-B02typeset.ztst | readonly with POSIX_BUILTINS | M20: typeset — exit status differs
-B02typeset.ztst | reserved word and builtin interfaces | M20: typeset — output differs
-B02typeset.ztst | typeset output for some special tied parameters | M20: typeset — output differs
-B02typeset.ztst | redeclare a tied variable with different attributes | M20: typeset — output differs
-B02typeset.ztst | colonarray re-split when changing the join character | M20: typeset — output differs
-B02typeset.ztst | OK to run typeset -T on tied specials as long as peer and joinchar are unchanged | M20: typeset — output differs
-B02typeset.ztst | Make sure +x is honoured when tying a parameter | M20: typeset — output differs
-B02typeset.ztst |  readonly/export output for exported+readonly+special when started as sh | M20: typeset — output differs
-B02typeset.ztst |  readonly/export output for exported+readonly+tied+special after switching to sh emulation | M20: typeset — output differs
-B02typeset.ztst |  no array/hash in POSIX export/readonly -p | M20: typeset — exit status differs
 C01arith.ztst | Overflow to infinity | M20: arithmetic — output differs
 C01arith.ztst | Non-arithmetic subst with command substitution parse from hell | M20: arithmetic — exit status differs
 C01arith.ztst | Would-be math expansion with extra parenthesis making it a cmd subst | M20: arithmetic — exit status differs
@@ -168,7 +151,6 @@ V10private.ztst | privates are not visible in anonymous functions, part 3 | M20:
 V10private.ztst | privates are not visible in anonymous functions, part 4 | M20: zsh/param/private — output differs
 V10private.ztst | privates are not visible in anonymous functions, part 5 | M20: zsh/param/private — output differs
 V10private.ztst | private parameter may hide a special parameter | M20: zsh/param/private — exit status differs
-V10private.ztst | typeset still works with zsh/param/private module loaded | M20: zsh/param/private — exit status differs
 V11db_gdbm.ztst | read-only open non-existent database | M20: zsh/db/gdbm — exit status differs
 V11db_gdbm.ztst | Append with +=( ), also with existing data, also (kv) scan | M20: zsh/db/gdbm — output differs
 V11db_gdbm.ztst | Type of tied parameter, with local parameter already existing | M20: zsh/db/gdbm — output differs

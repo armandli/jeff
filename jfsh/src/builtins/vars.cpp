@@ -52,14 +52,6 @@ struct TypesetAttrs {
   bool        through_ref = false;
 };
 
-str fold_case(str value, s::uint32_t flags) {
-  if (flags & PM_UPPER)
-    for (char& c : value) c = static_cast<char>(s::toupper(static_cast<unsigned char>(c)));
-  if (flags & PM_LOWER)
-    for (char& c : value) c = static_cast<char>(s::tolower(static_cast<unsigned char>(c)));
-  return value;
-}
-
 vec<str> unique(vec<str> words) {
   vec<str> out;
   for (auto& w : words)
@@ -473,6 +465,15 @@ static int typeset_one_param(strv cmd, strv arg, const TypesetAttrs& attrs,
                              or (attrs.type == 'A' and not ep->is_hash())
                              or (attrs.type == 'i' and not ep->is_integer())
                              or (attrs.type == 'F' and not ep->is_float()));
+  // Under POSIX_BUILTINS a read-only parameter typeset keeps (no other
+  // type) can't be declared again without -r, but by export (zsh's
+  // typeset_single): `typeset +r ro` is zsh's zerr.
+  if (ep and ep->is_readonly() and ctx.opts.get(OPT_POSIXBUILTINS) and not type_change
+      and not (attrs.on & PM_READONLY) and cmd != "export") {
+    zwarnf("read-only variable: %s", name.c_str());
+    ctx.aborting = true;
+    return 1;
+  }
   if (ep and ep->is_readonly() and (has_value or array_value) and not (attrs.off & PM_READONLY)
       and (ro_special_param or not type_change)) {
     zwarnf("read-only variable: %s", name.c_str());
@@ -628,6 +629,21 @@ static int typeset_one_param(strv cmd, strv arg, const TypesetAttrs& attrs,
       if (plain_special)
         kind = plain_special->flags & (PM_SCALAR | PM_INTEGER | PM_FLOAT | PM_ARRAY | PM_HASH);
       ParamValue plain_value = plain_special ? plain_special->value : ParamValue{};
+      // The array of a tied special ($path, whose scalar has the getter)
+      // makes a tied special array, empty but when the scalar is a local
+      // of this scope: zsh's pair is one store, which that local took.
+      Param* tied_array = not special and outer and not (attrs.on & PM_HIDE)
+                          and (outer->get().flags & (PM_SPECIAL | PM_TIED | PM_HIDE))
+                                  == (PM_SPECIAL | PM_TIED)
+                          and outer->get().is_array() ? &outer->get() : nullptr;
+      vec<str> tied_value;
+      if (tied_array) {
+        kind = PM_ARRAY;
+        auto partner = ctx.params.tied_partner(name);
+        auto sp = partner ? ctx.params.lookup_local(*partner) : s::nullopt;
+        if (sp and (sp->get().flags & PM_SPECIAL) and sp->get().scope == ctx.params.local_scope())
+          tied_value = tied_array->array();
+      }
       int        base        = special ? special->base : plain_special ? plain_special->base : 0;
       p = &ctx.params.declare_local(name, kind | (ctx.func_depth ? +PM_LOCAL : 0));
       // (An integer special shows its base, `typeset -i10 -r PPID=…`,
@@ -640,7 +656,8 @@ static int typeset_one_param(strv cmd, strv arg, const TypesetAttrs& attrs,
         p->value = s::move(plain_value);
       } else if (special) {
         p->handlers = s::make_unique<ParamHandlers>(*special->handlers);
-        p->flags |= PM_SPECIAL;
+        // (A tied one's local is still tied, as zsh's special local.)
+        p->flags |= PM_SPECIAL | (special->flags & PM_TIED);
         p->value = special->value;
         if (settable) {
           p->restore = s::move(saved);
@@ -648,6 +665,9 @@ static int typeset_one_param(strv cmd, strv arg, const TypesetAttrs& attrs,
           else if (p->handlers->set_scalar)
             p->handlers->set_scalar(p->is_scalar() ? str{} : str("0"));
         }
+      } else if (tied_array) {
+        p->flags |= PM_SPECIAL | PM_TIED;
+        p->set(s::move(tied_value));
       } else {
         p->set(str{});
       }
@@ -669,8 +689,8 @@ static int typeset_one_param(strv cmd, strv arg, const TypesetAttrs& attrs,
     p->flags &= ~(PM_UPPER | PM_LOWER | PM_UNIQUE | PM_PADDED | PM_TAGGED | PM_HIDEVAL);
     p->width = 0;
   }
-  s::uint32_t flags = (p->flags | attrs.on) & ~attrs.off;
-  value = fold_case(s::move(value), flags);
+  // (-u and -l map the case of what a substitution reads, not the value:
+  // zsh's getstrvalue.)
   auto value_size = static_cast<int>(value.size());
   int last_base = -1;
   auto math = [&](strv text) {
@@ -747,8 +767,6 @@ static int typeset_one_param(strv cmd, strv arg, const TypesetAttrs& attrs,
         } else {
           p->set(s::move(value));
         }
-      } else if (p->is_scalar() and (attrs.on & (PM_UPPER | PM_LOWER))) {
-        p->set(fold_case(p->scalar(), flags));
       }
   }
   p->flags = (p->flags | attrs.on) & ~attrs.off;
@@ -783,7 +801,10 @@ static int typeset_one_param(strv cmd, strv arg, const TypesetAttrs& attrs,
   // As zsh's setstrvalue: an integer with no base takes the constants'
   // (`typeset -i x=16#ff` is 16#FF).
   if (has_value and p->is_integer() and p->base == 0 and last_base >= 2) p->base = last_base;
-  if ((p->flags & PM_UNIQUE) and p->is_array()) p->set(unique(p->array()));
+  // (Not a tied special's new local array: zsh's keeps its value as it
+  // is, `local PATH; path=(a a); typeset -U path`.)
+  bool tied_local = created and (p->flags & (PM_SPECIAL | PM_TIED)) == (PM_SPECIAL | PM_TIED);
+  if ((p->flags & PM_UNIQUE) and p->is_array() and not tied_local) p->set(unique(p->array()));
   // -U on the scalar of a tie makes its words unique, now and when it is
   // assigned (zsh's typeset_single through the tie): `typeset -U PATH`.
   if ((attrs.on & PM_UNIQUE) and (p->flags & PM_TIED) and p->is_scalar()
@@ -806,8 +827,11 @@ static int typeset_one_param(strv cmd, strv arg, const TypesetAttrs& attrs,
 bool ro_by_design(const Param& p) {
   if (p.flags & PM_RO_BY_DESIGN) return true;
   if (p.flags & PM_LOCAL) return false;
-  // A module's (PM_HIDE) says so itself.
-  return (p.flags & (PM_SPECIAL | PM_READONLY | PM_HIDE)) == (PM_SPECIAL | PM_READONLY);
+  // A module's (PM_HIDE) says so itself; else one with a getter and no
+  // setter ($LINENO), not one made read-only ($PATH, `readonly path`).
+  const ParamHandlers* h = p.handlers.get();
+  return (p.flags & (PM_SPECIAL | PM_READONLY | PM_HIDE)) == (PM_SPECIAL | PM_READONLY)
+     and h and not h->set_scalar and not h->set_array and not h->set_hash;
 }
 
 // The attributes of `p` in zsh's pmtypes order, each as `letter` (for
@@ -885,7 +909,9 @@ str typeset_line(const Param& p, const ParamTable& params, int locallevel, bool 
     if ((array.flags & PM_HIDEVAL) or array.is_defaulted()) return line;
     line += '=' + param_value_text(array);
     char sep = scalar->handlers ? scalar->handlers->tie_sep : ':';
-    if (sep != ':' and not (scalar->flags & PM_SPECIAL)) line += ' ' + shell_quote(str(1, sep));
+    // (A NUL ends zsh's string of it: `''`.)
+    if (sep != ':' and not (scalar->flags & PM_SPECIAL))
+      line += ' ' + shell_quote(sep ? str(1, sep) : str{});
     return line;
   }
   out += shell_quote(p.name);
@@ -935,9 +961,9 @@ bool has_attrs(const Param& p, const TypesetAttrs& a) {
   return (p.flags & a.on) == a.on;
 }
 
-int typeset_list(const TypesetAttrs& attrs, const vec<str>& patterns, ExecContext& ctx) {
-  vec<CompiledPattern> pats;
-  for (const auto& pat : patterns) pats.push_back(CompiledPattern::compile(pat));
+// Lists the parameters with the attributes asked for that match
+// `pattern` (all of them when null).
+int typeset_list(const TypesetAttrs& attrs, const CompiledPattern* pattern, ExecContext& ctx) {
   s::uint32_t posix_flag = attrs.posix_list == 'x' ? +PM_EXPORTED
                           : attrs.posix_list == 'r' ? +PM_READONLY : 0u;
   auto params = sorted_params(ctx.params, [&](const Param& p) {
@@ -951,19 +977,25 @@ int typeset_list(const TypesetAttrs& attrs, const vec<str>& patterns, ExecContex
     // (makeprivate gives a private parameter PM_RO_BY_DESIGN.)
     if (attrs.print and (ro_by_design(p) or (p.flags & (PM_AUTOLOAD | PM_PRIVATE))))
       return false;
-    if (not has_attrs(p, attrs)) return false;
-    if (pats.empty()) return true;
-    return s::any_of(pats.begin(), pats.end(),
-                     [&](const CompiledPattern& c) { return c.matches(p.name); });
+    // A POSIX listing has those with its attribute, arrays and
+    // associations only when -a or -A asks (zsh's exclude).
+    if (posix_flag) {
+      if (not (p.flags & posix_flag)) return false;
+      if ((p.is_array() and attrs.type != 'a') or (p.is_hash() and attrs.type != 'A'))
+        return false;
+    } else if (not has_attrs(p, attrs)) {
+      return false;
+    }
+    return not pattern or pattern->matches(p.name);
   });
   bool plain = attrs.on or attrs.type or attrs.pattern;
   for (const Param* p : params) {
     if (posix_flag) {
-      // `export NAME=value`, no other attributes, no arrays; NAME alone
-      // when unset.
-      if (p->is_array() or p->is_hash()) continue;
+      // `export NAME=value`, no other attributes; NAME alone when unset.
       str line = (attrs.posix_list == 'x' ? "export " : "readonly ") + shell_quote(p->name);
-      if (p->is_set()) line += "=" + shell_quote(p->scalar());
+      if (p->is_set())
+        line += "=" + (p->is_array() or p->is_hash() ? param_value_text(*p)
+                                                     : shell_quote(p->scalar()));
       s::printf("%s\n", line.c_str());
     } else if (attrs.print)
       s::printf("%s\n", typeset_line(*p, ctx.params,
@@ -979,6 +1011,17 @@ int typeset_list(const TypesetAttrs& attrs, const vec<str>& patterns, ExecContex
       s::printf("%s%s=%s\n", plain ? "" : type_words(*p, ctx.params).c_str(),
                 shell_quote(p->name).c_str(),
                 param_value_text(*p).c_str());
+  }
+  return 0;
+}
+
+// typeset_list for each of `patterns` in turn, as zsh's bin_typeset scans
+// the table for each (`typeset -m b a` shows b's, then a's).
+int typeset_list(const TypesetAttrs& attrs, const vec<str>& patterns, ExecContext& ctx) {
+  if (patterns.empty()) return typeset_list(attrs, nullptr, ctx);
+  for (const auto& pat : patterns) {
+    auto c = CompiledPattern::compile(pat);
+    typeset_list(attrs, &c, ctx);
   }
   return 0;
 }
@@ -1044,10 +1087,40 @@ int typeset_tie(strv cmd, const vec<str>& names, const TypesetAttrs& attrs, Exec
       return fail(n + ": can't change type of a special parameter");
     }
   }
-  if (sp and (sp->get().flags & PM_TIED) and sp->get().scope == ctx.params.current_scope()) {
-    if (not sp->get().is_scalar()) return fail("already tied as non-scalar: " + scalar);
-    if (ctx.params.tied_partner(scalar) != array)
-      return fail("can't tie already tied scalar: " + scalar);
+  // A scalar of this scope (or any, with -g) already tied to the array
+  // is declared again; one that isn't tied keeps its value, now split
+  // into the array, and its export (but +x), as zsh's bin_typeset.
+  // `oldval`: the text to split, also when only the join character
+  // changes (not with a value: that is split with the old one).
+  opt<str> oldval;
+  s::uint32_t keep = 0;
+  if (sp and (sp->get().is_set() or sp->get().is_defaulted())
+      and (sp->get().scope == ctx.params.current_scope() or attrs.global)) {
+    const Param& old = sp->get();
+    char old_sep = old.handlers ? old.handlers->tie_sep : ':';
+    if (old.flags & PM_TIED) {
+      if (not old.is_scalar()) return fail("already tied as non-scalar: " + scalar);
+      if (ctx.params.tied_partner(scalar) != array)
+        return fail("can't tie already tied scalar: " + scalar);
+      // (The array joined with the new one, as zsh's getsparam reads it
+      // once the join character changed.)
+      if (old_sep != sep and eq == str::npos) {
+        auto a = ctx.params.lookup(array);
+        vec<str> words = a and a->get().is_array() ? a->get().array() : vec<str>{};
+        oldval.emplace();
+        for (s::size_t k = 0; k < words.size(); ++k) {
+          if (k) *oldval += sep;
+          *oldval += words[k];
+        }
+      } else if (old_sep != sep) {
+        sep = old_sep;
+      }
+    } else {
+      if (eq == str::npos and ctx.typeset_arrays.empty() and not old.is_array()
+          and not old.is_hash() and old.is_set())
+        oldval = ctx.params.lookup(scalar)->get().scalar();
+      keep = old.flags & ~attrs.off & PM_EXPORTED;
+    }
   }
   // -r goes on both sides once the scalar's value is in.
   TypesetAttrs plain = attrs;
@@ -1056,14 +1129,22 @@ int typeset_tie(strv cmd, const vec<str>& names, const TypesetAttrs& attrs, Exec
   plain.on &= PM_UNIQUE | PM_HIDE;
   if (typeset_one(cmd, array, plain, ctx) != 0) return 1;
   plain.type = 0;
-  plain.on = attrs.on & ~PM_READONLY;   // -U shows on the scalar too, as zsh's
+  plain.on = (attrs.on | keep) & ~PM_READONLY;   // -U shows on the scalar too, as zsh's
   if (typeset_one(cmd, scalar, plain, ctx) != 0) return 1;
   auto p = ctx.params.lookup_raw(scalar);
   if (not p) return 1;
+  bool readonly = p->get().is_readonly();
   ctx.params.tie(p->get(), array, sep);
-  if (eq != str::npos) {
-    p->get().handlers->set_scalar(names[0].substr(eq + 1));
+  if (eq != str::npos or oldval) {
+    p->get().handlers->set_scalar(oldval ? *oldval : names[0].substr(eq + 1));
     p->get().flags &= ~PM_NO_ENV;
+    // A read-only scalar's own value is in the array all the same, but its
+    // assignment is zsh's zerr.
+    if (oldval and readonly) {
+      zwarnf("read-only variable: %s", scalar.c_str());
+      ctx.aborting = true;
+      return 1;
+    }
   }
   if (attrs.on & PM_READONLY) {
     p->get().flags |= PM_READONLY;
@@ -1448,7 +1529,9 @@ int typeset_common(vec<str>& args, ExecContext& ctx, strv implied) {
       }
       // (Read through its getter: a tie's scalar, $PATH.)
       if (p) (void)ctx.params.lookup(name);
-      if (p and p->get().is_set()
+      // (Under POSIX_BUILTINS a read-only one is refused: typeset_one.)
+      bool posix_ro = p and p->get().is_readonly() and ctx.opts.get(OPT_POSIXBUILTINS);
+      if (p and p->get().is_set() and not posix_ro
           and (p->get().scope == ctx.params.local_scope() or ctx.params.local_scope() == 0)) {
         s::printf("%s=%s\n", shell_quote(name).c_str(), param_value_text(p->get()).c_str());
         continue;
