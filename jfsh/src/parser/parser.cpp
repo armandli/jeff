@@ -281,6 +281,11 @@ bool Parser::at_list_word() const noexcept {
   return at_word() or (at(TokType::TK_REDIR) and is_procsubst(mLex.peek().text));
 }
 
+bool Parser::at_close_brace_word() const noexcept {
+  return at(TokType::TK_RBRACE)
+     and (mLex.option(OPT_IGNOREBRACES) or mLex.option(OPT_IGNORECLOSEBRACES));
+}
+
 // Tokens that end a list: end of input, or the closing word of whatever
 // compound command the list is the body of.
 bool Parser::at_list_terminator() const noexcept {
@@ -337,12 +342,18 @@ bool Parser::error_near(const LexToken& tok) {
     mError = ShellError{ErrorKind::ParseError, "unmatched " + tok.text, tok.line};
     return false;
   }
+  // The token's text up to a newline, cut at 20 bytes (zsh's yyerror).
+  auto near = [&](strv text) {
+    s::size_t n = s::min({text.find('\n'), text.size(), s::size_t{20}});
+    if (n == 0) return error("parse error");
+    error("parse error near `" + str(text.substr(0, n)) + (n == 20 ? "...'" : "'"));
+  };
   // At the end of the input zsh names the last token it read.
-  if (tok.is_eof() and not mLex.last_text().empty())
-    error("parse error near `" + mLex.last_text() + "'");
+  if (tok.is_eof() and not mLex.last_text().empty()) near(mLex.last_text());
   else if (tok.is_eof())     error("parse error: unexpected end of input");
   else if (tok.is_newline()) error("parse error near `\\n'");
-  else                       error("parse error near `" + tok.text + "'");
+  // (`()`, zsh's INOUTPAR, is one token.)
+  else                       near(tok.type == TokType::TK_LPAREN and tok.inout ? "()" : tok.text);
   return false;
 }
 
@@ -457,6 +468,8 @@ bool Parser::par_sublist() {
         flags |= t;
     }
     if (flags & (WC_SUBLIST_NOT | WC_SUBLIST_TIMED | WC_SUBLIST_COPROC)) mCmplx = true;
+    // (A timed pipeline isn't the body of `() …` itself, as zsh's par_time.)
+    if (flags or timed_first) mAnonBody = false;
     // After `time` the end of the list (a newline too) leaves the pipeline
     // out.
     // So does one after `!` or `coproc` (zsh's par_sublist2).
@@ -566,11 +579,20 @@ bool Parser::par_cmd() {
     return parsed;
   };
   // (Inside a `time` it is a word.)
+  bool anon_body = s::exchange(mAnonBody, false);
   if (at(TokType::TK_TIME)) {
     if (mInTime) return tag_line(par_simple());
     return tag_line(par_time(true) and par_trailing_redirs(start));
   }
-  if (auto ok = par_compound()) return tag_line(*ok and par_trailing_redirs(start));
+  mEndsArgPos = false;
+  if (auto ok = par_compound()) {
+    bool arg_pos = s::exchange(mEndsArgPos, false);
+    if (not *ok) return false;
+    // The body of `() …`: a process substitution after it is the first
+    // argument, a `(` too where zsh's lexer is out of command position.
+    if (anon_body and arg_pos) return tag_line(par_trailing_redirs(start, nullptr, true));
+    return tag_line(par_trailing_redirs(start, nullptr, false, anon_body));
+  }
   return tag_line(par_simple());
 }
 
@@ -637,10 +659,21 @@ bool Parser::par_time(bool consume, WordCode flags) {
   return true;
 }
 
-bool Parser::par_trailing_redirs(s::size_t start, const LeadRedirs* lead) {
+bool Parser::par_trailing_redirs(s::size_t start, const LeadRedirs* lead, bool arg_pos,
+                                 bool args) {
   s::size_t mid = mProg->prog.size();
   if (lead) put_lead_redirs(*lead);
-  while (at(TokType::TK_REDIR)) {
+  // `arg_pos`: read out of command position, where `(` starts a word.
+  // `args`: a process substitution ends the redirections (in zsh it is a
+  // word, an argument of `() …`).
+  auto at_redir = [&] {
+    if (arg_pos) mLex.push_state(static_cast<LexFlags>(mLex.state() | LEX_ARGPAREN));
+    bool redir = at(TokType::TK_REDIR)
+             and not ((args or arg_pos) and is_procsubst(mLex.peek().text));
+    if (arg_pos) mLex.pop_state();
+    return redir;
+  };
+  while (at_redir()) {
     if (is_procsubst(mLex.peek().text)) return error_near(mLex.peek());
     // `{name}>…` is only a simple command's (zsh's par_simple): after a
     // compound command it is a word, or after a `}`, `)`, `esac`, `]]` or
@@ -885,7 +918,10 @@ bool Parser::par_simple() {
       s::size_t compound_at = mProg->prog.size();
       if (tok.type == TokType::TK_TIME and not mInTime)
         return par_time(true) and par_trailing_redirs(compound_at);
-      if (auto ok = par_compound()) return *ok and par_trailing_redirs(compound_at);
+      if (auto ok = par_compound()) {
+        mEndsArgPos = false;
+        return *ok and par_trailing_redirs(compound_at);
+      }
     }
     if (tok.type == TokType::TK_REDIR) {
       // Process substitution reads like a redirection to the lexer, but it
@@ -963,9 +999,10 @@ bool Parser::par_simple() {
       continue;
     }
     // After the command word a reserved word, or `{`, is an argument
-    // (`echo done {`); `}` still ends a brace group.
-    if (not words.empty()
-        and (is_reserved_word(tok.type) or tok.type == TokType::TK_LBRACE)) {
+    // (`echo done {`); `}` still ends a brace group, unless the options
+    // ignore it there.
+    if (not words.empty() and (is_reserved_word(tok.type) or tok.type == TokType::TK_LBRACE
+                               or at_close_brace_word())) {
       words.push_back(tok.text);
       if (typeset) items.push_back({tok.text});
       mLex.consume();
@@ -1030,11 +1067,13 @@ bool Parser::par_if() {
   s::size_t head = emit(make_wc_cmd(WC_IF, WC_IF_HEAD, 0));
   bool usebrace = false;
   bool to_else  = false;
+  bool closed   = false;   // ended by `fi`: nothing after it is read here
   auto separators = [&] { while (eat(TokType::TK_NEWLINE) or eat(TokType::TK_SEMI)) {} };
   for (;;) {
     TokType xtok = mLex.peek().type;
     if (xtok == TokType::TK_FI) {
       mLex.consume();
+      closed = true;
       break;
     }
     mLex.consume();
@@ -1068,7 +1107,7 @@ bool Parser::par_if() {
     patch(branch, make_wc_cmd(WC_IF, WC_IF_IF, words_after(branch)));
     if (done) break;
   }
-  if (to_else or at(TokType::TK_ELSE)) {
+  if (to_else or (not closed and at(TokType::TK_ELSE))) {
     // An `else` the single-command form stopped at is no branch's.
     if (not to_else) return error_near(mLex.peek());
     s::size_t other = emit(make_wc_cmd(WC_IF, WC_IF_ELSE, 0));
@@ -1079,8 +1118,10 @@ bool Parser::par_if() {
       return false;
     }
     patch(other, make_wc_cmd(WC_IF, WC_IF_ELSE, words_after(other)));
+    closed = true;
   }
   patch(head, make_wc_cmd(WC_IF, WC_IF_HEAD, words_after(head)));
+  mEndsArgPos = closed;
   return true;
 }
 
@@ -1091,10 +1132,11 @@ bool Parser::par_if() {
 bool Parser::par_loop_body(bool repeat, bool csh) {
   while (eat(TokType::TK_NEWLINE) or eat(TokType::TK_SEMI)) {}
   if (eat(TokType::TK_DO))
-    return par_body() and expect(TokType::TK_DONE);
+    return par_body() and expect(TokType::TK_DONE) and ends_arg_pos();
   if (eat_open_brace())
-    return par_body() and expect(TokType::TK_RBRACE);
-  if (csh or mLex.option(OPT_CSHJUNKIELOOPS)) return par_body() and expect(TokType::TK_END);
+    return par_body() and expect(TokType::TK_RBRACE) and ends_arg_pos();
+  if (csh or mLex.option(OPT_CSHJUNKIELOOPS))
+    return par_body() and expect(TokType::TK_END) and ends_arg_pos();
   if (not mLex.option(OPT_SHORTLOOPS) and not (repeat and mLex.option(OPT_SHORTREPEAT)))
     return error_near(mLex.peek());
   return par_sublist_body();
@@ -1194,7 +1236,7 @@ bool Parser::par_for_words(s::size_t head, WordCode op, bool csh) {
     // The words are arguments: `(` starts a glob group word.
     auto word_ahead = [&] {
       mLex.push_state(static_cast<LexFlags>(mLex.state() | LEX_ARGPAREN));
-      bool ok = at_list_word() or at(TokType::TK_LBRACE);
+      bool ok = at_list_word() or at(TokType::TK_LBRACE) or at_close_brace_word();
       mLex.pop_state();
       return ok;
     };
@@ -1434,7 +1476,7 @@ bool Parser::par_subsh() {
   s::size_t head = emit(make_wc_cmd(WC_SUBSH, 0, 0));
   if (not par_body() or not expect(TokType::TK_RPAREN)) return false;
   patch(head, make_wc_cmd(WC_SUBSH, 0, words_after(head)));
-  return true;
+  return ends_arg_pos();
 }
 
 // cursh := WC_CURSH(0, skip) body
@@ -1455,6 +1497,7 @@ bool Parser::par_cursh(bool opened) {
     if (not expect(TokType::TK_RBRACE)) return false;
   }
   patch(head, make_wc_cmd(op, 0, words_after(head)));
+  mEndsArgPos = op == WC_CURSH;
   return true;
 }
 
@@ -1470,9 +1513,18 @@ bool Parser::par_anon_function(bool keyword) {
   vec<str>         args;
   vec<WordCode>    redirs;
   vec<s::uint32_t> redir_lines;
+  // Out of command position: `(` starts a glob group word, `() { … } (a|b)*`
+  // (zsh's par_funcdef and par_simple set incmdpos to 0).
+  auto at_arg = [&] {
+    mLex.push_state(static_cast<LexFlags>(mLex.state() | LEX_ARGPAREN));
+    bool arg = at_list_word() or at(TokType::TK_LBRACE) or at_close_brace_word();
+    mLex.pop_state();
+    return arg;
+  };
   for (;;) {
-    // (A `{` is a word there, as in zsh: `() { … } a { b`; a `}` isn't.)
-    if (at_list_word() or at(TokType::TK_LBRACE)) {
+    // (A `{` is a word there, as in zsh: `() { … } a { b`; a `}` isn't,
+    // but under IGNORE_CLOSE_BRACES.)
+    if (at_arg()) {
       args.push_back(mLex.peek().text);
       mLex.consume();
       continue;
@@ -1530,6 +1582,9 @@ bool Parser::par_funcdef_body(vec<str> names, bool keyword, const LeadRedirs* le
   emit_words(s::move(names));
   bool wrapped = false;
   if (not par_function_body(keyword, false, &wrapped, lead)) return false;
+  // A `(` right after the body is zsh's parse error near it, as after
+  // any command.
+  if (at(TokType::TK_LPAREN)) return error_near(mLex.peek());
   WordCode type = wrapped ? WC_FUNCDEF_NAMED | WC_FUNCDEF_REDIRS : WC_FUNCDEF_NAMED;
   patch(head, make_wc_cmd(WC_FUNCDEF, type, words_after(head)));
   return true;
@@ -1587,7 +1642,10 @@ bool Parser::par_function_body_inner(bool keyword, bool anon, const LeadRedirs* 
   // command: `f() nocorrect` is an error in zsh (par_simple).
   if (keyword and not mLex.option(OPT_SHORTLOOPS)) return error_near(mLex.peek());
   s::size_t start = mProg->prog.size();
-  if (not par_sublist_body()) return false;
+  mAnonBody = anon and not keyword;
+  bool parsed = par_sublist_body();
+  mAnonBody = false;
+  if (not parsed) return false;
   if (not keyword and mProg->prog.size() == start + 1) return error_near(mLex.peek());
   // Its command has no line of its own: it runs with the $LINENO of the
   // line that calls the function (zsh's par_simple gives it line 0).
@@ -2058,7 +2116,8 @@ bool Parser::par_redir() {
 
   // Normal redirs: expect a WORD target.
   const auto& tgt = mLex.peek();
-  if (tgt.type != TokType::TK_WORD and not is_reserved_word(tgt.type)) {
+  if (tgt.type != TokType::TK_WORD and not is_reserved_word(tgt.type)
+      and not at_close_brace_word()) {
     error("expected target after `" + op_tok.text + "'");
     return false;
   }

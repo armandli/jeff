@@ -356,6 +356,10 @@ struct CompiledProgram {
   // Subtracted from line_map for $LINENO: a function body counts lines
   // from the line its definition starts on, as in zsh.
   s::uint32_t      line_base = 0;
+  // Added to line_base for the line of its file a function's definition
+  // is on: the line an eval it was defined in starts on (zsh's
+  // shf->lineno).  Not saved by zcompile.
+  s::uint32_t      eval_line = 0;
   // A ksh-style autoload file loaded as the body of its function (zsh's
   // EF_RUN): once it has run, the function it defined is called too.
   bool             run_after = false;

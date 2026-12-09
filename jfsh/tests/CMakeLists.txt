@@ -47,6 +47,7 @@ add_executable(jfsh_tests
   print_alias_m20f_test.cpp
   typeset_m20g_test.cpp
   param_expansion_m20h_test.cpp
+  funcdef_m20i_test.cpp
   signals_test.cpp
   startup_test.cpp
   subst_m13_test.cpp

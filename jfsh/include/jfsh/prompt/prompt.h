@@ -49,6 +49,7 @@ struct PromptHooks {
   func<int()>     job_count;     // %j
   func<str()>     script_name;   // %N: the script, sourced file or function
   func<str()>     file_name;     // %x: the script or sourced file
+  func<str()>     file_line;     // %I: the line in that file
   func<int()>     eval_depth;    // %e
   // zsh's set_colour_attribute with $zle_highlight's *_code: entries: the
   // sequence for palette colour `colour` (-1 the default) when the entries

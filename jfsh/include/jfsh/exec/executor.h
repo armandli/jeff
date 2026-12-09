@@ -590,6 +590,10 @@ struct SavedFds {
   bool permanent = false;
 };
 
+// The file of an autoload, `path`, with a relative directory made
+// absolute and its symbolic links resolved (zsh's dircache_set).
+str absolute_function_file(const str& path);
+
 // A function's file found along $fpath (zsh's getfpfunc): the program read
 // from a .zwc file or parsed from the file, the file's path, and the style
 // a .zwc file recorded for it (ZwcProgram::ksh: 2 ksh, 0 zsh, 1 neither).
@@ -678,7 +682,13 @@ struct Executor {
   // What load_autoload finds for `name` (zsh's getfpfunc), with `aliases`
   // expanded in a file it parses.  Nullopt when there is none, or
   // (`failed` set) when the file has a parse error, which is reported.
-  opt<FpathFunction> find_fpath_function(const str& name, bool aliases, bool& failed);
+  // `where`: as a call loads it, in $fpath alone, or only in the directory
+  // `autoload /dir/name` named.  `test_only`: whether there is a file,
+  // not parsed (its prog null).
+  enum class FpathSearch : s::uint8_t { Autoload, Fpath, Named };
+  opt<FpathFunction> find_fpath_function(const str& name, bool aliases, bool& failed,
+                                         FpathSearch where = FpathSearch::Autoload,
+                                         bool test_only = false);
   // Parses the text of a function's file or a file zcompile compiles
   // (zsh's parse_string), aliases expanded when `aliases` and ALIASES.
   Result<ProgRef> parse_file(strv text, bool aliases);
@@ -918,12 +928,20 @@ protected:
   void on_command_error(int rc);
   // `traced` is the command's xtrace text, printed (by the child) once
   // the assignments are made; nullptr when not tracing or already traced.
+  // `lookup`: the command as already looked up (`command -p`).
   int  run_external(
     const vec<str>&         args,
     const vec<Assignment>&  assigns,
     const vec<Redirection>& redirs,
     ExecFlags flags,
-    const str* traced = nullptr);
+    const str* traced = nullptr,
+    const Result<str>* lookup = nullptr);
+  // A command `args` that wasn't found (`error`): runs
+  // command_not_found_handler, when there is one and the name has no
+  // slash, in this process, with the command line as its arguments and
+  // $0 the command's name (zsh's commandnotfound); its status, or what
+  // an `exit` in it gave.  Nullopt when it doesn't run.
+  opt<int> run_not_found_handler(const vec<str>& args, const ShellError& error);
   // The child's side of run_external: applies the redirections, makes the
   // assignments, finds the command (unless `found` already has) and execs.
   void leave_shell(bool explicit_exec);
@@ -1102,10 +1120,13 @@ public:
     ExecContext& ctx);
   // Runs a shell function: `args[0]` is its name, the rest become $1 …
   // `returned`, when given, says whether it ended with `return`.
+  // `argzero`, when given, is its $0 under FUNCTION_ARGZERO in place of
+  // the name (command_not_found_handler's is the command's).
   int  call_function(
     const ProgRef& body,
     vec<str>& args,
-    bool* returned = nullptr);
+    bool* returned = nullptr,
+    const str* argzero = nullptr);
   // The builtins' names, sorted (whence -m, `builtin` listings).
   vec<str> builtin_names() const;
 

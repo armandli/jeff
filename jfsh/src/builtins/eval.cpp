@@ -544,6 +544,35 @@ int builtin_autoload(vec<str>& args, ExecContext& ctx) {
       f->second->fresh_autoload = false;
     return true;
   };
+  // -r and -R: the file of a function still to be loaded is looked for
+  // now, and where it is remembered; -R makes one not found an error
+  // (zsh's check_autoload).  False when it is.
+  auto resolve = [&](const str& name) {
+    if (not (o.has('r') or o.has('R')) or ctx.functions.contains(name)
+        or not ctx.autoloads.contains(name))
+      return true;
+    auto not_found = [&] {
+      if (not o.has('R')) return true;
+      // zsh's zerr: the command line ends.
+      zwarnf("%s: function definition file not found", name.c_str());
+      ctx.aborting = true;
+      return false;
+    };
+    using Search = Executor::FpathSearch;
+    bool failed = false;
+    // A directory `autoload /dir/name` named: the file is to be there,
+    // or with -d along $fpath.
+    if (auto f = ctx.function_files.find(name);
+        f != ctx.function_files.end() and f->second.starts_with('/')) {
+      if (ctx.executor->find_fpath_function(name, false, failed, Search::Named, true))
+        return true;
+      if (not o.has('d')) return not_found();
+    }
+    auto found = ctx.executor->find_fpath_function(name, false, failed, Search::Fpath, true);
+    if (not found) return not_found();
+    ctx.function_files[name] = absolute_function_file(found->path);
+    return true;
+  };
   int rc = 0;
   for (s::size_t i = o.next; i < args.size(); ++i) {
     str name = args[i];
@@ -558,14 +587,18 @@ int builtin_autoload(vec<str>& args, ExecContext& ctx) {
           if (not mark_autoload(str(e.function_name()), true)) rc = 1;
       continue;
     }
+    // `/dir/name`: function `name`, from that directory; any other word
+    // is a name, slashes and all (zsh's add_autoload_function).
     str path;
-    if (auto slash = name.rfind('/'); slash != str::npos) {
+    if (auto slash = name.rfind('/');
+        name.starts_with('/') and slash + 1 < name.size()) {
       path = name;
       name = name.substr(slash + 1);
     }
-    if (name.empty() or ctx.functions.contains(name)) continue;
+    if (ctx.functions.contains(name)) continue;
     if (not path.empty()) ctx.function_files[name] = path;
-    if (not mark_autoload(name, false)) rc = 1;
+    if (not mark_autoload(name, false) or not resolve(name)) rc = 1;
+    if (ctx.aborting) break;
   }
   return rc;
 }

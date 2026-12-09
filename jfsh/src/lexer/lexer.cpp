@@ -143,6 +143,20 @@ static bool next_is(InputSource& src, int c) {
   return n == c;
 }
 
+// A `(` that starts a group comes next: `(` not followed by `)`, which
+// would make zsh's INOUTPAR.  (`}(x)` is one word in zsh; `}()` is `}`.)
+static bool group_follows(InputSource& src) {
+  int n = src.next_char();
+  if (n != '(') {
+    src.unget(n);
+    return false;
+  }
+  int m = src.next_char();
+  src.unget(m);
+  src.unget(n);
+  return m != ')';
+}
+
 // After the `'` that closes a '…' (already in `text`): with `rc`
 // (RC_QUOTES, zsh's gettokstr) a `'` right after it is one inside the
 // string, kept as `'\''` so that the word expands as written.  True when
@@ -907,7 +921,10 @@ LexToken Lexer::read_token_raw() {
       case '}': {
         int n = mSrc.next_char();
         mSrc.unget(n);
-        if ((n == -1 or is_word_break(n)) and not reserved_word_disabled(c == '{' ? "{" : "}"))
+        // (`}(x)` is one word, as in zsh: a `(` there starts a group.)
+        bool group = c == '}' and group_follows(mSrc);
+        if ((n == -1 or (is_word_break(n) and not group))
+            and not reserved_word_disabled(c == '{' ? "{" : "}"))
           return c == '{' ? LexToken{TokType::TK_LBRACE, "{", mSrc.line()}
                           : LexToken{TokType::TK_RBRACE, "}", mSrc.line()};
         return read_word(c);
@@ -1334,7 +1351,8 @@ LexToken Lexer::read_word(int first_char, str prefix) {
         } else if (not text.empty()) {
           int n = mSrc.next_char();
           mSrc.unget(n);
-          if (n == -1 or is_word_break(n)) {
+          // (Not before a group: `a}(x)` is one word, as `}(x)` is.)
+          if (n == -1 or (is_word_break(n) and not group_follows(mSrc))) {
             mSrc.unget(c);
             break;
           }

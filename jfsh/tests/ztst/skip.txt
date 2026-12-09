@@ -46,22 +46,6 @@ C01arith.ztst | Would-be math expansion with extra parenthesis making it a cmd s
 C01arith.ztst | type of variable when created in arithmetic context | M20: arithmetic — output differs
 C01arith.ztst |  Unary minus doesn't apply to base but to number as a whole. | M20: arithmetic — exit status differs
 C02cond.ztst | -v cond with array | M20: conditions — exit status differs
-C04funcdef.ztst | Command not found handler, success | M20: functions and autoload — exit status differs
-C04funcdef.ztst | Command not found handler, failure | M20: functions and autoload — exit status differs
-C04funcdef.ztst | Process substitution with anonymous functions | M20: functions and autoload — exit status differs
-C04funcdef.ztst | Anonymous function arguments and command arguments | M20: functions and autoload — exit status differs
-C04funcdef.ztst | sticky emulation applies to autoloads and autoloaded function execution | M20: functions and autoload — output differs
-C04funcdef.ztst | No alias expansion after "function" keyword | M20: functions and autoload — dependent — fails once the listed tests before it are skipped
-C04funcdef.ztst | whence -v of zsh-style autoload | M20: functions and autoload — output differs
-C04funcdef.ztst | autoload with explicit path with function in normal path, no -d | M20: functions and autoload — exit status differs
-C04funcdef.ztst | autoload with explicit path with function in normal path, with -d | M20: functions and autoload — dependent — fails once the listed tests before it are skipped
-C04funcdef.ztst | autoload -r | M20: functions and autoload — exit status differs
-C04funcdef.ztst | autoload -r is permissive | M20: functions and autoload — dependent — fails once the listed tests before it are skipped
-C04funcdef.ztst | autoload -R is not permissive | M20: functions and autoload — exit status differs
-C04funcdef.ztst | autoload -X with wrong path and no -d | M20: functions and autoload — exit status differs
-C04funcdef.ztst | autoload -dX with path | M20: functions and autoload — dependent — fails once the listed tests before it are skipped
-C04funcdef.ztst | #45 | M20: functions and autoload — error output differs
-C04funcdef.ztst | functions -c preserves file information | M20: functions and autoload — output differs
 D01prompt.ztst | `%_' prompt escape | M20: prompt expansion — error output differs
 D01prompt.ztst | Equivalence of terminal colour settings (foreground colour) | self-skip: zsh 5.9 skips it here too (TERM=dumb has no colours)
 D01prompt.ztst | Equivalence of terminal colour settings (background colour) | self-skip: zsh 5.9 skips it here too (TERM=dumb has no colours)
