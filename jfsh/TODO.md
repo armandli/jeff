@@ -9217,7 +9217,7 @@ and zsh's own test suite, both run by `make test-jfsh`.
   14; done in 20f); typeset output of tied specials, `-T` re-splitting,
   POSIX `export -p`/`readonly -p` (B02, 20; done in 20g); aliases (A02,
   10; done in 20f); parameter
-  expansion (D04, 25), subscripts (D06, 6), command substitution with
+  expansion (D04, 25; done in 20h), subscripts (D06, 6), command substitution with
   unmatched parentheses in `case` (D08, 5); xtrace (E02, 6); the other
   options (E01, 19); zsh/param/private scoping (V10, 15); zsh/db/gdbm
   (V11, 7); autoload `-d`/`-r`/`-R`/`-X` with paths (C04).
@@ -9938,6 +9938,119 @@ specials.
   substitution, xtrace, options, V10/V11, C04 autoload paths, V01's
   module files, the compat corpus's leftovers) and 20c's; CI, benchmarks
   and packaging, as in the M20 plan.
+
+**Phase 20h — done** (branch `jfsh-m20h-param-expansion`): the parameter
+expansion class of 20a's skip list.  zsh's Test/ suite: 1948 of 2110
+passing (92%), 150 listed, 12 skipping themselves (1924 before);
+D04parameter (226) passes whole: 24 fewer listed.  Tests
+`ParamExpansionM20h.*` in `tests/param_expansion_m20h_test.cpp`.
+- The lexer drops a backslash-newline after an unquoted `$` (every one,
+  as gettokstr) and one after `$(` (cmd_or_math_sub): `$\⏎(cmd)`,
+  `$\⏎((1+2))`, `$(\⏎(1+2))`, `$\⏎(` a parse error on line 2.
+  (ParamExpansionM20h.LineContinuationAfterDollar)
+- `${x:offset:length}` read as check_colon_subscript: after the colon
+  anything but a letter, `&`, an operator or nothing (`${x::3}`, `${x: }`
+  0); a `:` in `${…}`, `$(…)`, `$[…]` or backquotes doesn't end the offset,
+  one in parentheses does; modifiers may follow (`${x:1:h}`, per element
+  of an array); an empty length, or one that doesn't parse (`${x:0:${\"}}`),
+  is a modifier: "unrecognized modifier" (`` `$' ``).  After them only
+  modifiers, not operators: `${x:1:2:#c*}` is the error, which names
+  the character only where zsh's lexer made no token of it
+  (modifier_error: `/`, `+`, `3` named, `#`, `-`, `|`, `$`, `\` not; in
+  double quotes only `$`, backquotes and a backslash before `` $ \ ` " }``;
+  never a byte zsh metafies, 0x83-0xa2; also for an unknown modifier
+  after another, `${x:h:#c}`, and `:F` without its `:expr:`, which was a
+  bad substitution on main).  In double quotes an
+  array is cut, then joined (quoted_array_with_offset; modifiers after it
+  are checked on the whole value and dropped, as zsh's).
+  (OffsetsAndModifiers, QuotedArrayCutBeforeJoined)
+- `#` is a length only before a name, a digit, `* @ ? $ -`, `#}` or
+  `:-` (Me And My Squiggle): `${##""}`, `${##1}`, `${###<->}`, `${#:+x}`
+  are `$#` with an operator, `${#!}` a bad substitution.
+  (HashAsLengthOrCount)
+- GLOB_SUBST leaves a quoted part of a `${x:-word}` operand literal; only
+  `${~x}` makes it a pattern (ParamResult::glob 1 or 2).
+  (GlobSubstKeepsOperandQuotes)
+- Operands: the `=` operand of a result SH_WORD_SPLIT or `${=…}` splits
+  (PREFORK_SINGLE) doesn't split a command substitution, so `${v:=$(cmd)}`
+  assigns the output whole; `${==x:-$y}` has no SH_WORD_SPLIT in its
+  operand (PREFORK_NOSHWORDSPLIT); IFS whitespace at a split operand's
+  start and separators at its end cut it from the text beside it
+  (MULTSUB_WS_AT_START/_AT_END: `x${:- foo }y` is three words), not where
+  a quoted empty string is.  `${(A)=a=$x "c d"}` splits the words where
+  unquoted (`a b 'c d'`), and the result isn't split again; a quoted
+  subject's words are unquoted once split (`${(f)"$(true)"}` is none).
+  The split operand's words are put by Scan::put_split_words, out of
+  param_put's frame (the nested ${…} path is 32 bytes a level smaller).
+  (OperandsUnderShWordSplit, SplitWordsOfQuotedText)
+- Parameters: an empty scalar is one empty element of a tied array
+  (colonsplit: `PATH=` leaves `$#path` 1, so does `FOO=` of a user tie);
+  a special or tied array assigned a scalar stays an array (`path=`,
+  `foo=` are `( '' )`); a new local of a special array given an empty
+  value is empty (`local path=`).  Unsetting a side of a local tie
+  leaves both locals unset, not removed (20g's leftover: `x=(1 2); f() {
+  local -T Y x=(5); unset Y; x=(9); }` keeps `( 1 2 )`).  $SHLVL is
+  special: unset, it stays, and is an exported integer again once
+  assigned (an assignment to an unset special keeps its type), so
+  D04's SHLVL tests after `unset SHLVL` see it exported; the implicit
+  exec's decrement was already zsh's.  (TiesAndEmptyValues,
+  ShlvlKeptWhenUnset)
+- (z): a redirection before a command and its target keep command
+  position (`> x (a)` gives `(` `a` `)`); a `$(…)` whose commands don't
+  parse (Parser, recursively, with the shell's options; input that ends
+  early is fine; in `"…"` too, where a `'` is a character; nothing in
+  backquotes; comments in it only with (Z:c:) or (Z:C:), also for where
+  the word's `$(…)` ends) ends the splitting, the rest one word; the
+  comment scanner of (Z:c:) skips `$'…'`; RC_QUOTES is off for (z)'s
+  lexer, so `'a''b'` stays as written; (Z:n:) takes a newline as no `;` though
+  a command starts after it (LEXFLAGS_NEWLINE, in place of blanking the
+  newlines, which reached into `$(…)`); the lexer for (z) gets the
+  shell's options, and under LEX_ACTIVE (zsh's LEXFLAGS_ACTIVE) a quote
+  CSH_JUNKIE_QUOTES ends at a newline ends the word there.  (ZSplitting)
+- Also found: the 20g leftover `local PATH; typeset -U path` now gives
+  zsh's `( '' )`.
+
+**Left after 20h**
+- 20g's leftovers, above (but for `local PATH; typeset -U path`, done).
+- From 20g's approving review: a nested function that makes a local tie
+  of an array then `typeset -g -T`'s a caller's local scalar to that
+  array destroys the global pair at return (`typeset -T X x=(1 2); f() {
+  local Y=a:b; g; }; g() { local -T Z x=(6); typeset -g -T Y x; }; f`:
+  zsh keeps `[1 2] [1:2]`; the mTieShadows LIFO pop stops early; main
+  kept the pair).  Re-tying an already tied array to another scalar
+  leaves the old scalar tied (`typeset -T X x=(1 2); typeset -T Y x`:
+  zsh unsets X; same on main).  `disable -a`/`-s` fail with "only
+  builtins and functions can be disabled", and `-am`/`-sm` return 0
+  where zsh returns 1 when nothing matches (same on main).
+- Unsetting the array side of a local tie: zsh leaves the array a set,
+  empty local (`f() { local X=a:b; typeset -T X x; unset x; typeset -p
+  x; }` gives `typeset -a x=(  )`), jfsh an unset one.
+- `local SHLVL=5` (a local of a special integer jfsh keeps as a plain
+  parameter) is a scalar in jfsh, `-i10` in zsh; after `unset SHLVL;
+  (( SHLVL++ ))` zsh shows `-i` (base lost), jfsh `-i10`.  zsh's unset
+  special keeps its value for `+=` (though `$SHLVL` reads empty and
+  arithmetic 0): `SHLVL=5; unset SHLVL; SHLVL+=1` gives 6, jfsh 1.
+- Multibyte text in an offset or a modifier: `${x:1:éb}` is empty in zsh
+  (`éb` a multibyte identifier, 0; jfsh's arithmetic has no multibyte
+  identifiers), ``unrecognized modifier `\M-C'`` in jfsh; the character
+  zsh names for a multibyte or high byte differs (`` `^…' `` for `é`,
+  `` `\M-e' `` for a lone 0xa5, jfsh `` `\M-C' ``, `` `\M-%' ``).
+- (z) of `$(case a in a) echo;; esac)` and of an array assignment with a
+  `$(…)` that doesn't parse (`a=(1 $(|||) 2) b`) still differ from zsh,
+  as on main.
+- A quoted subject that isn't a substitution, `${(s.:.)"$x"}` or
+  `${#"x"}`, is zsh's "bad substitution"; jfsh expands it.  A
+  backslash-newline inside `${…}` before `(`/`{` (`${x:-$\⏎(cmd)}`) is
+  left to the expander, which doesn't drop it.  `$(…)` whose commands
+  don't parse is still an error only when run, not at parse time (zsh:
+  `echo $(|||)` is a parse error of the line).
+- With `--run-skipped`, C04 #27, #32, #34, #39, D06 #34 and Y01 #26 pass,
+  also on main (C04's and Y01's are listed as dependent on tests the
+  list skips; D06's is out of 20h's class): left listed.
+- The rest of 20a's Left list (subscripts, command substitution, xtrace,
+  options, V10/V11, C04 autoload paths, V01's module files, the compat
+  corpus's leftovers) and 20c's; CI, benchmarks and packaging, as in the
+  M20 plan.
 
 ### R. System 1 router and LLM agent (jfsh-specific track)
 

@@ -462,6 +462,10 @@ Result<void> ParamTable::set_scalar(
     if (p.is_readonly())
       return s::unexpected(ShellError{ErrorKind::ExecError,
           "read-only variable: " + str(name)});
+    // A special or tied array takes it as its one element ($dirstack=x,
+    // `path=` is `path=('')`; zsh's assignsparam keeps their type).
+    if (p.is_array() and (p.flags & (PM_SPECIAL | PM_TIED)) and not p.handlers and not append)
+      return set_array(name, {s::move(value)});
     // A table with handlers of its own ($aliases, $options …) takes no
     // scalar (zsh's setstrvalue on a special hash).
     if (p.is_hash() and p.handlers)
@@ -835,12 +839,26 @@ Result<void> ParamTable::unset_at(int i, HashTable<Param>::iterator it) {
         mTies.erase(pname);
         mTies.erase(name);
         note_assigned(pname);
-        for (auto& sc : mScopes)
-          if (auto o = sc.find(pname); o != sc.end() and &o->second == &other->get()) {
+        // A global goes; a local stays, unset, as any local does (zsh's
+        // unsetparam_pm), so assigning it later doesn't reach outside.
+        auto drop = [](HashTable<Param>& sc, HashTable<Param>::iterator o, s::size_t level) {
+          if (level == 0) {
             sc.erase(o);
+            return;
+          }
+          o->second.handlers.reset();
+          o->second.value = str{};
+          o->second.flags = PM_SCALAR | PM_UNSET
+                          | (o->second.flags & (PM_LOCAL | PM_PRIVATE | PM_HIDE | PM_ZSH_SPECIAL));
+        };
+        for (s::size_t j = 0; j < mScopes.size(); ++j) {
+          auto& sc = mScopes[j];
+          if (auto o = sc.find(pname); o != sc.end() and &o->second == &other->get()) {
+            drop(sc, o, j);
             break;
           }
-        scope.erase(name);
+        }
+        drop(scope, it, static_cast<s::size_t>(i));
         return {};
       }
     }
@@ -948,8 +966,10 @@ void ParamTable::tie(Param& scalar, str array, char sep) {
     return out;
   };
   scalar.handlers->set_scalar = [this, find, array, sep, name = scalar.name](str text) {
+    // (An empty value is one empty element, as zsh's colonsplit makes it:
+    // `PATH=` leaves $#path 1.)
     vec<str> ws;
-    for (s::size_t b = 0; not text.empty();) {
+    for (s::size_t b = 0;;) {
       s::size_t e = text.find(sep, b);
       ws.push_back(text.substr(b, e == str::npos ? str::npos : e - b));
       if (e == str::npos) break;

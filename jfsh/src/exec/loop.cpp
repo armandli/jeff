@@ -245,11 +245,12 @@ void init_shell_params(ExecContext& ctx) {
   auto exported = [&](str name, str value) {
     params.assign(s::move(name), s::move(value), PM_SCALAR | PM_EXPORTED);
   };
-  // $SHLVL is an integer, shown in base 10 as zsh's special is.
+  // $SHLVL is an integer, shown in base 10 as zsh's special is; unset,
+  // it stays (`unset SHLVL; SHLVL=2` exports it again).
   str lvl = param(ctx, "SHLVL");
   Param& shlvl = params.assign("SHLVL",
       s::int64_t{(lvl.empty() ? 0 : s::strtoll(lvl.c_str(), nullptr, 10)) + 1},
-      PM_INTEGER | PM_EXPORTED);
+      PM_INTEGER | PM_EXPORTED | PM_SPECIAL);
   shlvl.base = 10;
 
   // $PWD keeps the path the user took (through symlinks): the home

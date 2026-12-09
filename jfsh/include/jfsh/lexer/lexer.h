@@ -80,6 +80,8 @@ enum LexFlags : s::uint32_t {
   LEX_NORMAL       = 0,
   LEX_SKIPCOMMENTS = 1 << 0,
   LEX_CASEMOD      = 1 << 1,
+  // zsh's LEXFLAGS_ACTIVE, (z)'s lexing: a quote CSH_JUNKIE_QUOTES ends
+  // unmatched at a newline is no error, its word ends there.
   LEX_ACTIVE       = 1 << 2,
   LEX_DOCSTRING    = 1 << 3,
   LEX_COND         = 1 << 4,   // inside [[ ]]: `<` `>` are words, `((` is two `(`

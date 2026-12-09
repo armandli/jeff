@@ -157,11 +157,14 @@ static bool rc_quote(InputSource& src, str& text, bool rc) {
 // Appends a backquoted command substitution up to and including its closing
 // backquote.  A backslash keeps the next character.
 // False when the input ends first.  With `csh_quotes` (CSH_JUNKIE_QUOTES)
-// a newline ends it too, unmatched (false), unless escaped, when it stays
-// without its backslash.
+// a newline ends it too, unmatched (false; the newline is left), unless
+// escaped, when it stays without its backslash.
 static bool slurp_backquote(InputSource& src, str& text, bool csh_quotes = false) {
   for (int c; (c = src.next_char()) != -1;) {
-    if (c == '\n' and csh_quotes) return false;
+    if (c == '\n' and csh_quotes) {
+      src.unget(c);
+      return false;
+    }
     text += static_cast<char>(c);
     if (c == '`') return true;
     if (c == '\\') {
@@ -171,6 +174,23 @@ static bool slurp_backquote(InputSource& src, str& text, bool csh_quotes = false
       text += static_cast<char>(n);
     }
   }
+  return false;
+}
+
+// After an unquoted `$` or `$(`: a backslash-newline there is dropped,
+// as zsh's gettokstr and cmd_or_math_sub read it (`$\<newline>(cmd)`);
+// true when there was one.  Anything else is given back.
+static bool drop_continuation(LexInput& src) {
+  int c = src.next_char();
+  if (c != '\\') {
+    src.unget(c);
+    return false;
+  }
+  int n = src.next_char();
+  if (n == '\n') return true;
+  str back(1, '\\');
+  if (n != -1) back += static_cast<char>(n);
+  src.push_back_text(s::move(back));
   return false;
 }
 
@@ -1110,12 +1130,18 @@ LexToken Lexer::read_word(int first_char, str prefix) {
   // CSH_JUNKIE_QUOTES: a quote doesn't run over a newline, unless the
   // newline is escaped (zsh's gettokstr and dquote_parse).
   bool csh_quotes = option(OPT_CSHJUNKIEQUOTES);
-  auto unmatched  = [&](char q) { return LexToken{TokType::TK_LEXERR, str(1, q), ln}; };
+  // (Under LEX_ACTIVE the word so far, ending before the newline.)
+  auto unmatched  = [&](char q) {
+    if (mFlags & LEX_ACTIVE) return LexToken{TokType::TK_WORD, text, ln};
+    return LexToken{TokType::TK_LEXERR, str(1, q), ln};
+  };
   for (;;) {
     if (c == -1) break;
     if (c == '\n' and (in_single or in_double) and csh_quotes) {
-      if (not in_single or text.empty() or text.back() != '\\')
+      if (not in_single or text.empty() or text.back() != '\\') {
+        mSrc.unget(c);
         return unmatched(in_single ? '\'' : '"');
+      }
       text.pop_back();   // an escaped newline in '…' is the newline
     }
     if (not in_single and not in_double) {
@@ -1239,12 +1265,19 @@ LexToken Lexer::read_word(int first_char, str prefix) {
     if (not in_single) {
       // Substitutions are one unit of the word, whatever they contain.
       if (c == '$') {
+        // (zsh's lexer drops every one after it, the first in
+        // LX2_STRING, the rest as all others.)
+        while (not in_double and drop_continuation(mSrc)) {}
         int n = mSrc.next_char();
         if (n == '(' or n == '{' or n == '[') {
           text += '$';
           text += static_cast<char>(n);
+          if (n == '(' and not in_double) (void)drop_continuation(mSrc);
+          // (In (z)'s words, LEX_ACTIVE, comments only with (Z:c:).)
+          bool comments = not (mFlags & LEX_ACTIVE) or (mFlags & LEX_SKIPCOMMENTS);
           if (not slurp_nested(mSrc, text, static_cast<char>(n), close_of(n),
-                               n == '(' and not next_is(mSrc, '('), in_double and n == '{',
+                               comments and n == '(' and not next_is(mSrc, '('),
+                               in_double and n == '{',
                                rc and n != '('))
             mIncomplete = true;
           all_digits_so_far = false;
@@ -1256,7 +1289,10 @@ LexToken Lexer::read_word(int first_char, str prefix) {
           text += "$'";
           bool closed = false;
           for (int q; (q = mSrc.next_char()) != -1;) {
-            if (q == '\n' and csh_quotes) return unmatched('\'');
+            if (q == '\n' and csh_quotes) {
+              mSrc.unget(q);
+              return unmatched('\'');
+            }
             text += static_cast<char>(q);
             if (q == '\'') {
               closed = true;
