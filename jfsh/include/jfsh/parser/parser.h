@@ -47,7 +47,13 @@ struct Parser {
   bool at_eof() { return mLex.peek().is_eof(); }
 
   // Aliases to expand while parsing; none when null.
-  void set_aliases(const AliasTable* aliases) noexcept { mAliases = aliases; }
+  void set_aliases(const AliasTable* aliases) noexcept {
+    mAliases = aliases;
+    mLex.set_aliases(aliases);
+  }
+  // The commands of a `$(…)`, up to the `)` that ends them (read, not
+  // taken).
+  Lexer::Cmdsubst parse_cmdsubst();
 
   int  line()      const noexcept { return mLex.line(); }
   bool has_error() const noexcept { return not mError.message.empty(); }
@@ -254,6 +260,12 @@ private:
 // as zsh's lexer reads it (`alias \{=echo` makes `{ x` complete).
 bool is_incomplete(strv src, bool comments = true, const AliasTable* aliases = nullptr,
                    const OptionState* opts = nullptr);
+
+// In `text`, a `$(…)`'s commands with what follows them: the index of the
+// `)` that ends them, as the lexer found it (they are parsed: a case
+// pattern's `)` or a comment's doesn't end them); npos when they don't
+// parse.
+s::size_t cmdsubst_close(strv text);
 
 // A here-document's delimiter as the end line is matched: `raw` (the word
 // after `<<`) without its quotes; `quoted` says whether it had any, which

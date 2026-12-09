@@ -126,13 +126,21 @@ const sptr<const vec<str>>& LexInput::current_aliases() const noexcept {
   return mPushed.empty() ? none : mPushed.back().names;
 }
 
+str LexInput::take_unread() {
+  str text;
+  for (auto it = mPushed.rbegin(); it != mPushed.rend(); ++it)
+    if (not it->alias and not it->names) text.append(it->text, it->pos);
+  mPushed.clear();
+  return text;
+}
+
 // Characters that end an unquoted word.
 static bool is_word_break(int c) noexcept {
   return c == ' ' or c == '\t' or c == '\n' or c == ';' or c == '&'
       or c == '|' or c == '(' or c == ')' or c == '<' or c == '>';
 }
 
-static bool slurp_nested(InputSource& src, str& text, char open,
+static bool slurp_nested(LexInput& src, str& text, char open,
                          char close, bool comments = false, bool dq = false,
                          bool rc = false);
 
@@ -208,6 +216,94 @@ static bool drop_continuation(LexInput& src) {
   return false;
 }
 
+namespace {
+
+Lexer::CmdsubstParser CmdsubstParserHook = nullptr;
+
+// The lexer reading a token now: a `$(…)` in it is parsed with its
+// options and aliases.
+thread_local Lexer* CurrentLexer = nullptr;
+
+// A `$(…)` is being read into a word: one nested in it is in that text
+// already, and is read without recording it again.
+thread_local bool CmdsubstRecording = false;
+
+// Makes a lexer the current one while it reads.
+struct ActiveLexer {
+  explicit ActiveLexer(Lexer* lex) : saved{s::exchange(CurrentLexer, lex)} {}
+  ~ActiveLexer() { CurrentLexer = saved; }
+  ActiveLexer(const ActiveLexer&) = delete;
+  ActiveLexer& operator=(const ActiveLexer&) = delete;
+
+  Lexer* saved;
+};
+
+// The source of a `$(…)`'s own lexer: what it reads is added to the word.
+struct RecordingInput : InputSource {
+  RecordingInput(InputSource& src, str& text) : mSrc{src}, mText{text} {}
+
+  int next_char() override {
+    int c = mSrc.next_char();
+    if (c != -1) mText += static_cast<char>(c);
+    return c;
+  }
+  void unget(int c) override {
+    if (c != -1) mText.pop_back();
+    mSrc.unget(c);
+  }
+  int       line() const noexcept override { return mSrc.line(); }
+  s::size_t pos() const noexcept override { return mSrc.pos(); }
+
+private:
+  InputSource& mSrc;
+  str&         mText;
+};
+
+}  // namespace
+
+void Lexer::set_cmdsubst_parser(CmdsubstParser fn) noexcept { CmdsubstParserHook = fn; }
+
+// After `$(` (in `text`, the word so far): its commands and the `)`,
+// appended.  False when the input ends first.  zsh parses the commands
+// (skipcomm), so a case pattern's `)`, a comment's or a here-document's
+// doesn't end them, nor does an alias's text; the text is kept as written.
+// Commands that don't parse take the rest of the input into the word, as
+// zsh's do, and are the line's parse error (not in (z)'s words); so is
+// input that ends inside them, where no more can come.
+// Only the outermost `$(…)` records its text: in one nested in it (whose
+// word is parsed, never kept) it stands as `()`, so that each character is
+// added to one string however deep the nesting.
+static bool read_cmdsubst(LexInput& src, str& text, bool comments) {
+  if (not CmdsubstParserHook or not CurrentLexer or stack_low())
+    return slurp_nested(src, text, '(', ')', comments);
+  s::size_t start = text.size();
+  str unread;
+  ShellError error;
+  Lexer& lex = *CurrentLexer;
+  auto r = Lexer::Cmdsubst::PARSED;
+  if (CmdsubstRecording) {
+    r = CmdsubstParserHook(lex, src.source(), comments, unread, error);
+    if (r == Lexer::Cmdsubst::PARSED) text += ')';
+  } else {
+    struct Recording {
+      ~Recording() { CmdsubstRecording = false; }
+    } recording;
+    CmdsubstRecording = true;
+    RecordingInput rec{src.source(), text};
+    r = CmdsubstParserHook(lex, rec, comments, unread, error);
+    text.resize(text.size() - s::min(unread.size(), text.size() - start));
+  }
+  src.push_back_text(s::move(unread));
+  if (r == Lexer::Cmdsubst::BAD) {
+    bool keep = not CmdsubstRecording;
+    for (int c; (c = src.next_char()) != -1;)
+      if (keep) text += static_cast<char>(c);
+  }
+  if (r != Lexer::Cmdsubst::PARSED and not (lex.state() & LEX_ACTIVE))
+    lex.note_cmdsubst_error(error, text, start, r == Lexer::Cmdsubst::BAD);
+  return r != Lexer::Cmdsubst::ENDED;
+}
+
 // The bracket that closes `$(`, `${` or `$[`.
 static char close_of(int open) {
   return open == '(' ? ')' : open == '{' ? '}' : ']';
@@ -216,7 +312,7 @@ static char close_of(int open) {
 // Appends a double-quoted string up to and including its closing quote.
 // Substitutions inside it are slurped whole so a `"` in `$(…)` doesn't end it.
 // False when the input ends first or nesting runs the stack low.
-static bool slurp_dquote(InputSource& src, str& text) {
+static bool slurp_dquote(LexInput& src, str& text) {
   for (int c; (c = src.next_char()) != -1;) {
     text += static_cast<char>(c);
     if (c == '"') return true;
@@ -228,10 +324,12 @@ static bool slurp_dquote(InputSource& src, str& text) {
       slurp_backquote(src, text);
     } else if (c == '$') {
       int n = src.next_char();
-      if (n == '(' or n == '{' or n == '[') {
+      if (n == '(' and not next_is(src, '(')) {
+        text += '(';
+        if (not read_cmdsubst(src, text, true)) return false;
+      } else if (n == '(' or n == '{' or n == '[') {
         text += static_cast<char>(n);
-        if (not slurp_nested(src, text, static_cast<char>(n), close_of(n),
-                             n == '(' and not next_is(src, '('), n == '{'))
+        if (not slurp_nested(src, text, static_cast<char>(n), close_of(n), false, n == '{'))
           return false;
       } else {
         src.unget(n);
@@ -241,7 +339,7 @@ static bool slurp_dquote(InputSource& src, str& text) {
   return false;
 }
 
-static bool slurp_nested_at(InputSource& src, str& text, char open, char close,
+static bool slurp_nested_at(LexInput& src, str& text, char open, char close,
                             bool comments, bool dq, bool rc);
 
 // Appends text up to and including the `close` that balances an `open` the
@@ -254,14 +352,14 @@ static bool slurp_nested_at(InputSource& src, str& text, char open, char close,
 // `}` and a `'` is an ordinary character, as in zsh: "${x:-a{b\}c}".
 // With `rc` (RC_QUOTES) `''` in '…' is kept as `'\''` (rc_quote), but not
 // inside a `$(…)`, whose commands are parsed again under the option.
-static bool slurp_nested(InputSource& src, str& text, char open,
+static bool slurp_nested(LexInput& src, str& text, char open,
                          char close, bool comments, bool dq, bool rc) {
   // Nesting that would run the stack out ends the word, unclosed.
   if (stack_low()) return false;
   return slurp_nested_at(src, text, open, close, comments, dq, rc);
 }
 
-static bool slurp_nested_at(InputSource& src, str& text, char open,
+static bool slurp_nested_at(LexInput& src, str& text, char open,
                             char close, bool comments, bool dq, bool rc) {
   int depth = 1;
   for (int c; (c = src.next_char()) != -1;) {
@@ -286,11 +384,13 @@ static bool slurp_nested_at(InputSource& src, str& text, char open,
       slurp_backquote(src, text);
     } else if (c == '$') {
       int n = src.next_char();
-      if ((n == '(' or n == '{' or n == '[') and (n != open or dq)) {
+      if (n == '(' and not next_is(src, '(')) {
+        text += '(';
+        if (not read_cmdsubst(src, text, true)) return false;
+      } else if ((n == '(' or n == '{' or n == '[') and (n != open or dq)) {
         text += static_cast<char>(n);
-        if (not slurp_nested(src, text, static_cast<char>(n), close_of(n),
-                             n == '(' and not next_is(src, '('), dq and n == '{',
-                             rc and n != '('))
+        if (not slurp_nested(src, text, static_cast<char>(n), close_of(n), false,
+                             dq and n == '{', rc and n != '('))
           return false;
       } else if (n == '\'' and not dq) {
         // $'…', where `\'` doesn't end it.
@@ -315,6 +415,7 @@ static bool slurp_nested_at(InputSource& src, str& text, char open,
   }
   return false;
 }
+
 
 // After a `<` inside a word: reads the rest of a zsh numeric glob `<lo-hi>`
 // (either bound optional) into `text`.  On anything else nothing is
@@ -379,7 +480,11 @@ static bool read_assign_subscript(LexInput& src, str& text) {
       int d = src.next_char();
       if (d == '(') {
         seen += '(';
-        if (not slurp_nested(src, seen, '(', ')')) { c = -1; break; }
+        // (Read after the word so far, which an error names.)
+        str word = text + seen;
+        bool ok = read_cmdsubst(src, word, true);
+        seen = word.substr(text.size());
+        if (not ok) { c = -1; break; }
         continue;
       }
       // Only `${` opens a brace that holds blanks (zsh counts no other).
@@ -471,8 +576,11 @@ str parse_error_near(strv w) {
 // inside a command substitution is followed by its own.
 struct WordError {
   // `case_pattern`: a group the input ends in is an error, as in a case
-  // pattern; elsewhere zsh's pattern code reports it later.
-  WordError(strv text, bool case_pattern) : t(text), groups(case_pattern) {}
+  // pattern; elsewhere zsh's pattern code reports it later.  `whole`: the
+  // word `text` starts, which a `parse error near` names (the rest of the
+  // input after a `$(…)` that doesn't parse: `text` ends at its `$(`).
+  WordError(strv text, bool case_pattern, strv whole = {})
+    : t(text), w(whole.empty() ? text : whole), groups(case_pattern) {}
 
   // The messages; empty when the word ended in no construct (a trailing
   // backslash), or when it nests too deeply to look into.
@@ -488,6 +596,7 @@ struct WordError {
   }
 
   strv        t;
+  strv        w;
   vec<str>    msgs;
   s::size_t   i      = 0;
   s::size_t   wstart = 0;   // where the word being read starts
@@ -498,7 +607,7 @@ protected:
   bool at_end() const noexcept { return i >= t.size(); }
   bool next(char c) const noexcept { return i < t.size() and t[i] == c; }
 
-  str near() const { return parse_error_near(t.substr(wstart)); }
+  str near() const { return parse_error_near(w.substr(wstart)); }
   bool fail(str msg) {
     msgs.push_back(s::move(msg));
     return false;
@@ -537,7 +646,7 @@ protected:
       if (t[eq - 1] == '+') --eq;
       if (auto lb = t.find('['); lb < eq) eq = lb;
       wstart = 0;
-      t = t.substr(0, eq);
+      t = w = t.substr(0, eq);
     } else {
       wstart = last;
     }
@@ -706,6 +815,24 @@ protected:
 
 }  // namespace
 
+void Lexer::note_cmdsubst_error(const ShellError& error, strv text, s::size_t open,
+                                bool failed) {
+  if (mWordError) return;
+  mCmdsubstFailed = failed;
+  mCmdsubstNoted  = true;
+  // What encloses the `$(` is never closed either (zsh's lexer stops):
+  // `unmatched "`, `closing brace expected`, or the word it is in.  (The
+  // text from the `$(` on isn't scanned again: a comment there may hold
+  // its `)`.)
+  str all = error.message;
+  for (auto& m : WordError{text.substr(0, open), false, text}.scan()) {
+    if (not all.empty()) all += '\n';
+    all += m;
+  }
+  int line = mSrc.line() - (mFuncLine >= 0 ? mFuncLine : 0);
+  mWordError = ShellError{ErrorKind::ParseError, s::move(all), line};
+}
+
 void Lexer::note_word_error(strv text) {
   if (mWordError) return;
   vec<str> msgs = WordError{text, (mFlags & LEX_CASEPAT) != 0}.scan();
@@ -834,6 +961,7 @@ LexToken Lexer::newline_token() {
 
 // Records, as a token starts, the aliases it is read from.
 LexToken Lexer::read_token() {
+  ActiveLexer active{this};
   mTokAliases.reset();
   mTokAfterBlank = false;
   // A word the input ends inside: zsh's error for it (note_word_error).
@@ -960,6 +1088,16 @@ LexToken Lexer::read_token_raw() {
           bool math = true;
           for (int depth = 0, c2; (c2 = mSrc.next_char()) != -1;) {
             ahead += static_cast<char>(c2);
+            // A `$(…)` in it is read as a command (`(( x = $(case …) ))`).
+            if (c2 == '$' and next_is(mSrc, '(')) {
+              ahead += static_cast<char>(mSrc.next_char());
+              if (next_is(mSrc, '(')) {
+                ++depth;
+              } else if (not read_cmdsubst(mSrc, ahead, true)) {
+                break;
+              }
+              continue;
+            }
             if (c2 == '(') {
               ++depth;
             } else if (c2 == ')' and depth > 0) {
@@ -1019,6 +1157,7 @@ LexToken Lexer::read_token_raw() {
 }
 
 opt<str> Lexer::read_arith(bool for_parts) {
+  ActiveLexer active{this};
   str text;
   // (`(( 1 )`: the `)` it ended at.  Not counted from a function body.)
   auto at_end = [&](bool close = false) -> opt<str> {
@@ -1038,6 +1177,15 @@ opt<str> Lexer::read_arith(bool for_parts) {
   };
   int depth = 0;
   for (int c; (c = mSrc.next_char()) != -1;) {
+    if (c == '$' and next_is(mSrc, '(')) {
+      // (A `$(…)` is read as zsh's cmd_or_math reads it, its commands
+      // parsed; a `$((` is counted.)
+      text += '$';
+      text += static_cast<char>(mSrc.next_char());
+      if (next_is(mSrc, '(')) ++depth;
+      else if (not read_cmdsubst(mSrc, text, true)) return at_end();
+      continue;
+    }
     if (c == '(') {
       ++depth;
     } else if (c == ')') {
@@ -1064,6 +1212,7 @@ opt<str> Lexer::read_arith(bool for_parts) {
 }
 
 opt<str> Lexer::read_cond_pattern(str prefix) {
+  ActiveLexer active{this};
   bool rc = option(OPT_RCQUOTES);
   int c = mSrc.next_char();
   // Blanks, newlines (as between any parts of a condition), and a
@@ -1115,8 +1264,11 @@ opt<str> Lexer::read_cond_pattern(str prefix) {
       int n = mSrc.next_char();
       if (n == '(' or n == '{') {
         text += static_cast<char>(n);
-        if (not slurp_nested(mSrc, text, static_cast<char>(n), close_of(n),
-                             n == '(' and not next_is(mSrc, '('), false, rc and n != '(')) {
+        bool closed = n == '(' and not next_is(mSrc, '(')
+                    ? read_cmdsubst(mSrc, text, true)
+                    : slurp_nested(mSrc, text, static_cast<char>(n), close_of(n), false, false,
+                                   rc and n != '(');
+        if (not closed) {
           mIncomplete = true;
           break;
         }
@@ -1214,7 +1366,7 @@ LexToken Lexer::read_word(int first_char, str prefix) {
       // of its own, unless more of the word follows (`=(cmd)x`).
       if (text == "=" and c == '(') {
         text += '(';
-        if (not slurp_nested(mSrc, text, '(', ')')) mIncomplete = true;
+        if (not read_cmdsubst(mSrc, text, true)) mIncomplete = true;
         c = mSrc.next_char();
         if (c == -1 or is_word_break(c)) {
           mSrc.unget(c);
@@ -1231,7 +1383,7 @@ LexToken Lexer::read_word(int first_char, str prefix) {
         if (n == '(') {
           text += static_cast<char>(c);
           text += '(';
-          if (not slurp_nested(mSrc, text, '(', ')')) mIncomplete = true;
+          if (not read_cmdsubst(mSrc, text, true)) mIncomplete = true;
           all_digits_so_far = false;
           c = mSrc.next_char();
           continue;
@@ -1292,10 +1444,10 @@ LexToken Lexer::read_word(int first_char, str prefix) {
           if (n == '(' and not in_double) (void)drop_continuation(mSrc);
           // (In (z)'s words, LEX_ACTIVE, comments only with (Z:c:).)
           bool comments = not (mFlags & LEX_ACTIVE) or (mFlags & LEX_SKIPCOMMENTS);
-          if (not slurp_nested(mSrc, text, static_cast<char>(n), close_of(n),
-                               comments and n == '(' and not next_is(mSrc, '('),
-                               in_double and n == '{',
-                               rc and n != '('))
+          bool cmd = n == '(' and not next_is(mSrc, '(');
+          if (cmd ? not read_cmdsubst(mSrc, text, comments)
+                  : not slurp_nested(mSrc, text, static_cast<char>(n), close_of(n), false,
+                                     in_double and n == '{', rc and n != '('))
             mIncomplete = true;
           all_digits_so_far = false;
           c = mSrc.next_char();
@@ -1434,10 +1586,10 @@ LexToken Lexer::read_redir(int first_char) {
       mSrc.unget(n);
       if (not take('-')) take('<');
     } else if (not take('>') and not take('&') and take('(')) {
-      if (not slurp_nested(mSrc, text, '(', ')')) mIncomplete = true;
+      if (not read_cmdsubst(mSrc, text, true)) mIncomplete = true;
     }
   } else if (take('(')) {
-    if (not slurp_nested(mSrc, text, '(', ')')) mIncomplete = true;
+    if (not read_cmdsubst(mSrc, text, true)) mIncomplete = true;
   } else if (take('>')) {
     // `>>(cmd)` is `>` and `>(cmd)`, as zsh's gettok reads it.
     int n = mSrc.next_char();

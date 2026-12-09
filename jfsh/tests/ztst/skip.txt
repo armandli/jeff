@@ -52,21 +52,10 @@ D01prompt.ztst | Equivalence of terminal colour settings (background colour) | s
 D03procsubst.ztst |  Graceful handling of bad substitution in enclosed context | M20: process substitution — error output differs
 D03procsubst.ztst | external command with =(...) on LHS of pipeline cleans up its tempfiles | M20: passes where zsh 5.9 marks the test as failing (f flag)
 D03procsubst.ztst | regression test: race condition with pipe and procsubst | M20: process substitution — error output differs
-D06subscript.ztst | Associative array assignment | M20: subscripts — output differs
-D06subscript.ztst | Associative array keys interpreted as patterns | M20: subscripts — output differs
-D06subscript.ztst | Associative array keys with double quotes | M20: subscripts — output differs
-D06subscript.ztst | More keys with double quotes, used in assignment-expansion | M20: subscripts — output differs
-D06subscript.ztst | Keys with double quotes and the (P) expansion flag | M20: subscripts — output differs
-D06subscript.ztst | Commas inside parentheses do not confuse subscripts | M20: subscripts — exit status differs
 D07multibyte.ztst | POSIX_IDENTIFIERS option | M20: unsupported — identifiers with multibyte letters (`hähä=3`, `$hähä` without POSIX_IDENTIFIERS): command not found, and the shell exits
 D07multibyte.ztst | error handling in Unicode quoting | M20: `$'\u00e9'` after LC_ALL=C gives é where zsh fails with "character not in range" (the $'é' item of the plan)
 D07multibyte.ztst | Invalid characters in pattern matching | M20: patterns — a byte that starts no character (\xcc) matches the character of its code point in a bracket ([\ucc])
 D07multibyte.ztst | Testing incomplete and invalid multibyte character components | M20: unsupported — the [[:INCOMPLETE:]] and [[:INVALID:]] classes
-D08cmdsubst.ztst | Handling of backslash double quote in parenthesised substitutions | M20: command substitution — output differs
-D08cmdsubst.ztst | Parsing of command substitution with unmatched parentheses: case, basic | M20: command substitution — exit status differs
-D08cmdsubst.ztst | Parsing of command substitution with unmatched parentheses: case with quotes | M20: command substitution — output differs
-D08cmdsubst.ztst | Parsing of command substitution with ummatched parentheses: with frills | M20: command substitution — exit status differs
-D08cmdsubst.ztst | Alias expansion needed in parsing substitutions | M20: command substitution — exit status differs
 E02xtrace.ztst | xtrace with and without redirection | M20: xtrace — output differs
 E02xtrace.ztst | Trace output with sourcefile and line number. | M20: xtrace — error output differs
 E02xtrace.ztst | a function that redefines itself preserves tracing | platform: zsh 5.9 fails it on macOS too (the C locale prints 0xE3 raw)

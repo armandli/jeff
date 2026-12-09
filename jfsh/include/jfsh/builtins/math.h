@@ -106,6 +106,9 @@ struct MathOptions {
   bool no_unset           = false;   // NO_UNSET: an unset name is an error
   bool multibyte          = true;    // MULTIBYTE: subscripts count code points
   bool sh_emulation       = false;   // NaN and Inf are names
+  // A subscript's index (zsh's mathevalarg): a character no expression
+  // takes ends it, unread (`$a[2\,3]`, `$a[2@]`), with no error.
+  bool arg                = false;
 };
 
 MathOptions math_options(const OptionState& opts) noexcept;

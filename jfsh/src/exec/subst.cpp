@@ -212,6 +212,25 @@ static s::size_t colon_subscript_end(strv s) {
   return s.size();
 }
 
+// Whether the text of a `$(…)` could hold a `)` that doesn't end it: a
+// `case` word, a `#` starting one (a comment; not `$#` or `${#x}`), or a
+// here-document.
+static bool may_hide_close(strv t) noexcept {
+  auto word_char = [&](s::size_t k) {
+    return k < t.size() and (s::isalnum(static_cast<unsigned char>(t[k])) or t[k] == '_');
+  };
+  auto starts_word = [&](s::size_t k) {
+    return k == 0 or strv(" \t\n;&|(").find(t[k - 1]) != strv::npos;
+  };
+  for (s::size_t k = t.find_first_of("#c<"); k != strv::npos; k = t.find_first_of("#c<", k + 1)) {
+    if (t[k] == '#' ? starts_word(k)
+        : t[k] == '<' ? k + 1 < t.size() and t[k + 1] == '<'
+        : t.substr(k, 4) == "case" and starts_word(k) and not word_char(k + 4))
+      return true;
+  }
+  return false;
+}
+
 // Index of the character that closes the bracket at w[open], skipping
 // quoted text and nested substitutions; npos when it is never closed.
 // `dq`: a ${…} in double quotes, where, as in zsh, a `{` inside does not
@@ -225,7 +244,8 @@ s::size_t find_close(strv w, s::size_t open, bool dq) {
   char c = o == '(' ? ')' : o == '{' ? '}' : ']';
   bool singles = o != '[' and not (dq and o == '{');
   int depth = 1;
-  for (s::size_t i = open + 1; i < w.size(); ++i) {
+  s::size_t i = open + 1;
+  for (; i < w.size(); ++i) {
     char ch = w[i];
     if (ch == '\\') { ++i; continue; }
     if (ch == '$' and i + 1 < w.size() and w[i + 1] == '\'' and singles) {
@@ -239,7 +259,9 @@ s::size_t find_close(strv w, s::size_t open, bool dq) {
       auto e = w.find('\'', i + 1);
       if (e == strv::npos) return e;
       i = e;
-    } else if (ch == '"') {
+    } else if (ch == '"' and o != '[') {
+      // (A subscript's or `$[…]`'s `"` is a character, as zsh's
+      // parse_subscript reads it: `$h["]"]` is $h["] and `"]`.)
       auto e = dquote_end(w, i);
       if (e == strv::npos) return e;
       i = e;
@@ -248,17 +270,31 @@ s::size_t find_close(strv w, s::size_t open, bool dq) {
         if (w[i] == '\\') ++i;
     } else if (ch == '$' and i + 1 < w.size()
                and (w[i + 1] == '(' or w[i + 1] == '{')
-               and (w[i + 1] != o or (dq and o == '{'))) {
+               and (w[i + 1] != o or (dq and o == '{')
+                    or (o == '(' and not (i + 2 < w.size() and w[i + 2] == '(')))) {
       auto e = find_close(w, i + 1, w[i + 1] == '{' and dq and o == '{');
       if (e == strv::npos) return e;
       i = e;
     } else if (ch == o and not (dq and o == '{')) {
       ++depth;
     } else if (ch == c and --depth == 0) {
-      return i;
+      break;
     }
   }
-  return strv::npos;
+  // A `$(…)` (or `<(…)`, `>(…)`, a word's `=(…)`) is parsed, as the lexer
+  // read it, where its text could hold a `)` that doesn't end it (a case
+  // pattern's, a comment's, a here-document's); one that doesn't parse is
+  // read as it nests.
+  if (o == '(' and open > 0 and open + 1 < w.size() and w[open + 1] != '('
+      and (w[open - 1] == '$' or w[open - 1] == '<' or w[open - 1] == '>'
+           or (open == 1 and w[0] == '='))) {
+    strv inner = w.substr(open + 1, i < w.size() ? i - open : strv::npos);
+    if (may_hide_close(inner)) {
+      if (s::size_t e = cmdsubst_close(w.substr(open + 1)); e != strv::npos)
+        return open + 1 + e;
+    }
+  }
+  return i < w.size() ? i : strv::npos;
 }
 
 namespace {
@@ -1188,9 +1224,13 @@ str pad_word(const str& s, s::size_t w, const ParamFlags::Pad& p, bool left, boo
   return left ? rep + once + s : s + once + rep;
 }
 
-// Arith is Heredoc text in which double quotes are removed, as in
-// `$(( "$x" + 1 ))`; a single quote stays and the evaluator rejects it.
-enum class Mode : int { Word, Scalar, Heredoc, Arith };
+// Arith is Heredoc text whose double quotes stay for the evaluator to
+// skip, as in `$(( "$x" + 1 ))`; a single quote stays and it rejects it.
+// Subscript is a subscript's text as zsh's parse_subscript reads it
+// (dquote_parse to a `]`): quotes are characters, a backslash quotes only
+// `$ \ ` [ ] ( ) { }` (and `"` in double quotes), and the text's own
+// characters stay pattern characters (lit is false) for a search's pattern.
+enum class Mode : int { Word, Scalar, Heredoc, Arith, Subscript };
 
 // zsh's special parameters as ${(t)…} shows them in a fresh shell.
 struct SpecialType {
@@ -1335,6 +1375,9 @@ struct Scan {
   bool brace_dq : 1 = false;
   // An operand of a word that stays one word: SH_WORD_SPLIT is off.
   bool no_shwordsplit : 1 = false;
+  // The subscripts of the ${…} being expanded are in double quotes (zsh's
+  // SCANPM_DQUOTED): a `\"` in them is a `"`.
+  bool sub_dq : 1 = false;
   // An operand of ${=x:-…}: its expansions split even without SH_WORD_SPLIT.
   bool force_split : 1 = false;
   // The `=` operand of a result that will be split: no ${=…} splitting.
@@ -1447,23 +1490,30 @@ struct Scan {
         s::size_t eq = w.substr(0, e).find('=', i);
         if (eq != strv::npos and eq > 0) mode = Mode::Scalar;
       }
-      if (mode == Mode::Heredoc or mode == Mode::Arith) {
-        if (mode == Mode::Arith and c == '"') { dq = not dq; ++i; continue; }
+      if (mode == Mode::Heredoc or mode == Mode::Arith or mode == Mode::Subscript) {
+        // In arithmetic a `"` is a character (zsh's dquote_parse), one the
+        // math lexer skips; `\"` keeps its backslash.
+        bool sub = mode == Mode::Subscript;
         if (c == '\\' and i + 1 < w.size()
             and (strv("$`\\\n").find(w[i + 1]) != strv::npos
-                 or (dq and w[i + 1] == '"'))) {
-          if (w[i + 1] != '\n') put(w[i + 1], true);
+                 or (dq and w[i + 1] == '"')
+                 or (sub and strv("[](){}").find(w[i + 1]) != strv::npos))) {
+          // (In a subscript a backslash it gives is one for a search's
+          // pattern to read again, as zsh's getarg reads the text twice.)
+          char e = w[i + 1];
+          if (e != '\n') put(e, not sub or strv("[](){}").find(e) != strv::npos);
           i += 2;
           continue;
         }
         if (c == '$' or c == '`') {
-          if (auto r = substitution(w, i, true); not r) return cut(r);
+          // (A subscript's values are pattern text where glob_values says.)
+          if (auto r = substitution(w, i, not sub); not r) return cut(r);
           // After a failed autoload the rest of the word is dropped (zsh's
           // stringsubst stops at errflag).
           if (ctx().lookup_failing()) return {};
           continue;
         }
-        put(c, true);
+        put(c, not sub);
         ++i;
         continue;
       }
@@ -1858,7 +1908,9 @@ struct Scan {
       else if (c == ')' or c == ']') --depth;
       else if (c == ',' and depth == 0) { text->resize(k); break; }
     }
-    auto v = math_eval(*text, ctx().params, math_options(ctx()), &ctx().modules.math_funcs());
+    MathOptions mo = math_options(ctx());
+    mo.arg = true;
+    auto v = math_eval(*text, ctx().params, mo, &ctx().modules.math_funcs());
     if (not v) return s::unexpected(v.error());
     return v->as_int();
   }
@@ -2611,7 +2663,7 @@ struct Scan {
     strv sub = t.substr(i + 1, e - i - 1);
     // Subscript flags ((I)pat, (r)pat …) search the whole table.
     if (sub == "@" or sub == "*" or is_subscript_flags(sub)) return s::nullopt;
-    auto key = expand_scalar(sub, Mode::Scalar);
+    auto key = subscript_key(sub);
     if (not key) return Result<Value>(s::unexpected(key.error()));
     auto got = p->get().handlers->get_elem(*key);
     Value v;
@@ -2712,7 +2764,7 @@ struct Scan {
     Value v;
     bool key_only = fl.keys and not fl.values;
     if (hash) {
-      auto key = expand_scalar(sub, Mode::Scalar);
+      auto key = subscript_key(sub);
       if (not key) return Result<Value>(s::unexpected(key.error()));
       // Expanding the key may have changed the table: look again.
       auto q = ctx().params.lookup(name);
@@ -2826,6 +2878,13 @@ struct Scan {
     return {};
   }
 
+  // A backslash before a bracket at sub[k]: zsh's getarg counts no
+  // bracket quoted so, and an escaped comma as one (`$a[2\,3]`).
+  static bool escaped_bracket(strv sub, s::size_t k) noexcept {
+    return sub[k] == '\\' and k + 1 < sub.size()
+           and strv("()[]{}").find(sub[k + 1]) != strv::npos;
+  }
+
   Result<void> apply_subscript(Value& v, strv sub, strv name,
                                bool& all, bool keys = false, bool values = false,
                                bool no_flags = false) {
@@ -2840,7 +2899,7 @@ struct Scan {
     auto top_comma = [&] {
       int depth = 0;
       for (s::size_t k = 0; k < sub.size(); ++k) {
-        if (sub[k] == '\\') { ++k; continue; }
+        if (escaped_bracket(sub, k)) { ++k; continue; }
         if (sub[k] == '(' or sub[k] == '[') ++depth;
         else if ((sub[k] == ')' or sub[k] == ']') and depth > 0) --depth;
         else if (sub[k] == ',' and depth == 0) return true;
@@ -2856,7 +2915,7 @@ struct Scan {
     }
     // Associative arrays are indexed by key.
     if (auto p = ctx().params.lookup(name); p and p->get().is_hash()) {
-      auto key = expand_scalar(sub, Mode::Scalar);
+      auto key = subscript_key(sub);
       if (not key) return s::unexpected(key.error());
       auto q = ctx().params.lookup(name);
       static const umap<str, str> NO_HASH;
@@ -2869,7 +2928,7 @@ struct Scan {
     s::size_t comma = strv::npos;
     int depth = 0;
     for (s::size_t k = 0; k < sub.size(); ++k) {
-      if (sub[k] == '\\') { ++k; continue; }
+      if (escaped_bracket(sub, k)) { ++k; continue; }
       if (sub[k] == '(' or sub[k] == '[') ++depth;
       else if (sub[k] == ')' or sub[k] == ']') --depth;
       else if (sub[k] == ',' and depth == 0) { comma = k; break; }
@@ -2961,15 +3020,29 @@ struct Scan {
   // a scalar.
   // `keys`: the (k) flag, under which an association's (r) and (R) give
   // the keys of the values they find.
+  // A key: the subscript's text expanded, which in double quotes first
+  // loses the backslash of each `\"`, nested substitutions' too (zsh's
+  // getarg removes the Bnulls parse_subscript made before expanding it).
+  Result<str> subscript_key(strv sub) {
+    if (not sub_dq or sub.find("\\\"") == strv::npos) return expand_scalar(sub, Mode::Subscript);
+    str t;
+    for (s::size_t k = 0; k < sub.size(); ++k) {
+      if (sub[k] == '\\' and k + 1 < sub.size() and sub[++k] != '"') t += '\\';
+      t += sub[k];
+    }
+    return expand_scalar(t, Mode::Subscript);
+  }
+
   // A search subscript's text, and the pattern it is: parameter values in
-  // it are pattern characters unless quoted, unlike in ${x#$p}.  zsh's
-  // getarg reads the text a second time (parsestr), so a backslash that
-  // quoting left in it quotes the next character of the pattern: `\\\\?`
-  // is `\\?`.
+  // it are pattern characters unless quoted, unlike in ${x#$p}.  As zsh's
+  // getarg tokenizes the text (zshtokenize), a backslash left in it quotes
+  // a pattern character after it and is itself one otherwise: `\*` is
+  // `*`, `\"` a backslash and `"`.
   Result<s::pair<str, str>> subscript_pattern(strv expr) {
-    Scan sub{ex, Mode::Scalar};
+    Scan sub{ex, Mode::Subscript};
     sub.glob_values = true;
     if (auto r = sub.scan(expr); not r) return s::unexpected(r.error());
+    static constexpr strv TOKENIZED = "\\<()|>^#~[]*?=-!";
     str text, pat_text;
     for (s::size_t k = 0; k < sub.fields.size(); ++k) {
       if (k) { text += ' '; pat_text += ' '; }
@@ -2977,12 +3050,14 @@ struct Scan {
       text += f.text;
       for (s::size_t c = 0; c < f.text.size(); ++c) {
         char ch = f.text[c];
-        if (f.lit[c] and ch == '\\' and c + 1 < f.text.size()) {
+        if (f.lit[c]) {
+          if (ch == '\\' or QUOTED_PATTERN_CHARS.find(ch) != strv::npos) pat_text += '\\';
+        } else if (ch == '\\') {
+          bool quotes = c + 1 < f.text.size() and not f.lit[c + 1]
+                        and TOKENIZED.find(f.text[c + 1]) != strv::npos;
           pat_text += '\\';
-          pat_text += f.text[++c];
-          continue;
+          if (quotes) ch = f.text[++c];
         }
-        if (f.lit[c] and QUOTED_PATTERN_CHARS.find(ch) != strv::npos) pat_text += '\\';
         pat_text += ch;
       }
     }
@@ -4622,20 +4697,15 @@ struct Scan {
 
   // The text ${${(P)n}…} goes on with for n's value, as zsh's paramsubst
   // reads it after the name.  The value is data, not code (zsh's is
-  // untokenized): in its subscripts quotes and backslashes are text
-  // (`h["k"]` is the key `"k"`), but for a `\]`, which zsh's getindex
-  // skips; after them its `$`, backquotes, quotes, backslashes and `}` are
-  // text too, and its pattern characters stay active.  (A `$` or backquote
-  // in a subscript never gets here: code_in_subscript().)
-  // `op`: where the name and its subscripts end in `ref`; `keyed`: the
-  // name is an association's, its first subscript a key.  Any other index
-  // without flags is math, which zsh reads with its double quotes
-  // removed: those stay quotes.
-  static str name_as_text(strv ref, s::size_t op, bool keyed) {
+  // untokenized): in its subscripts quotes are text, as in any subscript,
+  // and so are backslashes (`h["k"]` is the key `"k"`), but for a `\]`,
+  // which zsh's getindex skips; after them its `$`, backquotes, quotes,
+  // backslashes and `}` are text too, and its pattern characters stay
+  // active.  (A `$` or backquote in a subscript never gets here:
+  // code_in_subscript().)
+  // `op`: where the name and its subscripts end in `ref`.
+  static str name_as_text(strv ref, s::size_t op) {
     str out;
-    int depth = 0;
-    int subscripts = 0;
-    bool numeric = false;   // in an index that is math
     for (s::size_t k = 0; k < ref.size(); ++k) {
       char c = ref[k];
       bool in_name = k < op;
@@ -4644,14 +4714,7 @@ struct Scan {
         ++k;
         continue;
       }
-      if (in_name and c == '[' and depth++ == 0)
-        numeric = not (keyed and subscripts++ == 0)
-              and not (k + 1 < ref.size() and ref[k + 1] == '(');
-      else if (in_name and c == ']' and depth > 0)
-        --depth;
-      bool text = c == '\\' or c == '\'' or (c == '"' and not (numeric and depth > 0))
-               or (not in_name and (c == '$' or c == '`' or c == '}'));
-      if (text) out += '\\';
+      if (c == '\\' or (not in_name and strv("'\"$`}").find(c) != strv::npos)) out += '\\';
       out += c;
     }
     return out;
@@ -4724,10 +4787,7 @@ struct Scan {
       name_ended = op < ref.size();
       strv kept = absent ? strv(ref).substr(op) : strv(ref);
       if (ended) kept = absent ? strv{} : strv(ref).substr(0, op);
-      bool keyed = false;
-      if (not absent)
-        if (auto p = ctx().params.lookup(ref.substr(0, k))) keyed = p->get().is_hash();
-      str text = name_as_text(kept, absent ? 0 : op, keyed);
+      str text = name_as_text(kept, absent ? 0 : op);
       name_end = i + text.size();
       rebuilt = str(t.substr(0, i)) + text + str(ended ? strv{} : outer_rest);
       t = rebuilt;
@@ -4808,6 +4868,7 @@ struct Scan {
 
   Result<ParamResult> param_value_at(strv t, bool dq, bool single) {
     ParamResult res;
+    sub_dq = dq;
     // Asked for a name; nested ${…} inside give values again.
     bool name_mode = s::exchange(param_name, false);
     bool nested_split = s::exchange(split_unquoted, false);
@@ -5282,7 +5343,7 @@ struct Scan {
                       if (not subscript_text.empty()) {
                         // ${h[key]:=word}: that element.
                         strv inside = subscript_text.substr(1, subscript_text.size() - 2);
-                        auto key = expand_scalar(inside, Mode::Scalar);
+                        auto key = subscript_key(inside);
                         if (not key) return s::unexpected(key.error());
                         Assignment as;
                         as.name = name;
@@ -6613,7 +6674,8 @@ struct Scan {
              or (command and (assign or starts or target or redir_target));
       // (z) has no comments: one the lexer dropped from a word (`$(a # b)`,
       // `local a=(1 # x)`) stays.
-      if (raw.find("$(") != strv::npos and not substs_parse(raw, lex_opts, comments)) {
+      if (not array and raw.find("$(") != strv::npos
+          and not substs_parse(raw, lex_opts, comments)) {
         // From the error on, the rest is one word.
         auto at = static_cast<s::size_t>(raw.data() - s.data());
         out.emplace_back(s.substr(at));
@@ -6626,7 +6688,7 @@ struct Scan {
       }
       out.push_back(w.substr(0, k + 2));
       auto at = static_cast<s::size_t>(raw.data() - s.data());
-      s::size_t end = array_words(s, at + k + 2, out);
+      s::size_t end = array_words(s, at + k + 2, out, lex_opts, comments);
       return {s.substr(at, end - at), end, command};
     }
   }
@@ -6734,8 +6796,11 @@ struct Scan {
   // (`;`) and at the `;` `|` `&` `<` `>` operators, outside quotes,
   // substitutions and parentheses.  A `#` is a plain character, a
   // backslash-newline is dropped, and an unclosed quote or substitution
-  // runs to the end.  Returns where the `)` ends (the end of s if none).
-  static s::size_t array_words(strv s, s::size_t i, vec<str>& out) {
+  // runs to the end, as does an element from a `$(…)` that doesn't parse
+  // on (`a=(1 $(|||) 2) b` gives `a=(`, `1` and `$(|||) 2) b`).  Returns
+  // where the `)` ends (the end of s if none).
+  static s::size_t array_words(strv s, s::size_t i, vec<str>& out,
+                               const OptionState* lex_opts, bool comments) {
     str cur;
     int depth = 0;
     bool command = false;   // after a newline or an operator
@@ -6763,6 +6828,12 @@ struct Scan {
         if (e >= s.size()) e = strv::npos;
       } else if (c == '$' and strv("({[").find(n) != strv::npos and n != '\0') {
         e = find_close(s, i + 1);
+        if (n == '(' and not substs_parse(s.substr(i, e == strv::npos ? e : e - i + 1),
+                                          lex_opts, comments)) {
+          cur += s.substr(i);
+          flush();
+          return s.size();
+        }
       } else {
         quoted = false;
       }
@@ -6814,7 +6885,7 @@ struct Scan {
         // own (`a=(b\nc=(d e) f)`); elsewhere it is a word with parentheses.
         cur += c;
         flush();
-        i = array_words(s, i + 1, out) - 1;
+        i = array_words(s, i + 1, out, lex_opts, comments) - 1;
         continue;
       }
       if (c == '(') ++depth;
@@ -7998,6 +8069,12 @@ Result<str> Expander::heredoc(strv body) {
     out += scan.fields[k].text;
   }
   return out;
+}
+
+Result<str> Expander::subscript(strv text) {
+  if (text.find_first_of("$`\\") == strv::npos) return str(text);
+  Scan scan{*this, Mode::Heredoc};
+  return scan.expand_scalar(text, Mode::Subscript);
 }
 
 Result<s::int64_t> Expander::arith(strv expr) {

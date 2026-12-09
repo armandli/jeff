@@ -271,10 +271,18 @@ static int typeset_one_param(strv cmd, strv arg, const TypesetAttrs& attrs,
     if (array) {
       a = *array;
     } else {
-      a.name      = s::move(base);
-      a.subscript = name.substr(lb + 1, name.size() - lb - 2);
-      // typeset reads its (expanded) argument as written.
-      (void)note_written_subscript(a, *a.subscript);
+      a.name = s::move(base);
+      // The subscript is expanded again, as zsh's getarg does (`typeset
+      // 'h[$k]'=v` is $k's key); flags stay as written.
+      strv sub = strv(name).substr(lb + 1, name.size() - lb - 2);
+      s::size_t flags_len = note_written_subscript(a, sub);
+      auto key = Expander(*ctx.executor, ctx).subscript(sub.substr(flags_len));
+      if (not key) {
+        zwarn(key.error().message);
+        ctx.aborting = ctx.abort_line = true;
+        return 1;
+      }
+      a.subscript = str(sub.substr(0, flags_len)) + s::move(*key);
       a.value     = s::move(value);
     }
     auto target = ctx.params.lookup(a.name);

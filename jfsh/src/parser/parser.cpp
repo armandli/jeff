@@ -81,6 +81,78 @@ Result<ProgRef> Parser::parse() {
   return prog;
 }
 
+Lexer::Cmdsubst Parser::parse_cmdsubst() {
+  auto prog = s::make_shared<CompiledProgram>();
+  mProg = prog.get();
+  bool listed = par_list();
+  bool ok = listed and at(TokType::TK_RPAREN) and not mLex.word_error() and not mTooLarge;
+  mProg = nullptr;
+  mPendingHeredocs.clear();
+  if (ok) return Lexer::Cmdsubst::PARSED;
+  // One nested in it that doesn't parse took the rest of the input, or
+  // the input ended: the error of a command the input ended in (`parse
+  // error near `in'`) or of a word (`unmatched "`), or of the nested one,
+  // but for naming its word, which only the outermost does.
+  bool failed = mLex.cmdsubst_failed();
+  if (failed or mIncomplete or mLex.incomplete() or mLex.peek().is_eof()) {
+    if (mLex.cmdsubst_noted()) {
+      mError = *mLex.word_error();
+      auto nl = mError.message.rfind('\n');
+      s::size_t from = nl == str::npos ? 0 : nl + 1;
+      if (strv(mError.message).substr(from).starts_with("parse error near"))
+        mError.message.resize(nl == str::npos ? 0 : nl);
+    } else if (listed or mError.message.empty()) {
+      mError = mLex.word_error() ? *mLex.word_error() : ShellError{};
+    }
+    return failed ? Lexer::Cmdsubst::BAD : Lexer::Cmdsubst::ENDED;
+  }
+  if (mError.message.empty()) error_near(mLex.peek());
+  return Lexer::Cmdsubst::BAD;
+}
+
+namespace {
+
+Lexer::Cmdsubst parse_cmdsubst(const Lexer& outer, InputSource& src, bool comments,
+                               str& unread, ShellError& error) {
+  Lexer lex{src};
+  lex.set_options(outer.options());
+  lex.set_alias_expansion(outer.alias_expansion());
+  if (comments) lex.push_state(LEX_SKIPCOMMENTS);
+  Parser parser{lex};
+  parser.set_aliases(outer.aliases());
+  auto r = parser.parse_cmdsubst();
+  unread = lex.take_unread();
+  if (r != Lexer::Cmdsubst::PARSED) error = parser.error();
+  return r;
+}
+
+// Installed for every lexer, so that it reads a `$(…)` as zsh does.
+const bool CMDSUBST_PARSER_SET = (Lexer::set_cmdsubst_parser(&parse_cmdsubst), true);
+
+}  // namespace
+
+s::size_t cmdsubst_close(strv text) {
+  // The same text is looked at again each time its word is expanded (a
+  // loop's): the last few answers are kept.
+  struct Known {
+    str       text;
+    s::size_t close;
+  };
+  static constexpr s::size_t KEPT = 8;
+  thread_local vec<Known> known;
+  thread_local s::size_t next = 0;
+  for (const auto& k : known)
+    if (k.text == text) return k.close;
+  StringInputSource in{str(text)};
+  Lexer lex{in};
+  lex.push_state(LEX_SKIPCOMMENTS);
+  Parser parser{lex};
+  s::size_t close = parser.parse_cmdsubst() == Lexer::Cmdsubst::PARSED ? lex.pos() - 1 : strv::npos;
+  if (known.size() < KEPT) known.push_back({str(text), close});
+  else known[next++ % KEPT] = {str(text), close};
+  return close;
+}
+
 Result<ProgRef> Parser::parse_line() {
   auto prog = s::make_shared<CompiledProgram>();
   mProg  = prog.get();
@@ -331,7 +403,7 @@ static s::size_t unquoted_paren(strv w) {
 }
 
 bool Parser::error_near(const LexToken& tok) {
-  mIncomplete = tok.is_eof();
+  mIncomplete = tok.is_eof() and not mLex.cmdsubst_failed();
   // The input ended inside a word: the lexer's error for it.
   if (tok.is_eof() and mLex.word_error()) {
     mError = *mLex.word_error();
@@ -362,6 +434,7 @@ bool Parser::error_near(const LexToken& tok) {
 bool Parser::par_list() {
   // `then; cmd`, `do; done`: separators may start a list.
   while (eat(TokType::TK_NEWLINE) or eat(TokType::TK_SEMI)) {}
+  while (expand_alias(true)) {}
   if (at_list_terminator()) return true;
   // A list that is only a null command is an empty one.
   bool ok = par_list1();
@@ -425,6 +498,8 @@ bool Parser::par_list1() {
         return true;
       }
       while (eat(TokType::TK_NEWLINE) or eat(TokType::TK_SEMI)) {}
+      // In command position an alias may make the closing word (`}`, `fi`).
+      while (expand_alias(true)) {}
       more = not at_list_terminator();
     }
     if (not more) flags |= WC_LIST_END;
@@ -530,7 +605,16 @@ bool Parser::par_sublist() {
     if ((flags & WC_SUBLIST_TYPE) == WC_SUBLIST_END) return true;
     prev = head;
     mLex.consume();
-    skip_newlines();
+    // zsh's par_sublist skips separators after `&&` and `||` (`false && ;
+    // echo b` is `false && echo b`), and the end of the list there leaves
+    // the rest out (`(echo a &&)`, `$(true ||)`); at the end of the input
+    // more may come.
+    while (eat(TokType::TK_NEWLINE) or eat(TokType::TK_SEMI)) {}
+    while (expand_alias(true)) {}
+    if (at_list_terminator() and not (at(TokType::TK_EOF) and (mFlags & PARSE_MORE))) {
+      patch(head, make_wc_sublist((flags & ~WC_SUBLIST_TYPE) | WC_SUBLIST_END, skip));
+      return true;
+    }
   }
 }
 
@@ -846,6 +930,18 @@ void Parser::split_array_span(strv text, s::size_t open) {
   spans->emplace_back(end - 1, end);
 }
 
+// At a `$(` in `text` (not `$((`): moves `i` to the `)` that ends it, its
+// commands parsed as the lexer read them (a case pattern's `;;` and `)`
+// are inside), and says so.
+static bool skip_cmdsubst(strv text, s::size_t& i) {
+  if (text[i] != '$' or i + 2 >= text.size() or text[i + 1] != '(' or text[i + 2] == '(')
+    return false;
+  s::size_t e = cmdsubst_close(text.substr(i + 2));
+  if (e == strv::npos) return false;
+  i += 2 + e;
+  return true;
+}
+
 // The same for `for (( a; b; c ))`, which read_arith took as one span:
 // zsh's lexer has `((`, each expression from its first non-blank up to its
 // `;`, each `;`, and the last expression with the `))` after it.
@@ -860,6 +956,7 @@ void Parser::split_for_cond_span(strv text) {
   s::size_t start = 0;
   int depth = 0;
   for (s::size_t i = 0; i <= text.size(); ++i) {
+    if (i < text.size() and skip_cmdsubst(text, i)) continue;
     char c = i < text.size() ? text[i] : ';';
     if (c == '(') ++depth;
     else if (c == ')') --depth;
@@ -1279,6 +1376,7 @@ static bool split_for_cond(strv text, vec<str>& out) {
   int depth = 0;
   s::size_t start = 0;
   for (s::size_t i = 0; i < text.size(); ++i) {
+    if (skip_cmdsubst(text, i)) continue;
     if (text[i] == '(') ++depth;
     else if (text[i] == ')') --depth;
     else if (text[i] == ';' and depth == 0) {

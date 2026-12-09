@@ -436,9 +436,9 @@ static Result<void> expand_subscript(Expander& ex, Assignment& a) {
     if (parens != 0)
       return s::unexpected(ShellError{ErrorKind::ExecError, "not an identifier: " + a.name});
     // Flags as written stay as written (no quote removal in a separator,
-    // `(pws:\t:)`); the rest is expanded.
+    // `(pws:\t:)`); the rest is expanded, its quotes kept (zsh's getarg).
     s::size_t flags_len = note_written_subscript(a, raw);
-    auto sub = ex.scalar(raw.substr(flags_len));
+    auto sub = ex.subscript(raw.substr(flags_len));
     if (not sub) return s::unexpected(sub.error());
     a.subscript = str(raw.substr(0, flags_len)) + s::move(*sub);
     a.name.resize(lb);
@@ -5059,8 +5059,9 @@ static Result<void> assign_element(ExecContext& ctx, const Assignment& a) {
     if (not plain and not f.kind and f.rest.find_first_not_of(" \t\n") == strv::npos)
       return s::unexpected(ShellError{ErrorKind::ExecError, "bad math expression: empty string"});
     if (plain or not (f.kind or f.words)) {
-      auto n = math_eval(plain ? strv(key) : f.rest, ctx.params, math_options(ctx),
-                         &ctx.modules.math_funcs());
+      MathOptions mo = math_options(ctx);
+      mo.arg = true;
+      auto n = math_eval(plain ? strv(key) : f.rest, ctx.params, mo, &ctx.modules.math_funcs());
       if (not n) return s::unexpected(n.error());
       // A setter in it that failed ($UID's) ended the line already.
       if (ctx.lookup_failing()) return {};
@@ -5087,8 +5088,10 @@ static Result<void> assign_element(ExecContext& ctx, const Assignment& a) {
         p and p->get().is_declared() and not p->get().is_array())
       return s::unexpected(ShellError{ErrorKind::ExecError,
           a.name + ": attempt to assign array value to non-array"});
+  MathOptions mo = math_options(ctx);
+  mo.arg = true;
   auto math = [&](strv text) -> Result<s::int64_t> {
-    auto n = math_eval(text, ctx.params, math_options(ctx), &ctx.modules.math_funcs());
+    auto n = math_eval(text, ctx.params, mo, &ctx.modules.math_funcs());
     if (not n) return s::unexpected(n.error());
     return n->as_int();
   };
