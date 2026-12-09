@@ -901,7 +901,19 @@ int Executor::exec_simple_command(vec<str>&         args,
   if (command_p and not args.empty() and args[0].find('/') == str::npos) {
     vec<str> dirs{"/usr/bin", "/bin", "/usr/sbin", "/sbin"};
     auto path = search_path(args[0], dirs, nullptr);
+    if (not path and not replace) {
+      // Not even a builtin: the child says so, after the redirections,
+      // or runs command_not_found_handler (zsh's execute()).
+      if (not finish_typeset(STDERR_FILENO)) return typeset_failed;
+      return run_external(args, assigns, redirs, flags, child_trace, &path);
+    }
     if (not path) {
+      // `exec command -p name`: the handler runs in the shell, which
+      // exits with its status (as exec_replace).
+      if (auto rc = run_not_found_handler(args, path.error())) {
+        s::fflush(nullptr);
+        ::_exit(*rc & 0xff);
+      }
       zwarn(path.error().message);
       return path.error().kind == ErrorKind::PermissionDenied ? 126 : 127;
     }
@@ -2800,11 +2812,17 @@ int Executor::exec_funcdef(ExecState& es, WordCode head) {
   // The line the definition starts on is line 0 of the body's $LINENO.
   s::uint32_t def_line = es.pc > 0 and es.pc - 1 < es.prog->line_map.size()
                        ? es.prog->line_map[es.pc - 1] : 0;
+  // In an eval its lines count from the eval's (execfuncdef's
+  // funcstack->flineno + lineno).
+  s::uint32_t eval_line =
+      not mCtx.funcstack.empty() and mCtx.funcstack.back().kind == ExecContext::Frame::Eval
+      ? mCtx.funcstack.back().fline : 0;
   if (wc_cmd_type(head) == WC_FUNCDEF_ANON) {
     s::size_t begin = es.pc;
     es.pc = body_end(*es.prog, begin);
     ProgRef body = extract_body(*es.prog, begin, es.pc);
     body->line_base = def_line;
+    body->eval_line = eval_line;
     body->sticky    = mCtx.sticky;
     auto raw = fetch_words(es);
     es.pc = end;
@@ -2845,6 +2863,7 @@ int Executor::exec_funcdef(ExecState& es, WordCode head) {
   }
   ProgRef body = extract_body(*es.prog, es.pc, end);
   body->line_base = def_line;
+  body->eval_line = eval_line;
   body->sticky    = mCtx.sticky;   // zsh's shfunc_set_sticky
   body->keeps_patterns = true;
   body->redir_body = (wc_cmd_type(head) & WC_FUNCDEF_REDIRS) != 0;
@@ -5447,7 +5466,8 @@ static constexpr long DEFAULT_FUNC_NEST = 700;
 
 int Executor::call_function(const ProgRef& body,
                             vec<str>& args,
-                            bool* returned) {
+                            bool* returned,
+                            const str* argzero) {
   // $FUNCNEST is an integer parameter in zsh: its text is evaluated
   // (`FUNCNEST=abc` is 0).
   s::int64_t limit = DEFAULT_FUNC_NEST;
@@ -5459,17 +5479,32 @@ int Executor::call_function(const ProgRef& body,
       limit = *n;
     }
   }
-  // As zsh's zerr, this ends the command line.
+  // As zsh's zerr, this ends the command line.  It is named by the
+  // function, at the caller's line: doshfunc has set scriptname, but for
+  // an autoload still to be loaded (PM_UNDEFINED), where only $0 is the
+  // function's under FUNCTION_ARGZERO (which names it in a script,
+  // outside functions).
   if (limit >= 0 and mCtx.func_depth >= limit) {
+    opt<ScriptNameScope> named;
+    opt<str> saved_arg0;
+    if (not body->fresh_autoload and not body->run_after) named.emplace(mCtx, args[0]);
+    else if (mCtx.opts.get(OPT_FUNCTIONARGZERO)) saved_arg0 = s::exchange(mCtx.arg0, args[0]);
     zwarnf("maximum nested function level reached; increase FUNCNEST?");
+    if (saved_arg0) mCtx.arg0 = s::move(*saved_arg0);
     mCtx.aborting = mCtx.abort_line = true;
     return 1;
   }
 
+  // Where it is from: the file it was defined or loaded from; an
+  // anonymous function is from the file being read (zsh's shf->filename
+  // is the scriptfilename then); a ksh-style autoload's file, run as its
+  // body, from none (the stub has no filename yet).
   str file;
   if (auto f = mCtx.function_files.find(args[0]); f != mCtx.function_files.end()) file = f->second;
+  else if (not body->run_after) file = mCtx.source_name.empty() ? mCtx.arg0 : mCtx.source_name;
   opt<FuncFrame> frame;
-  frame.emplace(mCtx, args[0], FuncFrame::Frame::Function, s::move(file), body->line_base);
+  frame.emplace(mCtx, args[0], FuncFrame::Frame::Function, s::move(file),
+                body->line_base + body->eval_line);
   opt<EvalContextScope> context;
   context.emplace(mCtx, "shfunc");
   auto saved_positional = s::exchange(
@@ -5510,7 +5545,7 @@ int Executor::call_function(const ProgRef& body,
     s::uint8_t  saved;
     ~TraceScope() { current = saved; }
   } trace_scope{mFuncTrace, s::exchange(mFuncTrace, trace)};
-  if (mCtx.opts.get(OPT_FUNCTIONARGZERO)) mCtx.arg0 = args[0];
+  if (mCtx.opts.get(OPT_FUNCTIONARGZERO)) mCtx.arg0 = argzero ? *argzero : args[0];
   // Outside a trap, an EXIT trap set before the call is put away for it.
   bool in_trap = mTrapDepth > 0;
   bool hid_exit_fn = not in_trap
@@ -5526,12 +5561,20 @@ int Executor::call_function(const ProgRef& body,
   // An empty body runs no commands.
   if (not body->empty() and wc_code(body->prog[0]) != WC_END) ++mCtx.code_runs;
   // An autoload's first run is zsh's loadautofunc (a file in ksh style,
-  // run as the body, its evalautofunc).
+  // run as the body, its evalautofunc).  A zsh-style one's is read as from
+  // its file: what it defines is from there (zsh's execautofn_basic sets
+  // scriptfilename).
   opt<EvalContextScope> load_context;
-  if (body->run_after)                               load_context.emplace(mCtx, "evalautofunc");
-  else if (s::exchange(body->fresh_autoload, false)) load_context.emplace(mCtx, "loadautofunc");
+  opt<str> saved_source;
+  if (body->run_after) {
+    load_context.emplace(mCtx, "evalautofunc");
+  } else if (s::exchange(body->fresh_autoload, false)) {
+    load_context.emplace(mCtx, "loadautofunc");
+    saved_source = s::exchange(mCtx.source_name, mCtx.funcstack.back().file);
+  }
   int rc = exec(*body);
   load_context.reset();
+  if (saved_source) mCtx.source_name = s::move(*saved_source);
   // A ksh-style autoload body, as zsh's execautofn: the file has run in
   // this frame; the function it defined runs next, in it too, unless the
   // file returned or the line is ending.  A file that didn't define it
@@ -5542,6 +5585,11 @@ int Executor::call_function(const ProgRef& body,
       mCtx.autoloads.erase(args[0]);
       if (not mCtx.returning and not interrupted() and not mCtx.exiting) {
         ProgRef next = f->second;
+        // Its frame is from where that function was defined (zsh's
+        // execautofn_basic: a frame without a filename gets its file).
+        if (auto d = mCtx.function_files.find(args[0]); d != mCtx.function_files.end()
+            and mCtx.funcstack.back().file.empty())
+          mCtx.funcstack.back().file = d->second;
         EvalContextScope loaded{mCtx, "loadautofunc"};
         rc = exec(*next);
       }
@@ -5840,11 +5888,13 @@ int Executor::run_external(const vec<str>& args,
                            const vec<Assignment>&  assigns,
                            const vec<Redirection>& redirs,
                            ExecFlags flags,
-                           const str* traced) {
+                           const str* traced,
+                           const Result<str>* lookup) {
   // The shell looks the command up (and hashes it) in its own $PATH; with
   // a PATH= in front the child searches that one instead.
-  opt<Result<str>> found = find_command(args[0]);
-  if (assigns_path(assigns)) found.reset();
+  // (It is hashed even then.)
+  opt<Result<str>> found = lookup ? *lookup : find_command(args[0]);
+  if (not lookup and assigns_path(assigns)) found.reset();
 
   // Builtins write through stdio; flush so their output precedes the child's.
   s::fflush(nullptr);
@@ -5966,12 +6016,29 @@ void Executor::exec_external_child(const vec<str>&         args,
   }
   if (not found) found = find_command(args[0]);
   if (not *found) {
+    // Its status is the command's (zsh's _realexit: no EXIT trap).
+    if (auto rc = run_not_found_handler(args, found->error())) {
+      s::fflush(nullptr);
+      _exit(*rc & 0xff);
+    }
     zwarn(found->error().message);
     _exit(found->error().kind == ErrorKind::PermissionDenied ? 126 : 127);
   }
   vec<str> env = mCtx.params.make_envp();
   put_underscore(env, **found);
   _exit(exec_program(**found, args, env, args[0]));
+}
+
+opt<int> Executor::run_not_found_handler(const vec<str>& args, const ShellError& error) {
+  if (error.kind != ErrorKind::FileNotFound or args[0].find('/') != str::npos
+      or mCtx.disabled_functions.contains("command_not_found_handler"))
+    return s::nullopt;
+  ProgRef handler = trap_function("command_not_found_handler");
+  if (not handler) return s::nullopt;
+  vec<str> argv{"command_not_found_handler"};
+  argv.insert(argv.end(), args.begin(), args.end());
+  int rc = call_function(handler, argv, nullptr, &args[0]);
+  return mCtx.exiting ? mCtx.exit_val : rc;
 }
 
 // ---- exec, source, autoload, the command hash --------------------------------
@@ -6001,6 +6068,12 @@ int Executor::exec_replace(const vec<str>& args, vec<Assignment> assigns,
   }
   auto path = find_command(args[0]);
   if (not path) {
+    // command_not_found_handler runs in the shell, which then exits with
+    // its status, without the EXIT trap (zsh's execute(), _realexit).
+    if (auto rc = run_not_found_handler(args, path.error())) {
+      s::fflush(nullptr);
+      ::_exit(*rc & 0xff);
+    }
     zwarn(path.error().message);
     return fail(path.error().kind == ErrorKind::PermissionDenied ? 126 : 127);
   }
@@ -6133,7 +6206,8 @@ Result<ProgRef> Executor::parse_file(strv text, bool aliases) {
   return parser.parse();
 }
 
-opt<FpathFunction> Executor::find_fpath_function(const str& name, bool aliases, bool& failed) {
+opt<FpathFunction> Executor::find_fpath_function(const str& name, bool aliases, bool& failed,
+                                                  FpathSearch where, bool test_only) {
   failed = false;
   vec<str> dirs;
   if (auto p = mCtx.params.lookup("fpath"); p and p->get().is_set()) {
@@ -6156,17 +6230,29 @@ opt<FpathFunction> Executor::find_fpath_function(const str& name, bool aliases, 
     bool dumps;
   };
   vec<Candidate> candidates;
-  // `autoload /dir/name` named its file.
-  if (auto f = mCtx.function_files.find(name); f != mCtx.function_files.end()) {
-    const str& file = f->second;
-    bool in_dir = file.size() > name.size() and file.ends_with("/" + name);
-    // `/name` is in `/` (zsh's add_autoload_function), not in "".
-    str dir = in_dir ? file.substr(0, file.size() - name.size() - 1) : str{};
-    if (in_dir and dir.empty()) dir = "/";
-    candidates.push_back({file, s::move(dir), in_dir});
-  }
-  for (const auto& dir : dirs)
-    candidates.push_back({(dir.empty() ? str(".") : dir) + "/" + name, dir, true});
+  // `autoload /dir/name` (or `autoload -X /dir`, -r) named its directory:
+  // the file is looked for only there, unless it was marked -d (zsh's
+  // loadautofn: an absolute PM_LOADDIR, then $fpath with PM_CUR_FPATH).
+  // A relative one is no such directory.
+  bool named = false;
+  if (where != FpathSearch::Fpath)
+    if (auto f = mCtx.function_files.find(name); f != mCtx.function_files.end()) {
+      const str& file = f->second;
+      if (file.starts_with('/') and file.size() > name.size() + 1
+          and file.ends_with("/" + name)) {
+        str dir = file.substr(0, file.size() - name.size() - 1);
+        // `/name` is in `/` (zsh's add_autoload_function), not in "".
+        if (dir.empty()) dir = "/";
+        candidates.push_back({file, s::move(dir), true});
+        named = true;
+      }
+    }
+  bool cur_fpath = false;
+  if (auto m = mCtx.autoloads.find(name); m != mCtx.autoloads.end())
+    cur_fpath = m->second.flags.find('c') != str::npos;
+  if (where == FpathSearch::Fpath or (where == FpathSearch::Autoload and (not named or cur_fpath)))
+    for (const auto& dir : dirs)
+      candidates.push_back({(dir.empty() ? str(".") : dir) + "/" + name, dir, true});
   for (const auto& [path, dir, dumps] : candidates) {
     // A compiled file first, when it is at least as new as the source
     // (zsh's try_dump_file); zsh's own and broken ones are passed over.
@@ -6175,6 +6261,11 @@ opt<FpathFunction> Executor::find_fpath_function(const str& name, bool aliases, 
         return FpathFunction{s::move(z->prog), path, z->ksh};
     struct stat st{};
     if (stat(path.c_str(), &st) != 0 or not S_ISREG(st.st_mode)) continue;
+    // (Only whether there is one: zsh's getfpfunc with test_only.)
+    if (test_only) {
+      if (::access(path.c_str(), R_OK) != 0) continue;
+      return FpathFunction{nullptr, path, 1};
+    }
     auto text = read_file(path);
     if (not text) continue;
     auto prog = parse_file(*text, aliases);
@@ -6206,6 +6297,16 @@ static bool is_definition_file(const CompiledProgram& prog, const str& name) {
      and prog.strs[wc_data(code[5])] == name;
 }
 
+str absolute_function_file(const str& path) {
+  s::size_t slash = path.rfind('/');
+  if (path.starts_with('/') or slash == str::npos) return path;
+  char buf[PATH_MAX];
+  str dir = path.substr(0, slash);
+  if (not ::realpath(dir.c_str(), buf)) return path;
+  str real = buf;
+  return (real == "/" ? str{} : real) + path.substr(slash);
+}
+
 bool Executor::load_autoload(const str& name) {
   // After a failed `autoload +X` nothing is loaded, and nothing said
   // (see AutoloadMark): a call runs nothing.
@@ -6220,8 +6321,18 @@ bool Executor::load_autoload(const str& name) {
     stub_sticky = f->second.sticky;
   }
   auto has = [&](char c) { return flags.find(c) != str::npos; };
+  // The file is read, and KSH_AUTOLOAD looked at, with the options the
+  // call will have: under the sticky emulation the function was marked
+  // in, if that is another (zsh's loadautofn runs inside the call).
+  opt<OptionState> outer_opts;
+  if (stub_sticky and (not mCtx.sticky or *mCtx.sticky != *stub_sticky)) {
+    outer_opts = mCtx.opts;
+    mCtx.opts.apply_sticky(*stub_sticky);
+  }
   bool failed = false;
   auto found = find_fpath_function(name, not has('U'), failed);
+  bool ksh_autoload = mCtx.opts.get(OPT_KSH_AUTOLOAD);
+  if (outer_opts) mCtx.opts = s::move(*outer_opts);
   if (failed) return false;
   if (not found) {
     zwarnf("%s: function definition file not found", name.c_str());
@@ -6230,15 +6341,6 @@ bool Executor::load_autoload(const str& name) {
   ProgRef prog = s::move(found->prog);
   // A file that is just `name() { … }` defines the function when run, as
   // does any file in ksh style; any other file is the function's body.
-  // KSH_AUTOLOAD as the call will have it: under the sticky emulation
-  // the function was marked in, if that is another (zsh's loadautofn runs
-  // inside the call).
-  bool ksh_autoload = mCtx.opts.get(OPT_KSH_AUTOLOAD);
-  if (stub_sticky and (not mCtx.sticky or *mCtx.sticky != *stub_sticky)) {
-    OptionState o = mCtx.opts;
-    o.apply_sticky(*stub_sticky);
-    ksh_autoload = o.get(OPT_KSH_AUTOLOAD);
-  }
   // The style zcompile -k / -z recorded comes before autoload's.
   bool ksh_style = found->ksh == 1 ? has('k') or (ksh_autoload and not has('z'))
                                    : found->ksh == 2;
@@ -6257,7 +6359,7 @@ bool Executor::load_autoload(const str& name) {
     prog->run_after = true;
   } else {
     mCtx.autoloads.erase(name);
-    mCtx.function_files[name] = found->path;
+    mCtx.function_files[name] = absolute_function_file(found->path);
   }
   return true;
 }
@@ -6495,7 +6597,20 @@ PromptHooks Executor::prompt_hooks() {
     return n;
   };
   h.script_name = [this] { return mCtx.script_name.empty() ? mCtx.arg0 : mCtx.script_name; };
-  h.file_name   = [this] { return mCtx.source_name.empty() ? mCtx.arg0 : mCtx.source_name; };
+  // %x: in a function or an eval, the file it is from (zsh's
+  // funcstack->filename), else the file being read.
+  h.file_name   = [this] {
+    if (not mCtx.funcstack.empty() and mCtx.funcstack.back().kind != ExecContext::Frame::Source)
+      return mCtx.funcstack.back().file;
+    return mCtx.source_name.empty() ? mCtx.arg0 : mCtx.source_name;
+  };
+  // %I: there, $LINENO counted from the line the code starts on.
+  h.file_line   = [this] {
+    s::uint32_t line = mCtx.lineno;
+    if (not mCtx.funcstack.empty() and mCtx.funcstack.back().kind != ExecContext::Frame::Source)
+      line += mCtx.funcstack.back().fline;
+    return s::to_string(line);
+  };
   // zsh's %e: the depth of $funcstack (functions, sourced files, evals).
   h.eval_depth  = [this] { return static_cast<int>(mCtx.funcstack.size()); };
   // zsh's set_colour_attribute: the standard sequence while the codes are

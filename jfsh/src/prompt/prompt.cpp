@@ -562,7 +562,8 @@ struct PromptExpander {
         break;
       }
       case 'i': case 'I': {
-        str l = param_str(params, "LINENO");
+        str l = e == 'I' and r.mHooks.file_line ? r.mHooks.file_line()
+              : param_str(params, "LINENO");
         text(out, l.empty() ? "0" : l);
         break;
       }

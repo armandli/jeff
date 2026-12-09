@@ -122,10 +122,12 @@ protected:
   bool par_cond();
   bool par_cond_expr();
   bool par_cond_primary();
-  // An operand inside [[ ]]: a word, a reserved word used as one or a
-  // process substitution, but not the closing `]]`.
+  // An operand inside [[ ]]: a word, a reserved word used as one, a `}`
+  // the options ignore or a process substitution, but not the closing
+  // `]]`.
   bool at_cond_word() noexcept {
-    return at_list_word() and not (at(TokType::TK_WORD) and mLex.peek().text == "]]");
+    return (at_list_word() or at_close_brace_word())
+       and not (at(TokType::TK_WORD) and mLex.peek().text == "]]");
   }
   // Puts a header in front of the instructions from `start` on.
   void insert(s::size_t start, WordCode w) {
@@ -158,8 +160,16 @@ protected:
   bool par_for_words(s::size_t head, WordCode op, bool csh = false);
   // Redirections after a compound command that starts at `start`, moved in
   // front of it once the whole input is parsed (apply_redir_moves), so
-  // nesting doesn't move the same words again at each level.
-  bool par_trailing_redirs(s::size_t start, const LeadRedirs* lead = nullptr);
+  // nesting doesn't move the same words again at each level.  `arg_pos`:
+  // read out of command position (mEndsArgPos); `args`: the compound is
+  // the body of `() …`, whose arguments may follow.
+  bool par_trailing_redirs(s::size_t start, const LeadRedirs* lead = nullptr,
+                           bool arg_pos = false, bool args = false);
+  // Marks the compound just parsed as ending out of command position.
+  bool ends_arg_pos() noexcept {
+    mEndsArgPos = true;
+    return true;
+  }
   void apply_redir_moves();
   void emit_words(vec<str> words);
 
@@ -182,6 +192,9 @@ protected:
   bool   at_word() const noexcept;
   // A word of a `for` list: a process substitution is one too.
   bool   at_list_word() const noexcept;
+  // A `}` under IGNORE_BRACES or IGNORE_CLOSE_BRACES, where it is a word
+  // out of command position (zsh's exalias reserves it only there).
+  bool   at_close_brace_word() const noexcept;
   bool   expect(TokType t);                     // eat it, or a parse error
   void   skip_newlines() {
     while (at(TokType::TK_NEWLINE)) mLex.consume();
@@ -215,6 +228,14 @@ private:
   // inpartime): `time time` runs the time command.
   bool             mInTime = false;
   bool             mBodyRedirs = false;   // a function body took redirections
+  // The next command is the body of `() …`, not a `{ … }` (zsh's par_cmd
+  // with zsh_construct).
+  bool             mAnonBody = false;
+  // The compound command just parsed ended out of command position: zsh's
+  // parser sets incmdpos to 0 before reading past a loop's `done`, `}` or
+  // `end`, an `if`'s `fi` or else branch, and the `)` or `}` of the body of
+  // `() …`.  (Read and cleared as soon as the compound is parsed.)
+  bool             mEndsArgPos = false;
   // par_simple's leading redirections for `>f function g { … }`, taken by
   // par_funcdef (put back for an anonymous function).
   LeadRedirs       mLeadRedirs;

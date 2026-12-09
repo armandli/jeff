@@ -9220,7 +9220,7 @@ and zsh's own test suite, both run by `make test-jfsh`.
   expansion (D04, 25; done in 20h), subscripts (D06, 6), command substitution with
   unmatched parentheses in `case` (D08, 5); xtrace (E02, 6); the other
   options (E01, 19); zsh/param/private scoping (V10, 15); zsh/db/gdbm
-  (V11, 7); autoload `-d`/`-r`/`-R`/`-X` with paths (C04).
+  (V11, 7); autoload `-d`/`-r`/`-R`/`-X` with paths (C04; done in 20i).
 - V01zmodload needs a `config.modules` and the `.mdd` files: generate them
   from jfsh's module table.
 - Found writing the compat corpus, left out of it: after a parse error
@@ -10051,6 +10051,112 @@ D04parameter (226) passes whole: 24 fewer listed.  Tests
   options, V10/V11, C04 autoload paths, V01's module files, the compat
   corpus's leftovers) and 20c's; CI, benchmarks and packaging, as in the
   M20 plan.
+
+**Phase 20i — done** (branch `jfsh-m20i-funcdef`): the functions and
+autoload class of 20a's skip list.  zsh's Test/ suite: 1964 of 2110
+passing (93%), 134 listed, 12 skipping themselves (1948 before);
+C04funcdef (52) passes whole: 16 fewer listed (12 failing, 4 dependent).
+Tests `FuncdefM20i.*` in `tests/funcdef_m20i_test.cpp`.
+- command_not_found_handler (C04 #12, #13): not implemented at all.  A
+  command not found (a name without a slash; not one that can't be run)
+  runs it in the forked child with the command line as its arguments,
+  $0 the command's name (FUNCTION_ARGZERO; $funcstack keeps the
+  handler's), its status (or `exit`) the command's, without the EXIT
+  trap (zsh's commandnotfound, _realexit); an autoloaded handler is
+  loaded, a disabled one is passed over (Executor::run_not_found_handler).
+  `exec name` (and `exec command -p name`) runs it in the shell, which
+  then exits with its status; `command -p name` forks for it, the child saying "command not found"
+  after the redirections (run_external's `lookup`).
+  (FuncdefM20i.CommandNotFoundHandler,
+  CommandNotFoundHandlerAfterCommandAndExec)
+- The arguments of `() …` (C04 #18, #21): after the body zsh's parser
+  leaves the lexer out of command position, so `(` starts a glob word
+  (`() { echo $1 } (y|z)*`) and a process substitution is an argument,
+  also after a short body `() (cat $1) <(…)`, where it ended the
+  subshell's redirections with a parse error.  Which bodies: a subshell
+  or group (par_cmd's zsh_construct), a loop's `done`/`}`/`end`, an
+  `if`'s `fi` or else branch (Parser::mEndsArgPos, set at the end of
+  each and read as soon as the compound is parsed); not `esac`, `]]`,
+  `))`, `always`'s `}`, an `if`'s brace branch or a timed or negated
+  pipeline, where `(` stays a parse error as in zsh.  par_if no longer
+  peeks past its `fi`.  `}(…)` is one word, as zsh's lexer reads it (so
+  `() { echo $1 }(y|z)*` is zsh's parse error near `` `}(y|z)*' ``), at
+  a word's start or inside one (`x=}(a)`, `x}(N)`); `}()` is still `}`
+  and zsh's INOUTPAR, which a parse error names `` `()' ``
+  (`f() { echo a; }()`).
+  (AnonymousFunctionArguments)
+- IGNORE_BRACES and IGNORE_CLOSE_BRACES (C04 #23): `}` is reserved only
+  in command position (zsh's exalias), a word as an argument, a `for`
+  word, an argument of `() …`, a redirection's target or a word in
+  `[[ ]]`: `{ echo OK }` is unclosed.  A parse
+  error names its token cut at a newline and after 20 bytes, `...`
+  added (yyerror).  (CloseBraceAsWord, ParseErrorTokenCut)
+- An autoload's file is parsed with the options of the call: under the
+  sticky emulation it was marked in, if that is another (zsh's
+  loadautofn runs inside doshfunc; KSH_AUTOLOAD was already looked at
+  so).  (AutoloadParsedInStickyEmulation)
+- A zsh-style autoload's first run reads as from its file (zsh's
+  execautofn_basic sets scriptfilename), so functions it defines are
+  from there (C04 #29), and the file's directory is made absolute with
+  links resolved (dircache_set).  %x and %I in a function or an eval are
+  its file and the line in it (zsh's funcstack->filename, lineno +
+  flineno), not the script's (C04 #50): an anonymous function is from
+  the file being read; a ksh-style autoload's file, run as its body, is
+  from none (empty %x, `:0` in $funcsourcetrace), and the function it
+  defined then runs in that frame with that function's file (zsh's
+  execautofn_basic); a function defined in an eval counts its lines from
+  the eval's (CompiledProgram::eval_line, also in $funcsourcetrace).
+  (AutoloadFileNames)
+- Autoload with a directory (C04 #31, #33, #35, #38): an absolute
+  directory `autoload /dir/name` or `autoload -X /dir` named is the only
+  place looked in unless -d (PM_CUR_FPATH; FpathSearch::Autoload); a
+  relative `-X` directory is none; `autoload rel/x` is function `rel/x`
+  (only `/…` is split, add_autoload_function).  -r and -R look the
+  file up at once and remember its absolute directory (check_autoload);
+  -R with none found is zsh's zerr, ending the command line.  whence -v
+  names a stub's file when its directory is known (`autoload /dir/name`,
+  -r).  (AutoloadNamedDirectories)
+- FUNCNEST's error is named by the function at the caller's line (C04
+  #45): doshfunc has set scriptname.  For an autoload still to be loaded
+  (PM_UNDEFINED) zsh leaves scriptname the caller's and only sets $0
+  (FUNCTION_ARGZERO), which names the error outside functions in a
+  script (`al:4:`), not in `-c` (`zsh:1:`) or inside a function (`x:`);
+  jfsh does the same.  (FuncnestErrorNamedByFunction)
+
+**Left after 20i**
+- 20h's leftovers, above.
+- Out of command position zsh's lexer reads `(` as a word even before a
+  blank (`() { echo $1 } ( y|z)*` is a glob in zsh, a parse error in
+  jfsh, as for any argument); a parse error after a loop's `done`
+  names the whole word in zsh (`` `(y)' ``), jfsh its `(`.
+- `autoload ''` lists its stub as `'' () {` in zsh, ` () {` in jfsh.
+- PATH_DIRS isn't implemented for command lookup (`dir/name` searched
+  along $PATH), so neither is zsh's command_not_found_handler for such a
+  name (`setopt pathdirs; nosuchd/zz` runs the handler in zsh; jfsh says
+  "no such file or directory", 127).
+- `}<(x)` (a process substitution stuck to `}`) is one word in zsh
+  (parse error near `` `}<(x)' ``), `}` and `<(x)` in jfsh.
+- Without IGNORE_(CLOSE_)BRACES, `echo b >}` is zsh's ``parse error near
+  `}'``, jfsh's ``expected target after `>'``; `[[ } == } ]]` errors
+  near `==` in zsh, near `}` in jfsh (as on main).
+- %x and %I of an autoload's first run under -d or -X: zsh's frame has
+  the stub's file from before the load, so `fpath=($PWD/fk); autoload -d
+  /nonexist/zs; zs` shows %x `/nonexist/zs` in zsh (whence -v then the
+  real `…/fk/zs`), jfsh the real file; `zs() { autoload -X }; zs` shows
+  %x `zsh` and %I 2 in zsh, jfsh the file and 1; `f() { autoload -X
+  $PWD/fk }; functions -c f zs; zs` %I 2 in zsh, 1 in jfsh.  (jfsh loads
+  before the call's frame is made; matching needs the pre-load file and
+  the stub's line base kept for that frame.)
+- `x=}()` is zsh's parse error near `` `()' ``, jfsh's near `` `}' ``
+  (`echo a}()` is near `` `}' `` in both).
+- zsh's %I in an eval decrements $LINENO as a side effect (prompt.c), so
+  a later `%i` in the same prompt reads one less; jfsh doesn't.
+- With `--run-skipped`, D06 #34 and Y01 #26 pass, also on main (Y01's is
+  listed as dependent on tests the list skips; D06's is out of 20i's
+  class): left listed.
+- The rest of 20a's Left list (subscripts, command substitution, xtrace,
+  options, V10/V11, V01's module files, the compat corpus's leftovers)
+  and 20c's; CI, benchmarks and packaging, as in the M20 plan.
 
 ### R. System 1 router and LLM agent (jfsh-specific track)
 

@@ -177,9 +177,12 @@ bool whence_one(const str& name, const WhenceOpts& w, ExecContext& ctx) {
                                           : name + " () {\n" + w.indent + "# undefined\n"
                                                 + w.indent + autoload_stub_body(ctx, name)
                                                 + "\n}";
-      str verbose = fn != ctx.functions.end()
-                  ? name + " is a shell function" + (file.empty() ? str{} : " from " + file)
-                  : name + " is an autoload shell function";
+      // A stub names the file only when its directory is known (zsh's
+      // PM_LOADDIR: `autoload /dir/name`, -r).
+      if (fn == ctx.functions.end() and not file.starts_with('/')) file.clear();
+      str verbose = name + (fn != ctx.functions.end() ? " is a shell function"
+                                                      : " is an autoload shell function")
+                  + (file.empty() ? str{} : " from " + file);
       // -f shows the definition alone, -v or not (zsh's printshfuncexpand).
       if (w.func_body and w.style == Style::Verbose) verbose = def;
       say(w.func_body ? def : name, verbose, def, "function", name);
