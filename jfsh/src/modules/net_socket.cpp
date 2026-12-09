@@ -97,7 +97,7 @@ int bin_zsocket(vec<str>& args, ExecContext& ctx) {
     if (sfd == -1)
       return mod_error(nam, "cannot duplicate fd " + s::to_string(sfd) + ": " + errno_text(errno));
     note_module_fd(sfd);
-    (void)set_iparam(ctx, "REPLY", sfd);
+    (void)set_iparam_no_convert(ctx, "REPLY", sfd);
     if (verbose) s::printf("%s listener is on fd %d\n", soun.sun_path, sfd);
     return 0;
   }
@@ -130,7 +130,7 @@ int bin_zsocket(vec<str>& args, ExecContext& ctx) {
       sfd = rfd;
     }
     note_module_fd(sfd);
-    (void)set_iparam(ctx, "REPLY", sfd);
+    (void)set_iparam_no_convert(ctx, "REPLY", sfd);
     if (verbose) s::printf("new connection from %s is on fd %d\n", soun.sun_path, sfd);
     return 0;
   }
@@ -155,7 +155,7 @@ int bin_zsocket(vec<str>& args, ExecContext& ctx) {
     sfd = targetfd;
   }
   note_module_fd(sfd);
-  (void)set_iparam(ctx, "REPLY", sfd);
+  (void)set_iparam_no_convert(ctx, "REPLY", sfd);
   if (verbose) s::printf("%s is now on fd %d\n", soun.sun_path, sfd);
   return 0;
 }

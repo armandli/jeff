@@ -23,6 +23,7 @@
 #include <jfsh/core/aliases.h>
 #include <jfsh/core/locale.h>
 #include <jfsh/core/nameddir.h>
+#include <jfsh/core/options.h>
 #include <jfsh/core/types.h>
 
 namespace jfsh {
@@ -384,6 +385,9 @@ struct ParamTable {
   // unsets what it stands for (nothing for a placeholder or a name not
   // defined); `unset -n` (`ref`) the reference itself.
   Result<void> unset(strv name, bool ref = false);
+  // The error setting, making local or unsetting `name` is under
+  // RESTRICTED (`PATH: restricted`), if it is one zsh restricts.
+  opt<ShellError> restricted(strv name) const;
   // Unsets parameter `p` itself, wherever it is (zsh's unsetparam_pm).
   Result<void> unset_param(Param& p);
 
@@ -491,6 +495,20 @@ struct ParamTable {
   // The options it reads (AUTO_NAME_DIRS, INTERACTIVE, and C_BASES and
   // OCTAL_ZEROES for the environment); null for none.
   const OptionState* opts = nullptr;
+  // WARN_CREATE_GLOBAL and WARN_NESTED_VAR (zsh's check_warn_pm), before
+  // `name` is assigned as a `kind` (`scalar`, `array`, `numeric`): warns of
+  // a global it makes in a function, or of a parameter of an enclosing
+  // scope it sets (not with `nested` false: an element of one).  Nothing
+  // to pay with both options off.
+  void check_warn(strv name, const char* kind, bool nested = true) {
+    if (warns()) warn_assign(name, kind, nested);
+  }
+  bool warns() const noexcept {
+    return opts and (opts->get(OPT_WARNCREATEGLOBAL) or opts->get(OPT_WARNNESTEDVAR));
+  }
+  // Prints such a warning (`created`: of the first kind), if it is to be
+  // given, naming the function; set by the shell.
+  func<void(strv name, const char* kind, bool created)> warn_hook;
   // Whether assigning or unsetting `p` concerns a named directory: one it
   // stands for, or any under AUTO_NAME_DIRS in an interactive shell.
   bool tracks_named_dir(const Param& p) const noexcept;
@@ -549,6 +567,8 @@ protected:
 private:
   // locale_setter for the parameter `p`.
   bool locale_setter_of(const Param& p) const noexcept;
+  // check_warn's work, with an option on.
+  void warn_assign(strv name, const char* kind, bool nested);
 
   // mScopes[0] = global; mScopes.back() = innermost local
   vec<HashTable<Param>> mScopes;

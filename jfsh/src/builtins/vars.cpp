@@ -375,6 +375,17 @@ static int typeset_one_param(strv cmd, strv arg, const TypesetAttrs& attrs,
       autoload_mark = false;
     }
   }
+  // Under RESTRICTED it can only be shown (zsh's typeset_single, a zerrnam
+  // that ends the line; the status 0).
+  if (auto e = ctx.params.restricted(name)) {
+    bool local = not attrs.global and ctx.params.local_scope() > 0;
+    if (has_value or ctx.typeset_array or attrs.type or attrs.on or attrs.off or attrs.off_types
+        or attrs.width_left or attrs.width_right or attrs.width_zero or attrs.base or local) {
+      zwarnnam(cmd, e->message);
+      ctx.aborting = true;
+      return 0;
+    }
+  }
   // A mark whose module didn't load is tried once (one message).
   bool tried = not autoload_mark and ctx.params.lookup_raw(name)
                and (ctx.params.lookup_raw(name)->get().flags & PM_AUTOLOAD);
@@ -977,6 +988,10 @@ int typeset_list(const TypesetAttrs& attrs, const CompiledPattern* pattern, Exec
     if (not p.is_set() and not (p.flags & posix_flag)
         and not (p.is_defaulted() and not (attrs.pattern and not attrs.names_only)))
       return false;
+    // Under RESTRICTED `-m` passes over those it restricts (zsh's
+    // bin_typeset; `+m` lists them, scanmatchtable).
+    if (pattern and attrs.pattern and not attrs.names_only and ctx.params.restricted(p.name))
+      return false;
     // (makeprivate gives a private parameter PM_RO_BY_DESIGN.)
     if (attrs.print and (ro_by_design(p) or (p.flags & (PM_AUTOLOAD | PM_PRIVATE))))
       return false;
@@ -1417,7 +1432,9 @@ int typeset_common(vec<str>& args, ExecContext& ctx, strv implied) {
         str value = eq == str::npos ? str{} : name.substr(eq);
         vec<str> matched;
         ctx.params.for_each([&](const Param& p) {
-          if (p.is_set() and cp.matches(p.name)) matched.push_back(p.name);
+          // (Under RESTRICTED not those it restricts: zsh's bin_typeset.)
+          if (p.is_set() and cp.matches(p.name) and not ctx.params.restricted(p.name))
+            matched.push_back(p.name);
         });
         for (const auto& n : matched)
           if (typeset_one(cmd, n + value, attrs, ctx) != 0) rc = 1;
@@ -1791,6 +1808,13 @@ int builtin_unset(vec<str>& args, ExecContext& ctx) {
     // specials: zsh's zerr ends the line.
     if (target == "ARGC" and ctx.zsh_params and not ctx.params.lookup_raw(target)) {
       zwarnf("read-only variable: %s", target.c_str());
+      rc = 1;
+      abort.fatal = true;
+      continue;
+    }
+    // (Under RESTRICTED, zsh's zerrnam.)
+    if (auto e = ctx.params.restricted(target)) {
+      zwarnnam("unset", e->message);
       rc = 1;
       abort.fatal = true;
       continue;

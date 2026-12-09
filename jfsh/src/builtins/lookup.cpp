@@ -429,6 +429,11 @@ int hash_named_dirs(vec<str>& args, const OptParse& o, ExecContext& ctx) {
       return 1;
     }
     if (eq != str::npos) {
+      if (ctx.opts.get(OPT_RESTRICTED)) {
+        builtin_error(cmd, "restricted: " + a.substr(eq + 1));
+        rc = 1;
+        continue;
+      }
       if (not user_name_chars(name, ctx.opts.multibyte())) {
         builtin_error(cmd, "invalid character in directory name: " + name);
         rc = 1;
@@ -484,6 +489,12 @@ int builtin_hash(vec<str>& args, ExecContext& ctx) {
       continue;
     }
     if (auto eq = a.find('='); eq != str::npos) {
+      // (Under RESTRICTED no path is given: zsh's bin_hash.)
+      if (ctx.opts.get(OPT_RESTRICTED)) {
+        builtin_error(cmd, "restricted: " + a.substr(eq + 1));
+        rc = 1;
+        continue;
+      }
       ctx.executor->command_hash()[a.substr(0, eq)] = a.substr(eq + 1);
       continue;
     }

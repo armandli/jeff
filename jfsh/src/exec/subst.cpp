@@ -1342,6 +1342,10 @@ struct Scan {
   // The text is an assignment's value: its operands' `~` and `=cmd` come
   // after each `:` too (zsh's PREFORK_ASSIGN).
   bool in_assign : 1 = false;
+  // A word of a typeset-like command (or MAGIC_EQUAL_SUBST's) under
+  // KSH_TYPESET: past an `=` after its start, quoted or not, the rest is
+  // expanded as one word (zsh's stringsubst with asssub, PREFORK_SINGLE).
+  bool ksh_assign : 1 = false;
 
   Scan(Expander& e, Mode m) : ex{e}, mode{m} {}
 
@@ -1436,6 +1440,13 @@ struct Scan {
     bool inner = false;   // in a nested "…" of a brace_dq operand
     for (s::size_t i = 0; i < w.size();) {
       char c = w[i];
+      if (ksh_assign and mode == Mode::Word) {
+        // (In single quotes or after a backslash too: zsh looks at the
+        // characters, not the quoting.)
+        s::size_t e = c == '\\' ? i + 2 : c == '\'' and not dq ? w.find('\'', i + 1) : i + 1;
+        s::size_t eq = w.substr(0, e).find('=', i);
+        if (eq != strv::npos and eq > 0) mode = Mode::Scalar;
+      }
       if (mode == Mode::Heredoc or mode == Mode::Arith) {
         if (mode == Mode::Arith and c == '"') { dq = not dq; ++i; continue; }
         if (c == '\\' and i + 1 < w.size()
@@ -1853,6 +1864,8 @@ struct Scan {
   }
 
   Result<void> arithmetic(strv expr, bool dq) {
+    // Under NO_EXEC it isn't evaluated (zsh's stringsubst).
+    if (not opts().get(OPT_EXEC)) return {};
     MathOutput out;
     auto v = math(expr, &out);
     if (not v) return s::unexpected(v.error());
@@ -4826,9 +4839,6 @@ struct Scan {
     // Prefix operators: ${=x} ${==x} ${~x} ${~~x} ${^x} ${^^x} ${+x} ${#x}.
     while (i + 1 < t.size()) {
       char c = t[i], n = t[i + 1];
-      // ${#:-word}: the length of the word (an empty subject).
-      bool subject = is_name_start(n) or is_special_param(n) or n == '$' or n == '"'
-                  or s::isdigit(static_cast<unsigned char>(n)) or n == ':';
       if (c == '=' or c == '~') {
         bool twice = n == c;
         if (c == '=') eq_split = eq_given = not twice;
@@ -4837,7 +4847,13 @@ struct Scan {
       } else if (c == '^') {
         rc_expand = n != '^';
         i += n == '^' ? 2 : 1;
-      } else if (c == '+' and subject) {
+      } else if (c == '+') {
+        // zsh's paramsubst: ${+…} takes a name (or a number), or under
+        // (P) a nested ${…} or $(…).
+        bool ident = is_name_char(n) or static_cast<unsigned char>(n) >= 0x80;
+        bool sub   = fl.indirect and n == '$' and i + 2 < t.size()
+                  and (t[i + 2] == '{' or t[i + 2] == '(');
+        if (not ident and not sub) return s::unexpected(subst_error("bad substitution"));
         plus = true;
         ++i;
       } else if (c == '#'
@@ -4855,6 +4871,7 @@ struct Scan {
       }
     }
 
+    if (i + 1 == t.size() and t[i] == '+') return s::unexpected(subst_error("bad substitution"));
     if (no_eq_split) eq_split = eq_given = false;
 
     // The subject: a name, a special parameter, or a nested substitution.
@@ -4867,7 +4884,10 @@ struct Scan {
     s::size_t name_end = 0;     // … where n's value ends in it
     bool absent_name = false;   // … which named no parameter jfsh can have
     bool name_ended  = false;   // … with text after its subscripts
-    if (i + 1 < t.size() and (t[i] == '$' or t[i] == '"')) {
+    // Only `${`, `$(` and `$((` nest (zsh's paramsubst): `${$x}` is $$
+    // followed by `x`, a bad substitution.
+    if (i + 1 < t.size()
+        and ((t[i] == '$' and (t[i + 1] == '{' or t[i + 1] == '(')) or t[i] == '"')) {
       nested = true;
       s::size_t e = nested_end(t, i, dq);
       strv inner = t.substr(i, e - i);
@@ -4913,11 +4933,6 @@ struct Scan {
             v.nul_elems = s::move(nuls);
           }
         }
-      } else if (inner.size() > 1 and inner[0] == '$'
-                 and inner[1] != '(' and inner[1] != '[') {
-        auto r = nested_or_empty(param_value(inner.substr(1), dq));
-        if (not r) return s::unexpected(r.error());
-        v = nested_value(*r, dq);
       } else if (inner[0] == '"') {
         // ${~"${(@s.:.)x}"}: the words of the quoted string, kept apart
         // where (@) keeps them.
@@ -4971,6 +4986,10 @@ struct Scan {
       } else if (fl.type) {
         v.set = true;
         v.make_scalar(type_of(name));
+      } else if (i < t.size() and t[i] == '[' and not opts().get(OPT_EXEC)) {
+        // Under NO_EXEC a subscript is evaluated to nothing (zsh's
+        // getindex and getarg): no math, no flags.
+        v = Value{};
       } else if (auto ev = element_view(name, t, i)) {
         // A special association with per-key handlers ($mapfile, …):
         // `${h[key]}` reads that key only, not the whole table.
@@ -5032,6 +5051,11 @@ struct Scan {
       // empty index or key.
       if (e == i + 1 and dq) return s::unexpected(subst_error("invalid subscript"));
       label += t.substr(i, e - i + 1);
+      if (not opts().get(OPT_EXEC)) {   // (as above)
+        v = Value{};
+        i = e + 1;
+        continue;
+      }
       if (subscripted) {   // done in place already
         subscripted = false;
         i = e + 1;
@@ -5195,6 +5219,15 @@ struct Scan {
                     if (split_words and not dq) w->make_array(unquoted_split(quoted, ifs()));
                     // (Those words are the result: zsh's spbreak = 0.)
                     if (split_words) eq_split = false;
+                    // Under NO_EXEC nothing is assigned (zsh's assignsparam).
+                    if (not opts().get(OPT_EXEC)) {
+                      v = *w;
+                      return {};
+                    }
+                    // (zsh's setsparam, setaparam, sethparam.)
+                    ctx().params.check_warn(name, fl.array_assign >= 2 ? "associative array"
+                                                  : fl.array_assign ? "array" : "scalar",
+                                            subscript_text.empty());
                     Result<void> r;
                     if (fl.array_assign) {
                       // (A): the words become an array; (AA): an association's
@@ -5264,7 +5297,8 @@ struct Scan {
                   if (auto r = assign(); not r) return s::unexpected(r.error());
                 }
               break; default:  // '?'
-                if (empty_test) {
+                // (Under NO_EXEC no error: zsh's paramsubst.)
+                if (empty_test and opts().get(OPT_EXEC)) {
                   // zsh 5.9 prints the word as written: no expansion, no
                   // quote removal (`${x:?'boom'}` says `x: 'boom'`).
                   str msg = word.empty() ? str("parameter not set") : nice_text(word);
@@ -6821,7 +6855,7 @@ vec<char> brace_ccl(strv t) {
     }
   }
   vec<char> out;
-  for (int c = 1; c < 256; ++c) if (in[c]) out.push_back(static_cast<char>(c));
+  for (int c = 0; c < 256; ++c) if (in[c]) out.push_back(static_cast<char>(c));
   return out;
 }
 
@@ -7508,6 +7542,8 @@ Result<void> Expander::words_into(s::span<const str> words, vec<str>& out, bool 
     Scan scan{*this, Mode::Word};
     scan.top = true;
     scan.in_assign = assign;
+    scan.ksh_assign = not assign and opts.get(OPT_KSH_TYPESET)
+                      and mTypesetWords.value_or(opts.get(OPT_MAGICEQUALSUBST));
     if (auto r = scan.scan(w); not r) return s::unexpected(r.error());
 
     vec<Field> fields;
@@ -7554,7 +7590,18 @@ Result<void> Expander::words_into(s::span<const str> words, vec<str>& out, bool 
           kept_token = f.text[k] == '-' and f.unlit(k);
         kept_token = kept_token or f.has_unlit_glob();
       }
-      if (opts.get(OPT_GLOB) and f.has_unlit_glob()) {
+      // For `rm` every glob waits for rm_star_ask (zsh globs after the
+      // query); a `*` or `dir/*` is asked about.
+      if (mRmStar and f.has_unlit_glob()) {
+        bool star = f.text.ends_with('*') and f.unlit(f.text.size() - 1)
+                and (f.text.size() == 1 or f.text[f.text.size() - 2] == '/');
+        str dir = f.text.size() == 2 ? str("/")
+                : f.text.size() > 2 ? f.text.substr(0, f.text.size() - 2) : str{};
+        mRmStars.push_back({out.size(), f.as_pattern(), f.text, s::move(dir), star});
+        continue;
+      }
+      // (Under NO_EXEC nothing is globbed: zsh's globlist.)
+      if (opts.get(OPT_GLOB) and opts.get(OPT_EXEC) and f.has_unlit_glob()) {
         auto gp = GlobPattern::compile(f.as_pattern());
         gp.text = f.text;
         auto matches = glob_expand(gp, opts, &glob_hooks());
@@ -7567,6 +7614,43 @@ Result<void> Expander::words_into(s::span<const str> words, vec<str>& out, bool 
     }
     if (tokens) tokens->resize(out.size(), kept_token);
   }
+  if (bad_csh_glob == 1) return s::unexpected(ShellError{ErrorKind::BadPattern, "no match"});
+  return {};
+}
+
+Result<void> Expander::rm_star_ask(vec<str>& out, bool ask) {
+  mRmStar = false;
+  auto stars = s::exchange(mRmStars, {});
+  for (const auto& st : stars)
+    if (ask and st.ask and not mExec.check_rm_all(st.dir))
+      return s::unexpected(ShellError{ErrorKind::ExecError, {}});
+  int  bad_csh_glob = 0;
+  int* outer_csh    = s::exchange(mGlobHooks.bad_csh_glob, mCshList ? &*mCshList : &bad_csh_glob);
+  struct Restore {
+    ~Restore() { hooks.bad_csh_glob = outer; }
+
+    GlobHooks& hooks;
+    int*       outer;
+  } restore{mGlobHooks, outer_csh};
+  // In order, into a new list: the words before each, then its matches.
+  vec<str> merged;
+  merged.reserve(out.size() + stars.size());
+  s::size_t k = 0;
+  for (const auto& st : stars) {
+    for (; k < st.at and k < out.size(); ++k) merged.push_back(s::move(out[k]));
+    if (mCtx.opts.get(OPT_GLOB) and mCtx.opts.get(OPT_EXEC)) {
+      auto gp = GlobPattern::compile(st.pattern);
+      gp.text = st.text;
+      auto matches = glob_expand(gp, mCtx.opts, &glob_hooks());
+      if (not matches) return s::unexpected(matches.error());
+      if (matches->empty()) mGlobRemoved = true;
+      for (auto& m : *matches) merged.push_back(s::move(m));
+    } else {
+      merged.push_back(st.text);
+    }
+  }
+  for (; k < out.size(); ++k) merged.push_back(s::move(out[k]));
+  out = s::move(merged);
   if (bad_csh_glob == 1) return s::unexpected(ShellError{ErrorKind::BadPattern, "no match"});
   return {};
 }

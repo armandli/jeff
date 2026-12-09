@@ -9219,7 +9219,7 @@ and zsh's own test suite, both run by `make test-jfsh`.
   10; done in 20f); parameter
   expansion (D04, 25; done in 20h), subscripts (D06, 6), command substitution with
   unmatched parentheses in `case` (D08, 5); xtrace (E02, 6); the other
-  options (E01, 19); zsh/param/private scoping (V10, 15); zsh/db/gdbm
+  options (E01, 19; done in 20j); zsh/param/private scoping (V10, 15); zsh/db/gdbm
   (V11, 7); autoload `-d`/`-r`/`-R`/`-X` with paths (C04; done in 20i).
 - V01zmodload needs a `config.modules` and the `.mdd` files: generate them
   from jfsh's module table.
@@ -10077,8 +10077,9 @@ Tests `FuncdefM20i.*` in `tests/funcdef_m20i_test.cpp`.
   or group (par_cmd's zsh_construct), a loop's `done`/`}`/`end`, an
   `if`'s `fi` or else branch (Parser::mEndsArgPos, set at the end of
   each and read as soon as the compound is parsed); not `esac`, `]]`,
-  `))`, `always`'s `}`, an `if`'s brace branch or a timed or negated
-  pipeline, where `(` stays a parse error as in zsh.  par_if no longer
+  `))`, `always`'s `}`, an `if`'s brace branch or a timed pipeline,
+  where `(` stays a parse error as in zsh (a negated or coproc body zsh
+  refuses after `()` outright: Left after 20j).  par_if no longer
   peeks past its `fi`.  `}(…)` is one word, as zsh's lexer reads it (so
   `() { echo $1 }(y|z)*` is zsh's parse error near `` `}(y|z)*' ``), at
   a word's start or inside one (`x=}(a)`, `x}(N)`); `}()` is still `}`
@@ -10127,8 +10128,9 @@ Tests `FuncdefM20i.*` in `tests/funcdef_m20i_test.cpp`.
 - 20h's leftovers, above.
 - Out of command position zsh's lexer reads `(` as a word even before a
   blank (`() { echo $1 } ( y|z)*` is a glob in zsh, a parse error in
-  jfsh, as for any argument); a parse error after a loop's `done`
-  names the whole word in zsh (`` `(y)' ``), jfsh its `(`.
+  jfsh, as for any argument); a parse error after a loop's `done` (or
+  an `if`'s `fi`) names the whole word in zsh (`` `(y)' ``), jfsh its
+  `(`.
 - `autoload ''` lists its stub as `'' () {` in zsh, ` () {` in jfsh.
 - PATH_DIRS isn't implemented for command lookup (`dir/name` searched
   along $PATH), so neither is zsh's command_not_found_handler for such a
@@ -10157,6 +10159,147 @@ Tests `FuncdefM20i.*` in `tests/funcdef_m20i_test.cpp`.
 - The rest of 20a's Left list (subscripts, command substitution, xtrace,
   options, V10/V11, V01's module files, the compat corpus's leftovers)
   and 20c's; CI, benchmarks and packaging, as in the M20 plan.
+
+**Phase 20j — done** (branch `jfsh-m20j-options`): the options class of
+20a's skip list.  zsh's Test/ suite: 1979 of 2110 passing (94%), 119
+listed, 12 skipping themselves (1964 before); E01options (93) passes
+whole: its 15 entries off the list (14 failing, IGNORE_CLOSE_BRACES
+passing since 20i).  Tests `OptionsM20j.*` in
+`tests/options_m20j_test.cpp`.
+- BRACE_CCL (E01 #8): a set's characters start from NUL (brace_ccl
+  skipped 0; zsh's xpandbraces walks all 256).  (BraceCclFromNul)
+- `${$…}` (E01 #27): only `${`, `$(` and `$((` nest (zsh's paramsubst);
+  jfsh read `${$x}` as `${${x}}`, where zsh has $$ followed by `x`, a bad
+  substitution (`${$-x}`, `${$#}`, `${$=x}`, `${$[1]}` are $$ with an
+  operator or subscript).  `${+…}` takes a name or a number, under (P) a
+  nested `${…}`/`$(…)`, else it is a bad substitution (`${+$}`, `${+:-x}`,
+  `${+}`); `[[ -v ]]` with a subscript reads `${name+1}` for it.
+  (DollarAfterBraceIsThePid)
+- NO_EXEC (E01 #27): jfsh skipped every list; as zsh's execcmd_exec it
+  now goes on through them, expanding a simple command's words and
+  redirections (Executor::noexec_cmd) without running anything: no
+  arithmetic (`$((…))` gives nothing), no subscript evaluated (zsh's
+  getindex and getarg: `${h[a.b]}`, `${a[1+]}` give nothing, no math), no
+  assignment (`${x=…}`), no `${x?}` error, no globbing; a here-document's
+  or here-string's text isn't expanded.  Assignments alone, compound
+  commands and timed pipelines aren't looked at, but a compound
+  command's redirections are expanded; command and process
+  substitutions run, under NO_EXEC themselves.  An expansion error ends
+  the line, status 1; otherwise $? stays, but for a command
+  substitution's status.  (NoExecExpandsTheWords)
+- KSH_TYPESET (E01 #40, #42): a word of typeset run as a builtin, or of
+  any command under MAGIC_EQUAL_SUBST, is one word from an `=` after its
+  start on (quoted or not, as zsh's stringsubst with asssub sets
+  PREFORK_SINGLE): no splitting of `$(…)`, `${=x}`, an array joined;
+  brace expansion still makes words (Scan::ksh_assign).
+  (KshTypesetKeepsTheValueOneWord)
+- PATH_DIRS (E01 #52): a name with a slash, not at its start nor after
+  a leading `.` or `..`, is run as it is if it can be, else looked for
+  along $PATH (not hashed), for whence, `=cmd` and `:c` too (zsh's
+  execute and findcmd, Executor::find_command); not found it is "command
+  not found", and command_not_found_handler runs for it.  (PathDirs)
+- PRINT_EXIT_VALUE (E01 #58, #59): not implemented before.  Reading
+  commands from stdin (SHIN_STDIN), a builtin's or function's non-zero
+  status run in the shell (not a subshell) is told as `zsh: exit N`
+  while its redirections last (zsh's execcmd_exec); an anonymous
+  function's too, also in a subshell (execfuncdef); not after `exit`.
+  In an interactive shell a job's non-zero status or any signal is
+  reported by its status line (`zsh: exit 1     /usr/bin/false`, zsh's
+  printjob), a ^C's newline before it; a pipeline whose last stage ran
+  in the shell shows its one process's text
+  (JobTable::format_foreground).  An anonymous function
+  whose arguments fail to expand now ends the line as any command does
+  (20i's leftover).  (PrintExitValue, PrintExitValueOfAJob)
+- RESTRICTED (E01 #68): only `unsetopt restricted` was refused.  Now
+  cd/pushd/popd, assigning, making local or unsetting the parameters zsh
+  restricts (PATH, path, MODULE_PATH, module_path, UID, EUID, GID, EGID,
+  USERNAME, HISTSIZE, SAVEHIST, IFS and restrictparam's SHELL, HISTFILE,
+  LD_*; ParamTable::restricted; typeset only listing them, otherwise a
+  zerrnam ending the line with status 0, and `typeset -m` passing them
+  by, in listings too, but `+m`), a command
+  named with a slash (in the child) or by `command -p`, `hash name=path`
+  and `hash -d`, writing redirections and `exec cmd` (before its
+  redirections) are refused with zsh's messages.  (Restricted)
+- WARN_CREATE_GLOBAL, WARN_NESTED_VAR, `functions -W` (E01 #78, #80,
+  #82, #83): not implemented before.  ParamTable::check_warn (zsh's
+  check_warn_pm, nothing to pay with both options off) before an
+  assignment (not one in front of a command or typeset's), `${x=…}`,
+  arithmetic (`numeric`), read, for, select (and its $REPLY), print -v,
+  printf -v and %n, getopts and strftime -s: a global made in a function (not in a
+  subshell forked in it, ExecContext::fork_func_depth) or a parameter of
+  an enclosing scope set (not an element of an existing one), named by
+  the innermost function (an array assignment says `array`, also to an
+  association; only `(AA)` says `associative array`).  `functions
+  -W`/`+W` sets FN_WARN_NESTED,
+  WARN_NESTED_VAR on in the function, off in those it calls but an
+  anonymous one, as -T for XTRACE.  (WarnCreateGlobal,
+  WarnNestedVarAndFunctionsW)
+- LOCAL_LOOPS (E01 #88): not implemented before.  Under the caller's
+  LOCAL_LOOPS (the options are back by then) a `break` or `continue` a
+  function leaves ends with it, warned of ("`break' active at end of
+  function scope", zsh's doshfunc).  (LocalLoops)
+- RM_STAR_SILENT (E01 #91): not implemented before (and zpty's $REPLY
+  was an integer, so `zpty -r -m s REPLY pat` failed with a math error).
+  An interactive shell reading the terminal asks before `rm *` or `rm
+  dir/*` with an unquoted `*`, rm named past the precommand modifiers
+  (`command rm *`, `- rm *`; not under noglob, nor `builtin rm`, no
+  such builtin), once all the words are expanded and before any of them
+  is globbed, then globbed in order (Expander::rm_star_ask,
+  Executor::check_rm_all: zsh's checkrmall and getquery, the count of
+  files, RM_STAR_WAIT; what was typed ahead is dropped, then a key is
+  read); a no ends the line.  ^C at the question is a no, nothing
+  echoed and no newline; one during RM_STAR_WAIT's wait makes the answer
+  a no too (zsh's errflag once the queued SIGINT runs), status 1.  zpty,
+  ztcp and zsocket put the fd in $REPLY as text (zsh's
+  setiparam_no_convert).  (RmStarAsks,
+  RmStarWaitInterrupted, RmStarNotAskedOtherwise, ZptyReplyIsAScalar)
+
+**Left after 20j**
+- 20h's leftovers, above.
+- Out of command position zsh's lexer reads `(` as a word even before a
+  blank (`() { echo $1 } ( y|z)*` is a glob in zsh, a parse error in
+  jfsh, as for any argument); a parse error after a loop's `done` or an
+  `if`'s `fi` names the whole word in zsh (`` `(y)' ``), jfsh its `(`.
+- zsh refuses a negated or coproc body after `()` outright: `() ! {
+  echo a }` is its parse error near `` `!' ``, `() coproc { … }` near
+  `` `coproc' ``; jfsh runs them.
+- `autoload ''` lists its stub as `'' () {` in zsh, ` () {` in jfsh.
+- command_not_found_handler's `$1` is argv[0] as given: `- nosuch` gives
+  `-nosuch` in zsh and `exec -a foo nosuch` `foo`; jfsh passes `nosuch`.
+- `}<(x)` (a process substitution stuck to `}`) is one word in zsh
+  (parse error near `` `}<(x)' ``), `}` and `<(x)` in jfsh.
+- Without IGNORE_(CLOSE_)BRACES, `echo b >}` is zsh's ``parse error near
+  `}'``, jfsh's ``expected target after `>'``; `[[ } == } ]]` errors
+  near `==` in zsh, near `}` in jfsh (as on main).
+- %x and %I of an autoload's first run under -d or -X: zsh's frame has
+  the stub's file from before the load, so `fpath=($PWD/fk); autoload -d
+  /nonexist/zs; zs` shows %x `/nonexist/zs` in zsh (whence -v then the
+  real `…/fk/zs`), jfsh the real file; `zs() { autoload -X }; zs` shows
+  %x `zsh` and %I 2 in zsh, jfsh the file and 1; `f() { autoload -X
+  $PWD/fk }; functions -c f zs; zs` %I 2 in zsh, 1 in jfsh.  (jfsh loads
+  before the call's frame is made; matching needs the pre-load file and
+  the stub's line base kept for that frame.)
+- `x=}()` is zsh's parse error near `` `()' ``, jfsh's near `` `}' ``
+  (`echo a}()` is near `` `}' `` in both).
+- zsh's %I in an eval decrements $LINENO as a side effect (prompt.c), so
+  a later `%i` in the same prompt reads one less; jfsh doesn't.
+- Under NO_EXEC zsh's `${x?}` on an unset x stops the command's
+  expansion silently (paramsubst returns NULL without an error), so a
+  later error in the same command isn't reported; jfsh expands on.
+- WARN_CREATE_GLOBAL and WARN_NESTED_VAR aren't checked for the module
+  builtins that set parameters (zpty, sysread, zstat, zparseopts, ztcp
+  …: zsh's setsparam warns there), nor for `typeset name[k]=v`.
+- RESTRICTED: `jobs -Z` isn't implemented at all (zsh: "-Z is
+  restricted"); ARGV0 isn't supported, so not refused either.  zsh's
+  `PATH=x cmd` aborts (134) where jfsh fails the command with 1.
+- A process substitution's child reports an error at line 1 of its
+  text (`print\n: <(: ${$y})` says `:1:`; zsh `:2:`, the line it is on).
+- With `--run-skipped`, D06 #34 and Y01 #26 pass, also on main (Y01's is
+  listed as dependent on tests the list skips; D06's is out of 20j's
+  class): left listed.
+- The rest of 20a's Left list (subscripts, command substitution, xtrace,
+  V10/V11, V01's module files, the compat corpus's leftovers) and 20c's;
+  CI, benchmarks and packaging, as in the M20 plan.
 
 ### R. System 1 router and LLM agent (jfsh-specific track)
 

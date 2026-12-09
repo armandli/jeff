@@ -185,6 +185,19 @@ void install_special_params(ExecContext& ctx) {
   // found as `~name` (or any under AUTO_NAME_DIRS) keeps its named
   // directory in step; a non-interactive one keeps no such entries.
   params.opts = &ctx.opts;
+  // zsh's check_warn_pm: a global made in a function (not in a subshell
+  // forked in it) or a parameter of an enclosing scope set, named by the
+  // innermost function.
+  params.warn_hook = [&ctx](strv name, const char* kind, bool created) {
+    if (created and ctx.func_depth <= ctx.fork_func_depth) return;
+    for (auto f = ctx.funcstack.rbegin(); f != ctx.funcstack.rend(); ++f) {
+      if (f->kind != ExecContext::Frame::Function) continue;
+      zwarnf(created ? "%s parameter %.*s created globally in function %s"
+                     : "%s parameter %.*s set in enclosing scope in function %s",
+             kind, static_cast<int>(name.size()), name.data(), f->name.c_str());
+      return;
+    }
+  };
   params.named_dir_hook = [&ctx](Param& p, const str* value) {
     if (p.flags & PM_SPECIAL) return;
     bool autonamedirs = ctx.opts.get(OPT_AUTONAMEDIRS);

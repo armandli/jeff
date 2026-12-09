@@ -394,7 +394,7 @@ struct Printf {
   // assigned the number.
   void set_count(const str& name, s::int64_t v) {
     bool exists = ctx.params.lookup(name).has_value();
-    if (not ctx.executor->assign_var(name, s::to_string(v)) or exists) return;
+    if (not ctx.executor->assign_var(name, s::to_string(v), true) or exists) return;
     if (auto p = ctx.params.lookup(name)) p->get().set(v);
   }
 
@@ -655,7 +655,7 @@ PrintfResult do_printf(strv cmd, strv fmt, const vec<str>& args, ExecContext& ct
 // the command line, the status kept, as zsh's setsparam.
 void assign_output(ExecContext& ctx, const str& name, str out, const vec<s::size_t>& splits) {
   if (splits.empty()) {
-    (void)ctx.executor->assign_var(name, s::move(out));
+    (void)ctx.executor->assign_var(name, s::move(out), true);
     return;
   }
   vec<str> elems;
@@ -665,7 +665,7 @@ void assign_output(ExecContext& ctx, const str& name, str out, const vec<s::size
     at = end;
   }
   elems.push_back(out.substr(at));
-  (void)ctx.executor->assign_array_var(name, s::move(elems));
+  (void)ctx.executor->assign_array_var(name, s::move(elems), true);
 }
 
 // Whether -v's `name` is an array now (zsh's visarr).
@@ -825,7 +825,7 @@ int builtin_print(vec<str>& args, ExecContext& ctx) {
   // A -v name that isn't one ends the command line, print's status 0, as
   // zsh's setsparam.
   auto assign = [&](const str& name, str value) {
-    (void)ctx.executor->assign_var(name, s::move(value));
+    (void)ctx.executor->assign_var(name, s::move(value), true);
     return 0;
   };
   // -m: the first argument a pattern the others must match.

@@ -618,7 +618,7 @@ int builtin_functions(vec<str>& args, ExecContext& ctx) {
   for (s::size_t i = 1; i < a2.size() and a2[i].size() > 1
                         and (a2[i][0] == '-' or a2[i][0] == '+') and a2[i] != "--"; ++i)
     if (a2[i].find('M') != str::npos) return functions_math(a2, ctx);
-  if (not parse_options(a2, "cmukzUtT", "x", o, true)) return 1;
+  if (not parse_options(a2, "cmukzUtTW", "x", o, true)) return 1;
   // -c old new: a copy of function `old` (loaded first if it is marked
   // for autoloading) named `new` (zsh 5.9's bin_functions); +c too (its
   // OPT_ISSET).
@@ -697,12 +697,13 @@ int builtin_functions(vec<str>& args, ExecContext& ctx) {
   all.erase(s::unique(all.begin(), all.end()), all.end());
   // -t / -T (+t / +T): tracing on (off) for the functions named, or with
   // no names a listing of those traced so (zsh's PM_TAGGED and
-  // PM_TAGGED_LOCAL).
-  auto bits = [&](bool t, bool T) {
-    return static_cast<s::uint8_t>((t ? FN_TRACED : 0) | (T ? FN_TRACED_LOCAL : 0));
+  // PM_TAGGED_LOCAL); -W (+W) WARN_NESTED_VAR so (PM_WARNNESTED).
+  auto bits = [&](bool t, bool T, bool W = false) {
+    return static_cast<s::uint8_t>((t ? FN_TRACED : 0) | (T ? FN_TRACED_LOCAL : 0)
+                                   | (W ? FN_WARN_NESTED : 0));
   };
-  s::uint8_t on  = bits(o.has('t'), o.has('T'));
-  s::uint8_t off = bits(o.has_plus('t'), o.has_plus('T'));
+  s::uint8_t on  = bits(o.has('t'), o.has('T'), o.has('W'));
+  s::uint8_t off = bits(o.has_plus('t'), o.has_plus('T'), o.has_plus('W'));
   auto trace_of = [&](const str& name) -> s::uint8_t {
     if (auto fn = ctx.functions.find(name); fn != ctx.functions.end()) return fn->second->trace;
     if (auto m = ctx.autoloads.find(name); m != ctx.autoloads.end())

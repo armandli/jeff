@@ -173,7 +173,7 @@ int bin_ztcp(vec<str>& args, ExecContext& ctx) {
     if (t.fd == -1) return mod_error(nam, "cannot duplicate fd -1: " + errno_text(errno));
     note_module_fd(t.fd);
     sessions().push_back(t);
-    (void)set_iparam(ctx, "REPLY", t.fd);
+    (void)set_iparam_no_convert(ctx, "REPLY", t.fd);
     if (verbose) s::printf("%d listener is on fd %d\n", ntohs(t.sock.sin_port), t.fd);
     return 0;
   }
@@ -208,7 +208,7 @@ int bin_ztcp(vec<str>& args, ExecContext& ctx) {
     }
     note_module_fd(t.fd);
     sessions().push_back(t);
-    (void)set_iparam(ctx, "REPLY", t.fd);
+    (void)set_iparam_no_convert(ctx, "REPLY", t.fd);
     if (verbose) s::printf("%d is on fd %d\n", ntohs(t.peer.sin_port), t.fd);
     return 0;
   }
@@ -261,7 +261,7 @@ int bin_ztcp(vec<str>& args, ExecContext& ctx) {
   }
   note_module_fd(t.fd);
   sessions().push_back(t);
-  (void)set_iparam(ctx, "REPLY", t.fd);
+  (void)set_iparam_no_convert(ctx, "REPLY", t.fd);
   if (verbose) s::printf("%s:%d is now on fd %d\n", desthost.c_str(), destport, t.fd);
   return 0;
 }
