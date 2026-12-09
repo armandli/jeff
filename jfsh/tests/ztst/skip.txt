@@ -67,21 +67,6 @@ D08cmdsubst.ztst | Parsing of command substitution with unmatched parentheses: c
 D08cmdsubst.ztst | Parsing of command substitution with unmatched parentheses: case with quotes | M20: command substitution — output differs
 D08cmdsubst.ztst | Parsing of command substitution with ummatched parentheses: with frills | M20: command substitution — exit status differs
 D08cmdsubst.ztst | Alias expansion needed in parsing substitutions | M20: command substitution — exit status differs
-E01options.ztst | BRACE_CCL option starting from NUL | M20: options — output differs
-E01options.ztst | NO_EXEC does recognize bad substitution syntax | M20: options — exit status differs
-E01options.ztst | KSH_TYPESET option | M20: options — output differs
-E01options.ztst | MAGIC_EQUAL_SUBST option | M20: options — output differs
-E01options.ztst | PATH_DIRS option | M20: options — output differs
-E01options.ztst | PRINT_EXIT_VALUE option | M20: options — error output differs
-E01options.ztst | PRINT_EXIT_VALUE option for anonymous function | M20: options — error output differs
-E01options.ztst | RESTRICTED option | M20: options — output differs
-E01options.ztst | WARN_CREATE_GLOBAL option | M20: options — error output differs
-E01options.ztst | WARN_NESTED_VAR option | M20: options — error output differs
-E01options.ztst | Warn when changing type of nested variable: array to scalar. | M20: options — error output differs
-E01options.ztst | Warn when changing type of nested variable: scalar to array. | M20: options — error output differs
-E01options.ztst | IGNORE_CLOSE_BRACES option | M20: options — exit status differs
-E01options.ztst | LOCAL_LOOPS | M20: options — output differs
-E01options.ztst | RM_STAR_SILENT | M20: options — exit status differs
 E02xtrace.ztst | xtrace with and without redirection | M20: xtrace — output differs
 E02xtrace.ztst | Trace output with sourcefile and line number. | M20: xtrace — error output differs
 E02xtrace.ztst | a function that redefines itself preserves tracing | platform: zsh 5.9 fails it on macOS too (the C locale prints 0xE3 raw)

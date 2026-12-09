@@ -79,6 +79,15 @@ struct Expander {
   // words() called for each word of one list: CSH_NULL_GLOB's "no match"
   // is for the whole list, reported by csh_list_end.
   void csh_list_begin() noexcept { mCshList = 0; }
+  // The words to come are `rm`'s in an interactive shell without
+  // RM_STAR_SILENT: the glob words are kept unglobbed for rm_star_ask.
+  void rm_star(bool on) noexcept { mRmStar = on; }
+  // Once all the words in `out` are expanded: with `ask` (the command is
+  // `rm`) asks about each unquoted `*`, or one after a last `/`
+  // (Executor::check_rm_all, zsh's execcmd_exec, before globbing), then
+  // globs the words kept into their places.
+  // A no is an error with no message.
+  Result<void> rm_star_ask(vec<str>& out, bool ask);
   Result<void> csh_list_end();
 
   // Text that isn't a word of the script ($mailpath messages): no process
@@ -146,12 +155,22 @@ struct Expander {
   opt<str>     equals_path(const str& name);
 
 private:
+  // A glob word of `rm`'s kept for rm_star_ask: where in the output it
+  // goes, the pattern and its text, and for a `*` or `dir/*` (`ask`) the
+  // directory asked about.
+  struct RmStar {
+    s::size_t at;
+    str       pattern, text, dir;
+    bool      ask;
+  };
+
   // What glob qualifiers run through the shell, made on first use.
   const GlobHooks& glob_hooks();
 
   Executor&    mExec;
   ExecContext& mCtx;
   GlobHooks    mGlobHooks;
+  vec<RmStar>  mRmStars;   // see rm_star
   opt<int>     mSubstStatus;
   bool         mProcSubst = true;
   bool         mProcSubstNoJob = false;
@@ -161,6 +180,7 @@ private:
   bool         mKeepEmpty = false;
   // A glob in words_into matched nothing and was removed (NULL_GLOB, (N)).
   bool         mGlobRemoved = false;
+  bool         mRmStar = false;   // see rm_star
   opt<bool>    mTypesetWords;   // see typeset_words
   opt<int>     mCshList;   // see csh_list_begin
   opt<vec<str>> mGlobAssign;   // see glob_assign

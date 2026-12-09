@@ -102,7 +102,7 @@ int output_strftime(strv nam, const vec<str>& argv, const ZOps& ops, ExecContext
   }
   str buffer = ztrftime(argv[0], tm, ts.tv_nsec);
   if (scalar) {
-    (void)ctx.executor->assign_var(*scalar, s::move(buffer));
+    (void)ctx.executor->assign_var(*scalar, s::move(buffer), true);
   } else {
     s::fwrite(buffer.data(), 1, buffer.size(), stdout);
     if (not ops.isset('n')) s::putchar('\n');

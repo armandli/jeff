@@ -208,11 +208,19 @@ again:
   // command line ends.
   int by = killed_by(SIGINT) ? SIGINT : killed_by(SIGQUIT) ? SIGQUIT : 0;
   // A process killed by a signal other than SIGINT or SIGPIPE is reported.
-  bool report = by != SIGINT
-            and s::any_of(j.procs.begin(), j.procs.end(), [](const Process& p) {
-                  return p.status == ProcStatus::Killed and p.stop_sig != SIGINT
-                     and p.stop_sig != SIGPIPE;
+  // Under PRINT_EXIT_VALUE in an interactive shell reading the terminal,
+  // any signal or non-zero exit is (zsh's printjob).
+  bool pev = ctx.opts.get(OPT_PRINTEXITVALUE) and ctx.opts.get(OPT_SHINSTDIN)
+         and ctx.opts.interactive();
+  bool report = (by != SIGINT or pev)
+            and s::any_of(j.procs.begin(), j.procs.end(), [&](const Process& p) {
+                  if (p.status == ProcStatus::Killed)
+                    return pev or (p.stop_sig != SIGINT and p.stop_sig != SIGPIPE);
+                  return pev and p.exit_code != 0;
                 });
+  // (A ^C's newline comes first, zsh's doputnl, and is owed no more.)
+  bool nl_done = report and by == SIGINT;
+  if (nl_done) s::fputc('\n', stderr);
   if (report) s::fprintf(stderr, "%s\n", ctx.jobs.format_foreground(j).c_str());
   s::fflush(stderr);
   ctx.jobs.remove(jid);
@@ -220,7 +228,7 @@ again:
   if (by and not (sig.running_trap(by) and sig.traps().trapped(by))) {
     if (sig.traps().trapped(by) and ctx.executor) {
       // The terminal echoed ^C without a newline.
-      if (by == SIGINT) s::fputc('\n', stderr);
+      if (by == SIGINT and not nl_done) s::fputc('\n', stderr);
       s::fflush(stderr);
       // The trap's commands don't change the job's $? and $pipestatus.
       ctx.last_exit = rc;
@@ -231,7 +239,7 @@ again:
       if (ctx.aborting) rc = ctx.last_exit;
     } else {
       ctx.aborting = ctx.interrupt = true;
-      if (by == SIGINT) ctx.intr_echoed = true;
+      if (by == SIGINT and not nl_done) ctx.intr_echoed = true;
     }
   }
   return rc;

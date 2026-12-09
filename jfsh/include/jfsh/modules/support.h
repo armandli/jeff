@@ -83,6 +83,12 @@ inline bool set_iparam(ExecContext& ctx, const str& name, s::int64_t v) {
   return true;
 }
 
+// zsh's setiparam_no_convert: `name` is assigned the number as text, so a
+// new one is a scalar (the fd zpty, ztcp and zsocket put in $REPLY).
+inline bool set_iparam_no_convert(ExecContext& ctx, const str& name, s::int64_t v) {
+  return ctx.executor->assign_var(name, s::to_string(v), true);
+}
+
 // zsh's setaparam: `name` becomes an array of `value`.  A failure is
 // reported as zsh's zerr does, and ends the command line.
 inline bool set_aparam(ExecContext& ctx, const str& name, vec<str> value) {

@@ -201,6 +201,7 @@ struct ExecContext {
   bool continuing  = false; // … and the last of them goes on (`continue`)
   int  loop_depth  = 0;     // loops being run, functions included
   int  func_depth  = 0;     // function calls being run (FUNCNEST)
+  int  fork_func_depth = 0; // … when this subshell was forked (zsh's forklevel)
   bool returning   = false;
   int  return_val  = 0;
   bool exiting     = false;
@@ -845,6 +846,15 @@ protected:
   int exec_coproc(ExecState& es, bool timed);
   int exec_cmd    (ExecState& es, ExecFlags);
   int exec_simple_cmd(ExecState& es, ExecFlags, bool simple);
+  // A command under NO_EXEC: run nothing, but expand a simple command's
+  // words and redirections (zsh's execcmd_exec), so that their errors are
+  // found.  $? stays, but for a command substitution's status, 1 after an
+  // error and 0 for assignments alone.
+  int noexec_cmd(ExecState& es);
+  // PRINT_EXIT_VALUE reading from stdin: a builtin's or a function's
+  // failure `rc` run in the shell (`subshell_too`: in a subshell too) is
+  // told, as zsh's execcmd_exec and execfuncdef do.
+  void print_exit_value(int rc, bool subshell_too);
 
   // Compound commands: es.pc is just past the header `head`, and is left
   // at the end of the construct.
@@ -1081,8 +1091,9 @@ protected:
   // `subst_status` receives the last command substitution's status.
   AssignResult apply_assigns(vec<Assignment>& assigns, AssignTo to, opt<int>& subst_status);
   // assign_var's and assign_array_var's: the name checked (zsh's
-  // isident), an element's subscript expanded, then assigned.
-  bool assign_named(Assignment a);
+  // isident), an element's subscript expanded, then assigned; with `warn`
+  // as zsh's setsparam (ASSPM_WARN, ParamTable::check_warn).
+  bool assign_named(Assignment a, bool warn = false);
   // An error in a special builtin or `exec` (`special`): fatal under
   // POSIX_BUILTINS in a shell that isn't interactive.  Returns 1.
   int  exec_failed(bool special);
@@ -1093,14 +1104,19 @@ public:
   Result<void> assign_expanded(const Assignment& a);
   // `name=value` as for, select and read make it: as an assignment does
   // (an integer parameter evaluates the value, `2` sets $2).  A failure is
-  // reported and, as in zsh, ends the command line.
-  bool assign_var(str name, str value);
+  // reported and, as in zsh, ends the command line.  `warn`: as zsh's
+  // setsparam (WARN_CREATE_GLOBAL, WARN_NESTED_VAR), not its assignsparam.
+  bool assign_var(str name, str value, bool warn = false);
   // `name=(values…)` as read -A makes it (zsh's setaparam): `name[sub]`
   // assigns that element or slice.
-  bool assign_array_var(str name, vec<str> values);
+  bool assign_array_var(str name, vec<str> values, bool warn = false);
   // A `for` loop's variable (zsh's setloopvar): assign_var, but a named
   // reference is made to refer to each value in turn.
   bool loop_var(const str& name, str value);
+  // zsh's checkrmall: before `rm *` (`dir` empty) or `rm dir/*`, asks on
+  // the terminal whether all the files in it are to go.  True for yes, or
+  // with no terminal.
+  bool check_rm_all(str dir);
 
 protected:
   // The expanded PS4 that starts each xtrace line ("" when PS4 is unset).

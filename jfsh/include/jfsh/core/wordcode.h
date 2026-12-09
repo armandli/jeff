@@ -346,6 +346,9 @@ struct CompiledPattern;
 // functions it calls (not in an anonymous one).
 inline constexpr s::uint8_t FN_TRACED       = 1;
 inline constexpr s::uint8_t FN_TRACED_LOCAL = 2;
+// functions -W (PM_WARNNESTED): WARN_NESTED_VAR on while the function
+// runs, off again in the functions it calls (not in an anonymous one).
+inline constexpr s::uint8_t FN_WARN_NESTED  = 4;
 
 struct CompiledProgram {
   vec<WordCode> prog;      // bytecode stream
@@ -369,7 +372,8 @@ struct CompiledProgram {
   // Loaded from its file for the call about to run it: that call runs it
   // in zsh's "loadautofunc" context ($ZSH_EVAL_CONTEXT).
   bool             fresh_autoload = false;
-  // A function's `functions -t` / `-T` (FN_TRACED, FN_TRACED_LOCAL).
+  // A function's `functions -t` / `-T` / `-W` (FN_TRACED, FN_TRACED_LOCAL,
+  // FN_WARN_NESTED).
   s::uint8_t       trace = 0;
   // A function defined inside `emulate … -c` runs in that emulation
   // (zsh's shf->sticky); null for any other.

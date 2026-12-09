@@ -197,7 +197,7 @@ int compctl_read(strv cmd, const vec<str>& names, const CompctlReadOpts& o, Exec
     return builtin_error(cmd, "option valid only in functions called via compctl");
   const auto& cl = *ctx.compctl_line;
   auto set = [&](const str& name, str value) {
-    return ctx.executor->assign_var(name, s::move(value));
+    return ctx.executor->assign_var(name, s::move(value), true);
   };
   str reply = names.empty() ? (o.array ? "reply" : "REPLY") : names[0];
   auto echo = [&](const str& text) {
@@ -417,12 +417,12 @@ int builtin_read(vec<str>& args, ExecContext& ctx) {
     str name = names.empty() ? "REPLY" : names[0];
     if (query) {
       bool yes = got == "y" or got == "Y";
-      if (not ctx.executor->assign_var(name, yes ? "y" : "n")) return 1;
+      if (not ctx.executor->assign_var(name, yes ? "y" : "n", true)) return 1;
       return eof ? 2 : yes ? 0 : 1;
     }
     if (echo_only or echo_too) s::printf("%s\n", got.c_str());
     if (echo_only) return eof ? 1 : 0;
-    if (not ctx.executor->assign_var(name, got)) return 1;
+    if (not ctx.executor->assign_var(name, got, true)) return 1;
     return eof ? 1 : 0;
   }
 
@@ -542,7 +542,7 @@ int builtin_read(vec<str>& args, ExecContext& ctx) {
     str name = names.empty() ? "reply" : names[0];
     // A failed setaparam ends the line, but bin_read still returns its
     // own status.  (`a[2]` assigns that element or slice.)
-    (void)ctx.executor->assign_array_var(s::move(name), s::move(fields));
+    (void)ctx.executor->assign_array_var(s::move(name), s::move(fields), true);
     return eof ? 1 : 0;
   }
   if (names.empty()) names.push_back("REPLY");
@@ -550,7 +550,7 @@ int builtin_read(vec<str>& args, ExecContext& ctx) {
     str buf;
     if (not gotnl) word(buf);
     echo(buf);
-    if (not echo_only and not ctx.executor->assign_var(names[n], s::move(buf))) return 1;
+    if (not echo_only and not ctx.executor->assign_var(names[n], s::move(buf), true)) return 1;
   }
   // The rest of the line goes to the last name: leading IFS whitespace
   // (and one other separator, unless one ended the word before) skipped,
@@ -572,7 +572,7 @@ int builtin_read(vec<str>& args, ExecContext& ctx) {
   }
   while (not rest.empty() and iwsep(rest.back())) rest.pop_back();
   echo(rest);
-  if (not echo_only and not ctx.executor->assign_var(names.back(), s::move(rest))) return 1;
+  if (not echo_only and not ctx.executor->assign_var(names.back(), s::move(rest), true)) return 1;
   return eof ? 1 : 0;
 }
 

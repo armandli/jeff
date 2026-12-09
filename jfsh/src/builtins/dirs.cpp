@@ -261,6 +261,7 @@ str resolve_with_cdpath(const str& dir, ExecContext& ctx, bool& via_cdpath) {
 // cd and chdir; with AUTO_PUSHD, pushd.
 int cd_common(vec<str>& args, ExecContext& ctx, bool pushd) {
   strv cmd = args[0];
+  if (ctx.opts.get(OPT_RESTRICTED)) return builtin_error(cmd, "restricted");
   CdOptions o;
   s::size_t i = cd_options(args, o);
   vec<str> rest(args.begin() + static_cast<s::ptrdiff_t>(i), args.end());
@@ -336,6 +337,7 @@ int builtin_pushd(vec<str>& args, ExecContext& ctx) { return cd_common(args, ctx
 // entry; with ±N drops that entry instead.
 int builtin_popd(vec<str>& args, ExecContext& ctx) {
   strv cmd = args[0];
+  if (ctx.opts.get(OPT_RESTRICTED)) return builtin_error(cmd, "restricted");
   CdOptions o;
   s::size_t i = cd_options(args, o);
   if (ctx.dirstack.empty()) return builtin_error(cmd, "directory stack empty");

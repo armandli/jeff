@@ -540,7 +540,8 @@ const char* emulation_name(OptionState::Emulation e) {
 static void keep_trace(const ExecContext& ctx, OptionState& opts) {
   if (ctx.funcstack.empty() or ctx.funcstack.back().kind != ExecContext::Frame::Function) return;
   auto f = ctx.functions.find(ctx.funcstack.back().name);
-  if (f != ctx.functions.end() and f->second->trace) opts.set(OPT_XTRACE);
+  if (f != ctx.functions.end() and (f->second->trace & (FN_TRACED | FN_TRACED_LOCAL)))
+    opts.set(OPT_XTRACE);
 }
 
 int builtin_emulate(vec<str>& args, ExecContext& ctx) {
@@ -654,6 +655,7 @@ int builtin_getopts(vec<str>& args, ExecContext& ctx) {
   // A failed assignment (a caller's private name) is zsh's zerr: the line ends.
   bool set_failed = false;
   auto set = [&](str v) {
+    ctx.params.check_warn(var, "scalar");   // (zsh's setsparam)
     if (auto r = ctx.params.set_scalar(var, s::move(v)); not r) {
       ctx.assign_failed(r.error(), true);
       set_failed = true;

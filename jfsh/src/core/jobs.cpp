@@ -586,7 +586,11 @@ str JobTable::format_foreground(const Job& j) const {
             and s::any_of(j.procs.begin(), j.procs.end(), [&](const Process& p) {
                   return proc_status_text(p) != proc_status_text(j.procs.front());
                 });
-  if (not differ) return shell_name() + ": " + pad9(j.status_text()) + "  " + j.text;
+  // (A pipeline whose last stage ran in the shell has one process: its
+  // text, as zsh's printjob shows the processes.)
+  const str& text = j.procs.size() == 1 and not j.procs[0].text.empty() ? j.procs[0].text
+                                                                       : j.text;
+  if (not differ) return shell_name() + ": " + pad9(j.status_text()) + "  " + text;
   s::size_t width = 9;
   for (const auto& p : j.procs) width = s::max(width, proc_status_text(p).size());
   str out;

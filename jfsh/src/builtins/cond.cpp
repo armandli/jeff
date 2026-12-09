@@ -215,7 +215,8 @@ int cond_unary(strv op, const str& arg, ExecContext& ctx,
       }
       if ((digits or arg.find('[') != str::npos) and ctx.executor) {
         Expander ex{*ctx.executor, ctx};
-        auto r = ex.scalar("${+" + arg + "}");
+        // (${x+1}: `${+…}` takes no special's name, `${+*[1]}`.)
+        auto r = ex.scalar("${" + arg + "+1}");
         if (not r) {
           // A bad subscript ($@'s math): told, and the line ends, status 1.
           zwarn(r.error().message);

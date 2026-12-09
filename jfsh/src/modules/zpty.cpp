@@ -165,7 +165,7 @@ int start(ExecContext& ctx, const str& name, const vec<str>& cmd, bool echo, boo
     struct pollfd pf{master, POLLIN, 0};
     (void)::poll(&pf, 1, 100);
   }
-  (void)set_iparam(ctx, "REPLY", master);
+  (void)set_iparam_no_convert(ctx, "REPLY", master);
   return 0;
 }
 

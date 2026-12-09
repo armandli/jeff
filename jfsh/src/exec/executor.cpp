@@ -45,6 +45,7 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <signal.h>
+#include <termios.h>
 #include <unistd.h>
 #if not defined(__APPLE__) and not defined(__FreeBSD__)
 #include <stdio_ext.h>
@@ -901,6 +902,8 @@ int Executor::exec_simple_command(vec<str>&         args,
   if (command_p and not args.empty() and args[0].find('/') == str::npos) {
     vec<str> dirs{"/usr/bin", "/bin", "/usr/sbin", "/sbin"};
     auto path = search_path(args[0], dirs, nullptr);
+    if (mCtx.opts.get(OPT_RESTRICTED))
+      path = s::unexpected(ShellError{ErrorKind::ExecError, args[0] + ": restricted"});
     if (not path and not replace) {
       // Not even a builtin: the child says so, after the redirections,
       // or runs command_not_found_handler (zsh's execute()).
@@ -976,6 +979,13 @@ int Executor::exec_simple_command(vec<str>&         args,
   // after (exec_simple) once it has been called; a failed redirection
   // leaves the shell going on, as zsh's execerr.
   bool fake_exec = false;
+  // Under RESTRICTED nothing replaces the shell, before any redirection
+  // (zsh's execcmd_exec, a zerr).
+  if (replace and mCtx.opts.get(OPT_RESTRICTED)) {
+    zwarnnam("exec", args[0] + ": restricted");
+    mCtx.aborting = true;
+    return mCtx.last_exit = 1;
+  }
   if (replace and not mCtx.opts.get(OPT_POSIXBUILTINS) and only != Only::External) {
     bool builtin = is_builtin(args[0]) and not mCtx.disabled_builtins.contains(args[0]);
     bool function = only == Only::Any and not via_command
@@ -1210,7 +1220,16 @@ int Executor::exec_simple_command(vec<str>&         args,
     }
   }
   s::fflush(nullptr);
+  // (While its redirections last, as zsh's execcmd_exec.)
+  if (rc != 0 and not mCtx.exiting) print_exit_value(rc, false);
   return rc;
+}
+
+void Executor::print_exit_value(int rc, bool subshell_too) {
+  if (not mCtx.opts.get(OPT_PRINTEXITVALUE) or not mCtx.opts.get(OPT_SHINSTDIN)) return;
+  if (mCtx.zsh_subshell != 0 and not subshell_too) return;
+  s::fprintf(stderr, "%s: exit %d\n", shell_name().c_str(), rc);
+  s::fflush(stderr);
 }
 
 // $LINENO for the command at es.pc: its line in the script, -c string,
@@ -1281,12 +1300,6 @@ int Executor::exec_list(ExecState& es, ExecFlags flags) {
       }
     }
     if (interrupted()) return mCtx.exiting ? mCtx.exit_val : rc;
-    // NO_EXEC (`set -n`): the rest is read but not run, as zsh's
-    // execsimple and execcmd skip it.
-    if (not mCtx.opts.get(OPT_EXEC)) {
-      es.pc = end;
-      continue;
-    }
     if (wc_list_flags(w) & WC_LIST_ASYNC) {
       bool        jc   = job_control();
       // `&|` / `&!`: in the background, but not a job of the shell's.
@@ -1614,6 +1627,9 @@ int Executor::exec_pline(ExecState& es, ExecFlags flags) {
     mTopTimed = timed;
   }
   int rc = 0;
+  // Under NO_EXEC a timed pipeline isn't looked at (zsh's exectime isn't
+  // run); the caller goes past it.
+  if (timed and not mCtx.opts.get(OPT_EXEC)) return mCtx.last_exit;
   if (timed and wc_pipe_count(es.peek()) == 0) {
     // `time` alone times the shell.
     es.fetch();
@@ -2154,6 +2170,7 @@ int Executor::exec_cmd(ExecState& es, ExecFlags flags) {
     ProcSubstResources* res;
     ProcSubstResources* outer;
   } psubst_scope{this, &psubst, s::exchange(mPsubst, &psubst)};
+  if (not mCtx.opts.get(OPT_EXEC)) return noexec_cmd(es);
   // Redirections in front of a compound command belong to it; a simple
   // command goes on with an assignment or its words.
   s::size_t pc = es.pc;
@@ -2192,6 +2209,45 @@ int Executor::exec_cmd(ExecState& es, ExecFlags flags) {
   int rc = exec_compound(es, flags, simple);
   s::fflush(nullptr);
   return rc;
+}
+
+int Executor::noexec_cmd(ExecState& es) {
+  vec<Redirection> redirs;
+  vec<str>         words;
+  for (;;) {
+    WordCode op = wc_code(es.peek());
+    if      (op == WC_ASSIGN) es.pc += 3;
+    else if (op == WC_REDIR)  redirs.push_back(fetch_redir(es));
+    else break;
+  }
+  // A here-document's or here-string's text isn't expanded (zsh's
+  // execcmd_exec passes REDIR_HERESTR by).
+  s::erase_if(redirs, [](const Redirection& r) {
+    return r.type == REDIR_HEREDOC or r.type == REDIR_HEREDOCD or r.type == REDIR_HERESTR;
+  });
+  WordCode head = es.fetch();
+  bool compound = wc_code(head) != WC_SIMPLE and wc_code(head) != WC_TYPESET;
+  if (not compound) {
+    // (typeset's assignments are not expanded, as no assignment is.)
+    for (WordCode i = 0; i < wc_data(head); ++i) {
+      if (wc_code(es.peek()) == WC_ASSIGN) es.pc += 3;
+      else                                 words.emplace_back(es.fetch_str());
+    }
+  } else {
+    // A compound command doesn't run; its redirections are expanded.
+    es.pc += wc_cmd_skip(head);
+    if (redirs.empty()) return mCtx.last_exit;
+  }
+  // Assignments alone: zsh's execsimple, status 0.
+  if (words.empty() and redirs.empty()) return 0;
+  opt<int> subst_status;
+  bool fatal = true;
+  if (not expand_command(words, redirs, subst_status, fatal, nullptr, not compound)) {
+    if (fatal) mCtx.aborting = mCtx.abort_line = true;
+    return mCtx.last_exit = 1;
+  }
+  // $? is left alone but by a command substitution.
+  return subst_status ? mCtx.last_exit = *subst_status : mCtx.last_exit;
 }
 
 int Executor::exec_compound(ExecState& es, ExecFlags flags, bool simple) {
@@ -2725,12 +2781,14 @@ int Executor::exec_select(ExecState& es, WordCode head) {
     auto line = input.line();
     if (not line) {
       // At the end of the input $REPLY is emptied (zsh's execselect).
+      mCtx.params.check_warn("REPLY", "scalar");   // (zsh's setsparam)
       (void)mCtx.params.set_scalar("REPLY", str{});
       s::fputc('\n', stderr);
       break;
     }
     menu = line->empty();
     if (menu) continue;
+    mCtx.params.check_warn("REPLY", "scalar");
     (void)mCtx.params.set_scalar("REPLY", *line);
     // The number at the start, as atoi reads it (`1x` is 1).
     long n = s::strtol(line->c_str(), nullptr, 10);
@@ -2738,7 +2796,7 @@ int Executor::exec_select(ExecState& es, WordCode head) {
                   and static_cast<s::size_t>(n) <= values.size())
                        ? values[static_cast<s::size_t>(n) - 1] : str{};
     // A failed assignment is zsh's zerr: the line ends, the status stays.
-    if (not assign_var(names[0], s::move(choice)) or returned) break;
+    if (not assign_var(names[0], s::move(choice), true) or returned) break;
     es.pc = body;
     rc = exec_list(es, EF_NONE);
     if (loop_done()) break;
@@ -2829,7 +2887,9 @@ int Executor::exec_funcdef(ExecState& es, WordCode head) {
     Expander ex{*this, mCtx};
     auto args = ex.words(raw);
     if (not args) {
+      // The command line ends, as for any command's words.
       zwarn(args.error().message);
+      mCtx.aborting = mCtx.abort_line = true;
       return 1;
     }
     // A trap's `return` in its arguments: as for a named function, it
@@ -2848,7 +2908,10 @@ int Executor::exec_funcdef(ExecState& es, WordCode head) {
       for (const auto& w : *args) traced += (traced.empty() ? "" : " ") + trace_quote(w);
       trace_text(traced);
     }
-    return call_function(body, *args);
+    int rc = call_function(body, *args);
+    // PRINT_EXIT_VALUE, as zsh's execfuncdef (in a subshell too).
+    if (rc != 0 and not mCtx.exiting) print_exit_value(rc, true);
+    return rc;
   }
   // The names are expanded as words, as zsh's execfuncdef does: `'if'()`
   // defines `if`, `$n()` the value of $n.
@@ -3991,6 +4054,15 @@ bool Executor::apply_redirects(const vec<Redirection>& redirs,
   };
 
   auto apply = [&](const Redirection& r) {
+    // zsh's IS_WRITE_FILE: a file opened for writing.
+    if (mCtx.opts.get(OPT_RESTRICTED)
+        and (r.type == REDIR_WRITE or r.type == REDIR_CLOBBER or r.type == REDIR_APPEND
+             or r.type == REDIR_APPEND_CLOBBER or r.type == REDIR_READWRITE
+             or r.type == REDIR_MERGEOUT or r.type == REDIR_MERGEOUT_CLOBBER
+             or r.type == REDIR_APPEND_ERR or r.type == REDIR_APPEND_ERR_CLOBBER)) {
+      zwarn("writing redirection not allowed in restricted mode");
+      return abandon();
+    }
     if (not r.varid.empty()) return with_varid(r);
     int dst = r.fd >= 0 ? r.fd : default_fd(r.type);
     switch (r.type) {
@@ -4274,9 +4346,29 @@ bool Executor::expand_command(vec<str>& args,
     named = true;
     if (naming == Naming::Magic) ex.typeset_words(true);
   }
+  // `rm *` asks first (zsh's execcmd_exec): rm named past the precommand
+  // modifiers, its words expanded, before they are globbed.  (Under noglob
+  // there is no `*` token to ask about.)
+  // (A `-` keeps a token, so the command may still be among the rest:
+  // their `*`s are kept until it is known.)
+  bool rm = false;
+  if (named and not noglob and mCtx.opts.interactive() and mCtx.opts.get(OPT_SHINSTDIN)
+      and not mCtx.opts.get(OPT_RMSTARSILENT)) {
+    Precommands pc = parse_precommands(all, noglob);
+    rm = pc.first >= all.size()
+      or (all[pc.first] == "rm" and pc.only != Precommands::Only::Builtin);
+  }
+  if (rm) ex.rm_star(true);
   if (i < args.size()) {
     if (auto r = ex.words_into(s::span<const str>(args).subspan(i), all); not r)
       return fail(r.error());
+  }
+  if (rm) {
+    Precommands pc = parse_precommands(all, noglob);
+    // (Not `builtin rm`, no such builtin.)
+    bool ask = pc.first < all.size() and all[pc.first] == "rm"
+           and pc.only != Precommands::Only::Builtin;
+    if (auto r = ex.rm_star_ask(all, ask); not r) return fail(r.error());
   }
   ex.typeset_words(s::nullopt);
   if (auto r = ex.csh_list_end(); not r) return fail(r.error());
@@ -4331,6 +4423,100 @@ bool Executor::expand_command(vec<str>& args,
   // sets lastval to 1 at that stage, whatever it was.
   if (not failing_before and mCtx.lookup_failing()) mCtx.last_exit = 1;
   return true;
+}
+
+bool Executor::check_rm_all(str dir) {
+  int tty = mCtx.signals.tty_fd();
+  if (tty < 0) return true;
+  auto pwd = mCtx.params.lookup("PWD");
+  str here = pwd ? pwd->get().scalar() : str("/");
+  if (dir.empty())               dir = here;
+  else if (not dir.starts_with('/')) dir = (here == "/" ? str{} : here) + "/" + dir;
+  // Up to 101 names, the dot files only under GLOB_DOTS.
+  constexpr int max_count = 100;
+  int count = 0;
+  if (DIR* d = ::opendir(dir.c_str())) {
+    bool dots = mCtx.opts.get(OPT_GLOBDOTS);
+    while (dirent* e = ::readdir(d)) {
+      strv n = e->d_name;
+      if (n == "." or n == ".." or (not dots and n.starts_with('.'))) continue;
+      if (++count > max_count) break;
+    }
+    ::closedir(d);
+  }
+  auto put = [tty](strv text) {
+    for (s::size_t done = 0; done < text.size();) {
+      auto n = ::write(tty, text.data() + done, text.size() - done);
+      if (n < 0 and errno == EINTR) continue;
+      if (n <= 0) return;
+      done += static_cast<s::size_t>(n);
+    }
+  };
+  auto beep = [&] { if (mCtx.opts.get(OPT_BEEP)) put("\a"); };
+  // A signal that came meanwhile is handled; an interrupt (or anything
+  // else that ends the line) cancels the query.
+  auto cancelled = [&] {
+    if (mCtx.signals.has_pending()) handle_signals();
+    return interrupted();
+  };
+  str msg = shell_name() + ": sure you want to delete ";
+  if (count > max_count) msg += "more than " + s::to_string(max_count) + " files in ";
+  else if (count == 1)   msg += "the only file in ";
+  else if (count > 0)    msg += "all " + s::to_string(count) + " files in ";
+  else                   msg += "all the files in ";   // (no knowing what the glob gives)
+  put(msg + nice_format(dir));
+  if (mCtx.opts.get(OPT_RMSTARWAIT)) {
+    put("? (waiting ten seconds)");
+    beep();
+    ::sleep(10);
+    put("\n");
+  }
+  put(" [yn]? ");
+  beep();
+  // zsh's getquery("ny", 1): what was typed ahead goes (noquery's purge),
+  // then one key, unechoed.
+  termios saved{};
+  bool have = ::tcgetattr(tty, &saved) == 0;
+  if (have) {
+    termios raw = saved;
+    raw.c_lflag &= static_cast<tcflag_t>(~(ECHO | ICANON));
+    raw.c_cc[VMIN]  = 1;
+    raw.c_cc[VTIME] = 0;
+    ::tcsetattr(tty, TCSANOW, &raw);
+  }
+  int ahead = 0;
+  ::ioctl(tty, FIONREAD, &ahead);
+  for (char x; ahead > 0 and ::read(tty, &x, 1) == 1; --ahead) {}
+  char c = 'n';
+  for (char x;;) {
+    auto n = ::read(tty, &x, 1);
+    if (n < 0 and errno == EINTR) {
+      // ^C ends the query, a no, nothing echoed (zsh's read1char gives -1).
+      if (cancelled()) break;
+      continue;
+    }
+    if (n != 1) break;
+    if (x == 'Y') x = 'y';
+    else if (x == 'N') x = 'n';
+    if (x == '\n') x = 'n';
+    if (x == 'y' or x == 'n') {
+      c = x;
+      put(strv(&c, 1));
+      put("\n");
+      break;
+    }
+    beep();
+  }
+  if (have) ::tcsetattr(tty, TCSANOW, &saved);
+  // One that came before (during RM_STAR_WAIT) ends the line after the
+  // answer, whatever it was (zsh's errflag once the queued signal runs).
+  if (cancelled()) {
+    // No newline is owed for the ^C: the answer's was it, or (cut short
+    // at the question) zsh writes none, PROMPT_SP marking the line.
+    mCtx.intr_echoed = false;
+    return false;
+  }
+  return c == 'y';
 }
 
 // zsh's execcmd_exec reading the precommand modifiers of the words so far
@@ -5104,6 +5290,7 @@ Result<void> set_array_value(ExecContext& ctx, strv name, const Assignment& a) {
 // One assignment, expanded: `name=value` on an integer or float is
 // arithmetic, `name+=value` on an array appends an element, as in zsh.
 static Result<void> assign_one(ExecContext& ctx, const Assignment& a) {
+  if (auto e = ctx.params.restricted(a.name)) return s::unexpected(*e);
   // A named reference to a positional parameter sets that one.
   if (auto r = ctx.params.lookup_ref(a.name); r and r->get().is_nameref()) {
     if (auto t = ctx.params.assign_target(a.name); t.positional()) {
@@ -5172,6 +5359,7 @@ static Result<void> prefix_param(ParamTable& params, const str& name, bool expor
   if (params.private_blocks(name))
     return s::unexpected(ShellError{ErrorKind::ExecError,
                                     name + ": can't change parameter attribute"});
+  if (auto e = params.restricted(name)) return s::unexpected(*e);
   auto outer = params.lookup(name);
   if (outer and outer->get().is_readonly())
     return s::unexpected(ShellError{ErrorKind::ExecError, "read-only variable: " + name});
@@ -5237,7 +5425,11 @@ NameKind assigned_name(strv name) {
 
 }  // namespace
 
-bool Executor::assign_named(Assignment a) {
+// The kind of parameter zsh's check_warn_pm names for an assignment
+// (assignaparam's "array" for an association too).
+static const char* assign_kind(const Assignment& a) { return a.array ? "array" : "scalar"; }
+
+bool Executor::assign_named(Assignment a, bool warn) {
   // An element's subscript is expanded, as zsh's getarg does (oh-my-zsh's
   // `read -u $fd "_OMZ_ASYNC_PIDS[$handler]"`, powerlevel10k's `sysread
   // 'buf[$#buf+1]'`).
@@ -5252,6 +5444,8 @@ bool Executor::assign_named(Assignment a) {
     Expander ex{*this, mCtx};
     r = expand_subscript(ex, a);
   }
+  if (r and warn and mCtx.params.warns())
+    mCtx.params.check_warn(a.name, assign_kind(a), not a.subscript);
   if (r) r = assign_one(mCtx, a);
   if (not r) {
     mCtx.assign_failed(r.error());
@@ -5260,24 +5454,24 @@ bool Executor::assign_named(Assignment a) {
   return true;
 }
 
-bool Executor::assign_var(str name, str value) {
+bool Executor::assign_var(str name, str value, bool warn) {
   Assignment a;
   a.name  = s::move(name);
   a.value = s::move(value);
-  return assign_named(s::move(a));
+  return assign_named(s::move(a), warn);
 }
 
-bool Executor::assign_array_var(str name, vec<str> values) {
+bool Executor::assign_array_var(str name, vec<str> values, bool warn) {
   Assignment a;
   a.name     = s::move(name);
   a.elements = s::move(values);
   a.array    = true;
-  return assign_named(s::move(a));
+  return assign_named(s::move(a), warn);
 }
 
 bool Executor::loop_var(const str& name, str value) {
   auto raw = mCtx.params.lookup_ref(name);
-  if (not raw or not raw->get().is_nameref()) return assign_var(name, s::move(value));
+  if (not raw or not raw->get().is_nameref()) return assign_var(name, s::move(value), true);
   Param& ref = raw->get();
   str msg;
   if (ref.is_readonly()) {
@@ -5323,6 +5517,9 @@ Executor::AssignResult Executor::apply_assigns(vec<Assignment>& assigns, AssignT
     if (r and to != AssignTo::Shell and not a.subscript)
       r = prefix_param(mCtx.params, a.name, to == AssignTo::Exported);
     bool was_aborting = mCtx.aborting;
+    // (Not in front of a command: zsh's ADDVAR_RESTORE.)
+    if (r and to == AssignTo::Shell and mCtx.params.warns())
+      mCtx.params.check_warn(a.name, assign_kind(a), not a.subscript);
     if (r) r = assign_one(mCtx, a);
     if (not r) {
       zwarn(r.error().message);
@@ -5533,12 +5730,20 @@ int Executor::call_function(const ProgRef& body,
   // functions -t / -T (zsh's doshfunc): XTRACE on in a traced function;
   // off in one a -T function calls, but an anonymous one, which is traced
   // as it is.
+  // -W likewise for WARN_NESTED_VAR.
   s::uint8_t trace = body->trace;
-  if (trace) {
+  bool anon = args[0] == "(anon)";
+  if (trace & (FN_TRACED | FN_TRACED_LOCAL)) {
     mCtx.opts.set(OPT_XTRACE);
   } else if (mFuncTrace & FN_TRACED_LOCAL) {
-    if (args[0] == "(anon)") trace = FN_TRACED_LOCAL;
-    else                     mCtx.opts.unset(OPT_XTRACE);
+    if (anon) trace |= FN_TRACED_LOCAL;
+    else      mCtx.opts.unset(OPT_XTRACE);
+  }
+  if (trace & FN_WARN_NESTED) {
+    mCtx.opts.set(OPT_WARNNESTEDVAR);
+  } else if (mFuncTrace & FN_WARN_NESTED) {
+    if (anon) trace |= FN_WARN_NESTED;
+    else      mCtx.opts.unset(OPT_WARNNESTEDVAR);
   }
   struct TraceScope {
     s::uint8_t& current;
@@ -5554,6 +5759,8 @@ int Executor::call_function(const ProgRef& body,
   if (hid_exit_fn and not mCtx.signals.traps().trapped(SIGEXIT))
     mCtx.functions.erase("TRAPEXIT");
   int saved_noerrreturn = s::exchange(mCtx.noerrreturn, 0);
+  int  saved_break_level = mCtx.break_level;   // (for LOCAL_LOOPS)
+  bool saved_continuing  = mCtx.continuing;
   ++mCtx.func_depth;
   mCtx.params.push_scope();
   for (const auto& [_, hook] : mCtx.hooks.function) hook(args[0], true);
@@ -5677,6 +5884,14 @@ int Executor::call_function(const ProgRef& body,
   mCtx.script_name = s::move(saved_script);
   mCtx.underscore  = s::move(saved_underscore);
   mCtx.positional = s::move(saved_positional);
+  // LOCAL_LOOPS (the caller's: the options are back): a `break` or
+  // `continue` the function left ends with it, as zsh's doshfunc.
+  if (mCtx.opts.get(OPT_LOCALLOOPS)) {
+    if (mCtx.continuing) zwarn("`continue' active at end of function scope");
+    if (mCtx.break_level > 0) zwarn("`break' active at end of function scope");
+    mCtx.break_level = saved_break_level;
+    mCtx.continuing  = saved_continuing;
+  }
   // The EXIT trap it left runs once the function is gone (zsh's doshfunc
   // calls endtrapscope after popping its funcstack entry and putting back
   // the caller's parameters, $0, positional parameters and script name).
@@ -5779,8 +5994,22 @@ static Result<str> search_path(strv name, const vec<str>& dirs, HashTable<str>* 
       "command not found: " + str(name)});
 }
 
+// PATH_DIRS: a name with a slash, not at its start nor after a leading `.`
+// or `..`, is looked for along $PATH too (zsh's execute and findcmd).
+static bool path_dirs_name(strv name, const OptionState& opts) {
+  s::size_t slash = name.find('/');
+  return slash != strv::npos and slash != 0 and opts.get(OPT_PATHDIRS)
+     and name.substr(0, slash) != "." and name.substr(0, slash) != "..";
+}
+
 Result<str> Executor::find_command(strv name) {
-  if (name.find('/') != strv::npos) return str(name);
+  if (name.find('/') != strv::npos) {
+    // As it is first, then along $PATH (not hashed).
+    if (not path_dirs_name(name, mCtx.opts) or is_executable_file(str(name))) return str(name);
+    auto found = search_path(name, path_dirs(mCtx.params), nullptr);
+    if (found or found.error().kind == ErrorKind::PermissionDenied) return found;
+    return s::unexpected(ShellError{ErrorKind::FileNotFound, "command not found: " + str(name)});
+  }
   // Entries are used even under NO_HASH_CMDS (`hash name=path`); the
   // option only stops the search adding them.
   auto& hash = command_hash();
@@ -6014,6 +6243,12 @@ void Executor::exec_external_child(const vec<str>&         args,
     if (traced) write_trace(ps4 + trace_assigns(assigns) + *traced, trace_fd(saved));
     if (rc != 0) _exit(rc);
   }
+  // Under RESTRICTED no command is named by a path (zsh's execute; nor
+  // looked up in the default one: `command -p`'s lookup says so).
+  if (mCtx.opts.get(OPT_RESTRICTED) and args[0].find('/') != str::npos) {
+    zwarn(args[0] + ": restricted");
+    _exit(1);
+  }
   if (not found) found = find_command(args[0]);
   if (not *found) {
     // Its status is the command's (zsh's _realexit: no EXIT trap).
@@ -6022,7 +6257,8 @@ void Executor::exec_external_child(const vec<str>&         args,
       _exit(*rc & 0xff);
     }
     zwarn(found->error().message);
-    _exit(found->error().kind == ErrorKind::PermissionDenied ? 126 : 127);
+    ErrorKind kind = found->error().kind;
+    _exit(kind == ErrorKind::PermissionDenied ? 126 : kind == ErrorKind::ExecError ? 1 : 127);
   }
   vec<str> env = mCtx.params.make_envp();
   put_underscore(env, **found);
@@ -6030,7 +6266,8 @@ void Executor::exec_external_child(const vec<str>&         args,
 }
 
 opt<int> Executor::run_not_found_handler(const vec<str>& args, const ShellError& error) {
-  if (error.kind != ErrorKind::FileNotFound or args[0].find('/') != str::npos
+  if (error.kind != ErrorKind::FileNotFound
+      or (args[0].find('/') != str::npos and not path_dirs_name(args[0], mCtx.opts))
       or mCtx.disabled_functions.contains("command_not_found_handler"))
     return s::nullopt;
   ProgRef handler = trap_function("command_not_found_handler");
@@ -6439,6 +6676,7 @@ void Executor::enter_child(ChildKind kind, bool again) {
   if (mCtx.zle and mCtx.zle->tty_out >= 0 and ::fcntl(mCtx.zle->tty_out, F_GETFD) < 0)
     mCtx.zle->tty_out = -1;
   if (not again) ++mCtx.zsh_subshell;
+  mCtx.fork_func_depth = mCtx.func_depth;
   // What `limit` set for the shell's commands (zsh's setlimits).
   if (not mCtx.child_limits.empty()) apply_child_limits(mCtx);
   // The parent's jobs' times aren't the child's; its own commands run at

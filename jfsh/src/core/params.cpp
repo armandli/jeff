@@ -442,12 +442,42 @@ static ShellError hidden_error(const Param& p) {
   return ShellError{ErrorKind::ExecError, "can't change type of hidden variable: " + p.name};
 }
 
+void ParamTable::warn_assign(strv name, const char* kind, bool nested) {
+  // (One that is unset is made anew where it is: zsh's createparam.)
+  auto found = lookup_raw(name);
+  const Param* p = found ? &found->get() : nullptr;
+  bool created = not p or not (p->is_set() or (p->flags & PM_SPECIAL));
+  if (created) {
+    if (not opts->get(OPT_WARNCREATEGLOBAL) or (p and p->scope != 0)) return;
+  } else {
+    if (not nested or not opts->get(OPT_WARNNESTEDVAR) or p->scope >= local_scope()) return;
+  }
+  if ((p and (p->flags & PM_SPECIAL)) or not warn_hook) return;
+  warn_hook(name, kind, created);
+}
+
+// Under RESTRICTED: the parameters zsh marks PM_RESTRICTED (its specials
+// and restrictparam's rparams) can't be set, made local or unset.
+static bool restricted_name(strv name) noexcept {
+  static constexpr strv names[] = {
+      "PATH", "path", "MODULE_PATH", "module_path", "GID", "EGID", "UID", "EUID",
+      "USERNAME", "HISTSIZE", "SAVEHIST", "IFS", "SHELL", "HISTFILE", "LD_LIBRARY_PATH",
+      "LD_AOUT_LIBRARY_PATH", "LD_PRELOAD", "LD_AOUT_PRELOAD"};
+  return s::find(s::begin(names), s::end(names), name) != s::end(names);
+}
+
+opt<ShellError> ParamTable::restricted(strv name) const {
+  if (not opts or not opts->get(OPT_RESTRICTED) or not restricted_name(name)) return s::nullopt;
+  return ShellError{ErrorKind::ExecError, str(name) + ": restricted"};
+}
+
 Result<void> ParamTable::set_scalar(
     strv as_named, str value, bool append) {
   LocaleFlush flush{*this};
   auto found = assign_lookup(as_named);
   if (not found) return s::unexpected(found.error());
   str name = s::move(found->name);
+  if (auto e = restricted(name)) return s::unexpected(*e);
   note_assigned(name);
   if (auto b = private_blocker(name)) return s::unexpected(private_error(name, as_named, b));
   if (auto existing = found->param) {
@@ -664,6 +694,7 @@ Result<void> ParamTable::set_array(
       return s::unexpected(ShellError{ErrorKind::ExecError,
           str(name) + ": attempt to assign array value to non-array"});
   }
+  if (auto e = restricted(name)) return s::unexpected(*e);
   note_assigned(name);
   // The array of a tie gives its scalar a value: in the environment now.
   if (auto t = mTies.find(name); t != mTies.end())
@@ -812,6 +843,7 @@ Result<void> ParamTable::unset_param(Param& p) {
 Result<void> ParamTable::unset_at(int i, HashTable<Param>::iterator it) {
   auto& scope = mScopes[static_cast<s::size_t>(i)];
   str name = it->first;
+  if (auto e = restricted(name)) return s::unexpected(*e);
   if (it->second.is_readonly())
     return s::unexpected(ShellError{ErrorKind::ExecError,
         ((it->second.flags & PM_NAMEREF) ? "read-only reference: " : "read-only variable: ")

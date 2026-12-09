@@ -746,6 +746,7 @@ MathNum Arith::setmathvar(Entry& e, MathNum v, bool plain) {
     fail("read-only variable: " + str(name));
     return v;
   }
+  params.check_warn(name, "numeric");   // (zsh's setnparam)
   auto check = [&](Result<void> r) {
     if (not r) fail(r.error().message);
   };
