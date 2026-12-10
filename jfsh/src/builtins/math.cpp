@@ -635,7 +635,16 @@ opt<str> Arith::param_text(Entry& e) {
   };
   switch (e.slot) {
     case Slot::Whole: case Slot::All: {
-      if (param.is_array()) return join(param.array_ref(), 0, param.array_ref().size(), " ");
+      // Under KSH_ARRAYS the name alone is the first element ($x).
+      bool first = e.slot == Slot::Whole and opts.ksh_arrays;
+      if (param.is_array()) {
+        if (first) return param.array_ref().empty() ? str{} : param.array_ref().front();
+        return join(param.array_ref(), 0, param.array_ref().size(), " ");
+      }
+      if (first and param.is_hash()) {
+        auto entries = sorted_entries(param.hash_ref());
+        return entries.empty() ? str{} : entries.front()->second;
+      }
       if (not param.is_hash()) return param.scalar();
       // An associative array is its values, in key order as $h gives them.
       str text;
@@ -776,6 +785,13 @@ MathNum Arith::setmathvar(Entry& e, MathNum v, bool plain) {
       // which leave an association as it is.
       if (set and (p->get().is_array() or p->get().is_hash())) {
         Param& param = p->get();
+        // Under KSH_ARRAYS the name alone is an array's element 0; an
+        // association is left as it is (zsh's getvalue, then setnumvalue).
+        if (opts.ksh_arrays) {
+          if (param.is_array())
+            check(params.set_slice(name, 1, 1, {format_math(v)}, false, false, opts.multibyte));
+          return v;
+        }
         // (A private one is special: zsh's makeprivate.)
         bool special = param.handlers or (param.flags & (PM_TIED | PM_PRIVATE));
         if (param.is_array() and (special or not plain)) {

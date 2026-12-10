@@ -448,6 +448,11 @@ struct ParamTable {
   // that keep its text, so the command hash can be dropped on each, as zsh
   // does.
   s::uint64_t path_generation() const noexcept { return mPathGen; }
+  // zsh's `home` is null: a shell not started as zsh had no $HOME from
+  // the environment (no_home at startup), and none was assigned or unset
+  // since.
+  bool home_null() const noexcept { return mHomeNull; }
+  void no_home() noexcept { mHomeNull = true; }
   // Runs the locale's setters (core/locale.h) for the assignments and
   // unsets of $LANG, $LC_ALL and $LC_* noted (note_assigned) and done
   // since: the table's own operations end with it, typeset calls it once
@@ -602,6 +607,7 @@ private:
   NamedDirs             mNamedDirs;
   int                   mNoRefs = 0;     // NoRefs alive
   bool                  mLocaleSetters = true;   // see locale_setters
+  bool                  mHomeNull = false;   // see home_null
 };
 
 // The type text ${(t)name} and $parameters give: "scalar", "array-local",

@@ -3,6 +3,7 @@
 
 #include <cctype>
 #include <cerrno>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -13,6 +14,11 @@
 #include <sys/stat.h>
 #include <sys/utsname.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#elif defined(__linux__)
+#include <sys/auxv.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -32,6 +38,20 @@ void ExecContext::assign_failed(const ShellError& e, bool line) {
   if (e.kind == ErrorKind::Warning) return;
   aborting = true;
   abort_line = abort_line or line;
+}
+
+// The file name the shell was run by (the path given to exec, not argv[0]:
+// `exec -a sh zsh` is still run as zsh), empty when unknown.
+static str executable_name() {
+  str path;
+#if defined(__APPLE__)
+  char buf[PATH_MAX];
+  s::uint32_t size = sizeof buf;
+  if (::_NSGetExecutablePath(buf, &size) == 0) path = buf;
+#elif defined(__linux__)
+  if (auto p = reinterpret_cast<const char*>(::getauxval(AT_EXECFN))) path = p;
+#endif
+  return path.substr(path.rfind('/') == str::npos ? 0 : path.rfind('/') + 1);
 }
 
 // fd 1's file, or -1s when it is closed.
@@ -495,7 +515,9 @@ void install_special_params(ExecContext& ctx) {
     str name = ctx.arg0.substr(ctx.arg0.rfind('/') == str::npos ? 0 : ctx.arg0.rfind('/') + 1);
     if (not name.empty() and name[0] == '-') name.erase(0, 1);
     params.assign("ZSH_NAME", name.empty() ? str("jfsh") : name);
-    set_shell_name(name);
+    // Run as zsh, by either name, it calls itself zsh, as zsh always
+    // does (its scriptname for -c).
+    set_shell_name(name == "zsh" or executable_name() == "zsh" ? "zsh" : name);
   }
   char host[256] = {};
   if (::gethostname(host, sizeof host - 1) == 0) params.assign("HOST", str(host));

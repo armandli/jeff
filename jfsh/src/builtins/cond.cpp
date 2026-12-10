@@ -92,47 +92,131 @@ static bool hidden_fd_path(strv path) noexcept {
   return Signals.is_self_pipe(fd);
 }
 
+// The first top-level comma of a subscript, or npos.
+static s::size_t subscript_comma(strv sub) {
+  int depth = 0;
+  for (s::size_t k = 0; k < sub.size(); ++k) {
+    if (sub[k] == '(' or sub[k] == '[') ++depth;
+    else if ((sub[k] == ')' or sub[k] == ']') and depth > 0) --depth;
+    else if (sub[k] == ',' and depth == 0) return k;
+  }
+  return strv::npos;
+}
+
+// A bound of a subscript, expanded, then arithmetic; none when it is no
+// expression: told (zsh's mathevalarg).
+static opt<s::int64_t> subscript_bound(Expander& ex, ExecContext& ctx, strv text) {
+  auto r = ex.scalar(text);
+  str msg;
+  if (not r) {
+    msg = r.error().message;
+  } else if (s::all_of(r->begin(), r->end(), [](char c) { return c == ' ' or c == '\t'; })) {
+    msg = r->empty() ? "bad math expression: empty string"
+                     : "bad math expression: operand expected at end of string";
+  } else if (auto v = math_eval(*r, ctx.params, math_options(ctx), &ctx.modules.math_funcs())) {
+    return v->as_int();
+  } else {
+    msg = v.error().message;
+  }
+  zwarn(msg);
+  return s::nullopt;
+}
+
 // Whether the subscript `sub` of a scalar covers its whole value, as
 // zsh's getindex leaves it (start 0, end -1): `@`, `*`, or a range from 1
 // (without KSH_ARRAYS) or 0 to -1.  None when a bound is no expression:
 // told (zsh's mathevalarg), and the line ends.
 static opt<bool> whole_value(Executor& exec, ExecContext& ctx, strv sub) {
   if (sub == "@" or sub == "*") return true;
-  int depth = 0;
-  s::size_t comma = strv::npos;
-  for (s::size_t k = 0; k < sub.size(); ++k) {
-    if (sub[k] == '(' or sub[k] == '[') ++depth;
-    else if ((sub[k] == ')' or sub[k] == ']') and depth > 0) --depth;
-    else if (sub[k] == ',' and depth == 0) { comma = k; break; }
-  }
+  s::size_t comma = subscript_comma(sub);
   if (sub.empty() or sub[0] == '(') return false;
   Expander ex{exec, ctx};
-  bool bad = false;
-  auto bound = [&](strv text) -> s::int64_t {
-    if (bad) return 0;
-    auto r = ex.scalar(text);
-    str msg;
-    if (not r) {
-      msg = r.error().message;
-    } else if (s::all_of(r->begin(), r->end(), [](char c) { return c == ' ' or c == '\t'; })) {
-      msg = r->empty() ? "bad math expression: empty string"
-                       : "bad math expression: operand expected at end of string";
-    } else if (auto v = math_eval(*r, ctx.params, math_options(ctx), &ctx.modules.math_funcs())) {
-      return v->as_int();
-    } else {
-      msg = v.error().message;
-    }
-    zwarn(msg);
-    bad = true;
-    return 0;
-  };
   // One index is a slice, but still evaluated (a bad one is an error).
-  s::int64_t b = bound(sub.substr(0, comma));
-  if (comma == strv::npos) return bad ? opt<bool>{} : opt<bool>{false};
-  s::int64_t e = bound(sub.substr(comma + 1));
-  if (bad) return s::nullopt;
-  bool first = b == 0 or (b == 1 and not ctx.opts.get(OPT_KSH_ARRAYS));
-  return first and e == -1;
+  auto b = subscript_bound(ex, ctx, sub.substr(0, comma));
+  if (not b) return s::nullopt;
+  if (comma == strv::npos) return false;
+  auto e = subscript_bound(ex, ctx, sub.substr(comma + 1));
+  if (not e) return s::nullopt;
+  bool first = *b == 0 or (*b == 1 and not ctx.opts.get(OPT_KSH_ARRAYS));
+  return first and *e == -1;
+}
+
+// The search flag (r R i I) of a subscript's flags `(…)`, and the
+// subscript with r and R made i and I, which give an index; 0 for none.
+// Arguments (`n:2:`, `b:2:`, `s:x:`) are skipped.
+static char search_flag(strv sub, str* as_index) {
+  if (sub.empty() or sub[0] != '(') return 0;
+  char kind = 0;
+  str out(sub);
+  for (s::size_t k = 1; k < sub.size() and sub[k] != ')'; ++k) {
+    char c = sub[k];
+    if ((c == 'n' or c == 'b' or c == 's') and k + 1 < sub.size()) {
+      auto close = sub.find(sub[k + 1], k + 2);
+      if (close == strv::npos) return 0;
+      k = close;
+    } else if (c == 'r' or c == 'R' or c == 'i' or c == 'I') {
+      if (not kind) kind = c;
+      out[k] = c == 'r' ? 'i' : c == 'R' ? 'I' : c;
+    }
+  }
+  if (as_index) *as_index = s::move(out);
+  return kind;
+}
+
+// `-v name[sub]` on an array, as zsh's issetvar reads the value getindex
+// leaves: true when the slice's end (a count from either end) is within
+// the array.  `[@]` is false (an extracted value whose end is -1), `[*]`
+// true; a search with (i) or (I) ends one past the index it gives (so
+// `a[(i)x]` is false at the last element too), one with (r) or (R) ends at
+// it.  0 or 1, 2 for a bad subscript (told), -1 for one left to ${+…}.
+static int array_slice_set(Executor& exec, ExecContext& ctx, strv name, strv sub,
+                           s::size_t size) {
+  if (sub == "@") return 1;
+  if (sub == "*") return 0;
+  bool ksh = ctx.opts.get(OPT_KSH_ARRAYS);
+  auto n = static_cast<s::int64_t>(size);
+  Expander ex{exec, ctx};
+  s::int64_t start = 0, end = 0;
+  s::size_t comma = subscript_comma(sub);
+  if (sub[0] == '(') {
+    str as_index;
+    char kind = search_flag(sub, &as_index);
+    if (not kind or comma != strv::npos) return -1;
+    // The index counted from 1, 0 or one past the end for none, as zsh's
+    // getarg gives it (KSH_ARRAYS set aside meanwhile).
+    ctx.opts.unset(OPT_KSH_ARRAYS);
+    auto r = ex.scalar("${" + str(name) + "[" + as_index + "]}");
+    ctx.opts.assign(OPT_KSH_ARRAYS, ksh);
+    if (not r) {
+      zwarn(r.error().message);
+      return 2;
+    }
+    s::int64_t idx = s::strtoll(r->c_str(), nullptr, 10);
+    // (i) and (I) end one past the start, which KSH_ARRAYS moves down one.
+    if (kind == 'i' or kind == 'I') return status(n >= (ksh and idx > 0 ? idx : idx + 1));
+    start = idx > 0 ? idx - 1 : idx;
+    end = idx;
+  } else {
+    // A second bound with flags of its own (`a[2,(i)3]`): left to ${+…}.
+    if (comma != strv::npos and sub.substr(comma + 1).starts_with('(')) return -1;
+    auto b = subscript_bound(ex, ctx, sub.substr(0, comma));
+    if (not b) return 2;
+    end = *b;
+    if (comma != strv::npos) {
+      auto e = subscript_bound(ex, ctx, sub.substr(comma + 1));
+      if (not e) return 2;
+      end = *e;
+    }
+    // KSH_ARRAYS counts from 0 (zsh's getarg adds one).
+    if (ksh and *b >= 0) start = *b;
+    else start = *b > 0 ? *b - 1 : *b;
+    if (ksh and end >= 0) ++end;
+  }
+  if (start == 0 and end == 0) {
+    if (not ctx.opts.get(OPT_KSH_ZERO_SUBSCRIPT)) return 1;
+    end = 1;
+  }
+  return status(end != 0 and n >= (end < 0 ? -end : end));
 }
 
 // `who` is "test: " or "[: " for those builtins (zsh's zwarnnam), empty
@@ -211,6 +295,16 @@ int cond_unary(strv op, const str& arg, ExecContext& ctx,
             return 1;
           }
           return status(*whole);
+        }
+        strv sub = strv(arg).substr(open + 1, close - open - 1);
+        if (p and p->get().is_array() and ctx.executor) {
+          const Param& a = p->get();
+          s::size_t n = a.handlers ? a.array().size() : a.array_ref().size();
+          int r = array_slice_set(*ctx.executor, ctx, base, sub, n);
+          if (r == 2) ctx.aborting = ctx.abort_line = true;
+          if (r >= 0) return r == 2 ? 1 : r;
+        } else if (p and p->get().is_hash()) {
+          if (sub == "@") return 1;   // as on an array
         }
       }
       if ((digits or arg.find('[') != str::npos) and ctx.executor) {

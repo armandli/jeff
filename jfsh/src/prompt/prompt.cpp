@@ -39,6 +39,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 
 #include <jfsh/core/aliases.h>
 #include <jfsh/core/utf8.h>
@@ -500,6 +501,34 @@ struct PromptExpander {
     return color_seq(s::to_string(num), fg, &r.mHooks);
   }
 
+  // %_ (outermost first) and %^ (innermost first): the names of the
+  // constructs on zsh's cmdstack; `num` of them, the innermost (or with a
+  // minus the outermost), or all for none.
+  void cmd_stack(str& out, bool reversed, int num) {
+    static constexpr s::array<strv, CS_COUNT> NAMES{
+      "for",      "while",     "repeat",    "select",
+      "until",    "if",        "then",      "else",
+      "elif",     "math",      "cond",      "cmdor",
+      "cmdand",   "pipe",      "errpipe",   "foreach",
+      "case",     "function",  "subsh",     "cursh",
+      "array",    "quote",     "dquote",    "bquote",
+      "cmdsubst", "mathsubst", "elif-then", "heredoc",
+      "heredocd", "brace",     "braceparam", "always",
+    };
+    strv stack = r.mHooks.cmd_stack ? r.mHooks.cmd_stack() : strv{};
+    int sp = static_cast<int>(stack.size());
+    if (sp == 0) return;
+    bool inner = num >= 0;   // the innermost `n`, else the outermost
+    int n = inner ? (num == 0 or num > sp ? sp : num) : s::min(-num, sp);
+    str names;
+    for (int k = 0; k < n; ++k) {
+      int at = inner ? (reversed ? sp - 1 - k : sp - n + k) : (reversed ? n - 1 - k : k);
+      if (k > 0) names += ' ';
+      names += NAMES[static_cast<unsigned char>(stack[static_cast<s::size_t>(at)])];
+    }
+    text(out, names);
+  }
+
   void escape(str& out, char e, int num, bool has_num, bool minus, char stop) {
     const ParamTable& params = r.mParams;
     switch (e) {
@@ -579,7 +608,7 @@ struct PromptExpander {
         text(out, path_components(name, num));
         break;
       }
-      case '_': case '^': break;   // the parser's state: jfsh doesn't track it
+      case '_': case '^': cmd_stack(out, e == '^', num); break;
       case 'D':
         if (pos < src.size() and src[pos] == '{') {
           str fmt;
@@ -748,7 +777,8 @@ struct PromptExpander {
         return not v.empty() and size >= arg and i <= size
            and not v[static_cast<s::size_t>(i - 1)].empty();
       }
-      case '_': return 0 >= arg;
+      case '_': return (r.mHooks.cmd_stack ? static_cast<int>(r.mHooks.cmd_stack().size()) : 0)
+                       >= arg;
       case '!': return ::geteuid() == 0;
       default:  return -1;
     }

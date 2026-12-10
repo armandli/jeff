@@ -905,7 +905,11 @@ int zsystem_flock(strv nam, vec<str> args, ExecContext& ctx, LockFds& locks) {
         return 2;
       }
       if (remaining <= timeout_interval) timeout_interval = remaining;
-      ::usleep(static_cast<useconds_t>(timeout_interval));
+      // The whole interval, a signal (a job's SIGCHLD) or not: zsh's
+      // zsleep sleeps on for what is left.
+      struct timespec nap{static_cast<time_t>(timeout_interval / 1000000L),
+                          (timeout_interval % 1000000L) * 1000L};
+      while (::nanosleep(&nap, &nap) < 0 and errno == EINTR) {}
     }
   } else {
     while (::fcntl(fd, timeout == 0 ? F_SETLK : F_SETLKW, &lck) < 0) {

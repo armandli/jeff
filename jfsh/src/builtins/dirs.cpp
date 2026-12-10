@@ -95,7 +95,28 @@ str lexical_clean(strv path) {
 struct CdOptions {
   bool physical = false;   // -P, or CHASE_LINKS
   bool silent   = false;   // -q
+  bool hard     = false;   // -s: no symbolic links on the way
 };
+
+// As zsh's lchdir with `hard`: each component of `path` (from / or from
+// here) must be a directory itself, not a symbolic link to one; 0, or the
+// errno it fails with (ENOTDIR for a link, dangling or not).
+int walk_without_links(strv path) {
+  str at = path[0] == '/' ? "/" : "";
+  for (s::size_t i = 0; i < path.size();) {
+    s::size_t j = path.find('/', i);
+    if (j == str::npos) j = path.size();
+    if (j > i) {
+      if (not at.empty() and at.back() != '/') at += '/';
+      at.append(path, i, j - i);
+      struct stat st{};
+      if (::lstat(at.c_str(), &st) != 0) return errno;
+      if (not S_ISDIR(st.st_mode)) return ENOTDIR;
+    }
+    i = j + 1;
+  }
+  return 0;
+}
 
 // Changes to `target` (relative ones to $PWD), updates $PWD/$OLDPWD and
 // runs chpwd.  Prints the error and returns false on failure.
@@ -106,10 +127,17 @@ bool change_dir(strv cmd, const str& target, const CdOptions& o, ExecContext& ct
   str path = target[0] == '/' ? target : old + "/" + target;
   // Logically, `a/..` is `.` (unless CHASE_DOTS asks for the real parent).
   str logical = physical or ctx.opts.get(OPT_CHASEDOTS) ? path : lexical_clean(path);
-  int rc = ::chdir(logical.c_str());
-  if (rc != 0 and logical != path) rc = ::chdir(path.c_str());
-  if (rc != 0) {
-    int err = errno;
+  int rc = 0, err = 0;
+  // -s: the whole path checked, else (a relative one) the name as given,
+  // as zsh's cd_try_chdir tries them; the error is the last one's.
+  if (o.hard and (err = walk_without_links(logical)) != 0 and target[0] != '/')
+    err = walk_without_links(target);
+  if (err == 0) {
+    rc = ::chdir(logical.c_str());
+    if (rc != 0 and logical != path) rc = ::chdir(path.c_str());
+    if (rc != 0) err = errno;
+  }
+  if (err != 0) {
     const char* why = err == ENOENT  ? "no such file or directory"
                     : err == ENOTDIR ? "not a directory"
                     : err == EACCES  ? "permission denied"
@@ -211,6 +239,7 @@ s::size_t cd_options(const vec<str>& args, CdOptions& o) {
       break;
     for (char c : strv(a).substr(1)) {
       if      (c == 'q') o.silent = true;
+      else if (c == 's') o.hard = true;
       else if (c == 'L') o.physical = false;
       else if (c == 'P') o.physical = true;
     }
@@ -287,7 +316,11 @@ int cd_common(vec<str>& args, ExecContext& ctx, bool pushd) {
       return 0;
     }
     target = param_value(ctx.params, "HOME");
-    if (target.empty()) return 0;
+    if (target.empty()) {
+      // (An empty $HOME, or one unset since, stays put: zsh's `home` "".)
+      if (ctx.params.home_null()) return builtin_error(cmd, "HOME not set");
+      return 0;
+    }
   } else if (rest[0] == "-" and not pushd) {
     target = param_value(ctx.params, "OLDPWD");
     if (target.empty()) return builtin_error(cmd, "no previous directory");

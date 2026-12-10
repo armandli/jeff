@@ -73,8 +73,9 @@ TEST(ArithExecutionM20n, ArithmeticOrCommandSubstitution) {
          "eval 'echo $(( $(echo $((echo \"a)\"; echo 5) | tail -1)) ))'\n"
          "echo $(( $(echo $((echo `echo \")\"`; echo 6) | tail -1)) ))\n"
          "echo $(( $(echo $((echo a # it)s\necho 7) | tail -1)) ))\n"
-         "echo $(( $(echo $((echo ${x:-\")\"}; echo 8) | tail -1)) ))\n",
-         "3\n4\n5\n6\n7\n8\n");
+         "echo $(( $(echo $((echo ${x:-\")\"}; echo 8) | tail -1)) ))\n"
+         "echo $(( $(echo $((echo $')'; echo 9) | tail -1)) ))\n",
+         "3\n4\n5\n6\n7\n8\n9\n");
   expect("echo $(( $(echo $((echo \"a)\") ) | tr -d a) + 2 ))\n", "",
          "jfsh:1: bad math expression: operand expected at `) + 2 '\n", 1);
   // What a math function runs is not the arithmetic around it.
@@ -115,6 +116,9 @@ TEST(ArithExecutionM20n, NegativeNumbersAreArguments) {
          "jfsh:jobs:3: job not found: -1\njfsh:wait:4: pid -1 is not a child of this shell\n"
          "jfsh:wait:5: pid 1 is not a child of this shell\n"
          "jfsh:popd:6: no such entry in dir stack\njfsh:popd:8: directory stack empty\n");
+  // A name with a subscript is left to the lookup (zsh edits the element;
+  // without a terminal, `can't access terminal`).
+  expect("a=(1 2); vared 'a[1]'\n", "", "jfsh:vared:1: no such variable: a[1]\n", 1);
 }
 
 // C01 #67: under POSIX_IDENTIFIERS a parameter arithmetic makes is a
@@ -212,6 +216,9 @@ TEST(ArithExecutionM20n, WaitForJobsThatArentThere) {
       "wait %1 | cat; echo $pipestatus\n",
       file + ":jobs:1: %1: no such job\n127 0\n" + file + ":jobs:2: %1: no such job\n" + file
           + ":jobs:3: no current job\n0\n0\n" + file + ":wait:6: %1: no such job\n127 0\n");
+  // A substitution in a command put in the background is in the
+  // subshell's job 1 too, which `%1` names there.
+  run("zq_w5", "typeset x=$(jobs %1; echo $? >&2) & wait\n", "0\n");
 }
 
 // A05 #36: repeat's count is its word expanded as one, quotes removed,
