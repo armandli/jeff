@@ -409,7 +409,8 @@ TEST(ModulesM11, ZtieStoresAndReopens) {
       "zgdbmpath D; print -r -- ${REPLY:t}\n"
       "zuntie D; print -r -- ${+D}\n"
       "ztie -r -d db/gdbm -f " + db + " E; print -r -- $E[x] $E[y]\n"
-      "zuntie E; print zuntie:$?; zuntie -u E; print zuntie-u:$?");
+      // (Read-only, it is zsh's zerr in unsetparam_pm: the shell ends.)
+      "(zuntie E); print zuntie:$?; zuntie -u E; print zuntie-u:$?");
 #if defined(JFSH_HAVE_GDBM) || defined(JFSH_HAVE_NDBM) || defined(__APPLE__)
   EXPECT_EQ(r.out, "x y two\ndb\n0\n1 two\nzuntie:1\nzuntie-u:0\n") << r.err;
 #endif

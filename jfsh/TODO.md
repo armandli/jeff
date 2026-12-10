@@ -3226,8 +3226,8 @@ remaining module, each registered but not auto-loaded (`zmodload NAME`).
   256 colours, or 16 when `$TERM` / terminfo has fewer).
 - Data: `zsh/mapfile` (`$mapfile` read / write / `+=` / unset per key,
   keys = regular files in `$PWD`); `zsh/db/gdbm` (`ztie -d db/gdbm -f
-  file [-r]`, `zuntie [-u]`, `zgdbmpath`; GDBM when found, else the
-  system ndbm, else stubs); `zsh/param/private` (`private`, PM_PRIVATE; `zsh/private` is an alias).
+  file [-r]`, `zuntie [-u]`, `zgdbmpath`; GDBM when found, else libc's
+  dbopen() hash (20p), else the system ndbm, else stubs); `zsh/param/private` (`private`, PM_PRIVATE; `zsh/private` is an alias).
   (`zsh/regex` was done in M10 polish.)
 - Process and ZLE: `zsh/zpty` (replaces the core "not implemented"
   stub: `-e`, `-b`, `-d`, `-w [-n]`, `-r [-mt] [param [pattern]]`, `-t`,
@@ -9224,7 +9224,7 @@ and zsh's own test suite, both run by `make test-jfsh`.
   other
   options (E01, 19; done in 20j); zsh/param/private scoping (V10, 15; done
   in 20k); zsh/db/gdbm
-  (V11, 7); autoload `-d`/`-r`/`-R`/`-X` with paths (C04; done in 20i).
+  (V11, 7; done in 20p); autoload `-d`/`-r`/`-R`/`-X` with paths (C04; done in 20i).
 - V01zmodload needs a `config.modules` and the `.mdd` files: generate them
   from jfsh's module table.
 - Found writing the compat corpus, left out of it: after a parse error
@@ -11049,6 +11049,106 @@ in `tests/small_classes_m20o_test.cpp`.
 - 20o's review rounds: round 1 gave traps an empty cmdstack, sent a
   second bound with flags (`[[ -v a[2,(i)3] ]]`) back to `${+…}` (it was
   read as arithmetic), and placed a scalar range's `+=` by its end.
+
+**Phase 20p — done** (branch `jfsh-m20p-gdbm`): the zsh/db/gdbm class of
+20a's skip list.  zsh's Test/suite: 2047 of 2110 passing, 51 listed, 12
+skipping themselves (2040 before); V11db_gdbm passes whole (29 of 29),
+its 7 entries off.  Tests `GdbmM20p.*` in `tests/gdbm_m20p_test.cpp`
+(skipped when built without a database library).
+- The database is the file named (V11 #15): without GDBM (macOS has
+  none here) the module used ndbm, which keeps `file.db`, so `rm -f
+  $dbfile` left it and a read-only tie of the missing file worked.  Now
+  libc's dbopen() hash (macOS, the BSDs; cmake's `JFSH_HAVE_DBOPEN`)
+  comes before ndbm, in the very file named; a read-only open of a file
+  that isn't there fails.  GDBM is opened with GDBM_SYNC, as zsh does,
+  and its open error is gdbm_strerror's.
+- `+=( k v … )` stores each pair (V11 #16): the tie's handlers were an
+  array's, so `+=` made one list of the old values and the new words and
+  replaced the database with it.  It is a hash's now (`set_hash`, zsh's
+  gdbmhashsetfn, for `=( … )`, an odd count refused), so `+=` goes through
+  `set_elem` (arrhashsetfn with ASSPM_AUGMENT).
+- A tie made where a local is stays local (V11 #19, #20:
+  `association-local-special`, zsh's createhash keeping the level; a
+  private or hidden local stays so, round 1, so the scope's count of
+  privates comes down when it ends); else
+  it is global, also from a function.  The database goes with the
+  parameter's last handler: `unset`, `zuntie` and the end of a local's
+  scope untie it (zsh's gdbmhashunsetfn, gdbmuntie).  The global `tied()`
+  map by name is gone: a tied parameter is known by its element getter
+  (`DbFetch`, as zsh tests `pm->gsu.h`).  ParamTable::unset_at: a local
+  that is unset drops its handlers unless it is a special's local (which
+  puts the special's value back), so a local tie is untied there too.
+- `$zgdbm_tied` (V11 #21, #22): the tied names, oldest first, a read-only
+  array, not special (zsh's ROARRPARAMDEF: `array-readonly`, `typeset
+  -ar zgdbm_tied=( … )`); `unset zgdbm_tied` is `read-only variable`.
+  An unset of a read-only tie (ztie over one, zuntie without -u) is
+  zsh's zerr in unsetparam_pm: the shell ends (ModulesM11's test changed
+  to a subshell).
+- A forked shell's store is seen (V11 #29: `eval "dbase[k]=v" | fun`).
+  dbopen's hash keeps its header and bitmaps in memory and writes them
+  back when closed, with no lock: a handle kept open would undo a child's
+  stores (the parent's own later stores lost 300 of a child's in a
+  probe).  So it is opened, by its absolute path, for each operation (a
+  scan once, keys with their values; `=( … )` deletes and stores in one).
+  Round 1: a read opens it read-only (a handle opened O_RDWR writes its
+  possibly stale header back on close), and each operation holds a flock
+  on the file, shared to read and exclusive to write, as GDBM's reader
+  and writer locks; what a damaged file gives (a length no string takes)
+  is caught and read as nothing.  A background job storing 3000 keys
+  while the shell reads 6000 times had lost up to 300 of them and twice
+  ended the shell (std::length_error); 30 runs since: 3001, status 0.
+  Stores take about 65 µs, fetches 22 µs, a scan of 20000 keys 4 ms.
+- (kv) scans come in jfsh's hash order, not the file's: a value of an
+  association is an unordered_map everywhere (as for every association,
+  see 20o's `(( h = 3 ))`); V11's scans sort with `(o)`.
+- From 20o's review: a word added to an array's range goes by the range's
+  end alone, as zsh's assignsparam (ASSPM_AUGMENT, kshappend): the element
+  before an end N > 0, else the one N counts from the end, or none in
+  front, made that element and the word and put back over its place
+  (`a[3,1]+=x` `ax b c d`, `a[1,0]+=x` `ax a b c d`, `a[3,-6]+=x` `x a b c
+  d`; KSH_ARRAYS `a[1,-5]+=x` `x a b c d`); a range that is the whole
+  array (zsh's start 0, end -1: `a[1,-1]`, `a[0,-1]`) takes a new last
+  element, onto element 0 under KSH_ARRAYS.  `+=` on an integer or float
+  through its whole range adds (`integer j=5; j[1,-1]+=1` is 6; KSH_ARRAYS
+  `j[0,-1]`); a range's bounds are evaluated once each, as getarg's
+  (round 1: `integer i=0 j=5; j[i++,-1]+=1` gives i=1 j=6; the whole
+  key had been evaluated with the comma operator as well), `+=` through
+  `[0,0]` or `[0]` is a slice, and `j[2,0]=7` assigns (only `[0,0]` is
+  an invalid range).  `[[ -v a[(i)\(] ]]` (parentheses that don't pair, zsh's
+  parse_subscript) is `invalid subscript`, the line ends, status 0.
+- (DatabaseIsTheFileNamed, AppendStoresEachPair, LocalTieGoesWithItsScope,
+  ZgdbmTiedIsAReadOnlyArray, ForkedStoreIsSeen,
+  BackgroundWriterWhileReading, PrivateTieStaysPrivate, WordAddedToAnArrayRange,
+  NumberAddedThroughItsWholeRange, VWithUnpairedParenthesesIsInvalid)
+
+**Left after 20p**
+- The skip list's larger class: D07 multibyte (4).
+- 20o's Left list, above, as it stands but for V11 (done in 20p).
+- From 20o's approving review:
+  - `+=` on a multibyte scalar's range is placed by characters in jfsh,
+    by bytes in zsh 5.9, which splits a character (`s=aéçd; s[-2]+=x`:
+    zsh `aé\xC3x\xA7d`, jfsh `aéçxd`).  jfsh's is deliberate.
+  - The status a subshell ends with on a bad subscript in `[[ -v a[…] ]]`
+    is the cond's would-be result in zsh (execsimple's lastval after
+    errflag), which comes from how far getindex got: under KSH_ARRAYS
+    every bad-math bound gives 0 (`( [[ -v a[1+] ]] )`, `a[2,1+]`,
+    `a[-4,1+]`, but `a[(r)y,1+]` 1); without it 1 (but `a[1+,(i)y]` 0);
+    `a[(i)y,1+]` (an index search starting a range) 0.  jfsh gives 1 for
+    all.  (In an `eval` both agree.)
+- Found in 20p: `local` of a tied hash in a function copies the tie (a
+  special's local, as jfsh makes for every special with handlers); zsh's
+  newspecial does too, but its copyparam reads and then replaces the
+  database, untested.  `integer j; j[(r)5,-1]+=1` adds in zsh (the search
+  gives index 1, the whole range); jfsh refuses it as a slice, and
+  `j[1,(r)x]+=1` is bad math in jfsh where zsh says slice.  A `private`
+  local tied stays private in jfsh; zsh's createhash on one is
+  unchecked (no gdbm in /bin/zsh).  The tests run on dbopen here: the
+  GDBM build is untested.
+- Found in 20p's review, as on main: a word added through a range of two
+  index searches is the index plus the word in zsh (`a=(a b c d); eval
+  'a[(i)c,(i)d]+=x'` gives `a b 3x d`; KSH_ARRAYS `a b 2x d`: getarg's
+  index taken as the old element's text); jfsh leaves the array as it
+  was.  (Written outside `eval`, both say `invalid subscript`.)
 
 ### R. System 1 router and LLM agent (jfsh-specific track)
 

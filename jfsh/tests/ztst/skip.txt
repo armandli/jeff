@@ -36,13 +36,6 @@ V01zmodload.ztst | * | harness: needs a zsh build tree (config.modules and the S
 V06parameter.ztst | Function tracing | platform: zsh 5.9 fails it here too (module_path=(./Modules) in a build-tree test)
 V09datetime.ztst | alternate format extensions | self-skip: zsh 5.9 skips it here too (macOS strftime lacks the extensions)
 V09datetime.ztst | various extensions | self-skip: zsh 5.9 skips it here too (macOS strftime lacks the extensions)
-V11db_gdbm.ztst | read-only open non-existent database | M20: zsh/db/gdbm — exit status differs
-V11db_gdbm.ztst | Append with +=( ), also with existing data, also (kv) scan | M20: zsh/db/gdbm — output differs
-V11db_gdbm.ztst | Type of tied parameter, with local parameter already existing | M20: zsh/db/gdbm — output differs
-V11db_gdbm.ztst | Test of automatic untie (use of local scope) and of scoping | M20: zsh/db/gdbm — output differs
-V11db_gdbm.ztst | zgdbm_tied parameter | M20: zsh/db/gdbm — output differs
-V11db_gdbm.ztst | unset of read-only zgdbm_tied parameter | M20: zsh/db/gdbm — exit status differs
-V11db_gdbm.ztst | Test store in forked Zsh | M20: zsh/db/gdbm — output differs
 Y01completion.ztst | extra-verbose shows parameter values | M20: _parameters' extra-verbose values from `typeset -m': the association's elements come out in jfsh's order, not zsh's hash table order, and its control characters as $'\C-@' where zsh's show '^@'; a listing line cut at the width loses its list-colors end code (<EC>)
 Y01completion.ztst | parameter values not shown without extra-verbose | M20: dependent — fails once the listed tests before it are skipped (test 24 makes bar, bat and bay)
 Y02compmatch.ztst | Documentation example for case insenitive m, input "aB\t\t" | M20: matcher m:{a-zA-Z}={A-Za-z}, completing in the word (tst a|BC): the second Tab's $compstate[insert_positions] is 4 where zsh keeps 5:7 (the unambiguous string from the matcher's cline merge)
