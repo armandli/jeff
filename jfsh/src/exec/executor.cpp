@@ -5133,6 +5133,16 @@ static Result<vec<str>> keyed_elements(ExecContext& ctx, const Assignment& a, ve
   return out;
 }
 
+// The first top-level comma of the (expanded) subscript text.
+static s::size_t top_comma(strv text) {
+  for (s::size_t k = 0, depth = 0; k < text.size(); ++k) {
+    if (text[k] == '(' or text[k] == '[') ++depth;
+    else if ((text[k] == ')' or text[k] == ']') and depth > 0) --depth;
+    else if (text[k] == ',' and depth == 0) return k;
+  }
+  return strv::npos;
+}
+
 // `name[sub]=value` (or `+=`, or `=(…)` for an array slice): one element
 // of an associative array — through the handlers of a special one such as
 // $mapfile — or of an ordinary array, which grows to fit.  On a scalar the
@@ -5204,23 +5214,45 @@ static Result<void> assign_element(ExecContext& ctx, const Assignment& a) {
     bool plain = not flagged or f.literal;
     if (not plain and not f.kind and f.rest.find_first_not_of(" \t\n") == strv::npos)
       return s::unexpected(ShellError{ErrorKind::ExecError, "bad math expression: empty string"});
-    if (plain or not (f.kind or f.words)) {
-      MathOptions mo = math_options(ctx);
-      mo.arg = true;
-      auto n = math_eval(plain ? strv(key) : f.rest, ctx.params, mo, &ctx.modules.math_funcs());
+    MathOptions mo = math_options(ctx);
+    mo.arg = true;
+    auto eval = [&](strv text) {
+      return math_eval(text, ctx.params, mo, &ctx.modules.math_funcs());
+    };
+    bool zero_ok = ctx.opts.get(OPT_KSH_ARRAYS) or ctx.opts.get(OPT_KSH_ZERO_SUBSCRIPT);
+    // `+=` adds to the number only through a range that is the whole
+    // value, as zsh's getindex leaves it (start 0, end -1): `j[1,-1]`,
+    // `j[0,-1]` (KSH_ARRAYS: `j[0,-1]`).
+    bool whole_range = false;
+    s::size_t comma = plain and a.subscript_comma ? top_comma(key) : str::npos;
+    if (comma != str::npos) {
+      // A range: each bound once, as getarg reads them (`j[i++,-1]`).
+      auto lo = eval(strv(key).substr(0, comma));
+      if (not lo) return s::unexpected(lo.error());
+      auto hi = eval(strv(key).substr(comma + 1));
+      if (not hi) return s::unexpected(hi.error());
+      if (ctx.lookup_failing()) return {};
+      bool ksh = ctx.opts.get(OPT_KSH_ARRAYS);
+      whole_range = hi->as_int() == -1
+                and (lo->as_int() == 0 or (lo->as_int() == 1 and not ksh));
+      // (`+=` through `[0,0]` is a slice, below.)
+      if (not a.append and lo->as_int() == 0 and hi->as_int() == 0 and not zero_ok)
+        return s::unexpected(ShellError{ErrorKind::ExecError,
+            a.name + ": assignment to invalid subscript range"});
+    } else if (plain or not (f.kind or f.words)) {
+      auto n = eval(plain ? strv(key) : f.rest);
       if (not n) return s::unexpected(n.error());
       // A setter in it that failed ($UID's) ended the line already.
       if (ctx.lookup_failing()) return {};
-      if (n->as_int() == 0
-          and (flagged or (not ctx.opts.get(OPT_KSH_ARRAYS)
-                           and not ctx.opts.get(OPT_KSH_ZERO_SUBSCRIPT))))
+      // (`+=` there is a slice, below: zsh's getindex leaves it empty.)
+      if (n->as_int() == 0 and (flagged or not zero_ok) and not a.append)
         return s::unexpected(ShellError{ErrorKind::ExecError,
             a.name + ": assignment to invalid subscript range"});
     }
     if (a.array)
       return s::unexpected(ShellError{ErrorKind::ExecError,
           a.name + ": attempt to assign array value to non-array"});
-    if (a.append)
+    if (a.append and not whole_range)
       return s::unexpected(ShellError{ErrorKind::ExecError,
           "attempt to add to slice of a numeric variable"});
     Assignment whole = a;
@@ -5281,15 +5313,6 @@ static Result<void> assign_element(ExecContext& ctx, const Assignment& a) {
     strv text = held ? strv(*held) : strv(made);
     s::int64_t found = subscript_search(q, scalar ? nullptr : &arr, text, pattern, pat, mb);
     return ksh and found >= 1 ? found - 1 : found;
-  };
-  // The first top-level comma of the (expanded) subscript text.
-  auto top_comma = [](strv text) {
-    for (s::size_t k = 0, depth = 0; k < text.size(); ++k) {
-      if (text[k] == '(' or text[k] == '[') ++depth;
-      else if ((text[k] == ')' or text[k] == ']') and depth > 0) --depth;
-      else if (text[k] == ',' and depth == 0) return k;
-    }
-    return strv::npos;
   };
   // A top-level comma written in the subscript ends the first bound.
   auto split_comma = [&](strv text) {
@@ -5400,6 +5423,14 @@ static Result<void> assign_element(ExecContext& ctx, const Assignment& a) {
   }
   // A setter in the subscript that failed ($UID's) ended the line already.
   if (ctx.lookup_failing()) return {};
+  // A word added through a range that is the whole array (zsh's start 0,
+  // end -1: `a[1,-1]+=x`) is a new last element, as `a+=x`; under
+  // KSH_ARRAYS it goes onto the first element.
+  if (a.append and not a.array and (first == 0 or first == 1) and last == -1 and p
+      and p->get().is_declared() and p->get().is_array()) {
+    if (not ksh) return ctx.params.set_array(a.name, {a.value}, true);
+    last = 1;
+  }
   return ctx.params.set_slice(a.name, first, last,
                               a.array ? a.elements : vec<str>{a.value}, a.append, a.array,
                               ctx.opts.multibyte());

@@ -612,11 +612,9 @@ Result<void> ParamTable::set_slice(
     if (last < 0) last += size + 1;
   }
   last = s::max(last, first - 1);
-  // An append adds a word to element `last` and an array after it; else
-  // first … last are replaced.
-  bool to_last = append and not array and last >= 1;
-  s::int64_t at  = append and (to_last or array) ? last : first - 1;
-  s::int64_t end = append ? at : last;
+  // first … last are replaced (an append places its value below).
+  s::int64_t at  = first - 1;
+  s::int64_t end = last;
   if (scalar) {
     // Byte offsets of characters, past the end at the end.
     auto offset = [&](s::int64_t n) {
@@ -661,27 +659,37 @@ Result<void> ParamTable::set_slice(
     if (at < 0) at = s::max<s::int64_t>(at + size, 0);
     if (end < 0) end = s::max<s::int64_t>(end + size + 1, 0);
     end = s::max(end, at);
+  } else if (append) {
+    // A word added to a range goes by the range's end alone, as zsh's
+    // assignsparam moves it (ASSPM_AUGMENT): the element before an end
+    // N > 0, else the one N counts from the end (none, before the first),
+    // made that element and the word, put back over [N - 1, N) or what
+    // N counts from the end (`a[3,1]+=x` gives `ax b c d`, `a[1,0]+=x`
+    // `ax a b c d`, `a[3,-6]+=x` `x a b c d`).
+    s::int64_t from = written_last > 0 ? written_last - 1 : written_last;
+    s::int64_t k = from < 0 ? from + size : from;
+    str word = k >= 0 and k < size ? arr[static_cast<s::size_t>(k)] : str{};
+    word += value.empty() ? str{} : value[0];
+    value = {s::move(word)};
+    at  = from < 0 ? s::max<s::int64_t>(from + size, 0) : from;
+    end = written_last < 0 ? s::max<s::int64_t>(written_last + size + 1, 0) : written_last;
+    end = s::max(end, at);
   }
   // Growing past 2^28 elements would take gigabytes; zsh would try.
   constexpr s::int64_t MAX_GROWTH = s::int64_t{1} << 28;
   if (s::max(at, end) > size and s::max(at, end) > MAX_GROWTH) return restore();
   try {
-    if (to_last) {
-      if (last > size) arr.resize(static_cast<s::size_t>(last));
-      arr[static_cast<s::size_t>(last - 1)] += value.empty() ? str{} : value[0];
+    if (at > size) arr.resize(static_cast<s::size_t>(at));
+    auto from = static_cast<s::size_t>(at);
+    auto to   = static_cast<s::size_t>(
+        s::clamp<s::int64_t>(end, at, static_cast<s::int64_t>(arr.size())));
+    if (value.size() == 1 and to == from + 1) {
+      arr[from] = s::move(value[0]);
     } else {
-      if (at > size) arr.resize(static_cast<s::size_t>(at));
-      auto from = static_cast<s::size_t>(at);
-      auto to   = static_cast<s::size_t>(
-          s::clamp<s::int64_t>(end, at, static_cast<s::int64_t>(arr.size())));
-      if (not append and value.size() == 1 and to == from + 1) {
-        arr[from] = s::move(value[0]);
-      } else {
-        arr.erase(arr.begin() + static_cast<s::ptrdiff_t>(from),
-                  arr.begin() + static_cast<s::ptrdiff_t>(to));
-        arr.insert(arr.begin() + static_cast<s::ptrdiff_t>(from),
-                   s::make_move_iterator(value.begin()), s::make_move_iterator(value.end()));
-      }
+      arr.erase(arr.begin() + static_cast<s::ptrdiff_t>(from),
+                arr.begin() + static_cast<s::ptrdiff_t>(to));
+      arr.insert(arr.begin() + static_cast<s::ptrdiff_t>(from),
+                 s::make_move_iterator(value.begin()), s::make_move_iterator(value.end()));
     }
   } catch (const s::exception&) {   // length_error, bad_alloc
     return restore();
@@ -971,6 +979,10 @@ Result<void> ParamTable::unset_at(int i, HashTable<Param>::iterator it) {
     it->second.flags = (it->second.flags & ~(PM_ARRAY | PM_HASH)) | PM_UNSET;
   } else {
     // A local stays local, so the outer parameter doesn't show through.
+    // A module's parameter made in this scope (a ztie'd hash) lets go of
+    // its handlers, as zsh's unset function unties it; a special's local
+    // keeps them, to put the special's value back.
+    if (it->second.handlers and not it->second.restore) it->second.handlers.reset();
     it->second.value = str{};
     it->second.flags = PM_SCALAR | PM_UNSET
                      | (it->second.flags & (PM_LOCAL | PM_PRIVATE | PM_HIDE | PM_ZSH_SPECIAL));

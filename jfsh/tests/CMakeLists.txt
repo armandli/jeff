@@ -54,6 +54,7 @@ add_executable(jfsh_tests
   grammar_xtrace_m20m_test.cpp
   arith_execution_m20n_test.cpp
   small_classes_m20o_test.cpp
+  gdbm_m20p_test.cpp
   signals_test.cpp
   startup_test.cpp
   subst_m13_test.cpp
