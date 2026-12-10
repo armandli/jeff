@@ -105,3 +105,6 @@ endif()
 
 # ---- threads (async agent calls) --------------------------------------------
 find_package(Threads REQUIRED)
+
+# ---- iconv (\u and \U in a locale other than UTF-8) ----------------------
+find_package(Iconv REQUIRED)

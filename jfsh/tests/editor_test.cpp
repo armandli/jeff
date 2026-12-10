@@ -919,7 +919,11 @@ TEST(EditorM9Review, MessageAsShowmsg) {
   EXPECT_EQ(shown("a\\nb"), "a|b");
   EXPECT_EQ(shown("a\\x01b\\x7fc"), "a^Ab^?c|");
   EXPECT_EQ(shown("a\\x80b\\xffc"), "a\\M-^@b\\M-^?c|");
-  EXPECT_EQ(shown("a\\u0085b"), "a\\M-^Eb|");
+  {
+    // (\u in a UTF-8 locale; in C it is "character not in range".)
+    test::Utf8Ctype utf8;
+    EXPECT_EQ(shown("a\\u0085b"), "a\\M-^Eb|");
+  }
 }
 
 // zsh's exchangepointandmark: a mark never set is 0, a count of 0 only
@@ -1365,7 +1369,7 @@ TEST(EditorM16b, YankSuffixStateAndQueueParameters) {
             "Y=4,6,2 S=6,6,0 ST=globalhistory insert Q=0\n");
   // An auto-removable suffix before the cursor: a directory's slash, and
   // compadd -q -S's (counted in characters).
-  t.sh.run("cf() { compadd -q -S $'\\u00e9\\u00e9' foo }; zle -C cw complete-word cf; "
+  t.sh.run("cf() { compadd -q -S $'\\xc3\\xa9\\xc3\\xa9' foo }; zle -C cw complete-word cf; "
            "bindkey '^Xc' cw");
   t.line("ls /us\t\x14\x15" "echo \x18" "c\x14\x15\r");
   EXPECT_EQ(take_hook_log(t.sh),

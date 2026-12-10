@@ -255,7 +255,7 @@ int functions_math(const vec<str>& args, ExecContext& ctx) {
   def.min_args = single ? 1 : 0;
   def.max_args = single ? 1 : -1;
   if (def.name.empty() or s::isdigit(static_cast<unsigned char>(def.name[0]))
-      or not is_identifier(def.name))
+      or not is_identifier(def.name, ctx.opts.wide_idents()))
     return builtin_error(cmd, "-M " + def.name + ": bad math function name");
   auto number = [](const str& t, long& out) {
     char* end = nullptr;

@@ -193,6 +193,8 @@ struct Lexer {
   void set_options(const OptionState* opts) noexcept { mOpts = opts; }
   const OptionState* options() const noexcept { return mOpts; }
   bool option(OptIndex o) const noexcept;
+  // OptionState::wide_idents() of those options.
+  bool wide_idents() const noexcept;
 
   LexToken         next_token();
   const LexToken&  peek();

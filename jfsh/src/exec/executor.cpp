@@ -5000,6 +5000,7 @@ struct WrittenFlags {
   bool       sep_given = false;
   bool       escapes = false;  // p
   bool       literal = false;
+  bool       bad     = false;  // (p)'s \u or \U not in the locale's set
 };
 
 static WrittenFlags written_flags(strv key) {
@@ -5043,7 +5044,7 @@ static WrittenFlags written_flags(strv key) {
     return f;
   }
   // (p): the separator's escapes are read as print reads them.
-  if (f.escapes and f.sep_given) f.sep = unescape_sep(f.sep);
+  if (f.escapes and f.sep_given) f.sep = unescape_sep(f.sep, &f.bad);
   f.rest = i < key.size() ? key.substr(i + 1) : strv{};
   return f;
 }
@@ -5170,6 +5171,9 @@ static Result<void> assign_element(ExecContext& ctx, const Assignment& a) {
     return assign_element(ctx, plain);
   }
   const str& key = *a.subscript;
+  // zsh's getkeystring fails the subscript: "character not in range".
+  if (has_written_flags(a, key) and written_flags(key).bad)
+    return s::unexpected(ShellError{ErrorKind::ExecError, "character not in range"});
   auto failures = ctx.params.lookup_failures;
   auto raw = ctx.params.lookup_noget(a.name);
   // A module that came without the parameter: the message, and the element
@@ -5489,6 +5493,13 @@ Result<void> set_array_value(ExecContext& ctx, strv name, const Assignment& a) {
 // One assignment, expanded: `name=value` on an integer or float is
 // arithmetic, `name+=value` on an array appends an element, as in zsh.
 static Result<void> assign_one(ExecContext& ctx, const Assignment& a) {
+  // A name with letters past ASCII, parsed while identifiers could have
+  // them, assigned after that changed (`setopt posixidentifiers; zö=1` on
+  // one line): zsh's assignment checks the name again.
+  if (s::any_of(a.name.begin(), a.name.end(), [](char c) { return c & 0x80; })
+      and not is_identifier(a.name, ctx.opts.wide_idents()))
+    return s::unexpected(ShellError{ErrorKind::ExecError, "not an identifier: " + a.name
+                                    + (a.subscript ? "[" + *a.subscript + "]" : str{})});
   if (auto e = ctx.params.restricted(a.name)) return s::unexpected(*e);
   // A named reference to a positional parameter sets that one.
   if (auto r = ctx.params.lookup_ref(a.name); r and r->get().is_nameref()) {
@@ -5603,22 +5614,18 @@ Result<void> Executor::assign_expanded(const Assignment& a) { return assign_one(
 namespace {
 
 // zsh's isident for a name a builtin assigns: a positional parameter's
-// number or an identifier (its letters may be multibyte), or an element,
-// `name[sub]` with balanced brackets ending the word.
+// number or an identifier (with `wide` letters past ASCII too), or an
+// element, `name[sub]` with balanced brackets ending the word.
 enum class NameKind : s::uint8_t { Bad, Plain, Element };
 
-NameKind assigned_name(strv name) {
+NameKind assigned_name(strv name, bool wide) {
   auto digit = [](char c) { return s::isdigit(static_cast<unsigned char>(c)) != 0; };
   if (not name.empty()
-      and (s::all_of(name.begin(), name.end(), digit)
-           or (not digit(name[0]) and s::all_of(name.begin(), name.end(), [](char c) {
-                 return s::isalnum(static_cast<unsigned char>(c)) or c == '_'
-                     or static_cast<unsigned char>(c) >= 0x80;
-               }))))
+      and (s::all_of(name.begin(), name.end(), digit) or is_identifier(name, wide)))
     return NameKind::Plain;
   auto lb = name.find('[');
   if (lb == strv::npos or lb == 0 or name.back() != ']' or lb + 2 >= name.size()
-      or not is_identifier(name.substr(0, lb)))
+      or not is_identifier(name.substr(0, lb), wide))
     return NameKind::Bad;
   int depth = 0;
   for (s::size_t i = lb; i < name.size(); ++i) {
@@ -5639,7 +5646,7 @@ bool Executor::assign_named(Assignment a, bool warn) {
   // An element's subscript is expanded, as zsh's getarg does (oh-my-zsh's
   // `read -u $fd "_OMZ_ASYNC_PIDS[$handler]"`, powerlevel10k's `sysread
   // 'buf[$#buf+1]'`).
-  auto kind = assigned_name(a.name);
+  auto kind = assigned_name(a.name, mCtx.opts.wide_idents());
   if (kind == NameKind::Bad) {
     zwarnf("not an identifier: %s", a.name.c_str());
     mCtx.aborting = true;

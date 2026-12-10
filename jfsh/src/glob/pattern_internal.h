@@ -39,6 +39,9 @@ struct CompiledPattern::Node {
   bool     bad = false;
 
   bool class_negated = false;                            // Class
+  // [[:INCOMPLETE:]] and [[:INVALID:]] (CLASS_INCOMPLETE, CLASS_INVALID):
+  // under MULTIBYTE a byte that starts no character.
+  s::uint8_t class_bad = 0;
   vec<s::pair<char32_t, char32_t>> ranges;
   vec<s::pair<int (*)(int), wctype_t>> classes;
 
@@ -168,13 +171,21 @@ inline bool same_char(bool nocase, bool lower, char32_t c, char32_t pc, bool mb)
   return false;
 }
 
+// Node::class_bad's bits, and what a byte that is no character is: the
+// start of one cut off by the end, or not.
+constexpr s::uint8_t CLASS_INCOMPLETE = 1;
+constexpr s::uint8_t CLASS_INVALID    = 2;
+
 // Whether character `c` is in the class; with `mb` it is a UTF-8
-// character's code point.  As in zsh, (#i) (#l) and NO_CASE_GLOB leave
-// classes alone: (#i)[a] does not match `A`.
-inline bool class_has(const Node& n, char32_t c, bool mb) {
-  bool in = false;
-  for (auto [lo, hi] : n.ranges)
-    if (c >= lo and c <= hi) { in = true; break; }
+// character's code point, or for a byte that starts no character (`bad`
+// says which kind) zsh's WCHAR_INVALID, U+DC00 plus the byte.  As in zsh,
+// (#i) (#l) and NO_CASE_GLOB leave classes alone: (#i)[a] does not match
+// `A`.
+inline bool class_has(const Node& n, char32_t c, bool mb, s::uint8_t bad = 0) {
+  bool in = n.class_bad & bad;
+  if (not in)
+    for (auto [lo, hi] : n.ranges)
+      if (c >= lo and c <= hi) { in = true; break; }
   if (not in)
     for (auto [fn, wt] : n.classes)
       if (wt == wctype_t{} ? fn(static_cast<int>(c)) != 0
@@ -216,6 +227,9 @@ struct Subject {
   // starts one that reaches past p.  Else it is a character of its own.
   // (In pattern.cpp, out of the way of the matchers' loops.)
   bool continues(s::size_t p) const;
+  // Whether the byte at p, which starts no character, starts one cut off
+  // by lim (zsh's ZMB_INCOMPLETE).
+  bool incomplete(s::size_t p) const;
   // Whether one character of `n` (a Lit, Any or Class) matches at p.
   bool one(const Node& n, s::size_t p, s::size_t& next) const {
     if (p >= lim) return false;
@@ -234,8 +248,11 @@ struct Subject {
       char32_t c = decode(p, next, bad);
       return bad == n.bad and (c == n.ch or (not bad and same_char(nocase, lower, c, n.ch, mb)));
     }
-    char32_t c = at(p, next);
-    return n.kind == Kind::Any or class_has(n, c, mb);
+    bool bad = false;
+    char32_t c = decode(p, next, bad);
+    if (n.kind == Kind::Any) return true;
+    if (not bad) return class_has(n, c, mb);
+    return class_has(n, 0xdc00 + c, mb, incomplete(p) ? CLASS_INCOMPLETE : CLASS_INVALID);
   }
   // Whether `t` matches from p (where its head ended) to lim, as zsh's
   // matcher tries it: the `*` or repeat takes all it can, then the text

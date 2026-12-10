@@ -9190,7 +9190,8 @@ and zsh's own test suite, both run by `make test-jfsh`.
   for a UTF-8 locale find none and skip themselves where zsh runs and
   passes them: D07multibyte (all 50), V07pcre (all 9), X02zlevi's
   multibyte word motion, X03zlebindkey's two multibyte tests, Y01's
-  multibyte prefix (listed `M20:`).  Done in 20c (D07 but four, listed).
+  multibyte prefix (listed `M20:`).  Done in 20c (D07 but four, listed;
+  those done in 20q).
 - `$(<file)` runs `$READNULLCMD` (zsh reads the file itself; A04 test 39).
   Done in 20c.
 - ALL_EXPORT doesn't export (E01 test 3); RC_QUOTES isn't supported (`''`
@@ -9231,8 +9232,8 @@ and zsh's own test suite, both run by `make test-jfsh`.
   that ends a script zsh exits with the last status (127 after a command
   not found), jfsh 1; `${(k)builtins[print]}` gives `defined` (zsh
   `print`); `$'é'` in the C locale is an error in zsh ("character not
-  in range", the script stops), jfsh prints the bytes; `[[ ]]` reports its
-  parse error at another token.
+  in range", the script stops), jfsh prints the bytes (done in 20q);
+  `[[ ]]` reports its parse error at another token.
 - The real-world corpus (oh-my-zsh, prezto, starship, powerlevel10k
   `.zshrc`s parse and start a prompt): done in 20b, below.  CI (the
   matrix, sanitizers, `-Werror`, a calibration run of the ztst runner with
@@ -9508,7 +9509,7 @@ tests 37-38, E01 tests 3 and 67 and E03 test 1 are off the list.  Tests
   expansion take ASCII names only); `$'é'` after `LC_ALL=C` (with the
   `$'é'` item above); a byte that starts no character matches the
   character of its code point in a bracket (`[[ $'\xcc' = [$'\ucc'] ]]`);
-  `[[:INCOMPLETE:]]` and `[[:INVALID:]]`.
+  `[[:INCOMPLETE:]]` and `[[:INVALID:]]`.  Done in 20q.
 - Under RC_QUOTES zsh's `${x/''''/Q}` matches no `'` (its pattern text,
   `'` among quotes, is read again); jfsh's does.  With the `functions`
   difference above.
@@ -10038,7 +10039,8 @@ D04parameter (226) passes whole: 24 fewer listed.  Tests
   (`éb` a multibyte identifier, 0; jfsh's arithmetic has no multibyte
   identifiers), ``unrecognized modifier `\M-C'`` in jfsh; the character
   zsh names for a multibyte or high byte differs (`` `^…' `` for `é`,
-  `` `\M-e' `` for a lone 0xa5, jfsh `` `\M-C' ``, `` `\M-%' ``).
+  `` `\M-e' `` for a lone 0xa5, jfsh `` `\M-C' ``, `` `\M-%' ``).  (Done
+  in 20q, but the control byte after zsh's `^`, see Left after 20q.)
 - (z) of `$(case a in a) echo;; esac)` and of an array assignment with a
   `$(…)` that doesn't parse (`a=(1 $(|||) 2) b`) still differ from zsh,
   as on main.  (Done in 20l.)
@@ -11149,6 +11151,108 @@ its 7 entries off.  Tests `GdbmM20p.*` in `tests/gdbm_m20p_test.cpp`
   'a[(i)c,(i)d]+=x'` gives `a b 3x d`; KSH_ARRAYS `a b 2x d`: getarg's
   index taken as the old element's text); jfsh leaves the array as it
   was.  (Written outside `eval`, both say `invalid subscript`.)
+
+**Phase 20q — done** (branch `jfsh-m20q-multibyte`): the multibyte class
+of 20a's skip list.  zsh's Test/suite: 2051 of 2110 passing, 47 listed,
+12 skipping themselves (2047 before); D07multibyte passes whole (50 of
+50), its 4 entries off.  Tests `MultibyteM20q.*` in
+`tests/multibyte_m20q_test.cpp`.
+- Identifiers with letters past ASCII (D07 #12): under MULTIBYTE in a
+  multibyte locale, without POSIX_IDENTIFIERS (`OptionState::
+  wide_idents()`), a name may have letters and digits past ASCII, as
+  zsh's itype_end with IIDENT (iswalnum; a byte that starts no character
+  ends it).  One helper, `ident_end()` (core/utf8.h), with an ASCII fast
+  path, is used by the lexer (`name=(`, `name[`, `{name}>`), the parser
+  (assignments, loop names), `$name`, `${name}`, `${#name}`, `${+name}`,
+  `${(P)…}`, `${a:^b}`, `(z)`'s assignments,
+  `is_identifier()` (typeset, unset, read, vared, `functions -M`, cd's
+  CDABLE_VARS, shift), a builtin's assigned names and arithmetic.
+  Otherwise `hähä=3` is a command and `$hähä` is `$h` and `ähä`, as in
+  zsh.  (The `(p)` flag's `$name` argument stays ASCII: zsh's
+  untok_and_escape tests iident, which no byte past ASCII has; round 1.)
+  An assignment checks its name again when it runs, as zsh's does: one
+  parsed with wide identifiers, run after they went (`setopt
+  posixidentifiers; zö=1` on one line, or `LC_ALL=C; zö=3`), is `not an
+  identifier: zö` (`zö[1]` with its subscript), status 1, the line
+  ended (round 1).  The shell had died on `(eval $expr)` with the D07
+  test's word (its `|| exit 1` ran in the shell); #20 failed only after
+  that, its locale lost with the shell (not a flake: 5 of 5 runs).
+- `\u` and `\U` the locale has no character for (D07 #32): written as
+  zsh's getkeystring writes them (`locale_append()`): UTF-8 in a UTF-8
+  locale, the old five and six byte forms past U+1FFFFF (`\U7fffffff` is
+  `fd bf bf bf bf bf`), else iconv() from UCS-4BE into nl_langinfo's
+  codeset, as zsh on macOS (no `__STDC_ISO_10646__`): `\u20ac` is `a4` in
+  ISO8859-15, `\u3042` `a4 a2` in eucJP, `\u0153` `oe` in ISO8859-1 (macOS's
+  iconv transliterates), nothing past ASCII in C (round 1: cmake's
+  `Iconv::Iconv`).  Else "character not in range": `$'…'`, the `(p)`
+  flag's arguments and a subscript's `(ps:…:)` separator (reading or
+  assigning; round 1) fail with status 1, `(g::)` too; print, echo and
+  printf cut the word (printf's format, which is still reused for the
+  arguments left: `printf '%s\u00e9|' a b` in C is `ab`, round 1) there and
+  go on, and the line ends after the command with its status (zsh's
+  zerr; `raise_lookup_error`).  The in-process tests that wrote
+  `\u00e9` now set a UTF-8 LC_CTYPE.
+- A byte that starts no character in a bracket (D07 #41): matched, and
+  a bracket's member, as U+DC00 plus the byte (zsh's WCHAR_INVALID), so
+  `$'\xcc'` doesn't match `[$'\ucc']` but `[$'\xcc']`.
+- `[[:INCOMPLETE:]]` and `[[:INVALID:]]` (D07 #42): a byte that starts no
+  character, the start of one cut off by the end (`utf8_incomplete()`,
+  mbrtowc's -2: a lone `\xcc`, `\xe3\x83`, `\xf4\x8f`) or not (`\xe3A`,
+  `\xed\xa0`); never under NO_MULTIBYTE or in C.  `Node::class_bad`,
+  checked only for such a byte.
+- From 20h's Left: `${x:1:éb}` is empty (the length an identifier, 0):
+  an offset or length starts at anything but an ASCII letter (zsh's
+  ialpha, not the locale's isalpha).  A byte zsh's messages name with
+  `%c` (`illegal character`, `unrecognized modifier`) is `zerr_char()`:
+  0x80 to 0xbf `\M-` and the character 0x40 above (`\xa5` `\M-e`), but
+  0x83 to 0xa2, which zsh keeps metafied, `\M-C` (its Meta byte; round
+  1), from 0xc0 `^` and the control character 0xc0 below.
+- Found probing: `${(P)n}` leaves text after the name and its
+  subscripts, as zsh's fetchvalue (`n='h!x'` is `$h`; `n=hähä` in C is
+  `$h`); it had been unset.  Assigning through one (`${(P)n=V}`,
+  `${(P)n::=V}`) takes the whole as the name, as zsh does: `not an
+  identifier: h!x` (`a[2]x` too), status 1 (round 1).
+- From round 1: only ASCII identifiers come from the environment, as
+  zsh's createparamtable takes them before MULTIBYTE is set
+  (`zq_é=…`, `zq_a-b=…`, `1zq=…` are no parameters and reach no child).
+- From 20p's review: a scalar assigned through a reversed range keeps
+  what comes after the range's end, as zsh's setstrvalue (`x=abcd;
+  x[3,1]=X` `abXbcd`, `x[-1,0]=X` `abcXabcd`, `x[9,2]=X` `abcdXcd`).
+  `struct Db` (db_gdbm.cpp) in format-cpp's order: constructors and the
+  destructor, the methods, the data members last.
+- (WideIdentifiers, IdentifiersStayAsciiOtherwise, PosixIdentifiersOption,
+  UnicodeEscapeOutOfRange, InvalidByteInABracket,
+  IncompleteAndInvalidClasses, OffsetsAndCharacterNames,
+  IndirectLeavesTrailingText, ScalarThroughAReversedRange,
+  AssignmentChecksTheNameAgain, IndirectAssignmentTakesTheWholeName,
+  UnicodeEscapeInOtherCharsets, EnvironmentGivesOnlyAsciiIdentifiers)
+
+**Left after 20q**
+- The skip list's `M20:` entries left: Y01's two and Y02's two
+  (completion listings and matchers), D03's test zsh 5.9 marks failing;
+  and V01zmodload's module files (besides the platform and self-skipping
+  entries).
+- 20o's Left list, above, as it stands.
+- 20p's Left list, as it stands (its items from 20o's review, the
+  `local` of a tied hash, `j[(r)5,-1]+=1`, the GDBM build untested, and
+  a word added through a range of two index searches).
+- From 20p's review: once a dbopen-tied file is deleted, stores fail
+  silently and reads are empty (each operation opens the path); zsh's
+  GDBM keeps the unlinked inode.  Keeping an fd for the lock and opening
+  the database through it would need dbopen() on a descriptor.
+- Found in 20q:
+  - zsh's `%c` writes the control character after its `^` as it is
+    (`$(( 1 é ))` in C: `^` and 0x03); jfsh's messages go through
+    nicezputs whole, so it shows as `^^C`.
+  - `${(P)n}` with a `[` never closed (`n='a[2'`) is `invalid subscript`
+    in zsh (the line ends); jfsh's value is unset.
+  - (z) of `{fd}>x` is `{ fd } >` in zsh, `{fd}>` in jfsh, as on main.
+  - modules' `zsh_isident` (zselect, sysread, strftime -s, zcurses) and
+    completion's names still take any byte past ASCII as a letter.
+  - A bad substitution or modifier keeps the status before it in zsh
+    (zerr doesn't set lastval): `(zq_nocmd; print ${zq_a@})` exits 127,
+    jfsh 1, as on main (seen in round 1 with `zq_é̀=1`, whose combining
+    mark ends the name).
 
 ### R. System 1 router and LLM agent (jfsh-specific track)
 

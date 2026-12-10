@@ -126,7 +126,7 @@ static int typeset_nameref(strv cmd, strv arg, const TypesetAttrs& attrs, ExecCo
   };
   if (ctx.typeset_array) return builtin_error(cmd, name + ": inconsistent type for assignment");
   if (name.find('[') != str::npos) return fatal(name + ": reference variable cannot be an array");
-  if (not is_identifier(name)) {
+  if (not is_identifier(name, ctx.opts.wide_idents())) {
     bool digit = not name.empty() and s::isdigit(static_cast<unsigned char>(name[0]));
     return builtin_error(cmd, (digit ? "not an identifier: " : "not valid in this context: ")
                                   + name);
@@ -232,7 +232,8 @@ static int typeset_one_param(strv cmd, strv arg, const TypesetAttrs& attrs,
   // scope typeset declares in, as an assignment would.
   // `name[sub]+=value` gets the same checks, then isn't an identifier.
   auto lb = name.find('[');
-  bool element = lb != str::npos and lb > 0 and is_identifier(strv(name).substr(0, lb))
+  bool element = lb != str::npos and lb > 0
+                 and is_identifier(strv(name).substr(0, lb), ctx.opts.wide_idents())
                  and (name.ends_with(']') or name.ends_with("]+"));
   if (element) {
     str base = name.substr(0, lb);
@@ -297,7 +298,7 @@ static int typeset_one_param(strv cmd, strv arg, const TypesetAttrs& attrs,
     return 0;
   }
   // ($0 is a parameter, zsh's argzero.)
-  if (not is_identifier(name) and name != "0") {
+  if (not is_identifier(name, ctx.opts.wide_idents()) and name != "0") {
     // A value for one of the punctuation specials ($#, $?, …) is zsh's
     // zerr: the line ends.
     if (has_value and name.size() == 1 and strv("#?!$*@").find(name[0]) != strv::npos) {
@@ -1838,7 +1839,7 @@ int builtin_unset(vec<str>& args, ExecContext& ctx) {
       }
       continue;
     }
-    if (not is_identifier(name) and name != "0") {
+    if (not is_identifier(name, ctx.opts.wide_idents()) and name != "0") {
       zwarnnamf("unset", "%s: invalid parameter name", name.c_str());
       rc = 1;
       abort.fatal = true;

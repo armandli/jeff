@@ -274,7 +274,7 @@ str resolve_with_cdpath(const str& dir, ExecContext& ctx, bool& via_cdpath) {
     }
     if (posix and is_dir(dir)) return dir;
   }
-  if (ctx.opts.get(OPT_CDABLEVARS) and is_identifier(dir)) {
+  if (ctx.opts.get(OPT_CDABLEVARS) and is_identifier(dir, ctx.opts.wide_idents())) {
     struct stat st{};
     if (::stat(dir.c_str(), &st) != 0) {
       str v = param_value(ctx.params, dir);

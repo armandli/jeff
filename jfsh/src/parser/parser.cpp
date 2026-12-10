@@ -826,15 +826,10 @@ void Parser::apply_redir_moves() {
   moves.clear();
 }
 
-// `NAME=value` or `NAME+=value` with an unquoted identifier before the `=`.
+// `NAME=value` or `NAME+=value` with an unquoted identifier before the `=`
+// (with `wide` letters past ASCII too, OptionState::wide_idents()).
 // Returns the length of NAME, or 0 when the word is not an assignment.
-static s::size_t assignment_name_len(strv w, bool& append) {
-  auto ident_start = [](char c) {
-    return s::isalpha(static_cast<unsigned char>(c)) or c == '_';
-  };
-  auto ident_char = [](char c) {
-    return s::isalnum(static_cast<unsigned char>(c)) or c == '_';
-  };
+static s::size_t assignment_name_len(strv w, bool& append, bool wide) {
   if (w.empty()) return 0;
   s::size_t i = 1;
   if (s::isdigit(static_cast<unsigned char>(w[0]))) {
@@ -844,8 +839,8 @@ static s::size_t assignment_name_len(strv w, bool& append) {
     if (append) return i;
     return i < w.size() and w[i] == '=' ? i : 0;
   }
-  if (not ident_start(w[0])) return 0;
-  while (i < w.size() and ident_char(w[i])) ++i;
+  i = ident_end(w, 0, wide);
+  if (i == 0) return 0;
   // `NAME[subscript]=value`: one element of an array or association.
   if (i < w.size() and w[i] == '[') {
     int depth = 0;
@@ -1070,7 +1065,7 @@ bool Parser::par_simple() {
     if (tok.type == TokType::TK_WORD) {
       bool append = false;
       s::size_t len = (words.empty() or typeset)
-                    ? assignment_name_len(tok.text, append) : 0;
+                    ? assignment_name_len(tok.text, append, mLex.wide_idents()) : 0;
       if (len) {
         WordCode flags = 0;
         str value = assignment_value(tok.text, len, append, flags);
@@ -1303,17 +1298,13 @@ bool Parser::par_while() {
 }
 
 // A name `for`, `select` and `foreach` may set, as zsh's isident: an
-// identifier (bytes past ASCII count as letters) or a positional
+// identifier (with `wide` letters past ASCII too) or a positional
 // parameter's number.
-static bool is_loop_name(strv w) noexcept {
+static bool is_loop_name(strv w, bool wide) noexcept {
   if (w.empty()) return false;
   auto digit = [](char c) { return c >= '0' and c <= '9'; };
   if (s::all_of(w.begin(), w.end(), digit)) return true;
-  if (digit(w[0])) return false;
-  return s::all_of(w.begin(), w.end(), [&](char c) {
-    return digit(c) or (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or c == '_'
-        or static_cast<unsigned char>(c) >= 0x80;
-  });
+  return not digit(w[0]) and ident_end(w, 0, wide) == w.size();
 }
 
 // The names of a for, select (just one) or foreach loop; the first may be
@@ -1322,7 +1313,7 @@ bool Parser::par_loop_names(vec<str>& names, bool one) {
   // (`always` is no reserved word in zsh.)
   while (at(TokType::TK_WORD) or at(TokType::TK_ALWAYS)
          or (names.empty() and at(TokType::TK_IN))) {
-    if (not is_loop_name(mLex.peek().text)) return error_near(mLex.peek());
+    if (not is_loop_name(mLex.peek().text, mLex.wide_idents())) return error_near(mLex.peek());
     names.push_back(mLex.peek().text);
     mLex.consume();
     if (one) break;

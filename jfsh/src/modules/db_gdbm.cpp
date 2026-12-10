@@ -81,11 +81,17 @@ vec<str>& tied_names() {
 // with the last handler of its parameter: unsetting the parameter, or the
 // end of the scope of a local one, unties it (zsh's gdbmuntie).
 struct Db {
-  str name;   // the parameter's, as $zgdbm_tied lists it
-  str path;   // absolute: zgdbmpath's, and what each operation opens
-#ifdef JFSH_HAVE_GDBM
-  GDBM_FILE h = nullptr;
+  Db() = default;
+  Db(const Db&) = delete;
+  Db& operator=(const Db&) = delete;
+  ~Db() {
+    if (not h) return;
+    close();
+    auto& names = tied_names();
+    if (auto it = s::find(names.begin(), names.end(), name); it != names.end()) names.erase(it);
+  }
 
+#ifdef JFSH_HAVE_GDBM
   bool open(const str& file, bool ro) {
     gdbm_errno = GDBM_NO_ERROR;
     h = ::gdbm_open(const_cast<char*>(file.c_str()), 0,
@@ -126,8 +132,6 @@ struct Db {
   // opened for each operation (what GDBM_SYNC gives), read-only to read,
   // under a flock of its own (shared to read, exclusive to write), as
   // GDBM's reader and writer locks keep a background job's stores whole.
-  bool ro = false;
-  bool h  = false;   // open: ztie's open worked, zuntie not yet
 
   // f(handle) with the file locked and open; f's result, or an empty one
   // when the file can't be opened or what it holds is damaged (a length
@@ -211,8 +215,6 @@ struct Db {
     });
   }
 #else
-  DBM* h = nullptr;
-
   bool open(const str& file, bool ro) {
     errno = 0;
     h = ::dbm_open(file.c_str(), ro ? O_RDONLY : O_RDWR | O_CREAT, 0666);
@@ -258,15 +260,16 @@ struct Db {
   }
 #endif
 
-  Db() = default;
-  Db(const Db&) = delete;
-  Db& operator=(const Db&) = delete;
-  ~Db() {
-    if (not h) return;
-    close();
-    auto& names = tied_names();
-    if (auto it = s::find(names.begin(), names.end(), name); it != names.end()) names.erase(it);
-  }
+  str name;   // the parameter's, as $zgdbm_tied lists it
+  str path;   // absolute: zgdbmpath's, and what each operation opens
+#ifdef JFSH_HAVE_GDBM
+  GDBM_FILE h = nullptr;
+#elif defined(JFSH_HAVE_DBOPEN)
+  bool ro = false;
+  bool h  = false;   // open: ztie's open worked, zuntie not yet
+#else
+  DBM* h = nullptr;
+#endif
 };
 
 // The tied hash's element getter, which also marks the parameter as one

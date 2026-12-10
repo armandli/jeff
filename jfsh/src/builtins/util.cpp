@@ -67,11 +67,9 @@ bool is_reserved_word(strv name) {
      and not Lexer::reserved_word_disabled(name);
 }
 
-bool is_identifier(strv s) noexcept {
+bool is_identifier(strv s, bool wide) noexcept {
   if (s.empty() or s::isdigit(static_cast<unsigned char>(s[0]))) return false;
-  for (char c : s)
-    if (not s::isalnum(static_cast<unsigned char>(c)) and c != '_') return false;
-  return true;
+  return ident_end(s, 0, wide) == s.size();
 }
 
 bool printable_char(char32_t c) noexcept {

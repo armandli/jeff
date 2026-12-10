@@ -611,7 +611,6 @@ Result<void> ParamTable::set_slice(
     if (first < 0) first = s::max<s::int64_t>(first + size + 1, 1);
     if (last < 0) last += size + 1;
   }
-  last = s::max(last, first - 1);
   // first … last are replaced (an append places its value below).
   s::int64_t at  = first - 1;
   s::int64_t end = last;
@@ -633,8 +632,13 @@ Result<void> ParamTable::set_slice(
     }
     str joined;
     for (const auto& w : value) joined += w;
-    s::size_t b = offset(at), f = offset(s::max(end, at));
-    text.replace(b, f - b, joined);
+    // What comes before the start, the value, and what comes after the
+    // end, as zsh's setstrvalue joins them: a reversed range's end is
+    // before its start, and what lies between is there twice
+    // (`x=abcd; x[3,1]=X` gives abXbcd).
+    s::size_t b = offset(at), f = offset(s::max<s::int64_t>(end, 0));
+    if (f >= b) text.replace(b, f - b, joined);
+    else        text = text.substr(0, b) + joined + text.substr(f);
     // (A part assigned gives typeset -L/-R/-Z no width: zsh's
     // assignstrvalue sets one only for the whole value.)
     int width = p->get().width;
@@ -642,6 +646,7 @@ Result<void> ParamTable::set_slice(
     if (auto q = lookup(name)) q->get().width = width;
     return r;
   }
+  end = s::max(end, at);
   // The array goes back as it was when the assignment fails.
   auto restore = [&] {
     if (p and p->get().is_array() and not p->get().handlers) p->get().set(s::move(arr));

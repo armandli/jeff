@@ -318,7 +318,11 @@ TEST(Echo, EscapesAndOptions) {
   EXPECT_EQ(out(sh, "echo -e 'a\\tb\\c'; echo x"), "a\tbx\n");
   EXPECT_EQ(out(sh, "echo -E 'a\\tb'; echo 'a\\tb'"), "a\\tb\na\tb\n");
   EXPECT_EQ(out(sh, "echo -- -n; echo -x"), "-- -n\n-x\n");
-  EXPECT_EQ(out(sh, "echo '\\x41\\0101\\u00e9\\e'"), "AA\xc3\xa9\x1b\n");
+  {
+    // \u in a UTF-8 locale (in C it is "character not in range").
+    Utf8Ctype utf8;
+    EXPECT_EQ(out(sh, "echo '\\x41\\0101\\u00e9\\e'"), "AA\xc3\xa9\x1b\n");
+  }
   EXPECT_EQ(out(sh, "setopt bsdecho; echo 'a\\tb'; echo -e 'a\\tb'; unsetopt bsdecho"),
             "a\\tb\na\tb\n");
 }

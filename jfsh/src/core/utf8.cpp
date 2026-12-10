@@ -1,7 +1,12 @@
 #include <jfsh/core/utf8.h>
 
+#include <iconv.h>
+#include <langinfo.h>
+
 #include <cctype>
+#include <cstring>
 #include <cwchar>
+#include <cwctype>
 
 #include <jfsh/core/aliases.h>
 
@@ -31,6 +36,46 @@ char32_t utf8_decode(strv s, s::size_t pos, s::size_t& len) noexcept {
   return c;
 }
 
+s::size_t ident_end(strv s, s::size_t k, bool wide) noexcept {
+  while (k < s.size()) {
+    auto c = static_cast<unsigned char>(s[k]);
+    if (c < 0x80) {
+      if (not (s::isalnum(c) or c == '_')) break;
+      ++k;
+      continue;
+    }
+    if (not wide) break;
+    s::size_t len = 1;
+    char32_t wc = utf8_decode(s, k, len);
+    if (len == 1 or not ::iswalnum(static_cast<wint_t>(wc))) break;
+    k += len;
+  }
+  return k;
+}
+
+bool utf8_incomplete(strv s) noexcept {
+  if (s.empty()) return false;
+  auto b = static_cast<unsigned char>(s[0]);
+  s::size_t need;
+  // The second byte's range, which rules out overlong forms, surrogates
+  // and values past U+10FFFF as mbrtowc() does.
+  unsigned char lo = 0x80, hi = 0xbf;
+  if (b >= 0xc2 and b <= 0xdf)      need = 1;
+  else if (b >= 0xe0 and b <= 0xef) need = 2;
+  else if (b >= 0xf0 and b <= 0xf4) need = 3;
+  else return false;
+  if (b == 0xe0) lo = 0xa0;
+  else if (b == 0xed) hi = 0x9f;
+  else if (b == 0xf0) lo = 0x90;
+  else if (b == 0xf4) hi = 0x8f;
+  if (s.size() > need) return false;
+  for (s::size_t k = 1; k < s.size(); ++k) {
+    auto c = static_cast<unsigned char>(s[k]);
+    if (c < (k == 1 ? lo : 0x80) or c > (k == 1 ? hi : 0xbf)) return false;
+  }
+  return true;
+}
+
 void utf8_append(str& out, char32_t c) {
   if (c < 0x80) {
     out += static_cast<char>(c);
@@ -49,11 +94,48 @@ void utf8_append(str& out, char32_t c) {
   }
 }
 
+bool locale_append(str& out, s::uint32_t c) {
+  if (c < 0x80) {
+    out += static_cast<char>(c);
+    return true;
+  }
+  const char* set = ::nl_langinfo(CODESET);
+  if (s::strcmp(set, "UTF-8") == 0) {
+    // zsh's ucs4toutf8: past U+1FFFFF the old five and six byte forms.
+    if (c < 0x200000) {
+      utf8_append(out, c);
+      return true;
+    }
+    int len = c < 0x4000000 ? 5 : 6;
+    char buf[6];
+    for (int k = len - 1; k > 0; --k, c >>= 6) buf[k] = static_cast<char>((c & 0x3f) | 0x80);
+    buf[0] = static_cast<char>(c | ((0xfcu << (6 - len)) & 0xfc));
+    out.append(buf, static_cast<s::size_t>(len));
+    return true;
+  }
+  // Else iconv from UCS-4 into the locale's character set, as zsh does
+  // where wchar_t isn't ISO 10646 (macOS): an ASCII locale has nothing past
+  // ASCII, and macOS's iconv may transliterate (`œ` is `oe` in Latin-1).
+  iconv_t cd = ::iconv_open(set, "UCS-4BE");
+  if (cd == reinterpret_cast<iconv_t>(-1)) return false;
+  char in[4] = {static_cast<char>(c >> 24), static_cast<char>(c >> 16),
+                static_cast<char>(c >> 8), static_cast<char>(c)};
+  char buf[16];
+  char* ip = in;
+  char* op = buf;
+  s::size_t inleft = sizeof in, outleft = sizeof buf;
+  s::size_t r = ::iconv(cd, &ip, &inleft, &op, &outleft);
+  ::iconv_close(cd);
+  if (r == static_cast<s::size_t>(-1)) return false;
+  out.append(buf, static_cast<s::size_t>(op - buf));
+  return true;
+}
+
 // Decodes the body of $'…' (and the (p) flag's separators): C escapes,
 // with zsh's \C-x (control) and \M-x (meta) applying to the next
 // character, however it is written.  With `nul_ends` (POSIX_STRINGS) a
 // NUL ends it, but for one written \u or \U (zsh's getkeystring).
-str c_escapes(strv s, bool nul_ends) {
+str c_escapes(strv s, bool nul_ends, bool* bad) {
   str out;
   bool ctl = false, meta = false, ended = false;
   auto emit = [&](char ch) {
@@ -90,8 +172,13 @@ str c_escapes(strv s, bool nul_ends) {
       break; case 't': emit('\t');
       break; case 'v': emit('\v');
       break; case 'x': emit(static_cast<char>(hex(2)));
-      break; case 'u': utf8_append(out, hex(4));
-      break; case 'U': utf8_append(out, hex(8));
+      break; case 'u': case 'U':
+        if (not locale_append(out, hex(e == 'u' ? 4 : 8)) and bad) {
+          // zsh's CHARSET_FAILED: the rest as it is written.
+          *bad = true;
+          out += s.substr(i + 1);
+          return out;
+        }
       break; case 'C': case 'M': {
         // With nothing after it, zsh drops it.
         if (i + 1 < s.size() and s[i + 1] == '-') ++i;
