@@ -312,6 +312,7 @@ opt<str> Editor::run(str initial) {
   mKeys       = mZle.last_keys;   // $KEYS likewise (zsh's keybuf)
   mLastCompleting = false;
   mLastAmbig      = 0;
+  mInWord         = false;
   mLocalKeymap.reset();
   mViRegister   = 0;
   mViRecord     = false;

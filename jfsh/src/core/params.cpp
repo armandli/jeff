@@ -215,6 +215,24 @@ optref<Param> ParamTable::lookup_ref(strv name) noexcept {
   return s::nullopt;
 }
 
+const Param* ParamTable::lookup_unhidden(strv name) const noexcept {
+  if (mScopes.empty()) return nullptr;
+  str key(name);
+  // A local of a hidden global is hidden too (zsh's local takes PM_HIDE
+  // from it).
+  auto global = mScopes[0].find(key);
+  bool hidden_global = global != mScopes[0].end() and (global->second.flags & PM_HIDE);
+  for (int i = static_cast<int>(mScopes.size()) - 1; i >= 0; --i) {
+    const auto& sc = mScopes[static_cast<s::size_t>(i)];
+    auto it = sc.find(key);
+    if (it == sc.end() or (i > 0 and (hidden_global or (it->second.flags & PM_HIDE)))
+        or hidden_private(it->second, i, local_scope()))
+      continue;
+    return &it->second;
+  }
+  return nullptr;
+}
+
 int ParamTable::scope_of(const Param& p) const noexcept {
   for (int i = static_cast<int>(mScopes.size()) - 1; i >= 0; --i) {
     const auto& sc = mScopes[static_cast<s::size_t>(i)];
@@ -1153,11 +1171,13 @@ Result<void> ParamTable::untie(Param& p) {
 void ParamTable::push_scope(bool prefix) {
   if (mScopes.empty()) mScopes.emplace_back();
   mScopes.emplace_back();
+  ++mHistGen;
   if (prefix) mPrefixScopes.push_back(current_scope());
 }
 
 void ParamTable::pop_scope() {
   if (mScopes.size() <= 1) return;
+  ++mHistGen;
   auto put_back = [](const str& name, const Param& p) {
     if (p.handlers->set_raw)
       p.handlers->set_raw(*p.restore);
@@ -1300,6 +1320,7 @@ void ParamTable::note_env_owner(strv name) {
 }
 
 void ParamTable::note_assigned(strv name) {
+  if (name == "histchars" or name == "HISTCHARS") ++mHistGen;
   if (name == "PATH" or name == "path") ++mPathGen;
   else if (name == "HOME") mHomeNull = false;
   // zsh keeps one environment entry per name, the last written: while a

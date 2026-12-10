@@ -56,6 +56,7 @@ add_executable(jfsh_tests
   small_classes_m20o_test.cpp
   gdbm_m20p_test.cpp
   multibyte_m20q_test.cpp
+  completion_m20r_test.cpp
   signals_test.cpp
   startup_test.cpp
   subst_m13_test.cpp

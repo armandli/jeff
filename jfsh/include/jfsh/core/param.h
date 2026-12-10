@@ -299,6 +299,10 @@ struct ParamTable {
   // they stand for (zsh's getnode); lookup_local doesn't, nor lookup_ref:
   // the innermost parameter called `name` itself (zsh's getnode2).
   optref<Param> lookup_ref(strv name) noexcept;
+  // The innermost parameter called `name` that isn't a hidden local
+  // (`local -h`, or a local of a hidden global: either drops a special's
+  // meaning; a hidden global keeps it), or null.
+  const Param* lookup_unhidden(strv name) const noexcept;
 
   // Follows named reference `ref` (zsh's resolve_nameref_rec): each name
   // is found among the parameters of that name in the scope the reference
@@ -448,6 +452,11 @@ struct ParamTable {
   // that keep its text, so the command hash can be dropped on each, as zsh
   // does.
   s::uint64_t path_generation() const noexcept { return mPathGen; }
+  // Counts what may change $histchars (an assignment to it or $HISTCHARS,
+  // their setters, a scope begun or ended), for the history character
+  // quoting reads per word.
+  s::uint64_t hist_generation() const noexcept { return mHistGen; }
+  void note_histchars() noexcept { ++mHistGen; }
   // zsh's `home` is null: a shell not started as zsh had no $HOME from
   // the environment (no_home at startup), and none was assigned or unset
   // since.
@@ -594,6 +603,7 @@ private:
   umap<str, s::pair<vec<str>, str>> mShared;   // share_string: name → (group, storage)
   HashTable<Param>*     mCapture = nullptr;
   s::uint64_t           mPathGen = 0;
+  s::uint64_t           mHistGen = 0;
   vec<str>              mLocalePending;   // noted, for flush_locale
   s::array<opt<str>, LOCALE_VARIABLES> mLocaleEnv;   // see locale_environment
   s::uint64_t           mPrivates = 0;   // live PM_PRIVATE parameters

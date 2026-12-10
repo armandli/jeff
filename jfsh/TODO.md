@@ -11227,11 +11227,77 @@ of 20a's skip list.  zsh's Test/suite: 2051 of 2110 passing, 47 listed,
   AssignmentChecksTheNameAgain, IndirectAssignmentTakesTheWholeName,
   UnicodeEscapeInOtherCharsets, EnvironmentGivesOnlyAsciiIdentifiers)
 
-**Left after 20q**
-- The skip list's `M20:` entries left: Y01's two and Y02's two
-  (completion listings and matchers), D03's test zsh 5.9 marks failing;
-  and V01zmodload's module files (besides the platform and self-skipping
-  entries).
+**Phase 20r — done** (branch `jfsh-m20r-completion`): the completion
+class of 20a's skip list.  zsh's Test/ suite: 2055 of 2110 passing, 43
+listed, 12 skipping themselves (2051 before); Y01completion (27 of 27)
+and Y02compmatch (58 of 58) pass whole, their 4 entries off (Y01 #26
+was the one listed as dependent).  D03's test zsh 5.9 marks failing is
+listed `zsh-fails:`, a category of its own in skip.txt's header, so no
+`M20:` entry is left.  Tests `CompletionM20r.*` in
+`tests/completion_m20r_test.cpp`.
+- Y01 #25's association order is no hash order: typeset prints an
+  association sorted by its keys (zsh's printparamvalue scans the table
+  sorted, ztrcmp's byte order), as jfsh does.  Its keys came out wrong
+  because a brace expansion's character range writes each character as
+  zsh's xpandbraces does, through wcs_nicechar: `{$'\0'..$'\C-c'}` is
+  `^@ ^A ^B ^C` (two characters each), `\t`, `\n`, `^?`, `\M-^_` for a
+  C1 control (the expansion's text is never a pattern: `^A` under
+  EXTENDED_GLOB is text).  A byte that starts no character is no range
+  (`{~..$'\x81'}` stays, zsh's WEOF).  So the keys are `^@` … and sort
+  after `\`, as Y01's listing shows them.
+- The history character in quoting: in a shell started interactive with
+  its commands from stdin (zsh's ZTF_INTERACT) and BANGHIST set, zsh's
+  typtab makes `histchars[1]` special: typeset's quotedzputs puts a word
+  with it in quotes (`typeset x='a!b'`, Y01's `[' ']='!'`), (q) and
+  (qqq) escape it (`a\!b`, `"a\!b"`), (q-) and (q+) quote the word.
+  (qqqq) escapes it whenever BANGHIST is set (not `!` always, as before:
+  with `histchars='@^#'` it is `\@`).  `bang_char()` (builtins/util.h)
+  reads the shell's state through a hook the executor sets, as warn.h's:
+  the options, and the first of `$histchars` cached against
+  `ParamTable::hist_generation()`, which counts what may change it (an
+  assignment to or unset of either name, their setters, any scope begun
+  or ended), so quoting a word looks nothing up while it stays (round 1:
+  a lookup per word had made `typeset -p` of 300000 elements twice as
+  slow).  Prefix assignments are left as on main, plain copies without
+  the setter (rounds 2 to 4 tried keeping it, which broke readonly, the
+  environment and unset); the cache sees them through the scope count
+  and note_assigned.  The value is what the innermost `histchars` holds,
+  skipping a local that has PM_HIDE and, while the global has PM_HIDE
+  now, every local (the global itself stays special); rounds 5 and 6.
+  zsh instead decides when the local is made whether it is special (from
+  what it shadows and its own -h/+h), so some mixes differ: see Left.
+  It is read whatever its own unset flag says when it is the special or
+  a local of it (both names keep the value in its storage: `unset
+  histchars; HISTCHARS=Q` quotes Q; round 6).  A caller quoting
+  many words looks the character up once and passes it down (typeset's
+  listings, the (q) flags); the special characters are a table there now,
+  so `typeset -p` and (q) of 300000 elements run faster than on main
+  (0.08 s against 0.15 s, 0.43 s against 0.47 s).  `unset` of an unset
+  `HISTCHARS` leaves the value alone, as zsh's unsetparam_pm.
+- List colours in a listing take no room: zsh/complist writes its codes
+  apart from the text (zcputs).  ListColors carries each code between
+  `LISTING_CODE_ON` and `LISTING_CODE_OFF` (editor.h); the refresh counts
+  only the text when it cuts a line to the width (a line that had been
+  cut 12 columns short with Y01's `<LC><NO><RC>`, its `<EC>` lost) and
+  writes the codes without their marks; a code with a newline in it
+  (Y01's `ec=<EC>\n`) is followed onto the next line.  A line that is
+  still cut keeps the codes after the cut (its end code).
+- Y02's two: zsh's fromcomp FC_INWORD and lastend.  An ambiguous
+  completion run with the cursor at the word's end that leaves it inside
+  the string it put in (`tst aB` Tab with `m:{a-zA-Z}={A-Za-z}` gives
+  `tst a|BC`) makes the next completion, with only completion widgets
+  between, start from that string's end (zsh's before_complete): PREFIX
+  `aBC`, so the matcher's cline merge and the insert positions (5:7) are
+  the first Tab's.  Any other widget (a cursor move) ends it, as zsh's
+  invalidatelist: `tst aB` Tab ^F ^B Tab completes `a` before `BC`
+  (unambiguous empty, insert_positions 4, as zsh).  No cline code
+  changed: the port matched zsh once given the same PREFIX and SUFFIX.
+- (BraceCharacterRangeShowsControls, HistoryCharacterQuotedWhenInteractive,
+  ListingColourCodesTakeNoRoom, NextCompletionStartsAtTheInsertedEnd)
+
+**Left after 20r**
+- The skip list has no `M20:` entry left.  V01zmodload (`harness:`), the
+  platform and self-skipping entries stay, and D03's `zsh-fails:` one.
 - 20o's Left list, above, as it stands.
 - 20p's Left list, as it stands (its items from 20o's review, the
   `local` of a tied hash, `j[(r)5,-1]+=1`, the GDBM build untested, and
@@ -11253,6 +11319,50 @@ of 20a's skip list.  zsh's Test/suite: 2051 of 2110 passing, 47 listed,
     (zerr doesn't set lastval): `(zq_nocmd; print ${zq_a@})` exits 127,
     jfsh 1, as on main (seen in round 1 with `zq_é̀=1`, whose combining
     mark ends the name).
+- Found in 20r:
+  - A listing line wider than the screen wraps in zsh (complist writes
+    it whole); jfsh cuts it at the width (keeping its colour codes).
+  - zsh 5.9 on macOS is built with ENABLE_UNICODE9: what prints is
+    wcwidth9's (`u9_iswprint`), not iswprint.  U+2028 is `\u2028` in
+    zsh's nicechar (`${(V)…}`, a brace range), as is itself in jfsh.
+  - Under NO_MULTIBYTE in a UTF-8 locale zsh's character range of high
+    bytes gives odd text (`{$'\xe9'..$'\xea'}` is `^) ^*`); jfsh's
+    is `\M-i \M-j`.
+  - `typeset -A h=(a !)` (a bare `!` in an array assignment) is a parse
+    error in jfsh; zsh takes `!` as a word.
+  - The completion system's own quoting (`comp_quote`) always escapes
+    `!`: with BANGHIST unset zsh inserts `qx!y` for a file `qx!y`, jfsh
+    `qx\!y` (as zsh with it set).  It could ask `bang_char()`, but the
+    in-process rigs aren't interactive shells reading stdin.
+  - zsh's FC_LINE (REC_EXACT with AUTO_MENU: the word inserted is not
+    taken as an exact match next time) is not done.
+  - A prefix assignment's copy of `HISTCHARS` is a plain parameter, as
+    on main: `HISTCHARS=@ f` leaves `$histchars` (and the character
+    quoting uses) `!^#` inside f, where zsh's is `@`;
+    in `u() { unset histchars; … }; HISTCHARS=@ u` `$HISTCHARS` is `@`
+    in jfsh, `!^#` in zsh (`$histchars` is unset in both); `unset
+    histchars; h() { histchars=% }; HISTCHARS=@ h` gives `% %` for both
+    names, zsh `!^# !^#`.  In `f() { unset histchars; HISTCHARS=Q; … };
+    histchars=@ f` zsh's (q) escapes Q, jfsh's `!` (a handler-less copy
+    that is unset reads as the defaults).  `HISTCHARS=@ f` with `unset
+    HISTCHARS; HISTCHARS=V` inside: zsh's character is V, jfsh's `!`
+    (`$histchars` is `!^#` there on main too).  Copies that keep the
+    setter (tried in 20r's review) need care with readonly, the
+    environment, unset and the order the scope ends in.
+  - The hidden-local rule for the history character looks at the
+    global's PM_HIDE as it is now, where zsh decides when the local is
+    made.  The character (q) escapes, zsh against jfsh: a hidden global
+    X with `local +h histchars=Y`: Y, X; a plain X with `local -h
+    histchars=Y` and an inner `local histchars=Z`: X, Z; `local -h` Y
+    with an inner `local +h` Z: `!`, Z; `typeset -g -h` in a function
+    with a local Y: Y, X or Z.  A later fix: skip a local without
+    handlers (typeset gives a local handlers just when zsh's would be
+    special), keeping prefix copies.
+  - From 20r's review: zsh doesn't build its typtab again when
+    LOCAL_OPTIONS puts BANGHIST back at a function's end, so after
+    `f() { setopt localoptions; unsetopt banghist }; f` in an interactive
+    shell on stdin its (q) no longer escapes `!` while (qqqq) still does;
+    jfsh escapes it in both (a quirk, not copied).
 
 ### R. System 1 router and LLM agent (jfsh-specific track)
 

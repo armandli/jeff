@@ -88,10 +88,45 @@ static WarnState warn_state() {
           c.opts.get(OPT_SHINSTDIN), c.func_depth > 0};
 }
 
+// zsh's bangchar for quoting (util.h), from the same shell.  Quoting
+// asks for it per word: the first of $histchars is looked up again only
+// when the table says $histchars or $HISTCHARS may have changed (an
+// assignment, an unset, a scope begun or ended: a prefix assignment's
+// copy has no setter).  The cache is dropped whenever an Executor comes
+// or goes (a shell made where the last one was is another).
+static struct {
+  const ExecContext* ctx = nullptr;
+  s::uint64_t        gen = 0;
+  char               c   = '!';
+} BangCache;
+
+static BangChar bang_state() {
+  const ExecContext& c = *WarnCtx;
+  if (not c.opts.get(OPT_BANGHIST)) return {};
+  auto& k = BangCache;
+  if (k.ctx != &c or k.gen != c.params.hist_generation()) {
+    // (The value kept, not the getter's: that reads a hidden local.)
+    k.c = '!';   // unset: the defaults
+    // (The special's storage holds the value for both names, whatever its
+    // own unset flag says: `unset histchars; HISTCHARS=Q` is Q.)
+    if (const Param* h = c.params.lookup_unhidden("histchars");
+        h and (h->is_set() or h->handlers)) {
+      str v = h->scalar();
+      k.c = v.empty() ? '\0' : v[0];
+    }
+    k.ctx = &c;
+    k.gen = c.params.hist_generation();
+  }
+  if (not k.c) return {};
+  return {k.c, c.opts.get(OPT_INTERACTIVE) and c.opts.get(OPT_SHINSTDIN)};
+}
+
 Executor::Executor(ExecContext& ctx) : mCtx(ctx) {
   mCtx.executor = this;
   mPrevWarnCtx = s::exchange(WarnCtx, &mCtx);
   set_warn_state(warn_state);
+  set_bang_char(bang_state);
+  BangCache.ctx = nullptr;
   static bool initialized = false;
   if (not initialized) {
     Builtins.register_all();
@@ -137,9 +172,13 @@ Executor::~Executor() {
   mCtx.jobs.on_remove = nullptr;
   mCtx.jobs.on_sub_done = nullptr;
   if (mCtx.zle == mOwnZle.get()) mCtx.zle = nullptr;
+  BangCache.ctx = nullptr;
   if (WarnCtx == &mCtx) {
     WarnCtx = mPrevWarnCtx;
-    if (not WarnCtx) set_warn_state(nullptr);
+    if (not WarnCtx) {
+      set_warn_state(nullptr);
+      set_bang_char(nullptr);
+    }
   }
   mCtx.signals.traps().attach_options(nullptr);
   set_pattern_options(nullptr);

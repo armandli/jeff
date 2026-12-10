@@ -57,6 +57,24 @@ bool printable_char(char32_t c) noexcept;
 // as $'…' when it holds control characters.
 str shell_quote(strv s);
 
+// zsh's bangchar (the first of $histchars) while BANGHIST is set, else
+// 0; `special` when zsh's typtab makes it a special character, which
+// quoting (shell_quote, the (q) flags) then quotes: in a shell started
+// interactive reading its commands from stdin (ZTF_INTERACT).
+struct BangChar {
+  char c       = 0;
+  bool special = false;
+};
+BangChar bang_char();
+
+// Where bang_char() reads the shell's state from; null for none (no bang
+// character).
+void set_bang_char(BangChar (*fn)()) noexcept;
+
+// shell_quote with the history character looked up once by the caller,
+// for a listing of many words.
+str shell_quote(strv s, BangChar bang);
+
 // zsh's single-letter options: `-abc` sets a, b and c (`+abc` clears
 // them); letters listed in `with_arg` take the rest of the word or the
 // next word as their argument.  Parsing stops at the first word that isn't
