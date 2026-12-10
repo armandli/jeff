@@ -267,6 +267,8 @@ void init_shell_params(ExecContext& ctx) {
     struct passwd* pw = ::getpwuid(::getuid());
     home = pw and pw->pw_dir ? str(pw->pw_dir) : str("/");
     params.assign("HOME", home, PM_SCALAR | PM_EXPORTED);
+  } else if (not h or not h->get().is_set()) {
+    params.no_home();   // cd alone: `HOME not set`
   }
   if (home.empty() and ctx.zsh_params)
     if (struct passwd* pw = ::getpwuid(::getuid()); pw and pw->pw_dir) home = pw->pw_dir;

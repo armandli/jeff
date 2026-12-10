@@ -625,8 +625,14 @@ static int typeset_one_param(strv cmd, strv arg, const TypesetAttrs& attrs,
       // with status 0 (typeset_single's zerr).  Without a value it is
       // made, read-only, with the special's value and type ($PPID's,
       // $LINENO's, $ZSH_SUBSHELL's).
-      // `+r` can't take the attribute away.  (-h makes a plain one.)
-      if (not (attrs.on & PM_HIDE) and readonly_special(name, ctx)) {
+      // `+r` can't take the attribute away.  (-h makes a plain one.)  A
+      // special that is read-only otherwise (a module's, unhidden with +h:
+      // $EPOCHSECONDS) keeps that too (typeset_single: "Readonlyness of
+      // special parameters must be preserved").
+      bool ro_special = not (attrs.on & PM_HIDE)
+                    and (readonly_special(name, ctx)
+                         or (special and (special->flags & PM_READONLY)));
+      if (ro_special) {
         if (attrs.off & PM_READONLY) {
           builtin_error(cmd, name + ": can't change type of a special parameter");
           ctx.aborting = ctx.abort_line = true;
@@ -654,7 +660,6 @@ static int typeset_one_param(strv cmd, strv arg, const TypesetAttrs& attrs,
                                  : PM_SCALAR;
       // (Its value, type and base are those of what it hides: the special
       // or a caller's local of it.)
-      bool ro_special = not (attrs.on & PM_HIDE) and readonly_special(name, ctx);
       Param* plain_special = ro_special and not special and outer ? &outer->get() : nullptr;
       if (plain_special)
         kind = plain_special->flags & (PM_SCALAR | PM_INTEGER | PM_FLOAT | PM_ARRAY | PM_HASH);

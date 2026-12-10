@@ -10941,6 +10941,115 @@ in `tests/arith_execution_m20n_test.cpp`.
   subshell in zsh (`command not found: zq_y`), arithmetic in jfsh (`((`'s
   lookahead counts only parentheses; with `(( x = #\) ))`, above).
 
+**Phase 20o — done** (branch `jfsh-m20o-small-classes`): the small classes
+of 20a's skip list (one or two entries each).  zsh's Test/suite: 2040 of
+2110 passing, 58 listed, 12 skipping themselves (2029 before); A06assign,
+B01cd, C02cond, D01prompt (but its two self-skips), E03posix, V04features
+and V14system pass whole, D03procsubst but its #18 (passing where zsh 5.9
+marks it failing, left listed): 11 entries off.  Tests `SmallClassesM20o.*`
+in `tests/small_classes_m20o_test.cpp`.
+- KSH_ARRAYS (A06 #37, #78): an array's name alone is its element 0, as
+  zsh's assignsparam and getvalue: a scalar assigned, `+=`, read, a
+  loop's, `${x::=v}` and arithmetic's go there and the array (special,
+  tied or local too) stays; arithmetic reads element 0 (an association's
+  first value); an association takes no scalar (`attempt to set
+  associative array to scalar`, arithmetic leaves it).  In front of a
+  command a scalar makes the parameter anew (addvars' unsetparam):
+  `A="${A[*]}" cmd` exports the string.
+- An array added to a range goes in by the range's end alone (A06 #66:
+  `a[-1,-3]+=(x)` after 2; zsh's assignaparam with ASSPM_AUGMENT, then
+  setarrvalue, quirks and all: `a[1,-5]+=(x)` replaces four, `a[3,0]+=(x)`
+  pads).  A scalar's range likewise (round 1: `s=abcd; s[-1,-3]+=Y` is
+  `abYcd`, `s[3,1]+=Y` `aYbcd`; an end that comes to 0 from the end takes
+  the first character's place, `s[1,-5]+=Y` `Ybcd`).
+- `cd -s` (B01 #4; was taken and ignored): every component must be a
+  directory itself, the path through $PWD, else the name as given (zsh's
+  cd_try_chdir and lchdir with `hard`): a link, dangling or not, is `not
+  a directory`.
+- `cd` and `pushd` alone without $HOME (B01 #5): a shell not run as zsh
+  starts without one unless the environment gives one, and then says `HOME
+  not set` (1), until $HOME is assigned or unset (zsh's `home` is null
+  until then; ParamTable::home_null).  Run as zsh, by argv[0] or by
+  the file run (a symlink named zsh, as the ztst runner's Src/zsh, under
+  `ARGV0=sh`: _NSGetExecutablePath, AT_EXECFN), the shell calls itself
+  zsh, as zsh always does.
+- `[[ -v a[…] ]]` on an array (C02 #45, from 20j's Left list) is zsh's
+  issetvar: the slice's end (a count from either end) within the array;
+  `[@]` false (also an association's), `[*]` true; (i) and (I) end one
+  past the index they give, (r) and (R) at it (so `a[(i)last]` is false);
+  `a[0]` false but under KSH_ZERO_SUBSCRIPT.
+- %_ and %^ (D01 #3), and `%(N_…)`: zsh's cmdstack while code runs
+  (ExecContext::cmdstack, CmdPush): `if`/`elif` for a condition,
+  `then`/`elif-then`/`else` for its branch, `for`, `while`, `until`,
+  `repeat`, `select`, `case`, `cursh` for `{ }` and a try block,
+  `always`, `cmdand`/`cmdor` after a `&&`/`||` pipeline run, `pipe` for
+  each stage after the first, `cond` and `math` after their trace's
+  prompt, `cmdsubst` in a `$(…)`, `<(…)`, `>(…)` or `=(…)`; a function,
+  a file sourced or a trap's code (round 1: zsh's dotrap) starts with
+  none.  PS4's in xtrace, `print -P`'s.
+- `=(…)` at the start of a `${…}` operand or a `${x/p/r}` replacement is
+  a process substitution (D03 #9; zsh's stringsubst on multsub's word),
+  up to the first `)` not quoted; none is ``unterminated `=(...)'``;
+  its quotes and backslashes quote nothing once parsed, as zsh's tokens.
+- A process substitution's text is parsed in the shell at the line it is
+  on (zsh's parsecmd): one that doesn't parse is `parse error in process
+  substitution` and ends the command line (from 20m's Left list: `cat
+  <(if); echo after`), and its commands count lines from there (D03 #20:
+  `(eval):2: command not found`).
+- A search of a parameter that isn't set finds nothing, no index (E03 #6:
+  `$empty[(i)]` was 0).
+- A local of a special that is read-only keeps it read-only (V04 #12:
+  `typeset +h EPOCHSECONDS; local EPOCHSECONDS=x` is `read-only
+  variable`; zsh's typeset_single), not only zsh's PM_READONLY_SPECIAL
+  ones.
+- zsystem flock -t sleeps its whole retry interval, a signal or not (V14
+  #5: a background job's SIGCHLD cut usleep short; zsh's zsleep).
+- From 20n's review, tests: `$')'` in a nested `$((` that is commands,
+  `vared 'a[1]'`, `jobs %1` in a background command's substitution
+  (ArithExecutionM20n).
+- (KshArraysNameIsElementZero, ArrayAddedToARange, CdWithoutSymbolicLinks,
+  CdWithoutHome, VCondOnArrayElements, PromptCmdStack,
+  ProcessSubstitutionInEnclosedContext, SearchOfAnUnsetParameter,
+  LocalOfAReadOnlySpecial, FlockSleepsTheWholeInterval)
+
+**Left after 20o**
+- The skip list's larger classes: V11 gdbm (7) and D07 multibyte (4).
+- 20m's Left list, above, but for the process substitution that doesn't
+  parse (done in 20o); 20l's leftovers but for `$(( ##" ))` (done in 20n);
+  20n's Left list, above, as it stands but for:
+  - D01's `%_`: done in 20o while code runs (PS4).  The parser's
+    cmdstack (PS2's `%_` while a command is read: `mathsubst>`,
+    `cmdsubst>`, `for>`, `quote>` …) is not kept: jfsh's continuation
+    prompt shows `> `.  zsh pushes it in 38 places of its lexer and
+    parser; jfsh's is_incomplete would have to give that stack for the
+    point where the input ends.
+- From 20n's approving review, as on main:
+  - job numbers inside a backgrounded `( … )`/`{ … }` are one too high,
+    and `wait %%` in a subshell fails (`( sleep 0.1 & jobs; … ) & wait`
+    gives zsh `[2]`, jfsh `[3]`);
+  - `;#` or a here-document holding `)` in a nested `$((` that is
+    commands runs mis-split text where zsh gives a parse error;
+  - parsing scripts dense with `$((` costs about 25% more than main
+    (0.15 s vs 0.12 s for 30k lines); 20o's cmdstack costs about 2% in
+    a 200k-iteration loop of if/elif/&&/||/case/{ }/while and a call
+    (1.66-1.70 s, main 1.64-1.65 s), and parsing a process substitution
+    in the shell 300 `read x < <(echo $i)` 0.28-0.29 s (main 0.27 s);
+  - `x=1 &` (an assignment-only command in the background) is a parse
+    error in zsh and runs in jfsh.
+- Found in 20o, as on main: xtrace doesn't show `case`'s word and
+  pattern (zsh's `case a (a)`).  A `~` when $HOME was never set goes from
+  the words in zsh (`print -l a ~ b`: two lines), an empty word in jfsh.
+  `[[ -v h[(R)x] ]]` on an association is true in jfsh (no value matches:
+  zsh false), and `${+h[(r)x]}` 0 (zsh 1).  `A+=x f` (an array, a
+  function) leaves A exported in the function in jfsh (zsh: `array`, not
+  exported).  `cd -s` doesn't walk a $CDPATH entry's path without links
+  (cd_try_chdir does), nor CDABLE_VARS'.  Under KSH_ARRAYS `(( h = 3 ))`
+  of an association reads `$h` as its first value in jfsh's key order,
+  zsh's hash order.
+- 20o's review rounds: round 1 gave traps an empty cmdstack, sent a
+  second bound with flags (`[[ -v a[2,(i)3] ]]`) back to `${+…}` (it was
+  read as arithmetic), and placed a scalar range's `+=` by its end.
+
 ### R. System 1 router and LLM agent (jfsh-specific track)
 
 **Routing**

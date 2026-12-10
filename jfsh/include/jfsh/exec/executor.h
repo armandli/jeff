@@ -325,6 +325,9 @@ struct ExecContext {
   // (zsh's execode contexts: toplevel, cmdarg, shfunc, eval, file, trap,
   // cmdsubst, …).
   vec<strv> eval_context{"toplevel"};
+  // zsh's cmdstack while code runs (%_ in PS4): CmdState bytes, innermost
+  // last; a function, or a file sourced, starts with none.
+  str cmdstack{};
   // The sticky emulation in effect (zsh's `sticky`): inside `emulate … -c`
   // and the functions defined there; null elsewhere.
   sptr<const StickyEmulation> sticky{};
@@ -1036,10 +1039,11 @@ protected:
   bool apply_redirects(const vec<Redirection>& redirs,
                        SavedFds& saved, ExecFlags flags = EF_NONE);
   // Process-substitution helpers.  <(cmd) → read-end fd; >(cmd) → write-end fd.
-  // =(cmd) → path to a tmp file.  All fork a subshell internally.
-  int procsubst_in (strv src, Pid* child = nullptr);
-  int procsubst_out(strv src, Pid* child = nullptr);
-  str procsubst_eq (strv src);
+  // =(cmd) → path to a tmp file.  All fork a subshell internally to run
+  // `prog`, the command parsed (parse_procsubst).
+  int procsubst_in (const CompiledProgram& prog, Pid* child = nullptr);
+  int procsubst_out(const CompiledProgram& prog, Pid* child = nullptr);
+  str procsubst_eq (const CompiledProgram& prog);
   // What the process substitutions among a command's words left behind:
   // the fds behind their /dev/fd/N paths, kept open while the command
   // runs, the files of `=(cmd)`, removed afterwards, and the `>(cmd)`
@@ -1158,7 +1162,11 @@ public:
   // Runs a process substitution met in a word (`kind` is `<`, `>` or
   // `=`) and returns its path; its fd or file lasts until the command
   // that expanded it is done.
-  str  procsubst(char kind, strv body);
+  str  procsubst(char kind, const CompiledProgram& prog);
+  // The text of a process substitution parsed in the shell, at the line
+  // it is on (zsh's parsecmd); one that doesn't parse is told, then
+  // `parse error in process substitution` when `tell`: null.
+  ProgRef parse_procsubst(strv src, bool tell);
   bool is_builtin(strv name) const noexcept;
   int  call_builtin(
     strv name,

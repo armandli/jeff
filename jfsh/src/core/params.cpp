@@ -496,6 +496,15 @@ Result<void> ParamTable::set_scalar(
     if (p.is_readonly())
       return s::unexpected(ShellError{ErrorKind::ExecError,
           "read-only variable: " + str(name)});
+    // Under KSH_ARRAYS the name alone is the first element: an array keeps
+    // its type, the value (or `+=` onto) its element 0; an association
+    // takes no scalar (zsh's assignsparam and setstrvalue).
+    if (opts and opts->get(OPT_KSH_ARRAYS) and (p.is_array() or p.is_hash())) {
+      if (p.is_hash())
+        return s::unexpected(ShellError{ErrorKind::ExecError,
+            str(name) + ": attempt to set associative array to scalar"});
+      return set_slice(name, 1, 1, {s::move(value)}, append, false, opts->multibyte());
+    }
     // A special or tied array takes it as its one element ($dirstack=x,
     // `path=` is `path=('')`; zsh's assignsparam keeps their type).
     // A private one keeps its type as a special does.
@@ -594,6 +603,7 @@ Result<void> ParamTable::set_slice(
     // Moved out and set again below, so one element costs no copy.
     arr = p->get().handlers ? p->get().array() : p->get().take_array();
   }
+  s::int64_t written_last = last;
   // A scalar's length is counted only for a negative index.
   if (first < 0 or last < 0) {
     s::size_t n = not scalar ? arr.size() : multibyte ? code_point_count(text) : text.size();
@@ -613,6 +623,16 @@ Result<void> ParamTable::set_slice(
       auto k = static_cast<s::size_t>(n);
       return multibyte ? code_point_offset(text, k) : s::min(k, text.size());
     };
+    // `+=` goes in by the range's end alone, as zsh's assignsparam moves
+    // it (ASSPM_AUGMENT): after character N for an end N > 0, else after
+    // N + size + 1 characters; one 0 there takes the first character's
+    // place, one below 0 goes in front.
+    if (append) {
+      auto n = static_cast<s::int64_t>(multibyte ? code_point_count(text) : text.size());
+      s::int64_t from = written_last > 0 ? written_last : written_last + n + 1;
+      at  = s::max<s::int64_t>(from, 0);
+      end = from == 0 and written_last <= 0 ? 1 : at;
+    }
     str joined;
     for (const auto& w : value) joined += w;
     s::size_t b = offset(at), f = offset(s::max(end, at));
@@ -630,6 +650,18 @@ Result<void> ParamTable::set_slice(
     return bad_range();
   };
   auto size = static_cast<s::int64_t>(arr.size());
+  if (append and array) {
+    // An array added to a range goes in by the range's end alone, as zsh's
+    // assignaparam moves it (ASSPM_AUGMENT) before setarrvalue reads it:
+    // after element N for an end N > 0, else from N + size, which counts
+    // from the end again when negative (`a[-1,-3]+=(x)` goes after 2,
+    // `a[1,-5]+=(x)` replaces all four).
+    end = written_last > 0 ? written_last - 1 : written_last + size;
+    at  = written_last > 0 ? written_last : end + 1;
+    if (at < 0) at = s::max<s::int64_t>(at + size, 0);
+    if (end < 0) end = s::max<s::int64_t>(end + size + 1, 0);
+    end = s::max(end, at);
+  }
   // Growing past 2^28 elements would take gigabytes; zsh would try.
   constexpr s::int64_t MAX_GROWTH = s::int64_t{1} << 28;
   if (s::max(at, end) > size and s::max(at, end) > MAX_GROWTH) return restore();
@@ -1252,6 +1284,7 @@ void ParamTable::note_env_owner(strv name) {
 
 void ParamTable::note_assigned(strv name) {
   if (name == "PATH" or name == "path") ++mPathGen;
+  else if (name == "HOME") mHomeNull = false;
   // zsh keeps one environment entry per name, the last written: while a
   // private parameter lives that may be a parameter other than the
   // innermost (an outer one written in a function the private is hidden

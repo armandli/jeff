@@ -1562,6 +1562,9 @@ int Executor::exec_sublist(ExecState& es, ExecFlags flags) {
   // A failed autoload's mark lasts as long as the error it came with: a
   // command run with no error pending starts without it.
   if (not mCtx.aborting) mCtx.lookup_error = false;
+  // After each pipeline run before a `&&` or `||`, %_ has one more
+  // `cmdand` or `cmdor` for the rest of the sublist (zsh's execlist).
+  CmdStackMark mark{mCtx.cmdstack};
   for (;;) {
     WordCode  w    = es.fetch();  // WC_SUBLIST
     WordCode  f    = wc_sublist_flags(w);
@@ -1633,6 +1636,8 @@ int Executor::exec_sublist(ExecState& es, ExecFlags flags) {
       return mCtx.last_exit = rc ? rc : 1;
     if (interrupted()) return rc;
     if (type == WC_SUBLIST_END) return rc;
+    if (not skip)
+      mCtx.cmdstack.push_back(static_cast<char>(type == WC_SUBLIST_AND ? CS_CMDAND : CS_CMDOR));
     skip = (type == WC_SUBLIST_AND) ? rc != 0 : rc == 0;
   }
 }
@@ -2049,6 +2054,9 @@ int Executor::exec_pline_stages(ExecState& es, ExecFlags flags) {
         }
       }
       close_pipes();
+      // Each stage after the first runs inside one more `pipe` (zsh's
+      // execpline2).
+      mCtx.cmdstack.append(i, static_cast<char>(CS_PIPE));
       ExecState se{es.prog, stages[i].start};
       mStageChild = not async;
       mForkedSimple = stages[i].simple;
@@ -2129,6 +2137,8 @@ int Executor::exec_pline_stages(ExecState& es, ExecFlags flags) {
     // not the one waited for: its stages' ends run the CHLD trap (zsh's
     // job != thisjob), until the wait for them below.
     if (auto j = mCtx.jobs.get(jid)) j->get().flags |= JOB_CURSH;
+    CmdStackMark mark{mCtx.cmdstack};
+    mCtx.cmdstack.append(n - 1, static_cast<char>(CS_PIPE));
     ExecState se{es.prog, stages[n - 1].start};
     last_rc = exec_cmd(se, static_cast<ExecFlags>((flags & ~(EF_NOFORK | EF_EXITING))
                                                   | EF_PIPELAST
@@ -2343,6 +2353,7 @@ int Executor::exec_compound(ExecState& es, ExecFlags flags, bool simple) {
     case WC_CURSH: {
       s::size_t end = es.pc + wc_cmd_skip(head);
       free_command_slot();
+      CmdPush cs(mCtx.cmdstack, CS_CURSH);
       int rc = exec_list(es, exiting ? EF_EXITING : EF_NONE);
       es.pc = end;
       return rc;
@@ -2418,6 +2429,7 @@ int Executor::exec_simple_cmd(ExecState& es, ExecFlags flags, bool simple) {
 int Executor::exec_if(ExecState& es, WordCode head, bool exiting) {
   s::size_t end = es.pc + wc_cmd_skip(head);
   int rc = 0;
+  bool elif = false;   // past the first condition: %_ is `elif`, `elif-then`
   while (es.pc < end) {
     WordCode branch = es.fetch();
     s::size_t next = es.pc + wc_cmd_skip(branch);
@@ -2425,12 +2437,17 @@ int Executor::exec_if(ExecState& es, WordCode head, bool exiting) {
     // branches can be.)
     ExecFlags body = exiting ? EF_EXITING : EF_NONE;
     if (wc_cmd_type(branch) == WC_IF_ELSE) {
+      CmdPush cs(mCtx.cmdstack, CS_ELSE);
       rc = exec_list(es, body);
       break;
     }
     ++mCtx.noerrexit;
     ++mCtx.noerrreturn;
-    int status = exec_list(es, EF_NONE);
+    int status;
+    {
+      CmdPush cs(mCtx.cmdstack, elif ? CS_ELIF : CS_IF);
+      status = exec_list(es, EF_NONE);
+    }
     --mCtx.noerrexit;
     --mCtx.noerrreturn;
     if (interrupted()) {
@@ -2438,9 +2455,11 @@ int Executor::exec_if(ExecState& es, WordCode head, bool exiting) {
       break;
     }
     if (status == 0) {
+      CmdPush cs(mCtx.cmdstack, elif ? CS_ELIFTHEN : CS_IFTHEN);
       rc = exec_list(es, body);
       break;
     }
+    elif = true;
     es.pc = next;
   }
   es.pc = end;
@@ -2454,6 +2473,7 @@ int Executor::exec_while(ExecState& es, WordCode head) {
   s::size_t cond  = es.pc;
   bool      until = wc_cmd_type(head) == WC_WHILE_UNTIL;
   int rc = 0;
+  CmdPush cs(mCtx.cmdstack, until ? CS_UNTIL : CS_WHILE);
   ++mCtx.loop_depth;
   for (;;) {
     es.pc = cond;
@@ -2518,6 +2538,7 @@ int Executor::exec_for(ExecState& es, WordCode head, bool exiting) {
   }
   s::size_t body = es.pc;
   int rc = 0;
+  CmdPush cs(mCtx.cmdstack, CS_FOR);
   ++mCtx.loop_depth;
   for (s::size_t i = 0; i < values.size(); i += names.size()) {
     bool ok = true;
@@ -2588,6 +2609,7 @@ int Executor::exec_for_cond(ExecState& es, WordCode head) {
     es.pc = end;
     return 0;
   }
+  CmdPush cs(mCtx.cmdstack, CS_FOR);
   ++mCtx.loop_depth;
   for (;;) {
     if (not eval(cond, value, false)) {
@@ -2677,6 +2699,7 @@ int Executor::exec_case(ExecState& es, WordCode head, bool exiting) {
   }
   int  rc   = 0;
   bool fall = false;
+  CmdPush cs(mCtx.cmdstack, CS_CASE);
   while (es.pc < end) {
     WordCode arm = es.fetch();
     s::size_t next = es.pc + wc_cmd_skip(arm);
@@ -2847,6 +2870,7 @@ int Executor::exec_select(ExecState& es, WordCode head) {
     s::fputs(menu.c_str(), stderr);
     return row < rows ? row : 0;
   };
+  CmdPush cs(mCtx.cmdstack, CS_SELECT);
   ++mCtx.loop_depth;
   s::size_t more = show_menu(0);
   bool menu = false;
@@ -2905,6 +2929,7 @@ int Executor::exec_repeat(ExecState& es, WordCode head) {
   }
   s::size_t body = es.pc;
   int rc = 0;
+  CmdPush cs(mCtx.cmdstack, CS_REPEAT);
   ++mCtx.loop_depth;
   for (s::int64_t i = 0, n = count->as_int(); i < n; ++i) {
     es.pc = body;
@@ -3053,10 +3078,14 @@ static str trace_quote(strv w);
 // in the middle of it, as in zsh.
 int Executor::exec_cond(ExecState& es, WordCode head) {
   int rc = 0;
+  // (Pushed after the trace's prompt, as zsh's execcond.)
+  opt<CmdPush> cs;
   if (mCondTrace or not mCtx.opts.xtrace()) {
+    cs.emplace(mCtx.cmdstack, CS_COND);
     rc = exec_cond_node(es, head);
   } else {
     xtrace_pending() += trace_prompt() + "[[";
+    cs.emplace(mCtx.cmdstack, CS_COND);
     mCondTrace = true;
     rc = exec_cond_node(es, head);
     mCondTrace = false;
@@ -3408,8 +3437,9 @@ int Executor::exec_arith(ExecState& es, WordCode) {
     const ExecContext& ctx;
     bool on;
   } end_trace{mCtx, mCtx.opts.xtrace()};
+  if (end_trace.on) xtrace_pending() += trace_prompt() + "((";
+  CmdPush cs(mCtx.cmdstack, CS_MATH);   // after the prompt (zsh's execarith)
   if (end_trace.on) {
-    xtrace_pending() += trace_prompt() + "((";
     auto t = ex.heredoc(expr);
     if (not t) {
       zwarn(t.error().message);
@@ -3456,7 +3486,11 @@ int Executor::exec_always(ExecState& es, WordCode head, bool exiting) {
   s::size_t end    = es.pc + wc_cmd_skip(head);
   s::size_t always = body_end(*es.prog, es.pc);
   mCtx.interrupt = false;
-  int rc = exec_list(es, EF_NONE);
+  int rc;
+  {
+    CmdPush cs(mCtx.cmdstack, CS_CURSH);
+    rc = exec_list(es, EF_NONE);
+  }
   es.pc = end;
   if (mCtx.exiting and mCtx.exit_now) return rc;
   if (mCtx.aborting and rc == 0) rc = 1;
@@ -3473,7 +3507,10 @@ int Executor::exec_always(ExecState& es, WordCode head, bool exiting) {
   mCtx.returning   = false;
   mCtx.exiting     = false;
   es.pc = always;
-  exec_list(es, exiting ? EF_EXITING : EF_NONE);
+  {
+    CmdPush cs(mCtx.cmdstack, CS_ALWAYS);
+    exec_list(es, exiting ? EF_EXITING : EF_NONE);
+  }
   es.pc = end;
   // As in zsh, an error in the always block itself is dropped unless the
   // first block's still stands; so is an interrupt.
@@ -3641,7 +3678,7 @@ static void stdin_from_null() {
 // Fork a subshell that runs `src` with its stdout piped to a fresh fd.
 // Returns the read end for the parent to pass as /dev/fd/N.  On failure
 // returns -1.  Used for <(cmd).
-int Executor::procsubst_in(strv src, Pid* child) {
+int Executor::procsubst_in(const CompiledProgram& prog, Pid* child) {
   ++mProcSubsts;
   int pfd[2];
   if (not pipe_high(pfd)) return -1;
@@ -3662,7 +3699,8 @@ int Executor::procsubst_in(strv src, Pid* child) {
     ::close(pfd[1]);
     if (not jc) stdin_from_null();
     mCtx.eval_context.emplace_back("outsubst");   // $ZSH_EVAL_CONTEXT
-    exit_child(exec_string(src, false, 1, false, true));
+    mCtx.cmdstack.push_back(static_cast<char>(CS_CMDSUBST));
+    exit_child(exec_parsed(prog, true));
   }
   if (child) *child = pid;
   ::close(pfd[1]);
@@ -3671,7 +3709,7 @@ int Executor::procsubst_in(strv src, Pid* child) {
 
 // Fork a subshell that runs `src` with its stdin piped from a fresh fd.
 // Returns the write end for the parent to pass as /dev/fd/N.
-int Executor::procsubst_out(strv src, Pid* child) {
+int Executor::procsubst_out(const CompiledProgram& prog, Pid* child) {
   ++mProcSubsts;
   int pfd[2];
   if (not pipe_high(pfd)) return -1;
@@ -3690,7 +3728,8 @@ int Executor::procsubst_out(strv src, Pid* child) {
     ::dup2(pfd[0], 0);
     ::close(pfd[0]);
     mCtx.eval_context.emplace_back("insubst");   // $ZSH_EVAL_CONTEXT
-    exit_child(exec_string(src, false, 1, false, true));
+    mCtx.cmdstack.push_back(static_cast<char>(CS_CMDSUBST));
+    exit_child(exec_parsed(prog, true));
   }
   if (child) *child = pid;
   ::close(pfd[0]);
@@ -3699,7 +3738,7 @@ int Executor::procsubst_out(strv src, Pid* child) {
 
 // Run `src` with its stdout captured into a fresh temp file and return
 // the file's path, named after $TMPPREFIX as zsh's are.  Used for =(cmd).
-str Executor::procsubst_eq(strv src) {
+str Executor::procsubst_eq(const CompiledProgram& prog) {
   str tmpl = tmp_prefix(mCtx) + "XXXXXX";
   int fd = move_high(::mkstemp(tmpl.data()));
   if (fd < 0) return {};
@@ -3713,7 +3752,8 @@ str Executor::procsubst_eq(strv src) {
     ::close(fd);
     if (not jc) stdin_from_null();
     mCtx.eval_context.emplace_back("equalsubst");   // $ZSH_EVAL_CONTEXT
-    exit_child(exec_string(src, false, 1, false, true));
+    mCtx.cmdstack.push_back(static_cast<char>(CS_CMDSUBST));
+    exit_child(exec_parsed(prog, true));
   }
   int status = 0;
   while (::waitpid(pid, &status, 0) < 0 and errno == EINTR) {}
@@ -4108,12 +4148,15 @@ bool Executor::apply_redirects(const vec<Redirection>& redirs,
         }
       // `{fd}< <(cmd)`: the pipe stays open after the command, and its
       // process isn't waited for.
-      break; case REDIR_PROC_IN:
-        fd = procsubst_in(r.target);
+      break; case REDIR_PROC_IN: case REDIR_PROC_OUT: {
+        auto prog = parse_procsubst(r.target, true);
+        if (not prog) {
+          mCtx.aborting = mCtx.abort_line = true;
+          return abandon();
+        }
+        fd = r.type == REDIR_PROC_IN ? procsubst_in(*prog) : procsubst_out(*prog);
         if (fd < 0) return report("process substitution");
-      break; case REDIR_PROC_OUT:
-        fd = procsubst_out(r.target);
-        if (fd < 0) return report("process substitution");
+      }
       break; default:
         zwarnf("redirection type %d not supported", static_cast<int>(r.type));
         return abandon();
@@ -4229,20 +4272,18 @@ bool Executor::apply_redirects(const vec<Redirection>& redirs,
       // The command's job waits for the process (zsh's getpipe makes it
       // an auxiliary process of the job), unless `exec` keeps the
       // redirection: restore waits for it with the tees.
-      break; case REDIR_PROC_IN: {
+      break; case REDIR_PROC_IN: case REDIR_PROC_OUT: {
+        auto prog = parse_procsubst(r.target, true);
+        if (not prog) {
+          mCtx.aborting = mCtx.abort_line = true;
+          return abandon();
+        }
+        bool in = r.type == REDIR_PROC_IN;
         Pid pid = -1;
-        int fd = procsubst_in(r.target, &pid);
+        int fd = in ? procsubst_in(*prog, &pid) : procsubst_out(*prog, &pid);
         if (fd < 0) return report("process substitution");
         saved.tees.push_back(pid);
-        return place(fd, dst, false);
-      }
-
-      break; case REDIR_PROC_OUT: {
-        Pid pid = -1;
-        int fd = procsubst_out(r.target, &pid);
-        if (fd < 0) return report("process substitution");
-        saved.tees.push_back(pid);
-        return place(fd, dst, true);
+        return place(fd, dst, not in);
       }
 
       break; default:
@@ -4286,7 +4327,15 @@ bool Executor::apply_redirects(const vec<Redirection>& redirs,
   return true;
 }
 
-str Executor::procsubst(char kind, strv body) {
+ProgRef Executor::parse_procsubst(strv src, bool tell) {
+  auto prog = parse_string(src, static_cast<int>(mCtx.lineno));
+  if (prog) return s::move(*prog);
+  report_parse_error(prog.error());
+  if (tell) zwarn("parse error in process substitution");
+  return nullptr;
+}
+
+str Executor::procsubst(char kind, const CompiledProgram& body) {
   ProcSubstResources& res = mPsubst ? *mPsubst : mLooseSubst;
   if (kind == '=') {
     str path = procsubst_eq(body);
@@ -5463,7 +5512,8 @@ static Result<void> assign_one(ExecContext& ctx, const Assignment& a) {
       p and (p->get().is_set() or p->get().is_defaulted() or (p->get().flags & PM_SPECIAL))) {
     Param& old = p->get();
     if (old.is_integer() or old.is_float()) return set_numeric(ctx, old, a);
-    if (a.append and old.is_array())
+    // (Under KSH_ARRAYS `+=` adds to element 0: ParamTable::set_scalar.)
+    if (a.append and old.is_array() and not ctx.opts.get(OPT_KSH_ARRAYS))
       return ctx.params.set_array(a.name, {a.value}, true);
   }
   return ctx.params.set_scalar(a.name, a.value, a.append);
@@ -5473,7 +5523,8 @@ static Result<void> assign_one(ExecContext& ctx, const Assignment& a) {
 // scope with the outer parameter's value, type and attributes (not
 // readonly: an assignment to that fails), so assigning to the copy acts
 // as on the original and the original comes back afterwards.
-static Result<void> prefix_param(ParamTable& params, const str& name, bool exported) {
+static Result<void> prefix_param(ParamTable& params, const str& name, bool exported,
+                                 bool fresh) {
   // A caller's private parameter can't be shadowed either.
   if (params.private_blocks(name))
     return s::unexpected(ShellError{ErrorKind::ExecError,
@@ -5487,8 +5538,13 @@ static Result<void> prefix_param(ParamTable& params, const str& name, bool expor
   // zsh's does.
   bool own_id = name == "UID" or name == "EUID" or name == "GID" or name == "EGID";
   Param* p = nullptr;
+  // (`fresh`: a new scalar stands for an ordinary parameter instead.)
+  if (fresh and outer and (outer->get().flags & PM_SPECIAL)) fresh = false;
   if (outer and params.in_current_scope(outer->get())) {
     p = &outer->get();   // made by an earlier assignment of this command
+  } else if (outer and fresh) {
+    p = &params.assign(name, str{}, PM_SCALAR | PM_UNSET | (outer->get().flags & PM_LOCAL));
+    p->scope = outer->get().scope;
   } else if (outer) {
     const Param& o = outer->get();
     int level = o.scope;
@@ -5633,8 +5689,12 @@ Executor::AssignResult Executor::apply_assigns(vec<Assignment>& assigns, AssignT
       }
     // `a[i]=x` in front of a command changes the parameter itself, as in
     // zsh (before an external command that is in the child).
+    // Under KSH_ARRAYS a scalar there replaces the parameter, not its
+    // element 0 (zsh's addvars unsets it first).
     if (r and to != AssignTo::Shell and not a.subscript)
-      r = prefix_param(mCtx.params, a.name, to == AssignTo::Exported);
+      r = prefix_param(mCtx.params, a.name, to == AssignTo::Exported,
+                       to == AssignTo::Exported and not a.array
+                       and mCtx.opts.get(OPT_KSH_ARRAYS));
     bool was_aborting = mCtx.aborting;
     // (Not in front of a command: zsh's ADDVAR_RESTORE.)
     if (r and to == AssignTo::Shell and mCtx.params.warns())
@@ -5825,6 +5885,7 @@ int Executor::call_function(const ProgRef& body,
                 body->line_base + body->eval_line);
   opt<EvalContextScope> context;
   context.emplace(mCtx, "shfunc");
+  CmdStackScope no_constructs{mCtx.cmdstack};
   auto saved_positional = s::exchange(
       mCtx.positional, vec<str>(args.begin() + 1, args.end()));
   str saved_arg0 = mCtx.arg0;
@@ -6543,6 +6604,7 @@ int Executor::source_file(const str& path, const vec<str>& args, const str& name
     if (not text) return startup ? 0 : SOURCE_NOT_FOUND;
   }
   EvalContextScope context{mCtx, compiled ? "filecode" : "file"};
+  CmdStackScope no_constructs{mCtx.cmdstack};
   vec<str> saved_positional;
   bool     set_args = not args.empty();
   if (set_args) saved_positional = s::exchange(mCtx.positional, args);
@@ -7037,6 +7099,7 @@ PromptHooks Executor::prompt_hooks() {
   };
   // zsh's %e: the depth of $funcstack (functions, sourced files, evals).
   h.eval_depth  = [this] { return static_cast<int>(mCtx.funcstack.size()); };
+  h.cmd_stack   = [this] { return strv(mCtx.cmdstack); };
   // zsh's set_colour_attribute: the standard sequence while the codes are
   // zsh's own; otherwise (and for the default or a 24-bit colour) the
   // colour buffer is allocated, which reads $zle_highlight's *_code:
@@ -7555,6 +7618,8 @@ int Executor::exec_string_same_line(strv src) {
 }
 
 int Executor::run_trap_command(const Trap& trap) {
+  // A trap starts outside any construct (zsh's dotrap: zcontext_save).
+  CmdStackScope no_constructs{mCtx.cmdstack};
   // Its commands leave $LINENO at the line the trap came in on, unless a
   // function they call sets it (zsh's IN_EVAL_TRAP).
   s::uint32_t saved_lineno = mCtx.lineno;

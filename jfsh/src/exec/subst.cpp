@@ -1754,7 +1754,9 @@ struct Scan {
         if (s::size_t j = find_close(w, i + 1); j != strv::npos) {
           if (ex.process_substitution_no_job())
             return s::unexpected(procsubst_here_error(w.substr(i, j - i + 1)));
-          put(strv(ex.exec().procsubst(c, w.substr(i + 2, j - i - 2))), true);
+          auto prog = ex.exec().parse_procsubst(w.substr(i + 2, j - i - 2), false);
+          if (not prog) return s::unexpected(subst_error("parse error in process substitution"));
+          put(strv(ex.exec().procsubst(c, *prog)), true);
           i = j + 1;
           continue;
         }
@@ -1982,6 +1984,7 @@ struct Scan {
       // Its lines go on from the line it is on, as zsh's parse_string
       // counts on from lineno.
       ctx().eval_context.emplace_back("cmdsubst");   // $ZSH_EVAL_CONTEXT
+      ctx().cmdstack.push_back(static_cast<char>(CS_CMDSUBST));
       int line = static_cast<int>(ctx().lineno);
       ex.exec().exit_child(prog ? ex.exec().exec_parsed(*prog, true)
                                 : ex.exec().exec_string(src, false, line, false, true));
@@ -2629,6 +2632,32 @@ struct Scan {
     return j;
   }
 
+  // `=(…)` at the start of an operand (or a replacement) is a process
+  // substitution, as zsh's stringsubst does on multsub's word: up to the
+  // first `)` the lexer made a token, not one quoted or escaped.  Its
+  // quotes and backslashes are tokens there, which quote nothing once the
+  // text is parsed (`=(echo 'a  b')` gives `a b`): they are dropped.
+  // `written` gets the file's name, quoted, in its place.
+  Result<void> equals_procsubst(str& written) {
+    if (not written.starts_with("=(") or not ex.process_substitution()) return {};
+    str cmd;
+    s::size_t j = 2;
+    for (char quote = 0; j < written.size() and (quote or written[j] != ')'); ++j) {
+      char c = written[j];
+      bool escape = c == '\\' and quote != '\'' and j + 1 < written.size();
+      if (c == quote) quote = 0;
+      else if (not quote and (c == '\'' or c == '"')) quote = c;
+      else cmd += escape ? written[++j] : c;
+    }
+    if (j >= written.size()) return s::unexpected(subst_error("unterminated `=(...)'"));
+    if (ex.process_substitution_no_job())
+      return s::unexpected(procsubst_here_error(strv(written).substr(0, j + 1)));
+    auto prog = ex.exec().parse_procsubst(cmd, false);
+    if (not prog) return s::unexpected(subst_error("parse error in process substitution"));
+    written = quote_single(ex.exec().procsubst('=', *prog), false) + written.substr(j + 1);
+    return {};
+  }
+
   // Expands an operand of ${x:-word} etc.  Several words make an array.
   // `split`: the substitution splits its result (${=x:-…}); `assign`:
   // the operand of `=`, whose value is assigned as one string.
@@ -2668,6 +2697,8 @@ struct Scan {
       }
       written = done + written.substr(from);
     }
+    if (not dq)
+      if (auto r = equals_procsubst(written); not r) return s::unexpected(r.error());
     if (auto r = sub.scan(written, dq); not r) return s::unexpected(r.error());
     // Then prefork's braces (not for the `=` operand of a result that is
     // split: PREFORK_SINGLE) and its `~` and `=cmd` at the start of each
@@ -3343,6 +3374,9 @@ struct Scan {
       bool all = false;
       return apply_subscript(v, expr, name, all, want_keys, want_values, true);
     }
+    // A parameter that isn't set finds nothing, not even an index (zsh's
+    // getvalue gives no value to search).
+    if (not v.set) return {};
     // A search of a scalar's words that finds none gives 0, either way
     // (zsh's getarg).
     bool word_search = words and not v.array;
@@ -4563,6 +4597,12 @@ struct Scan {
   Result<str> replacement(strv text, bool dq) {
     if (dq) return expand_scalar(text, Mode::Scalar, dq);
     Scan sub{ex, Mode::Scalar};
+    str written;
+    if (text.starts_with("=(")) {
+      written = text;
+      if (auto r = equals_procsubst(written); not r) return s::unexpected(r.error());
+      text = written;
+    }
     if (auto r = sub.scan(text); not r) return s::unexpected(r.error());
     Field all;
     for (s::size_t k = 0; k < sub.fields.size(); ++k) {

@@ -29,6 +29,59 @@ inline constexpr char PROMPT_ZW_END   = '\x02';
 // escape sequence in %{…%} that moves the cursor.
 inline constexpr char PROMPT_GLITCH   = '\x03';
 
+// zsh's cmdstack entries (CS_* in zsh.h, in its order), which %_ and %^
+// name: the constructs the code being run (or read) is inside.
+enum CmdState : unsigned char {
+  CS_FOR, CS_WHILE, CS_REPEAT, CS_SELECT, CS_UNTIL, CS_IF, CS_IFTHEN, CS_ELSE,
+  CS_ELIF, CS_MATH, CS_COND, CS_CMDOR, CS_CMDAND, CS_PIPE, CS_ERRPIPE, CS_FOREACH,
+  CS_CASE, CS_FUNCDEF, CS_SUBSH, CS_CURSH, CS_ARRAY, CS_QUOTE, CS_DQUOTE, CS_BQUOTE,
+  CS_CMDSUBST, CS_MATHSUBST, CS_ELIFTHEN, CS_HEREDOC, CS_HEREDOCD, CS_BRACE, CS_BRACEPAR,
+  CS_ALWAYS, CS_COUNT,
+};
+
+// One CmdState on a stack of them (one byte each, innermost last) while it
+// lasts: the stack goes back to its size before, as zsh's cmdpop and
+// execlist's `cmdsp = csp`.
+struct CmdPush {
+  CmdPush(str& stack, CmdState s) : mStack(stack), mSize(stack.size()) {
+    stack.push_back(static_cast<char>(s));
+  }
+  ~CmdPush() { mStack.resize(mSize); }
+  CmdPush(const CmdPush&) = delete;
+  CmdPush& operator=(const CmdPush&) = delete;
+
+private:
+  str&        mStack;
+  s::size_t   mSize;
+};
+
+// A stack of them back at its size when this goes, whatever was pushed
+// meanwhile (zsh's execlist: `cmdsp = csp`).
+struct CmdStackMark {
+  explicit CmdStackMark(str& stack) : mStack(stack), mSize(stack.size()) {}
+  ~CmdStackMark() { mStack.resize(mSize); }
+  CmdStackMark(const CmdStackMark&) = delete;
+  CmdStackMark& operator=(const CmdStackMark&) = delete;
+
+private:
+  str&      mStack;
+  s::size_t mSize;
+};
+
+// A stack of them set aside, empty while this lasts: a function's code,
+// or a file sourced, starts outside any construct (zsh's execshfunc and
+// source).
+struct CmdStackScope {
+  explicit CmdStackScope(str& stack) : mStack(stack), mSaved(s::exchange(stack, {})) {}
+  ~CmdStackScope() { mStack = s::move(mSaved); }
+  CmdStackScope(const CmdStackScope&) = delete;
+  CmdStackScope& operator=(const CmdStackScope&) = delete;
+
+private:
+  str& mStack;
+  str  mSaved;
+};
+
 struct PromptVars {
   str PS1;
   str PS2;
@@ -51,6 +104,7 @@ struct PromptHooks {
   func<str()>     file_name;     // %x: the script or sourced file
   func<str()>     file_line;     // %I: the line in that file
   func<int()>     eval_depth;    // %e
+  func<strv()>    cmd_stack;     // %_ %^: CmdState bytes, innermost last
   // zsh's set_colour_attribute with $zle_highlight's *_code: entries: the
   // sequence for palette colour `colour` (-1 the default) when the entries
   // change it, empty for the standard one.  Called with -2 for a 24-bit
