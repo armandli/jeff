@@ -1139,7 +1139,7 @@ int builtin_vared(vec<str>& args, ExecContext& ctx) {
   // (`-1` is $- and a `1`; a number is a positional parameter, and a
   // special's name is always there): one with more after it is no
   // identifier.
-  if (not p and not is_identifier(name) and not name.empty()) {
+  if (not p and not is_identifier(name, ctx.opts.wide_idents()) and not name.empty()) {
     auto ident = [](char c) { return s::isalnum(static_cast<unsigned char>(c)) or c == '_'; };
     s::size_t n = 0;
     bool found = false;
@@ -1163,7 +1163,8 @@ int builtin_vared(vec<str>& args, ExecContext& ctx) {
   bool array = (o.has('c') and (o.has('a') or o.has('A'))) or (p and p->get().is_array());
   str initial;
   if (p and p->get().is_set()) {
-    if (not is_identifier(name)) return builtin_error(cmd, "not an identifier: `" + name + "'");
+    if (not is_identifier(name, ctx.opts.wide_idents()))
+      return builtin_error(cmd, "not an identifier: `" + name + "'");
     if (array) {
       // A separator or backslash in an element is quoted with a backslash.
       for (const auto& w : p->get().array()) {
@@ -1178,7 +1179,7 @@ int builtin_vared(vec<str>& args, ExecContext& ctx) {
     }
   } else if (not o.has('c')) {
     return builtin_error(cmd, "no such variable: " + name);
-  } else if (not is_identifier(name)) {
+  } else if (not is_identifier(name, ctx.opts.wide_idents())) {
     // zsh's fetchvalue takes a leading number as a positional parameter.
     if (s::isdigit(static_cast<unsigned char>(name[0])))
       return builtin_error(cmd, "not an identifier: `" + name + "'");

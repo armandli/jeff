@@ -202,7 +202,9 @@ int main(int argc, char* argv[]) {
   for (char** ep = environ; ep and *ep; ++ep) {
     str env(*ep);
     auto eq = env.find('=');
-    if (eq == str::npos) continue;
+    // Only an ASCII identifier, as zsh's createparamtable takes them (before
+    // MULTIBYTE is set): others aren't parameters, nor passed on.
+    if (eq == str::npos or not jfsh::is_identifier(env.substr(0, eq), false)) continue;
     params.assign(env.substr(0, eq), env.substr(eq + 1),
                   jfsh::PM_SCALAR | jfsh::PM_EXPORTED);
   }

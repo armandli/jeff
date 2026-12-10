@@ -273,6 +273,12 @@ struct OptionState {
   bool extended_glob() const noexcept { return mOpts[OPT_EXTENDEDGLOB]; }
   // MULTIBYTE in a locale whose characters may take several bytes.
   bool multibyte() const noexcept { return mOpts[OPT_MULTIBYTE] and MB_CUR_MAX > 1; }
+  // Identifiers may have letters and digits past ASCII (zsh's itype_end
+  // with IIDENT): MULTIBYTE in a multibyte locale, without
+  // POSIX_IDENTIFIERS.
+  bool wide_idents() const noexcept {
+    return multibyte() and not mOpts[OPT_POSIXIDENTIFIERS];
+  }
   bool monitor()       const noexcept { return mOpts[OPT_MONITOR]; }
   bool interactive()   const noexcept { return mOpts[OPT_INTERACTIVE]; }
   bool login()         const noexcept { return mOpts[OPT_LOGIN]; }

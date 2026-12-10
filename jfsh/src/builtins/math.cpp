@@ -145,23 +145,6 @@ bool is_subscript_flags(strv sub) noexcept {
 
 namespace {
 
-// A character as zsh shows it in this message: `^A` for a control
-// character, `\M-` and the low seven bits for a byte with the top bit set,
-// where zsh 5.9 leaves the `^` out (0x81 is `\M-A`).
-str nice_char(char ch) {
-  auto c = static_cast<unsigned char>(ch);
-  str out;
-  bool meta = c & 0x80;
-  if (meta) {
-    out = "\\M-";
-    c &= 0x7f;
-  }
-  if (c == 0x7f) out += meta ? "?" : "^?";
-  else if (c < 0x20) out += str(meta ? "" : "^") + static_cast<char>(c | 0x40);
-  else out += static_cast<char>(c);
-  return out;
-}
-
 // Integer arithmetic wraps around on overflow, as in zsh, instead of being
 // undefined behaviour: do it in unsigned and convert back.
 using U = s::uint64_t;
@@ -418,7 +401,8 @@ struct Arith {
   s::int64_t char_code();
 
   // The end of the identifier at `k` (zsh's itype_end with IIDENT): ASCII
-  // letters, digits and `_`, and multibyte letters and digits.
+  // letters, digits and `_`, and multibyte letters and digits under
+  // MULTIBYTE without POSIX_IDENTIFIERS.
   s::size_t ident_end(s::size_t k) const noexcept;
 
   MathNum integer_value(s::int64_t v) const noexcept {
@@ -903,20 +887,7 @@ s::int64_t Arith::char_code() {
 }
 
 s::size_t Arith::ident_end(s::size_t k) const noexcept {
-  while (k < s.size()) {
-    auto c = static_cast<unsigned char>(s[k]);
-    if (c < 0x80) {
-      if (not (s::isalnum(c) or c == '_')) break;
-      ++k;
-      continue;
-    }
-    if (MB_CUR_MAX <= 1) break;
-    s::size_t len = 1;
-    char32_t wc = utf8_decode(s, k, len);
-    if (len == 1 or not s::iswalnum(static_cast<wint_t>(wc))) break;
-    k += len;
-  }
-  return k;
+  return jfsh::ident_end(s, k, opts.multibyte and not opts.posix_identifiers);
 }
 
 Tok Arith::lexconstant() {
@@ -1477,7 +1448,7 @@ MathNum Arith::callmathfunc(strv text) {
     if (sub.mtok != T_COMMA) break;
   }
   if (a < args.size()) {
-    bad("illegal character: " + nice_char(args[a]));
+    bad("illegal character: " + zerr_char(args[a]));
     return {};
   }
   auto argc = static_cast<int>(argv.size());
@@ -1651,7 +1622,7 @@ MathNum Arith::matheval() {
   if (s.empty()) return MathNum::of(s::int64_t{0});
   MathNum v = mathevall(top_prec());
   if (pos < s.size() and not failed() and not arg)
-    bad("illegal character: " + nice_char(s[pos]));
+    bad("illegal character: " + zerr_char(s[pos]));
   return v;
 }
 

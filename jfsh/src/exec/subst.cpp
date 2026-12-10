@@ -102,6 +102,14 @@ bool is_name_char(char c) noexcept {
   return (s::isalnum(static_cast<unsigned char>(c)) and static_cast<unsigned char>(c) < 0x80)
       or c == '_';
 }
+// The end of the name at w[j]: identifier characters (zsh's itype_end
+// with IIDENT; with `wide` letters past ASCII too, see
+// OptionState::wide_idents()) not starting with an ASCII digit; j when no
+// name starts there.
+s::size_t param_name_end(strv w, s::size_t j, bool wide) noexcept {
+  if (j >= w.size() or s::isdigit(static_cast<unsigned char>(w[j]))) return j;
+  return ident_end(w, j, wide);
+}
 bool is_special_param(char c) noexcept {
   return strv("?$!#-@*0").find(c) != strv::npos;
 }
@@ -178,7 +186,7 @@ bool unclosed_command_subst(strv w) {
     else    token = strv("#-=?|*^~[]()$\"'\\`").find(c) != strv::npos;
   }
   if (c == 0 or token) return subst_error("unrecognized modifier");
-  return subst_error("unrecognized modifier `" + str(1, c) + "'");
+  return subst_error("unrecognized modifier `" + zerr_char(c) + "'");
 }
 
 // zsh's check_colon_subscript: where the expression that ${x:offset} (or
@@ -991,10 +999,11 @@ opt<str> read_delimited(strv f, s::size_t& i) {
 }
 
 // zsh's getkeystring for (g:…:): \a \n \b \t \v \f \r \e, \uXXXX and
-// \UXXXXXXXX, octal (`\0NNN`, with `o` also `\NNN`) and `\xHH`; with `e`
+// \UXXXXXXXX (one the locale has no character for sets `bad` and ends the
+// text), octal (`\0NNN`, with `o` also `\NNN`) and `\xHH`; with `e`
 // (GETKEY_EMACS) also \E, \M-x and \C-x; with `c` (GETKEY_CTRL) ^x.
 enum GetKey : int { GETKEY_OCTAL_ESC = 1, GETKEY_EMACS = 2, GETKEY_CTRL = 4 };
-str getkeystring(strv s, int how) {
+str getkeystring(strv s, int how, bool& bad) {
   str t;
   bool meta = false, control = false;
   int meta_order = 0;   // zsh's meta: 1, or 2 when after a \C-
@@ -1048,7 +1057,11 @@ str getkeystring(strv s, int how) {
             else break;
             ++i;
           }
-          utf8_append(t, w);
+          if (not locale_append(t, w)) {
+            // CHARSET_FAILED: the text ends here.
+            bad = true;
+            return t;
+          }
           added = false;
         }
 
@@ -1111,12 +1124,12 @@ str getkeystring(strv s, int how) {
 // $name, $name[sub] (not under KSH_ARRAYS), $1 ($10 but under
 // KSH_ARRAYS), $?, $#name, $+name, $=name, $~name, $^name, and csh-style
 // modifiers ($x:h, $x:s/a/b/; not under KSH_ARRAYS).  npos when there is
-// none (a `$` as text).
-s::size_t unbraced_ref_end(strv w, s::size_t n, bool ksh_arrays, bool posix_identifiers) {
+// none (a `$` as text).  `wide`: OptionState::wide_idents().
+s::size_t unbraced_ref_end(strv w, s::size_t n, bool ksh_arrays, bool posix_identifiers,
+                           bool wide) {
   s::size_t j = n;
   while (j < w.size() and (w[j] == '=' or w[j] == '~' or w[j] == '^')) ++j;
-  if (j < w.size() and (w[j] == '#' or w[j] == '+') and j + 1 < w.size()
-      and is_name_start(w[j + 1])) {
+  if (j < w.size() and (w[j] == '#' or w[j] == '+') and param_name_end(w, j + 1, wide) > j + 1) {
     // $#name is a length, but under POSIX_IDENTIFIERS $# then `name`.
     if (w[j] == '+' or not posix_identifiers) ++j;
   } else if (j < w.size() and w[j] == '#' and j + 1 < w.size() and not posix_identifiers
@@ -1125,8 +1138,8 @@ s::size_t unbraced_ref_end(strv w, s::size_t n, bool ksh_arrays, bool posix_iden
     // $#1, $#*, $#?: the length of those too (zsh's paramsubst).
     ++j;
   }
-  if (j < w.size() and is_name_start(w[j])) {
-    while (j < w.size() and is_name_char(w[j])) ++j;
+  if (s::size_t e = param_name_end(w, j, wide); e > j) {
+    j = e;
     // Under KSH_ARRAYS a subscript needs the braces (zsh's getvalue).
     if (j < w.size() and w[j] == '[' and not ksh_arrays) {
       s::size_t e = find_close(w, j);
@@ -1185,7 +1198,7 @@ s::size_t unbraced_ref_end(strv w, s::size_t n, bool ksh_arrays, bool posix_iden
 // itself, as in double quotes.
 // An unclosed `${` gives nothing: zsh fails the (e) with "bad
 // substitution".
-opt<str> reeval_word(strv t, bool ksh_arrays, bool posix_identifiers) {
+opt<str> reeval_word(strv t, bool ksh_arrays, bool posix_identifiers, bool wide) {
   str w;
   w.reserve(t.size() * 2);
   for (s::size_t i = 0; i < t.size();) {
@@ -1211,7 +1224,7 @@ opt<str> reeval_word(strv t, bool ksh_arrays, bool posix_identifiers) {
       } else {
         // An unbraced reference as the scan reads it, subscripts and
         // modifiers included.
-        e = unbraced_ref_end(t, i + 1, ksh_arrays, posix_identifiers);
+        e = unbraced_ref_end(t, i + 1, ksh_arrays, posix_identifiers, wide);
       }
       if (e != strv::npos) {
         w.append(t, i, e - i);
@@ -1711,8 +1724,10 @@ struct Scan {
           cur().qmarks.push_back(cur().text.size());
           s::size_t e = i + 2;
           while (e < w.size() and w[e] != '\'') e += (w[e] == '\\') ? 2u : 1u;
+          bool bad = false;
           put(c_escapes(w.substr(i + 2, s::min(e, w.size()) - i - 2),
-                        opts().get(OPT_POSIXSTRINGS)), true);
+                        opts().get(OPT_POSIXSTRINGS), &bad), true);
+          if (bad) return s::unexpected(subst_error("character not in range"));
           i = e + 1;
           continue;
         }
@@ -1842,7 +1857,7 @@ struct Scan {
     // Unbraced: $name, $name[sub], $1, $?, $#name, $+name, $=name, $~name,
     // $^name, with csh-style modifiers.
     s::size_t j = unbraced_ref_end(w, n, opts().get(OPT_KSH_ARRAYS),
-                                   opts().get(OPT_POSIXIDENTIFIERS));
+                                   opts().get(OPT_POSIXIDENTIFIERS), opts().wide_idents());
     if (j == strv::npos) {
       put('$', dq or mode != Mode::Word);
       ++i;
@@ -1853,8 +1868,8 @@ struct Scan {
     if (j < w.size() and w[j] == '[' and not opts().get(OPT_KSH_ARRAYS)) {
       s::size_t k = n;
       while (k < j and strchr("=~^#+", w[k])) ++k;
-      if (k < j and is_name_start(w[k])) {
-        while (k < j and is_name_char(w[k])) ++k;
+      if (s::size_t e = param_name_end(w.substr(0, j), k, opts().wide_idents()); e > k) {
+        k = e;
       } else if (k < j and is_special_param(w[k])) {
         ++k;
       }
@@ -2585,15 +2600,17 @@ struct Scan {
     }
     if (fl.escapes) {
       // zsh's untok_and_escape: an argument that is `$name` is the
-      // parameter's value, any other has print's escapes.
-      auto arg = [&](const str& a) {
+      // parameter's value, any other has print's escapes.  (Its iident
+      // takes no byte past ASCII, wide identifiers or not.)
+      bool bad = false;
+      auto arg = [&](const str& a) -> str {
         if (a.size() > 1 and a[0] == '$'
-            and s::all_of(a.begin() + 1, a.end(), is_name_char)) {
+            and ident_end(a, 1, false) == a.size()) {
           // (One that isn't set leaves the text.)
           auto p = ctx().params.lookup(strv(a).substr(1));
           if (p and p->get().is_set()) return p->get().scalar();
         }
-        return c_escapes(a);
+        return c_escapes(a, false, &bad);
       };
       fl.join_sep  = arg(fl.join_sep);
       fl.split_sep = arg(fl.split_sep);
@@ -2601,6 +2618,7 @@ struct Scan {
         p->fill = arg(p->fill);
         p->once = arg(p->once);
       }
+      if (bad) return s::unexpected(subst_error("character not in range"));
     }
     // zsh counts (q) and (b) up and (Q) down: what is left says which
     // applies, and (Qq) is neither.
@@ -2888,13 +2906,12 @@ struct Scan {
   // or a key, but one that would expand anything (`a[$(cmd)]`) is not
   // taken, unlike in zsh, so a value never runs a command.
   Result<Value> indirect(strv ref, const ParamFlags& fl, str& name, ParamResult& res) {
-    s::size_t j = 0;
-    if (j < ref.size() and is_name_start(ref[j])) {
-      while (j < ref.size() and is_name_char(ref[j])) ++j;
-    } else if (j < ref.size() and s::isdigit(static_cast<unsigned char>(ref[j]))) {
-      while (j < ref.size() and s::isdigit(static_cast<unsigned char>(ref[j]))) ++j;
-    } else if (j < ref.size() and is_special_param(ref[j])) {
-      ++j;
+    s::size_t j = param_name_end(ref, 0, opts().wide_idents());
+    if (j == 0 and not ref.empty()) {
+      if (s::isdigit(static_cast<unsigned char>(ref[0])))
+        while (j < ref.size() and s::isdigit(static_cast<unsigned char>(ref[j]))) ++j;
+      else if (is_special_param(ref[0]))
+        j = 1;
     }
     name = str(ref.substr(0, j));
     Value v;
@@ -2920,8 +2937,10 @@ struct Scan {
       str first = v.arr.empty() ? str{} : v.arr[0];
       v.make_scalar(s::move(first));
     }
-    while (j < ref.size()) {
-      s::size_t e = ref[j] == '[' ? find_close(ref, j) : strv::npos;
+    // Text after the name and its subscripts is left alone, as zsh's
+    // fetchvalue leaves it (`h!x`, or `hä` with no wide identifiers).
+    while (j < ref.size() and ref[j] == '[') {
+      s::size_t e = find_close(ref, j);
       if (e == strv::npos) return Value{};
       bool all = false;
       if (auto r = apply_subscript(v, ref.substr(j + 1, e - j - 1), name, all); not r)
@@ -3360,8 +3379,13 @@ struct Scan {
           bool all = false;
           return apply_subscript(v, whole, name, all, want_keys, want_values, true);
         }
-        if (c == 's') sep = escapes ? unescape_sep(*a) : *a;
-        else (c == 'n' ? nth_expr : begin_expr) = *a;
+        if (c == 's') {
+          bool bad = false;
+          sep = escapes ? unescape_sep(*a, &bad) : *a;
+          if (bad) return s::unexpected(subst_error("character not in range"));
+        } else {
+          (c == 'n' ? nth_expr : begin_expr) = *a;
+        }
         continue;
       }
       bool all = false;
@@ -4889,16 +4913,14 @@ struct Scan {
   // `single`: the outermost ${…} of a word that stays one word (an
   // assignment, a here-string, a pattern), where zsh does no splitting.
   // Where the name and its subscripts end in `ref`, a (P) name's text:
-  // there the operators, if any, begin.
-  static s::size_t name_part_end(strv ref) {
+  // there the operators, if any, begin.  `wide`: OptionState::wide_idents().
+  static s::size_t name_part_end(strv ref, bool wide) {
     s::size_t op = 0;
     if (not ref.empty() and is_special_param(ref[0])
         and not s::isdigit(static_cast<unsigned char>(ref[0])))
       op = 1;
     else
-      while (op < ref.size() and static_cast<unsigned char>(ref[op]) < 0x80
-             and is_name_char(ref[op]))
-        ++op;
+      op = ident_end(ref, 0, wide);
     while (op < ref.size() and ref[op] == '[') {
       s::size_t close = find_close(ref, op);
       if (close == strv::npos) break;
@@ -4909,8 +4931,8 @@ struct Scan {
 
   // Whether a subscript of the name in `ref` holds a `$` or backquote:
   // code that a value would run.
-  static bool code_in_subscript(strv ref) {
-    strv name = ref.substr(0, name_part_end(ref));
+  static bool code_in_subscript(strv ref, bool wide) {
+    strv name = ref.substr(0, name_part_end(ref, wide));
     return name.find_first_of("$`") != strv::npos;
   }
 
@@ -4950,11 +4972,12 @@ struct Scan {
     // No name: nothing is set (zsh's fetchvalue finds none).  A `$` or
     // backquote in a subscript there would run code from a value: none
     // is set, as with ${(P)n} (indirect()).
-    if (not ref.empty() and not code_in_subscript(ref)) {
+    bool wide = opts().wide_idents();
+    if (not ref.empty() and not code_in_subscript(ref, wide)) {
       // zsh's fetchvalue reads a name, a number or a special there.
-      // One with a letter past ASCII is a parameter jfsh has none
-      // of, and so is none at all (the value starts with `[`):
-      // `absent`, its subscripts read to no value.
+      // Without wide identifiers one with a letter past ASCII is none
+      // at all (the value starts with `[`): `absent`, its subscripts
+      // read to no value.
       s::size_t k = 0;
       bool absent = false;
       if (is_special_param(ref[0]) and not s::isdigit(static_cast<unsigned char>(ref[0]))) {
@@ -4962,10 +4985,13 @@ struct Scan {
       } else {
         while (k < ref.size()) {
           auto c = static_cast<unsigned char>(ref[k]);
-          if (c < 0x80) {
-            if (not is_name_char(ref[k])) break;
-            ++k;
-            continue;
+          if (c < 0x80 or wide) {
+            s::size_t e = ident_end(ref, k, wide);
+            if (e > k) {
+              k = e;
+              continue;
+            }
+            if (c < 0x80) break;
           }
           s::size_t len = 1;
           char32_t w = utf8_decode(ref, k, len);
@@ -4997,7 +5023,7 @@ struct Scan {
         }
         absent_name = true;
       } else {
-        op = name_part_end(ref);
+        op = name_part_end(ref, wide);
       }
       // A `}` where an operator would be read, after the name and
       // its subscripts, ends the substitution, the rest and all
@@ -5139,14 +5165,15 @@ struct Scan {
       } else if (c == '+') {
         // zsh's paramsubst: ${+…} takes a name (or a number), or under
         // (P) a nested ${…} or $(…).
-        bool ident = is_name_char(n) or static_cast<unsigned char>(n) >= 0x80;
+        bool ident = ident_end(t, i + 1, opts().wide_idents()) > i + 1;
         bool sub   = fl.indirect and n == '$' and i + 2 < t.size()
                   and (t[i + 2] == '{' or t[i + 2] == '(');
         if (not ident and not sub) return s::unexpected(subst_error("bad substitution"));
         plus = true;
         ++i;
       } else if (c == '#'
-                 and (is_name_start(n) or s::isdigit(static_cast<unsigned char>(n))
+                 and (param_name_end(t, i + 1, opts().wide_idents()) > i + 1
+                      or s::isdigit(static_cast<unsigned char>(n))
                       or strv("*@?$-").find(n) != strv::npos
                       // ${##} is the length of $#, ${##x} $# less a prefix
                       // x; ${#:-x} a length, ${#:+x} $# with :+ (zsh's
@@ -5254,8 +5281,8 @@ struct Scan {
         // What follows the name it gave must be an operator.
         if (i < t.size() and strv(":-+=?#%/").find(t[i]) == strv::npos)
           return s::unexpected(subst_error("bad substitution"));
-      } else if (i < t.size() and is_name_start(t[i])) {
-        while (i < t.size() and is_name_char(t[i])) ++i;
+      } else if (s::size_t e = param_name_end(t, i, opts().wide_idents()); e > i) {
+        i = e;
       } else if (i < t.size() and s::isdigit(static_cast<unsigned char>(t[i]))) {
         while (i < t.size() and s::isdigit(static_cast<unsigned char>(t[i]))) ++i;
       } else if (i < t.size() and is_special_param(t[i])) {
@@ -5490,6 +5517,16 @@ struct Scan {
                     if (nested or (special and not digits))
                       return s::unexpected(subst_error("not an identifier: "
                                                        + (nested ? str{} : str(name))));
+                    // A (P) name with text after its subscripts (`h!x`, read
+                    // as $h) is no name to assign to: zsh's assignment
+                    // takes the whole.
+                    for (s::size_t k = 0; k < subscript_text.size();) {
+                      s::size_t e = subscript_text[k] == '[' ? find_close(subscript_text, k)
+                                                             : strv::npos;
+                      if (e == strv::npos)
+                        return s::unexpected(subst_error("not an identifier: " + label));
+                      k = e + 1;
+                    }
                     // When the result will be split (${=…}, or SH_WORD_SPLIT where
                     // words are made), zsh assigns the operand with no ${=…},
                     // SH_WORD_SPLIT, (s) or (f) splitting at its own top level
@@ -5616,13 +5653,18 @@ struct Scan {
           // (`${x:1:h}`); a length that isn't one (`${x:0:h}`) is one.
           // In double quotes an array is cut first, then joined.
           opt<vec<str>> dq_cut;   // that cut, when modifiers follow it
-          if (colon and o != 0 and o != '&' and not s::isalpha(static_cast<unsigned char>(o))
+          // (zsh's ialpha: ASCII letters, whatever the locale says.)
+          auto letter = [](char ch) {
+            return static_cast<unsigned char>(ch) < 0x80
+               and s::isalpha(static_cast<unsigned char>(ch));
+          };
+          if (colon and o != 0 and o != '&' and not letter(o)
               and strv("#%/^|*").find(o) == strv::npos) {
             if (nounset_error)
               return s::unexpected(subst_error(label + ": parameter not set"));
             s::size_t c1 = o == ':' ? 0 : colon_subscript_end(rest);
             if (c1 == strv::npos)
-              return s::unexpected(subst_error("unrecognized modifier `" + str(1, o) + "'"));
+              return s::unexpected(subst_error("unrecognized modifier `" + zerr_char(o) + "'"));
             Result<s::int64_t> off = s::int64_t{0};
             if (c1 > 0) off = arith(rest.substr(0, c1));
             if (not off) return s::unexpected(off.error());
@@ -5633,7 +5675,7 @@ struct Scan {
             if (c1 < rest.size()) {
               strv after = rest.substr(c1 + 1);
               char a = after.empty() ? 0 : after[0];
-              bool none = a == 0 or a == '&' or s::isalpha(static_cast<unsigned char>(a));
+              bool none = a == 0 or a == '&' or letter(a);
               s::size_t c2 = none ? strv::npos : a == ':' ? 0 : colon_subscript_end(after);
               untokenized = not none and c2 == strv::npos;
               if (c2 != strv::npos) {
@@ -5757,7 +5799,7 @@ struct Scan {
             // ${a:^^b} as the longer, the shorter one repeating (zsh's paramsubst).
             bool shortest = not (rest.size() > 1 and rest[1] == '^');
             str zname(rest.substr(shortest ? 1 : 2));
-            if (not s::all_of(zname.begin(), zname.end(), is_name_char))
+            if (ident_end(zname, 0, opts().wide_idents()) != zname.size())
               return s::unexpected(subst_error("not an identifier: " + zname));
             if (nounset_error)
               return s::unexpected(subst_error(label + ": parameter not set"));
@@ -5800,7 +5842,7 @@ struct Scan {
             // nothing and :| the value.  In double quotes (no (@)) the value
             // is joined first.
             str bname(rest.substr(1));
-            if (not s::all_of(bname.begin(), bname.end(), is_name_char))
+            if (ident_end(bname, 0, opts().wide_idents()) != bname.size())
               return s::unexpected(subst_error("not an identifier: " + bname));
             if (nounset_error)
               return s::unexpected(subst_error(label + ": parameter not set"));
@@ -5970,7 +6012,7 @@ struct Scan {
               }
               v.nul_elems = s::move(nuls);
             }
-          } else if (colon and s::isalpha(static_cast<unsigned char>(o))) {
+          } else if (colon and letter(o)) {
             return s::unexpected(
                 subst_error("unrecognized modifier `" + str(1, o) + "'"));
           } else {
@@ -6248,7 +6290,9 @@ struct Scan {
           int how = (fl.escapes_g->find('o') != str::npos ? GETKEY_OCTAL_ESC : 0)
                   | (fl.escapes_g->find('e') != str::npos ? GETKEY_EMACS : 0)
                   | (fl.escapes_g->find('c') != str::npos ? GETKEY_CTRL : 0);
-          each(v, [how](const str& s) { return getkeystring(s, how); });
+          bool bad = false;
+          each(v, [how, &bad](const str& s) { return getkeystring(s, how, bad); });
+          if (bad) return false;
         }
         // (%) — prompt escapes, as `print -P` expands them; one (%) with
         // PROMPT_PERCENT on and PROMPT_SUBST and PROMPT_BANG off, (%%) with the
@@ -6267,8 +6311,9 @@ struct Scan {
           o.assign(OPT_PROMPTBANG, bang);
           o.assign(OPT_PROMPTPERCENT, pct);
         }
+        return true;
       };
-      escapes();
+      if (not escapes()) return s::unexpected(subst_error("character not in range"));
     }
 
     if (fl.unquote) {
@@ -6490,7 +6535,8 @@ struct Scan {
         for (const auto& e : reeval_list) {
           Scan sub{ex, Mode::Word};
           sub.reeval_top = top or reeval_top;
-          auto word = reeval_word(e, opts().get(OPT_KSH_ARRAYS), opts().get(OPT_POSIXIDENTIFIERS));
+          auto word = reeval_word(e, opts().get(OPT_KSH_ARRAYS), opts().get(OPT_POSIXIDENTIFIERS),
+                                  opts().wide_idents());
           if (not word) return s::unexpected(subst_error("bad substitution"));
           if (auto r = sub.scan(*word); not r) return s::unexpected(r.error());
           for (auto& f : sub.fields) out.push_back(s::move(f.text));
@@ -6859,14 +6905,13 @@ struct Scan {
         last = s.substr(at, out.back().size());
         continue;
       }
-      s::size_t k = 0;
-      while (k < w.size() and is_name_char(w[k])) ++k;
+      s::size_t k = param_name_end(w, 0, lex.wide_idents());
       if (k > 0 and k < w.size() and w[k] == '[') {
         auto e = find_close(w, k);
         k = e == strv::npos ? 0 : e + 1;
       }
       if (k < w.size() and w[k] == '+') ++k;
-      bool assign = k > 0 and is_name_start(w[0]) and k < w.size() and w[k] == '=';
+      bool assign = k > 0 and k < w.size() and w[k] == '=';
       bool array = command and assign and w.compare(k, 2, "=(") == 0
                and raw.substr(0, k + 2) == strv(w).substr(0, k + 2);
       bool sep = w == ";" or w == "|" or w == "||" or w == "&&" or w == "&" or w == "|&"

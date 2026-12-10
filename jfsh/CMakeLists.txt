@@ -39,7 +39,7 @@ add_library(jfsh_core STATIC
   src/core/locale.cpp
 )
 target_include_directories(jfsh_core PUBLIC include)
-target_link_libraries(jfsh_core PUBLIC jfsh_compiler_options Threads::Threads)
+target_link_libraries(jfsh_core PUBLIC jfsh_compiler_options Threads::Threads Iconv::Iconv)
 
 # ---------------------------------------------------------------------------
 # jfsh_lexer — tokeniser and input management.

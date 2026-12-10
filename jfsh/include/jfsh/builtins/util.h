@@ -34,8 +34,9 @@ bool dosetopt(OptIndex idx, bool value, OptionState& new_opts, ExecContext& ctx)
 int builtin_error(strv cmd, strv msg);
 
 // zsh's getkeystring with GETKEYS_SEP: the backslash escapes of a (p)
-// subscript flag's separator (`(pws:\t:)`).
-str unescape_sep(strv s);
+// subscript flag's separator (`(pws:\t:)`).  A \u or \U the locale has
+// no character for sets `*bad` and ends the text there.
+str unescape_sep(strv s, bool* bad = nullptr);
 
 // zsh's reswdtab (hashtable.c): `in` and `always` aren't in it, the
 // typeset family is.
@@ -43,8 +44,9 @@ s::span<const strv> reserved_words() noexcept;
 // One of them, not disabled.
 bool is_reserved_word(strv name);
 
-// A shell identifier: [A-Za-z_][A-Za-z0-9_]*.
-bool is_identifier(strv s) noexcept;
+// A shell identifier: [A-Za-z_][A-Za-z0-9_]*, and with `wide` letters
+// and digits past ASCII too (OptionState::wide_idents()).
+bool is_identifier(strv s, bool wide) noexcept;
 
 // Whether a character shows as itself: zsh's ZISPRINT for ASCII, and
 // iswprint for the rest in a multibyte locale.

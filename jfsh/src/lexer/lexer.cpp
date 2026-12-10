@@ -39,6 +39,7 @@
 
 #include <jfsh/core/aliases.h>
 #include <jfsh/core/stack.h>
+#include <jfsh/core/utf8.h>
 
 namespace jfsh {
 
@@ -792,19 +793,15 @@ static bool read_assign_subscript(LexInput& src, str& text) {
 // `{name}` in front of a redirection operator: identifier characters
 // (zsh's IIDENT), a leading digit too (`{9}` sets $9; `{1a}` is "not an
 // identifier" when it runs).
-static bool is_varid(strv w) noexcept {
+static bool is_varid(strv w, bool wide) noexcept {
   if (w.size() < 3 or w.front() != '{' or w.back() != '}') return false;
-  w = w.substr(1, w.size() - 2);
-  for (char c : w)
-    if (not s::isalnum(static_cast<unsigned char>(c)) and c != '_'
-        and static_cast<unsigned char>(c) < 0x80)
-      return false;
-  return true;
+  return ident_end(w, 1, wide) == w.size() - 1;
 }
 
 // `NAME=` or `NAME+=`: the start of an assignment, where a following `(`
-// opens an array value instead of ending the word.
-static bool is_assignment_prefix(strv w) noexcept {
+// opens an array value instead of ending the word.  With `wide`, NAME may
+// have letters past ASCII (OptionState::wide_idents()).
+static bool is_assignment_prefix(strv w, bool wide) noexcept {
   if (w.empty() or w.back() != '=') return false;
   w.remove_suffix(1);
   if (not w.empty() and w.back() == '+') w.remove_suffix(1);
@@ -812,10 +809,7 @@ static bool is_assignment_prefix(strv w) noexcept {
   if (not w.empty() and w.back() == ']')
     if (auto lb = w.find('['); lb != strv::npos and lb > 0) w = w.substr(0, lb);
   if (w.empty() or s::isdigit(static_cast<unsigned char>(w[0]))) return false;
-  for (char c : w)
-    if (not s::isalnum(static_cast<unsigned char>(c)) and c != '_')
-      return false;
-  return true;
+  return ident_end(w, 0, wide) == w.size();
 }
 
 namespace {
@@ -840,8 +834,8 @@ struct WordError {
   // pattern; elsewhere zsh's pattern code reports it later.  `whole`: the
   // word `text` starts, which a `parse error near` names (the rest of the
   // input after a `$(…)` that doesn't parse: `text` ends at its `$(`).
-  WordError(strv text, bool case_pattern, strv whole = {})
-    : t(text), w(whole.empty() ? text : whole), groups(case_pattern) {}
+  WordError(strv text, bool case_pattern, bool wide_idents, strv whole = {})
+    : t(text), w(whole.empty() ? text : whole), groups(case_pattern), wide(wide_idents) {}
 
   // The messages; empty when the word ended in no construct (a trailing
   // backslash), or when it nests too deeply to look into.
@@ -863,6 +857,7 @@ struct WordError {
   s::size_t   wstart = 0;   // where the word being read starts
   bool        groups = false;
   bool        deep   = false;   // the stack ran low
+  bool        wide   = true;    // OptionState::wide_idents()
 
 protected:
   bool at_end() const noexcept { return i >= t.size(); }
@@ -883,7 +878,7 @@ protected:
   bool array_start() {
     s::size_t p = t.find('(');
     if (p == strv::npos or p == 0) return false;
-    if (not is_assignment_prefix(t.substr(0, p))) return false;
+    if (not is_assignment_prefix(t.substr(0, p), wide)) return false;
     i = p + 1;
     return true;
   }
@@ -1086,7 +1081,7 @@ void Lexer::note_cmdsubst_error(const ShellError& error, strv text, s::size_t op
   // text from the `$(` on isn't scanned again: a comment there may hold
   // its `)`.)
   str all = error.message;
-  for (auto& m : WordError{text.substr(0, open), false, text}.scan()) {
+  for (auto& m : WordError{text.substr(0, open), false, wide_idents(), text}.scan()) {
     if (not all.empty()) all += '\n';
     all += m;
   }
@@ -1096,7 +1091,7 @@ void Lexer::note_cmdsubst_error(const ShellError& error, strv text, s::size_t op
 
 void Lexer::note_word_error(strv text) {
   if (mWordError) return;
-  vec<str> msgs = WordError{text, (mFlags & LEX_CASEPAT) != 0}.scan();
+  vec<str> msgs = WordError{text, (mFlags & LEX_CASEPAT) != 0, wide_idents()}.scan();
   if (msgs.empty()) return;
   str all;
   for (const auto& m : msgs) {
@@ -1119,6 +1114,11 @@ vec<str>& disabled_reserved_words() {
 bool Lexer::option(OptIndex o) const noexcept {
   static const OptionState defaults;
   return (mOpts ? *mOpts : defaults).get(o);
+}
+
+bool Lexer::wide_idents() const noexcept {
+  static const OptionState defaults;
+  return (mOpts ? *mOpts : defaults).wide_idents();
 }
 
 void Lexer::disable_reserved_word(strv word) {
@@ -1593,7 +1593,7 @@ LexToken Lexer::read_word(int first_char, str prefix) {
         return redir;
       }
       // `{name}>file`: the fd goes into $name.
-      if ((c == '<' or c == '>') and not (mFlags & LEX_COND) and is_varid(text)) {
+      if ((c == '<' or c == '>') and not (mFlags & LEX_COND) and is_varid(text, wide_idents())) {
         LexToken redir = read_redir(c);
         redir.text = text + redir.text;
         return redir;
@@ -1601,7 +1601,7 @@ LexToken Lexer::read_word(int first_char, str prefix) {
       // Blanks may come between (zsh's par_simple takes a `{name}` word
       // before a redirection with no fd); `{name} <(cmd)` is a word and a
       // process substitution.
-      if ((c == ' ' or c == '\t') and not (mFlags & LEX_COND) and is_varid(text)) {
+      if ((c == ' ' or c == '\t') and not (mFlags & LEX_COND) and is_varid(text, wide_idents())) {
         str ahead(1, static_cast<char>(c));
         int n = mSrc.next_char();
         while (n == ' ' or n == '\t') {
@@ -1621,7 +1621,7 @@ LexToken Lexer::read_word(int first_char, str prefix) {
         break;
       }
       // (`{name}&>file` too.)
-      if (c == '&' and not (mFlags & LEX_COND) and is_varid(text)) {
+      if (c == '&' and not (mFlags & LEX_COND) and is_varid(text, wide_idents())) {
         int n = mSrc.next_char();
         mSrc.unget(n);
         if (n == '>') {
@@ -1659,7 +1659,7 @@ LexToken Lexer::read_word(int first_char, str prefix) {
         mSrc.unget(n);
       }
       // `name[sub]=value`: the subscript up to its `]`, as one piece.
-      if (c == '[' and is_assignment_prefix(text + '=') and not (mFlags & LEX_COND)
+      if (c == '[' and is_assignment_prefix(text + '=', wide_idents()) and not (mFlags & LEX_COND)
           and read_assign_subscript(mSrc, text)) {
         all_digits_so_far = false;
         c = mSrc.next_char();
@@ -1671,16 +1671,16 @@ LexToken Lexer::read_word(int first_char, str prefix) {
       // Under SH_GLOB (without KSH_GLOB) a `(` ends the word instead
       // (zsh's gettokstr).
       if (c == '(' and not text.empty() and option(OPT_SHGLOB) and not option(OPT_KSH_GLOB)
-          and not is_assignment_prefix(text)) {
+          and not is_assignment_prefix(text, wide_idents())) {
         mSrc.unget(c);
         break;
       }
       if (c == '(' and not text.empty()) {
         int n = mSrc.next_char();
         mSrc.unget(n);
-        if (n != ')' or is_assignment_prefix(text)) {
+        if (n != ')' or is_assignment_prefix(text, wide_idents())) {
           // An array assignment the input ends in goes on on the next line.
-          bool array = is_assignment_prefix(text);
+          bool array = is_assignment_prefix(text, wide_idents());
           text += '(';
           if (not slurp_nested(mSrc, text, '(', ')', array, false, rc) and array)
             mIncomplete = true;

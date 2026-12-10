@@ -58,24 +58,6 @@ namespace jfsh {
 
 namespace {
 
-void put_utf8(str& out, s::uint32_t cp) {
-  if (cp < 0x80) {
-    out += static_cast<char>(cp);
-  } else if (cp < 0x800) {
-    out += static_cast<char>(0xc0 | (cp >> 6));
-    out += static_cast<char>(0x80 | (cp & 0x3f));
-  } else if (cp < 0x10000) {
-    out += static_cast<char>(0xe0 | (cp >> 12));
-    out += static_cast<char>(0x80 | ((cp >> 6) & 0x3f));
-    out += static_cast<char>(0x80 | (cp & 0x3f));
-  } else {
-    out += static_cast<char>(0xf0 | (cp >> 18));
-    out += static_cast<char>(0x80 | ((cp >> 12) & 0x3f));
-    out += static_cast<char>(0x80 | ((cp >> 6) & 0x3f));
-    out += static_cast<char>(0x80 | (cp & 0x3f));
-  }
-}
-
 int hex_value(char c) {
   if (c >= '0' and c <= '9') return c - '0';
   if (c >= 'a' and c <= 'f') return c - 'a' + 10;
@@ -98,8 +80,9 @@ constexpr unsigned ESC_PRINTF_FMT = ESC_OCTAL | ESC_C;
 constexpr unsigned ESC_PRINTF_ARG = ESC_C;
 
 // Interprets backslash escapes as zsh's getkeystring does for `how`.
-// `\c` sets `stop`: nothing more is output.
-str unescape(strv s, unsigned how, bool& stop) {
+// `\c` sets `stop`: nothing more is output.  A \u or \U the locale has
+// no character for sets `*bad` and ends the text there (CHARSET_FAILED).
+str unescape(strv s, unsigned how, bool& stop, bool* bad = nullptr) {
   str  out;
   bool emacs = how & ESC_EMACS;
   int  meta = 0;
@@ -142,7 +125,10 @@ str unescape(strv s, unsigned how, bool& stop) {
           for (int n = e == 'u' ? 4 : 8; n > 0 and i + 1 < s.size() and hex_value(s[i + 1]) >= 0;
                --n)
             v = v * 16 + static_cast<s::uint32_t>(hex_value(s[++i]));
-          put_utf8(out, v);
+          if (not locale_append(out, v)) {
+            if (bad) *bad = true;
+            return out;
+          }
           break;
         }
         default:
@@ -187,6 +173,13 @@ str unescape(strv s, unsigned how, bool& stop) {
     }
   }
   return out;
+}
+
+// zsh's zerr for a \u or \U the locale has no character for: the
+// command goes on, and the line ends after it, the status kept.
+void charset_failed(ExecContext& ctx) {
+  zwarn("character not in range");
+  ctx.raise_lookup_error();
 }
 
 bool write_all(int fd, strv data) {
@@ -351,6 +344,7 @@ struct Printf {
   str&            out;
   s::size_t       out_base;   // where this printf's output starts in out
   int             rc = 0;
+  bool            bad = false;   // a \u or \U not in the locale's set
 
   s::size_t count() const noexcept { return out.size() - out_base; }
 
@@ -513,7 +507,7 @@ struct Printf {
           break; case 's': case 'b':
             if (curarg) {
               bool stop = false;
-              str b = conv == 'b' ? unescape(*curarg, ESC_PRINTF_ARG, stop) : *curarg;
+              str b = conv == 'b' ? unescape(*curarg, ESC_PRINTF_ARG, stop, &bad) : *curarg;
               put_string(b, width, prec, spec.find('-') != str::npos);
               // A \c in %b's argument ends the format after it.
               if (stop) {
@@ -643,10 +637,11 @@ struct PrintfResult {
 };
 PrintfResult do_printf(strv cmd, strv fmt, const vec<str>& args, ExecContext& ctx, str& out,
                        bool reuse = true, vec<s::size_t>* splits = nullptr) {
-  bool trunc = false;
-  str f = unescape(fmt, ESC_PRINTF_FMT | ESC_PERCENT, trunc);
+  bool trunc = false, bad = false;
+  str f = unescape(fmt, ESC_PRINTF_FMT | ESC_PERCENT, trunc, &bad);
   Printf p{cmd, args, ctx, out, out.size()};
   bool done = p.run(f, trunc, reuse, splits);
+  if (bad or p.bad) charset_failed(ctx);
   return {p.rc, not done};
 }
 
@@ -734,9 +729,9 @@ str expand_tabs(strv s, s::size_t tab, bool all, bool mb) {
 
 }  // namespace
 
-str unescape_sep(strv s) {
+str unescape_sep(strv s, bool* bad) {
   bool stop = false;
-  return unescape(s, ESC_OCTAL | ESC_EMACS, stop);
+  return unescape(s, ESC_OCTAL | ESC_EMACS, stop, bad);
 }
 
 // echo [-neE] [arg …]: escapes are interpreted unless -E or BSD_ECHO
@@ -759,11 +754,12 @@ int builtin_echo(vec<str>& args, ExecContext& ctx) {
   // As bin_print: -e wins over -E and BSD_ECHO.
   bool escapes = e or not (E or ctx.opts.get(OPT_BSDECHO));
   str out;
-  bool stop = false;
+  bool stop = false, bad = false;
   for (s::size_t k = i; k < args.size() and not stop; ++k) {
     if (k > i) out += ' ';
-    out += escapes ? unescape(args[k], ESC_ECHO, stop) : args[k];
+    out += escapes ? unescape(args[k], ESC_ECHO, stop, &bad) : args[k];
   }
+  if (bad) charset_failed(ctx);
   if (newline and not stop) out += '\n';
   return emit(args[0], STDOUT_FILENO, out, ctx);
 }
@@ -843,10 +839,10 @@ int builtin_print(vec<str>& args, ExecContext& ctx) {
   // -e wins over -r and -R, as in bin_print; a format's arguments keep
   // their escapes.
   bool raw = fmt or (o.has('r') and not o.has('e'));
-  bool stop = false;
+  bool stop = false, bad = false;
   for (s::size_t k = 0; k < words.size(); ++k) {
     str& w = words[k];
-    if (not raw) w = unescape(w, ESC_PRINT, stop);
+    if (not raw) w = unescape(w, ESC_PRINT, stop, &bad);
     if (o.has('P')) w = ctx.executor->expand_prompt(w);
     if (o.has('D')) w = tilde_abbrev(ctx.params, w);
     // `\c` ends the output, the words after it too.
@@ -855,6 +851,7 @@ int builtin_print(vec<str>& args, ExecContext& ctx) {
       break;
     }
   }
+  if (bad) charset_failed(ctx);
   if (fmt and words.empty() and (o.has('o') or o.has('O'))) return 0;
   if (o.has('o') or o.has('O')) {
     bool fold = o.has('i');

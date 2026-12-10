@@ -171,6 +171,31 @@ void zwarn(strv msg) {
 
 str nice_format(strv text) { return nice(text); }
 
+str zerr_char(char c) {
+  auto b = static_cast<unsigned char>(c);
+  str out;
+  if (b >= 0xc0) {
+    // wcs_nicechar's `^` for a code below 0x20, then the code plus 0x40
+    // written out as it is.
+    out += '^';
+    if (b > 0xc0) out += static_cast<char>(b - 0xc0);
+    return out;
+  }
+  // zsh keeps 0x83 to 0xa2 metafied: %c gets the Meta byte, 0x83.
+  if (b > 0x83 and b <= 0xa2) b = 0x83;
+  if (b >= 0x80) {
+    // A code wcrtomb() refuses: nicechar of its low byte, 0x40 above.
+    out += "\\M-";
+    b = static_cast<unsigned char>((b + 0x40) & 0x7f);
+  }
+  if (b == 0x7f)      out += "^?";
+  else if (b == '\n') out += "\\n";
+  else if (b == '\t') out += "\\t";
+  else if (b < 0x20)  out.append({'^', static_cast<char>(b + 0x40)});
+  else                out += static_cast<char>(b);
+  return out;
+}
+
 str& xtrace_pending() noexcept { return PendingTrace; }
 
 int& xtrace_fd() noexcept { return TraceFd; }

@@ -713,7 +713,7 @@ int builtin_shift(vec<str>& args, ExecContext& ctx) {
   // The count, unless the word names an array (`shift arr`).
   auto names_array = [&](const str& w) {
     auto p = ctx.params.lookup(w);
-    return is_identifier(w) and p and p->get().is_array();
+    return is_identifier(w, ctx.opts.wide_idents()) and p and p->get().is_array();
   };
   if (i < args.size() and not names_array(args[i])) {
     auto v = arith_eval(args[i], ctx.params, math_options(ctx),

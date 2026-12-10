@@ -65,6 +65,13 @@ void zwarnnam(strv cmd, strv msg, strv tail = {});
 // starts no character as `\M-…`.
 str nice_format(strv text);
 
+// A byte as zsh's messages name it with zerr's %c: wcs_nicechar of the
+// byte as a signed char.  `^X` for a control character, `\n`, `\t`; a
+// byte from 0x80 to 0xbf `\M-` and the character 0x40 above it (but 0x84
+// to 0xa2, which zsh keeps metafied, `\M-C` for its Meta byte), one from
+// 0xc0 `^` and the byte 0xc0 below it (what zsh 5.9 prints).
+str zerr_char(char c);
+
 // What xtrace has written of a line not finished yet: zsh's buffered
 // stderr between printprompt4 and the end of a `[[ … ]]` or `(( … ))`
 // line, which the condition's parts are added to as they are evaluated.

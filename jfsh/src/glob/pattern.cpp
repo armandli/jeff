@@ -164,6 +164,14 @@ struct PatternParser {
     return {c, j + len};
   }
 
+  // A bracket's member at p[j]: under MULTIBYTE a byte that starts no
+  // character is U+DC00 plus the byte, as zsh's metacharinc has it.
+  Decoded take_member(s::size_t j) const {
+    Decoded d = take(j);
+    if (mb and d.c >= 0x80 and d.next == j + 1) d.c += 0xdc00;
+    return d;
+  }
+
   // The literal character at p[j], with i moved past it.
   Node literal(s::size_t j) {
     Node n;
@@ -201,6 +209,11 @@ struct PatternParser {
         auto close = p.find(":]", j + 2);
         if (close != strv::npos) {
           str name(p.substr(j + 2, close - j - 2));
+          if (name == "INCOMPLETE" or name == "INVALID") {
+            n.class_bad |= name[2] == 'C' ? CLASS_INCOMPLETE : CLASS_INVALID;
+            j = close + 2;
+            continue;
+          }
           if (auto fn = class_fn(name)) {
             n.classes.emplace_back(fn, s::isupper(static_cast<unsigned char>(name[0]))
                                            ? wctype_t{} : ::wctype(name.c_str()));
@@ -210,13 +223,13 @@ struct PatternParser {
         }
       }
       if (p[j] == '\\' and j + 1 < p.size()) ++j;
-      auto [lo, after] = take(j);
+      auto [lo, after] = take_member(j);
       j = after;
       char32_t hi = lo;
       if (j + 1 < p.size() and p[j] == '-' and p[j + 1] != ']') {
         ++j;
         if (p[j] == '\\' and j + 1 < p.size()) ++j;
-        auto d = take(j);
+        auto d = take_member(j);
         hi = d.c;
         j = d.next;
       }
@@ -963,6 +976,10 @@ bool Subject::continues(s::size_t p) const {
     return next > p;
   }
   return false;
+}
+
+bool Subject::incomplete(s::size_t p) const {
+  return utf8_incomplete(s.substr(p, lim - p));
 }
 
 s::size_t bracket_end(strv p, s::size_t i) {
