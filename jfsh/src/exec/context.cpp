@@ -650,6 +650,7 @@ void install_special_params(ExecContext& ctx) {
           zwarn("HISTCHARS can only contain ASCII characters");
           return;
         }
+      params.note_histchars();
       if (auto q = params.lookup("histchars")) q->get().value = v.substr(0, 3);
     };
     auto value = [&params] {
@@ -666,7 +667,10 @@ void install_special_params(ExecContext& ctx) {
           if (auto q = params.lookup(self)) q->get().flags &= ~PM_UNSET;
         },
       }, false);
+      // (Only a set one: zsh's unsetparam_pm skips an unset parameter.)
       params.lookup(self)->get().handlers->unset_fn = [&params, self] {
+        if (auto q = params.lookup(self); q and not q->get().is_set()) return;
+        params.note_histchars();
         if (auto q = params.lookup("histchars")) q->get().value = str("!^#");
         if (auto q = params.lookup(self)) q->get().flags |= PM_UNSET;
       };

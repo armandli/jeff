@@ -48,6 +48,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <unordered_set>
 
 #include <jfsh/builtins/math.h>
@@ -492,18 +493,30 @@ str dollar_escape(unsigned char c, bool nul_short) {
   }
 }
 
+// The history character the (q) flags quote (zsh's ispecial(bangchar)),
+// or 0.  The quoting functions take it from their caller, which looks it
+// up once for all its words.
+char special_bang(BangChar b = bang_char()) { return b.special ? b.c : '\0'; }
+
 // (q) and :q: a backslash before each special character, and $'…' for
 // each unprintable one.
-str quote_backslash(strv s, bool mb) {
-  constexpr strv SPECIAL = " \t\n'\"\\$`&|;<>()[]{}*?#^";
+str quote_backslash(strv s, bool mb, char bang) {
+  // (A table: a search of the list per character cost more than the rest.)
+  static constexpr auto SPECIAL = [] {
+    s::array<bool, 256> t{};
+    for (char c : strv(" \t\n'\"\\$`&|;<>()[]{}*?#^")) t[static_cast<unsigned char>(c)] = true;
+    return t;
+  }();
   str out;
+  out.reserve(s.size());
   for (s::size_t i = 0; i < s.size();) {
     if (s::size_t n = printable_len(s, i, mb); n == 0) {
       out += "$'" + dollar_escape(static_cast<unsigned char>(s[i]), true) + "'";
       ++i;
     } else {
       char c = s[i];
-      if (n == 1 and (SPECIAL.find(c) != strv::npos or (i == 0 and (c == '~' or c == '='))))
+      if (n == 1 and (SPECIAL[static_cast<unsigned char>(c)] or (i == 0 and (c == '~' or c == '='))
+                      or (bang and c == bang)))
         out += '\\';
       out += s.substr(i, n);
       i += n;
@@ -523,24 +536,24 @@ str quote_single(strv s, bool rc_quotes) {
 }
 
 // (qqq).
-str quote_double(strv s) {
+str quote_double(strv s, char bang) {
   str out = "\"";
   for (char c : s) {
-    if (strv("\"\\$`").find(c) != strv::npos) out += '\\';
+    if (strv("\"\\$`").find(c) != strv::npos or (bang and c == bang)) out += '\\';
     out += c;
   }
   return out + "\"";
 }
 
-// (qqqq).
-str quote_dollar(strv s, bool mb) {
+// (qqqq): the history character escaped while BANGHIST is set.
+str quote_dollar(strv s, bool mb, char bang) {
   str out = "$'";
   for (s::size_t i = 0; i < s.size();) {
     if (s::size_t n = printable_len(s, i, mb); n == 0) {
       out += dollar_escape(static_cast<unsigned char>(s[i]), true);
       ++i;
     } else {
-      if (n == 1 and strv("'\\!").find(s[i]) != strv::npos) out += '\\';
+      if (n == 1 and (s[i] == '\'' or s[i] == '\\' or (bang and s[i] == bang))) out += '\\';
       out += s.substr(i, n);
       i += n;
     }
@@ -550,11 +563,11 @@ str quote_dollar(strv s, bool mb) {
 
 // Whether (q-) or (q+) must quote `s`.  (q+) also quotes `~` and `=`
 // anywhere, (q-) only at the start.
-bool needs_quotes(strv s, bool plus) {
+bool needs_quotes(strv s, bool plus, char bang) {
   constexpr strv SPECIAL = " \t\n\"\\$`&|;<>()[]{}*?#^";
   for (s::size_t i = 0; i < s.size(); ++i) {
     char c = s[i];
-    if (c == '\0' or SPECIAL.find(c) != strv::npos) return true;
+    if (c == '\0' or SPECIAL.find(c) != strv::npos or (bang and c == bang)) return true;
     if ((c == '~' or c == '=') and (plus or i == 0)) return true;
   }
   return false;
@@ -562,13 +575,13 @@ bool needs_quotes(strv s, bool plus) {
 
 // (q-): quotes only where needed.  The text between single quotes goes in
 // '…' when it needs it, and each single quote becomes \'.
-str quote_minimal(strv s) {
+str quote_minimal(strv s, char bang) {
   if (s.empty()) return "''";
   str out;
   for (s::size_t b = 0;;) {
     auto e = s.find('\'', b);
     strv part = s.substr(b, e == strv::npos ? strv::npos : e - b);
-    if (needs_quotes(part, false))
+    if (needs_quotes(part, false, bang))
       out += "'" + str(part) + "'";
     else
       out += part;
@@ -582,7 +595,7 @@ str quote_minimal(strv s) {
 // (q+): like (q-), but text with unprintable characters becomes one
 // $'…' word with \C- and \M- for them, and text with a single quote has
 // every other part quoted.
-str quote_plus(strv s, bool mb, bool rc_quotes = false) {
+str quote_plus(strv s, bool mb, char bang, bool rc_quotes = false) {
   if (s.empty()) return "''";
   bool unprintable = false;
   for (s::size_t i = 0, n = 0; i < s.size() and not unprintable; i += n ? n : 1)
@@ -608,7 +621,7 @@ str quote_plus(strv s, bool mb, bool rc_quotes = false) {
     return out + "'";
   }
   if (s.find('\'') == strv::npos)
-    return needs_quotes(s, true) ? "'" + str(s) + "'" : str(s);
+    return needs_quotes(s, true, bang) ? "'" + str(s) + "'" : str(s);
   // RC_QUOTES: one pair of quotes, a quote inside doubled (zsh's
   // quotedzputs).
   if (rc_quotes) {
@@ -3652,7 +3665,7 @@ struct Scan {
       }
       case 'u': return map_case(s, 'U', mb);
       case 'l': return map_case(s, 'L', mb);
-      case 'q': return quote_backslash(s, mb);
+      case 'q': return quote_backslash(s, mb, special_bang());
       case 'Q': return remove_quotes(s);
       case 'a': case 'A': case 'P': {
         if (s.empty() or s[0] != '/') {
@@ -6362,20 +6375,24 @@ struct Scan {
       for (s::size_t k = 0; k < v.arr.size(); ++k)
         if (not v.nul_at(k)) v.arr[k] = fn(v.arr[k]);
     };
+    BangChar bc = fl.quote or fl.dirabbr ? bang_char() : BangChar{};
+    char bang = special_bang(bc);
     if (fl.quote == -3) each(v, [](const str& s) { return "'" + s + "'"; });
-    else if (fl.quote == -1) each_but_nul([](const str& s) { return quote_minimal(s); });
+    else if (fl.quote == -1) each_but_nul([&](const str& s) { return quote_minimal(s, bang); });
     else if (fl.quote == -2) {
       bool rc = opts().get(OPT_RCQUOTES);
-      each_but_nul([&](const str& s) { return quote_plus(s, mb, rc); });
+      each_but_nul([&](const str& s) { return quote_plus(s, mb, bang, rc); });
     }
     else if (fl.quote == 1)
-      each_but_nul([&](const str& s) { return s.empty() ? str("''") : quote_backslash(s, mb); });
+      each_but_nul([&](const str& s) {
+        return s.empty() ? str("''") : quote_backslash(s, mb, bang);
+      });
     else if (fl.quote == 2) {
       bool rc = opts().get(OPT_RCQUOTES);
       each(v, [&](const str& s) { return quote_single(s, rc); });
     }
-    else if (fl.quote == 3) each(v, [](const str& s) { return quote_double(s); });
-    else if (fl.quote >= 4) each(v, [&](const str& s) { return quote_dollar(s, mb); });
+    else if (fl.quote == 3) each(v, [&](const str& s) { return quote_double(s, bang); });
+    else if (fl.quote >= 4) each(v, [&](const str& s) { return quote_dollar(s, mb, bc.c); });
 
     // (D): $HOME as `~`, a named directory as `~name`, and the rest quoted
     // with backslashes (zsh's substnamedir and quotestring).
@@ -6391,7 +6408,7 @@ struct Scan {
       auto quote = [&](strv s, s::size_t from) {
         const vec<bool>* lit = marks ? &(*marks)[at].lit : nullptr;
         if (not lit or s::all_of(lit->begin(), lit->end(), [](bool l) { return l; }))
-          return quote_backslash(s, mb);
+          return quote_backslash(s, mb, bang);
         // Tokens: an active character but blanks, and the whole of an
         // active `${…}`.
         vec<bool> tok(s.size());
@@ -6412,7 +6429,7 @@ struct Scan {
         for (s::size_t k = 0; k < s.size();) {
           s::size_t e = k;
           while (e < s.size() and tok[e] == tok[k]) ++e;
-          out += tok[k] ? str(s.substr(k, e - k)) : quote_backslash(s.substr(k, e - k), mb);
+          out += tok[k] ? str(s.substr(k, e - k)) : quote_backslash(s.substr(k, e - k), mb, bang);
           k = e;
         }
         return out;
@@ -7250,7 +7267,7 @@ struct BraceScan {
       s::size_t len = 1;
       c = mb ? utf8_decode(f.text, q, len) : static_cast<unsigned char>(f.text[q]);
       q += len;
-      return true;
+      return not (mb and c >= 0x80 and len == 1);   // no character: WEOF
     };
     char32_t a = 0, b = 0;
     if (not take(a) or not dots(q)) return s::nullopt;
@@ -7450,11 +7467,14 @@ void brace_range(Field& f, s::size_t lo, s::size_t hi, bool ccl, bool mb,
     bool done = false;
     if (not comma and dotdot) {
       if (auto r = bs.char_dots(g, mb)) {
+        // Each character as zsh's wcs_nicechar shows it: a control
+        // character is `^X` (`\n`, `\t`, `^?`), one that doesn't print
+        // `\uXXXX`, as xpandbraces makes them.
         for (char32_t k = r->from;;) {
           str ch;
           if (mb) utf8_append(ch, k);
           else    ch = str(1, static_cast<char>(k));
-          grp.words.push_back(s::move(ch));
+          grp.words.push_back(nice_format(ch));
           if (k == r->to) break;
           if (r->from <= r->to) ++k;
           else                  --k;

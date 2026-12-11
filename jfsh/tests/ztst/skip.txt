@@ -13,6 +13,8 @@
 #              ("unsupported — X" for a missing feature, else the area and
 #              how the test fails)
 #   platform:  zsh 5.9 fails it on this platform too
+#   zsh-fails: zsh 5.9 marks the test as failing (its `f' flag) and jfsh
+#              passes it: the runner counts an unexpected pass as a failure
 #   harness:   needs part of a zsh build tree the runner doesn't provide
 #   self-skip: run, and expected to skip itself, as it does under zsh 5.9
 #              here (a test that doesn't skip itself is judged as usual)
@@ -25,14 +27,10 @@
 
 D01prompt.ztst | Equivalence of terminal colour settings (foreground colour) | self-skip: zsh 5.9 skips it here too (TERM=dumb has no colours)
 D01prompt.ztst | Equivalence of terminal colour settings (background colour) | self-skip: zsh 5.9 skips it here too (TERM=dumb has no colours)
-D03procsubst.ztst | external command with =(...) on LHS of pipeline cleans up its tempfiles | M20: passes where zsh 5.9 marks the test as failing (f flag)
+D03procsubst.ztst | external command with =(...) on LHS of pipeline cleans up its tempfiles | zsh-fails: jfsh removes the =(...) file of a pipeline's external command
 E02xtrace.ztst | a function that redefines itself preserves tracing | platform: zsh 5.9 fails it on macOS too (the C locale prints 0xE3 raw)
 P01privileged.ztst | * | self-skip: needs root (or ZSH_TEST_UNPRIVILEGED_UID/GID), as under zsh 5.9
 V01zmodload.ztst | * | harness: needs a zsh build tree (config.modules and the Src/*.mdd files); zsh 5.9 fails it here too
 V06parameter.ztst | Function tracing | platform: zsh 5.9 fails it here too (module_path=(./Modules) in a build-tree test)
 V09datetime.ztst | alternate format extensions | self-skip: zsh 5.9 skips it here too (macOS strftime lacks the extensions)
 V09datetime.ztst | various extensions | self-skip: zsh 5.9 skips it here too (macOS strftime lacks the extensions)
-Y01completion.ztst | extra-verbose shows parameter values | M20: _parameters' extra-verbose values from `typeset -m': the association's elements come out in jfsh's order, not zsh's hash table order, and its control characters as $'\C-@' where zsh's show '^@'; a listing line cut at the width loses its list-colors end code (<EC>)
-Y01completion.ztst | parameter values not shown without extra-verbose | M20: dependent — fails once the listed tests before it are skipped (test 24 makes bar, bat and bay)
-Y02compmatch.ztst | Documentation example for case insenitive m, input "aB\t\t" | M20: matcher m:{a-zA-Z}={A-Za-z}, completing in the word (tst a|BC): the second Tab's $compstate[insert_positions] is 4 where zsh keeps 5:7 (the unambiguous string from the matcher's cline merge)
-Y02compmatch.ztst | Documentation example using "r:|[A-Z0-9]=** r:|=*", input 2 | M20: matcher r:|[A-Z0-9]=** r:|=* with the cursor in the word (tst 5|23): the second Tab inserts 1 (5123) and lists nothing where zsh keeps 5|23 at insert_positions 5:7 and lists 5bar234 5foo123

@@ -267,6 +267,20 @@ ZleHighlight zle_highlight(const ParamTable* params, ColourCodes& codes) {
 
 }  // namespace
 
+// (A line can start inside a code: one with a newline, as `ec=…\n`.)
+str listing_text(strv rows, bool codes_only) {
+  str out;
+  bool code = rows.find(LISTING_CODE_OFF) < rows.find(LISTING_CODE_ON);
+  for (s::size_t i = 0; i < rows.size(); code = not code) {
+    strv mark = code ? LISTING_CODE_OFF : LISTING_CODE_ON;
+    s::size_t e = rows.find(mark, i);
+    if (code or not codes_only) out += rows.substr(i, e == strv::npos ? strv::npos : e - i);
+    if (e == strv::npos) break;
+    i = e + mark.size();
+  }
+  return out;
+}
+
 str Editor::tc(strv cap, int n) {
   // zsh's tcmultout: up and left one at a time while that is shorter than
   // the counted move (xterm's cuu1 `\e[A` and cub1 `^H` against the eight
@@ -445,7 +459,15 @@ Editor::Display Editor::lay_out(int cols) {
         int w = 0;
         s::size_t cut = 0;
         bool more = false;
-        for (s::size_t i = 0; i < line.size();) {
+        // The rest of a colour code begun on the line before.
+        if (s::size_t off = line.find(LISTING_CODE_OFF); off < line.find(LISTING_CODE_ON))
+          cut = off + LISTING_CODE_OFF.size();
+        for (s::size_t i = cut; i < line.size();) {
+          if (line.substr(i).starts_with(LISTING_CODE_ON)) {   // a colour code
+            s::size_t e = line.find(LISTING_CODE_OFF, i);
+            i = cut = e == strv::npos ? line.size() : e + LISTING_CODE_OFF.size();
+            continue;
+          }
           if (line[i] == '\x1b') {   // escape sequences in a listing take no room
             s::size_t j = i + 1;
             if (j < line.size() and line[j] == '[') {
@@ -466,7 +488,10 @@ Editor::Display Editor::lay_out(int cols) {
           i += len;
           cut = i;
         }
-        str row_text(line.substr(0, cut));
+        // A line cut short keeps its colour codes (the end code after the
+        // text).
+        str row_text = listing_text(line.substr(0, cut));
+        if (not more) row_text += listing_text(line.substr(cut), true);
         if (not row_text.empty()) row_text += "\x1b[0m";
         ScreenRow row;
         if (not row_text.empty() or w > 0)

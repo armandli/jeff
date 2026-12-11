@@ -36,6 +36,7 @@
 #include <cwctype>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 
 #include <jfsh/core/aliases.h>
@@ -99,10 +100,23 @@ static void nice_byte(str& out, unsigned char c) {
   }
 }
 
-str shell_quote(strv s) {
+static BangChar (*BangFn)() = nullptr;
+
+void set_bang_char(BangChar (*fn)()) noexcept { BangFn = fn; }
+
+BangChar bang_char() { return BangFn ? BangFn() : BangChar{}; }
+
+str shell_quote(strv s) { return shell_quote(s, bang_char()); }
+
+str shell_quote(strv s, BangChar bang) {
   if (s.empty()) return "''";
   // As zsh's quotedzputs: a string with an unprintable character is
   // written as $'…' (is_mb_niceformat / mb_niceformat).
+  static constexpr auto SPECIAL = [] {
+    s::array<bool, 128> t{};
+    for (char c : strv(" '\"\\$`|&;<>()*?[]#~={}^")) t[static_cast<unsigned char>(c)] = true;
+    return t;
+  }();
   bool nice = false;
   bool special = false;
   for (s::size_t i = 0; i < s.size() and not nice;) {
@@ -111,7 +125,7 @@ str shell_quote(strv s) {
     bool invalid = len == 1 and c >= 0x80;
     if (invalid or not printable_char(c)) nice = true;
     else if (c < 0x80
-             and strv(" '\"\\$`|&;<>()*?[]#~={}^").find(static_cast<char>(c)) != strv::npos)
+             and (SPECIAL[c] or (bang.special and c == static_cast<unsigned char>(bang.c))))
       special = true;
     i += len;
   }
@@ -298,7 +312,8 @@ str param_value_text(const Param& p) {
   if (p.is_array()) {
     // zsh's printparamvalue: `( a b )`, and `(  )` when empty.
     str out = "(";
-    for (const auto& e : p.array()) out += ' ' + shell_quote(e);
+    BangChar bang = bang_char();
+    for (const auto& e : p.array()) out += ' ' + shell_quote(e, bang);
     return out + (p.array().empty() ? "  )" : " )");
   }
   if (p.is_hash()) {
@@ -307,7 +322,9 @@ str param_value_text(const Param& p) {
     for (const auto& [k, v] : h) keys.push_back(k);
     s::sort(keys.begin(), keys.end());
     str out = "(";
-    for (const auto& k : keys) out += " [" + shell_quote(k) + "]=" + shell_quote(h[k]);
+    BangChar bang = bang_char();
+    for (const auto& k : keys)
+      out += " [" + shell_quote(k, bang) + "]=" + shell_quote(h[k], bang);
     return out + " )";
   }
   if (p.is_integer()) return s::to_string(p.integer());

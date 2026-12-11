@@ -959,15 +959,17 @@ str typeset_line(const Param& p, const ParamTable& params, int locallevel, bool 
   out += '=';
   if (lines and (p.is_array() or p.is_hash())) {
     out += '(';
+    BangChar bang = bang_char();
     if (p.is_array()) {
-      for (const auto& e : p.array()) out += "\n  " + shell_quote(e);
+      for (const auto& e : p.array()) out += "\n  " + shell_quote(e, bang);
       if (not p.array().empty()) out += '\n';
     } else {
       auto h = p.hash();
       vec<str> keys;
       for (const auto& [k, v] : h) keys.push_back(k);
       s::sort(keys.begin(), keys.end());
-      for (const auto& k : keys) out += "\n  [" + shell_quote(k) + "]=" + shell_quote(h[k]);
+      for (const auto& k : keys)
+        out += "\n  [" + shell_quote(k, bang) + "]=" + shell_quote(h[k], bang);
       if (not keys.empty()) out += '\n';
     }
     return out + ')';

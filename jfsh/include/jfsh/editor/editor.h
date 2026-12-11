@@ -92,6 +92,16 @@ struct ScreenCell {
 };
 using ScreenRow = vec<ScreenCell>;
 
+// A listing's colour codes (list-colors) are carried between these, so
+// they take no room when its lines are cut to the width, as zsh/complist
+// writes them apart from the text (zcputs).
+inline constexpr strv LISTING_CODE_ON  = "\x1b\x01";
+inline constexpr strv LISTING_CODE_OFF = "\x1b\x02";
+
+// `rows` of a listing as the terminal gets them: its colour codes without
+// their marks; with `codes_only` the codes alone.
+str listing_text(strv rows, bool codes_only = false);
+
 struct CompletionResult;
 struct CompCandidate;
 
@@ -783,6 +793,10 @@ private:
   // No widget but completion and display-only ones ran since the list was
   // made (zsh's showinglist not reset by invalidatelist).
   bool                     mListValid    = false;
+  // zsh's fromcomp FC_INWORD: the last completion, run at the word's end,
+  // left the cursor inside the string it put in; the next one starts
+  // from that string's end, mLastEnd (zsh's lastend).
+  bool                     mInWord       = false;
   int                      mCursorRow    = 0;   // cursor row, from the prompt's first row
   int                      mCursorCol    = 0;
   int                      mEndRow       = 0;   // the buffer's last row, likewise
@@ -809,6 +823,7 @@ private:
   // Menu completion: each candidate's text and auto-removable suffix.
   vec<s::pair<str, opt<AutoSuffix>>> mMenu;
   s::size_t                mMenuIndex    = 0;
+  s::size_t                mLastEnd      = 0;   // see mInWord
   s::size_t                mMenuStart    = 0, mMenuEnd = 0;
   str                      mMenuSuffixKind;
   str                      mCompleteLine;           // buffer the last Tab saw

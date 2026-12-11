@@ -2201,10 +2201,16 @@ struct ListColors {
       if (in(c.group, group)) return wrap(c.col);
     return wrap("0");
   }
-  str wrap(strv col) const { return files[LC].front().col + str(col) + files[RC].front().col; }
+  str wrap(strv col) const {
+    return mark(files[LC].front().col + str(col) + files[RC].front().col);
+  }
   // zsh's zcoff.
   str off() const {
-    return not files[EC].empty() ? files[EC].front().col : code(NO, {});
+    return not files[EC].empty() ? mark(files[EC].front().col) : code(NO, {});
+  }
+  // A code as the listing carries it (editor.h).
+  static str mark(strv code) {
+    return str(LISTING_CODE_ON) + str(code) + str(LISTING_CODE_OFF);
   }
   // The colours for the match `text` (zsh's putmatchcol): a pattern's,
   // one for each character when it has more than one, else `no`.
@@ -2761,7 +2767,7 @@ void Editor::list_matches(const CompletionResult& r, strv mode) {
     // with the line on the screen): print it, and the prompt after.
     trash();
     str text;
-    for (char c : rows) text += c == '\n' ? str("\r\n") : str(1, c);
+    for (char c : listing_text(rows)) text += c == '\n' ? str("\r\n") : str(1, c);
     write_out(text + "\r\n");
     mListing.clear();
   } else {
@@ -2863,10 +2869,16 @@ bool Editor::do_complete(bool list_only, bool menu, bool reverse, const str& fn)
   }
   // BASH_AUTO_LIST: a completion that left the matches ambiguous makes
   // the next one only list them (zsh's completeword with lastambig 1).
-  if (not completing) mLastAmbig = 0;
+  if (not completing) {
+    mLastAmbig = 0;
+    mInWord    = false;
+  }
   bool bash_list = not list_only and mLastAmbig == 1 and mOpts.get(OPT_BASHAUTOLIST)
                and not menu and not mOpts.get(OPT_MENUCOMPLETE) and not mMenuActive;
   if (bash_list) list_only = true;
+  // Back to the end of what the last completion put in, when it moved
+  // the cursor into it from the word's end (zsh's before_complete).
+  if (s::exchange(mInWord, false)) mBuf.cursor = s::min(mLastEnd, mBuf.text.size());
   s::size_t cursor = mBuf.cursor;
   auto ctx = mZle.completion->build_context(mBuf.text, cursor);
   // Without COMPLETE_IN_WORD the whole word is completed, from its end;
@@ -3046,13 +3058,16 @@ bool Editor::apply_completion(CompletionResult& r, bool reverse) {
     mMenuEnd    = mBuf.cursor;
     mMenuActive = true;
     started_menu = true;
-  } else if (r.unambiguous != before and not r.keep_word) {
-    mBuf.replace(r.start, r.end - r.start, r.unambiguous);
+  } else if ((r.unambiguous != before or r.function) and not r.keep_word) {
+    // (The same text: the cursor still goes where the matches differ.)
+    bool atend = mBuf.cursor == r.end;
+    if (r.unambiguous != before) {
+      mBuf.replace(r.start, r.end - r.start, r.unambiguous);
+      inserted = true;
+    }
     mBuf.cursor = r.start + s::min(r.unambiguous_cursor, r.unambiguous.size());
-    inserted = true;
-  } else if (r.function and r.unambiguous == before and not r.keep_word) {
-    // The same text: the cursor still goes where the matches differ.
-    mBuf.cursor = r.start + s::min(r.unambiguous_cursor, r.unambiguous.size());
+    mLastEnd = r.start + r.unambiguous.size();
+    mInWord  = atend and mBuf.cursor != mLastEnd;
   }
 
   // Listing, as $compstate[list] says.
