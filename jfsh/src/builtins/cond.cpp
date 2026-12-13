@@ -103,17 +103,25 @@ static s::size_t subscript_comma(strv sub) {
   return strv::npos;
 }
 
+// zsh's mathevalarg's options.
+static MathOptions arg_options(ExecContext& ctx) {
+  MathOptions mo = math_options(ctx);
+  mo.arg = true;
+  return mo;
+}
+
 // A bound of a subscript, expanded, then arithmetic; none when it is no
 // expression: told (zsh's mathevalarg).
 static opt<s::int64_t> subscript_bound(Expander& ex, ExecContext& ctx, strv text) {
-  auto r = ex.scalar(text);
+  // (Expanded as a subscript is: quotes stay for the arithmetic.)
+  auto r = ex.subscript(text);
   str msg;
   if (not r) {
     msg = r.error().message;
   } else if (s::all_of(r->begin(), r->end(), [](char c) { return c == ' ' or c == '\t'; })) {
     msg = r->empty() ? "bad math expression: empty string"
                      : "bad math expression: operand expected at end of string";
-  } else if (auto v = math_eval(*r, ctx.params, math_options(ctx), &ctx.modules.math_funcs())) {
+  } else if (auto v = math_eval(*r, ctx.params, arg_options(ctx), &ctx.modules.math_funcs())) {
     return v->as_int();
   } else {
     msg = v.error().message;
@@ -208,13 +216,14 @@ static int array_slice_set(Executor& exec, ExecContext& ctx, strv name, strv sub
     // The index counted from 1, 0 or one past the end for none, as zsh's
     // getarg gives it (KSH_ARRAYS set aside meanwhile).
     ctx.opts.unset(OPT_KSH_ARRAYS);
-    auto r = ex.scalar("${" + str(name) + "[" + as_index + "]}");
+    auto r = ex.subscripted(name, as_index);
     ctx.opts.assign(OPT_KSH_ARRAYS, ksh);
     if (not r) {
       zwarn(r.error());
       return 2;
     }
-    s::int64_t idx = s::strtoll(r->c_str(), nullptr, 10);
+    s::int64_t idx = *r and not (*r)->empty() ? s::strtoll((*r)->front().c_str(), nullptr, 10)
+                                               : 0;
     // (i) and (I) end one past the start, which KSH_ARRAYS moves down one.
     if (kind == 'i' or kind == 'I') return status(n >= (ksh and idx > 0 ? idx : idx + 1));
     start = idx > 0 ? idx - 1 : idx;
@@ -346,27 +355,38 @@ int cond_unary(strv op, const str& arg, ExecContext& ctx,
           // A search: true when it finds anything (`${+…}` is always 1).
           if (auto all = ctx.executor ? hash_search_all(sub) : s::nullopt) {
             Expander ex{*ctx.executor, ctx};
-            auto r = ex.scalar("\"${#${(@)" + base + "[" + *all + "]}}\"");
+            auto r = ex.subscripted(base, *all);
             if (not r) {
               zwarn(r.error());
               ctx.aborting = ctx.abort_line = true;
               return 1;
             }
-            return status(*r != "0");
+            return status(*r and not (*r)->empty());
           }
         }
       }
       if ((digits or arg.find('[') != str::npos) and ctx.executor) {
         Expander ex{*ctx.executor, ctx};
-        // (${x+1}: `${+…}` takes no special's name, `${+*[1]}`.)
-        auto r = ex.scalar("${" + arg + "+1}");
-        if (not r) {
+        // The subscript as it is, not text made of it (a `}` or `"` in a
+        // pattern); the subscript runs to the end, as checked above.
+        Result<bool> set = false;
+        if (auto open = arg.find('['); open != str::npos) {
+          auto r = ex.subscripted(strv(arg).substr(0, open),
+                                  strv(arg).substr(open + 1, arg.size() - open - 2));
+          if (r) set = r->has_value();
+          else   set = s::unexpected(r.error());
+        } else {
+          auto r = ex.scalar("${" + arg + "+1}");
+          if (r) set = *r == "1";
+          else   set = s::unexpected(r.error());
+        }
+        if (not set) {
           // A bad subscript ($@'s math): told, and the line ends, status 1.
-          zwarn(r.error());
+          zwarn(set.error());
           ctx.aborting = ctx.abort_line = true;
           return 1;
         }
-        return status(*r == "1");
+        return status(*set);
       }
       // The specials are set; zsh's issetvar finds no $@ alone.
       if (arg.size() == 1 and strv("#?0$-!*").find(arg[0]) != strv::npos) return 0;
@@ -374,13 +394,9 @@ int cond_unary(strv op, const str& arg, ExecContext& ctx,
       return status(p and p->get().is_set());
     }
     case 't': {
-      // The descriptor is an arithmetic expression.
-      auto fd = math_eval(arg, ctx.params, math_options(ctx), &ctx.modules.math_funcs());
-      if (not fd) {
-        zwarn(fd.error());
-        return 2;
-      }
-      s::int64_t n = fd->as_int();
+      // The descriptor is an arithmetic expression (zsh's mathevali: a
+      // bad one ends the line, the value read before it still tested).
+      s::int64_t n = math_eval_told(arg, ctx);
       return status(n >= 0 and n <= INT32_MAX and ::isatty(static_cast<int>(n)));
     }
     case 'r': case 'w': case 'x': case 'h': case 'L':

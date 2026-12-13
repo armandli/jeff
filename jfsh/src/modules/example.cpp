@@ -72,8 +72,7 @@ int builtin_example(vec<str>& args, ExampleState& st) {
 // [[ -len str [n] ]]: str is n characters long, or empty.
 int cond_p_len(const vec<str>& a, ExecContext& ctx) {
   if (a.size() > 1) {
-    auto v = math_eval(a[1], ctx.params, math_options(ctx), &ctx.modules.math_funcs());
-    s::int64_t n = v ? v->as_int() : 0;
+    s::int64_t n = math_eval_told(a[1], ctx);
     return static_cast<s::int64_t>(a[0].size()) == n ? 0 : 1;
   }
   return a[0].empty() ? 0 : 1;

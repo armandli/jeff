@@ -282,6 +282,7 @@ void init_shell_params(ExecContext& ctx) {
   }
   exported("PWD", pwd);
   exported("OLDPWD", pwd);
+  ctx.oldpwd = pwd;
   // Mail is new when written after the shell started.
   ctx.loop.last_mailcheck = s::time(nullptr);
   if (auto m = params.lookup("MAILCHECK"); not m or not m->get().is_set())

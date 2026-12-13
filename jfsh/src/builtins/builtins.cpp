@@ -139,20 +139,21 @@ static int loop_control(vec<str>& args, ExecContext& ctx,
   };
   s::int64_t n = 1;
   if (args.size() > 1) {
-    auto v = arith_eval(args[1], ctx.params, math_options(ctx),
-                        &ctx.modules.math_funcs());
-    if (not v) {
-      zwarn(v.error());
+    // A bad N is told and ends the line, but zsh's bin_break goes on with
+    // the value read before text left over (`break '1 @'` breaks, status
+    // 0); one not positive then is no second message.
+    bool bad = ctx.aborting;
+    s::int64_t v = math_eval_told(args[1], ctx);
+    bad = ctx.aborting and not bad;
+    if (v < 1) {
+      if (not bad) zwarnnamf(name, "argument is not positive: %" PRId64, v);
       return fail();
     }
-    if (*v < 1) {
-      zwarnnamf(name, "argument is not positive: %" PRId64, *v);
-      return fail();
-    }
-    n = s::min<s::int64_t>(*v, ctx.loop_depth);
+    n = s::min<s::int64_t>(v, ctx.loop_depth);
   }
   if (ctx.loop_depth == 0) {
-    zwarnnamf(name, "not in while, until, select, or repeat loop");
+    // (zsh's zerrnam: nothing more after an error.)
+    if (not ctx.aborting) zwarnnamf(name, "not in while, until, select, or repeat loop");
     return fail();
   }
   ctx.break_level = static_cast<int>(s::min<s::int64_t>(n, ctx.loop_depth));
@@ -178,8 +179,10 @@ int builtin_dash(vec<str>& args, ExecContext& ctx)   { return run_words(args, ct
 
 
 // `let expr…`: evaluates each expression; the status is 0 when the last
-// one is non-zero, 1 when it is zero.  As in zsh an error is not fatal: it
-// ends the evaluation with the value 0, and the message has no `let:`.
+// one is non-zero, 1 when it is zero.  As in zsh an error is not fatal,
+// and the message has no `let:`: the expressions after it are 0 (zsh's
+// errflag stops them), and the one with it the value read before text
+// left over (`let '1 @'` is 0, as zsh's matheval), else 0.
 int builtin_let(vec<str>& args, ExecContext& ctx) {
   if (args.size() < 2) return builtin_error(args[0], "not enough arguments");
   MathNum last;
@@ -191,7 +194,7 @@ int builtin_let(vec<str>& args, ExecContext& ctx) {
     if (ctx.take_lookup_error()) return 1;
     if (not v) {
       zwarn(v.error());
-      return 1;
+      return i + 1 == args.size() and last_math_value().truthy() ? 0 : 1;
     }
     last = *v;
   }

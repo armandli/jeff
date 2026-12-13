@@ -305,7 +305,9 @@ int Executor::exec_parsed(const CompiledProgram& prog, bool exiting) {
   // A -c string that an error or an interrupt ended (not `${x?}`) leaves
   // zsh's errflag set, and dotrapargs then runs no EXIT trap.  (A script's
   // loop clears it first.)
-  if (mStringDepth == 1 and mCtx.aborting and not mCtx.hard_error
+  // An `exit` or `return` that told an error of its count (zsh's zexit
+  // from bin_break) still runs it.
+  if (mStringDepth == 1 and mCtx.aborting and not mCtx.hard_error and not mCtx.exiting
       and not mCtx.opts.interactive())
     mExitTrapRan = true;
   return end_string(rc);
@@ -1534,6 +1536,13 @@ bool Executor::trap_returned_in_words() noexcept {
 }
 
 bool Executor::loop_done() noexcept {
+  if (mCtx.aborting and mCtx.break_level > 0 and not mCtx.exiting and not mCtx.returning) {
+    // zsh's `breaks--`, then a `continue` that leaves no level falls to
+    // the error (status 1).
+    mBrokeOnError = --mCtx.break_level > 0 or not mCtx.continuing;
+    if (mCtx.break_level == 0) mCtx.continuing = false;
+    return true;
+  }
   if (mCtx.exiting or mCtx.returning or mCtx.aborting) return true;
   if (mCtx.break_level == 0) return false;
   if (--mCtx.break_level > 0 or not mCtx.continuing) return true;
@@ -1676,9 +1685,10 @@ int Executor::exec_sublist(ExecState& es, ExecFlags flags) {
     es.pc = end;
     if (mCtx.signals.has_pending()) handle_signals();
     if (mCtx.aborting and mCtx.trap_status >= 0) rc = mCtx.last_exit;   // as above
-    // The next pipeline of a && / || chain with a failed autoload pending:
-    // zsh's execcmd_exec for it makes a 0 status 1, and the line ends.
-    if (type != WC_SUBLIST_END and mCtx.lookup_failing()
+    // The next pipeline of a && / || chain with an error pending (a failed
+    // autoload, `[[ 1 -eq '1 @' ]]`'s math): zsh's execcmd_exec for it
+    // makes a 0 status 1, and the line ends.
+    if (type != WC_SUBLIST_END and (mCtx.lookup_failing() or line_error())
         and ((type == WC_SUBLIST_AND) == (rc == 0)))
       return mCtx.last_exit = rc ? rc : 1;
     if (interrupted()) return rc;
@@ -2373,11 +2383,20 @@ int Executor::exec_compound(ExecState& es, ExecFlags flags, bool simple) {
   switch (wc_code(head)) {
     case WC_IF:       return exec_if(es, head, exiting);
     case WC_WHILE:    return exec_while(es, head);
-    case WC_FOR:      return loop_status(exec_for(es, head, exiting));
-    case WC_FOR_COND: return loop_status(exec_for_cond(es, head));
+    case WC_FOR: {
+      int rc = exec_for(es, head, exiting);
+      return loop_status(rc, take_broke_on_error());
+    }
+    case WC_FOR_COND: {
+      int rc = exec_for_cond(es, head);
+      return loop_status(rc, take_broke_on_error());
+    }
     case WC_CASE:     return exec_case(es, head, exiting);
     case WC_SELECT:   return exec_select(es, head);
-    case WC_REPEAT:   return loop_status(exec_repeat(es, head));
+    case WC_REPEAT: {
+      int rc = exec_repeat(es, head);
+      return loop_status(rc, take_broke_on_error());
+    }
     case WC_SUBSH:    return exec_subsh(es, head, flags);
     case WC_FUNCDEF:  return exec_funcdef(es, head);
     case WC_COND: {
@@ -2533,17 +2552,25 @@ int Executor::exec_while(ExecState& es, WordCode head) {
     // status says stop, leaves the last body's status (0 on the first
     // pass); when it says go on, the body the error skips ends with 1.
     if (mCtx.aborting and not mCtx.interrupt) {
+      // A `break` that came with the error leaves with the status as it
+      // is (zsh's execwhile looks at breaks first).
+      if (mCtx.trap_status < 0 and mCtx.break_level > 0 and loop_done()
+          and take_broke_on_error())
+        break;
       rc = mCtx.trap_status >= 0 ? mCtx.last_exit : ((status == 0) == until) ? rc : 1;
       break;
     }
     if (interrupted()) {
-      if (loop_done()) break;
+      bool done = loop_done();
+      (void)take_broke_on_error();
+      if (done) break;
       continue;
     }
     if ((status == 0) == until) break;
     rc = exec_list(es, EF_NONE);
-    rc = loop_status(rc);
-    if (loop_done()) break;
+    bool done = loop_done();
+    rc = loop_status(rc, take_broke_on_error());
+    if (done) break;
   }
   --mCtx.loop_depth;
   es.pc = end;
@@ -2999,7 +3026,10 @@ int Executor::exec_select(ExecState& es, WordCode head) {
     if (not assign_var(names[0], s::move(choice), true) or returned) break;
     es.pc = body;
     rc = exec_list(es, EF_NONE);
-    if (loop_done()) break;
+    // (The status is the body's even after an error.)
+    bool done = loop_done();
+    (void)take_broke_on_error();
+    if (done) break;
   }
   --mCtx.loop_depth;
   es.pc = end;
@@ -3412,8 +3442,10 @@ int Executor::exec_cond_leaf(ExecState& es, WordCode head) {
   strv rhs_word = es.fetch_str();
   if (cond_is_numeric(op)) {
     // The operands are words, expanded and then evaluated.  As in zsh, an
-    // error ends the command line, the failed side counting as 0 in the
-    // comparison that gives the status.
+    // error ends the command line, the failed side counting as the value
+    // read before text left over (`1@` is 1, zsh's matheval), else 0, and
+    // the right side after a failed left one as 0, in the comparison that
+    // gives the status.
     strv words[2] = {lhs_word, rhs_word};
     str  texts[2];
     for (int k = 0; k < 2; ++k) {
@@ -3430,6 +3462,7 @@ int Executor::exec_cond_leaf(ExecState& es, WordCode head) {
         continue;
       }
       zwarn(v.error());
+      side[k] = last_math_value();
       mCtx.aborting = mCtx.abort_line = true;
       break;
     }
@@ -5368,6 +5401,17 @@ static Result<void> assign_element(ExecContext& ctx, const Assignment& a) {
       s::size_t k = top_comma(f.rest);
       strv pattern = f.rest.substr(0, k), hi_text = f.rest.substr(k + 1);
       SubscriptSearch q{f.kind, f.exact, 1, s::nullopt};
+      // Its (n:N:) and (b:N:), read with the flags (zsh's getarg).
+      if (not f.nth_expr.empty()) {
+        auto nth = eval(f.nth_expr);
+        if (not nth) return s::unexpected(nth.error());
+        q.nth = nth->as_int();
+      }
+      if (not f.begin_expr.empty()) {
+        auto beg = eval(f.begin_expr);
+        if (not beg) return s::unexpected(beg.error());
+        q.begin = beg->as_int();
+      }
       bool mb = ctx.opts.multibyte();
       auto pat = CompiledPattern::compile(pattern, false, ctx.opts.extended_glob(), mb);
       s::int64_t found = subscript_search(q, nullptr, p->get().scalar(), pattern, pat, mb);
@@ -5409,6 +5453,9 @@ static Result<void> assign_element(ExecContext& ctx, const Assignment& a) {
   MathOptions mo = math_options(ctx);
   mo.arg = true;
   auto math = [&](strv text) -> Result<s::int64_t> {
+    // An index is an expression (zsh's mathevalarg): none is an error.
+    if (text.empty())
+      return s::unexpected(ShellError{ErrorKind::ExecError, "bad math expression: empty string"});
     auto n = math_eval(text, ctx.params, mo, &ctx.modules.math_funcs());
     if (not n) return s::unexpected(n.error());
     return n->as_int();

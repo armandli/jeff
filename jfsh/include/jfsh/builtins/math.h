@@ -123,6 +123,11 @@ Result<MathNum>    math_eval (strv expr, ParamTable& params, const MathOptions& 
 // zsh's lastmathval: the value of the last expression evaluated, which a
 // `functions -M` function returns.
 MathNum last_math_value() noexcept;
+// zsh's mathevali where its caller goes on after an error: the error is
+// told (once: zsh's errflag silences later ones, which are 0) and the line
+// ends; the value is the one read before text left over (`5 @` is 5),
+// else 0.
+s::int64_t math_eval_told(strv expr, ExecContext& ctx);
 // math_eval converted to an integer, for counts, indexes and `typeset -i`.
 Result<s::int64_t> arith_eval(strv expr, ParamTable& params, const MathOptions& opts = {},
                               const MathFuncRegistry* funcs = nullptr);

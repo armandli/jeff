@@ -20,6 +20,7 @@
 //
 // Process substitution `<(…)` `>(…)` `=(…)` is left to the executor.
 
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -120,6 +121,13 @@ struct Expander {
   // zsh's getarg reads it: quotes are ordinary characters, a backslash
   // quotes only `$ \ ` [ ] ( ) { }`.
   Result<str> subscript(strv text);
+  // `${name[sub]}`'s value with `sub` as written (its flags, quotes and
+  // expansions read as a subscript is, zsh's getindex), as [[ -v ]] reads
+  // it: none when it is not set, else its words (a scalar's one).
+  Result<opt<vec<str>>> subscripted(strv name, strv sub);
+  // An index's arithmetic error held while the subscript before an
+  // assignment is read (the scanner's zero_math), to be told after it.
+  uptr<ShellError>& held_index_error() noexcept { return mHeldIndexError; }
 
   // A pattern for `case`, `[[ = ]]` and ${x#pat}: expansions done, and
   // characters that were quoted come back backslash-escaped.  For the
@@ -191,6 +199,7 @@ private:
   opt<bool>    mTypesetWords;   // see typeset_words
   opt<int>     mCshList;   // see csh_list_begin
   opt<vec<str>> mGlobAssign;   // see glob_assign
+  uptr<ShellError> mHeldIndexError;   // see held_index_error (rare: not inline)
 };
 
 // zsh's getnameddir: the directory `~name` stands for, from the named
