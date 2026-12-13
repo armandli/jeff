@@ -208,6 +208,10 @@ private:
 // shell).  None when there is none.
 opt<str> named_dir(const str& name, ExecContext& ctx);
 
+// zsh's xsymlink: absolute `path` with its links resolved (the longest
+// leading part realpath() resolves, then the rest as it is).
+str real_path(str path);
+
 // Whether `name` is one of zsh's special parameters (some of which jfsh
 // keeps as plain ones, or answers in the expander: $IFS, $status, $argv).
 bool zsh_special(strv name) noexcept;

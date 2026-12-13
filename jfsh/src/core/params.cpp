@@ -1,8 +1,10 @@
 #include <cassert>
 #include <cctype>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <unistd.h>
 
 #include <algorithm>
 #include <exception>
@@ -1637,6 +1639,11 @@ str param_type_text(const Param& p) {
 
 bool ParamTable::all_export() const noexcept {
   return opts and opts->get(OPT_ALLEXPORT);
+}
+
+void ParamTable::read_pwd() const {
+  char buf[PATH_MAX];
+  mPwd = ::getcwd(buf, sizeof buf) ? str(buf) : str(".");
 }
 
 bool ParamTable::tracks_named_dir(const Param& p) const noexcept {

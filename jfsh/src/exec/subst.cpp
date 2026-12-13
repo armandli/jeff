@@ -7949,6 +7949,8 @@ bool zsh_special_unset_at_start(strv name) noexcept {
   return s::find(s::begin(NAMES), s::end(NAMES), name) != s::end(NAMES);
 }
 
+str real_path(str path) { return Scan::chrealpath(s::move(path), 'P'); }
+
 opt<str> named_dir(const str& name, ExecContext& ctx) {
   auto& named = ctx.params.named_dirs();
   if (auto dir = named.dir(name)) return dir;
@@ -7987,8 +7989,11 @@ s::size_t tilde_end(const Field& f, s::size_t p, bool colon) {
   if (p + 2 < f.text.size() and f.text[p + 1] == '[' and f.unlit(p + 1))
     for (s::size_t k = p + 2; k < f.text.size(); ++k)
       if (f.text[k] == ']' and f.unlit(k)) return k + 1;
+  // (An unquoted `(` ends it too, a glob qualifier's: zsh's isend.)
   s::size_t end = p + 1;
-  while (end < f.text.size() and f.text[end] != '/' and not (colon and f.text[end] == ':')) ++end;
+  while (end < f.text.size() and f.text[end] != '/' and not (colon and f.text[end] == ':')
+         and not (f.text[end] == '(' and f.unlit(end)))
+    ++end;
   return end;
 }
 
@@ -8006,22 +8011,26 @@ Result<void> tilde_at(Field& f, s::size_t p, s::size_t end, ExecContext& ctx) {
   if (name.empty()) {
     dir = param("HOME").value_or("");   // zsh: empty when HOME is unset
   } else if (name == "+") {
-    dir = param("PWD");
+    // The shell's own directories (zsh's pwd and oldpwd), not $PWD and
+    // $OLDPWD.
+    dir = ctx.params.pwd();
   } else if (name == "-") {
-    // zsh's own record of the previous directory (the one the shell
-    // started in before any cd), not $OLDPWD.
-    dir = ctx.oldpwd.empty() ? param("PWD") : opt<str>(ctx.oldpwd);
+    dir = ctx.oldpwd.empty() ? ctx.params.pwd() : ctx.oldpwd;
   } else if (auto digits = strv(name).substr(name[0] == '+' or name[0] == '-' ? 1 : 0);
-             not digits.empty() and s::all_of(digits.begin(), digits.end(), [](char d) {
+             not digits.empty() and (digits.size() < name.size() or name.size() < 3)
+             and s::all_of(digits.begin(), digits.end(), [](char d) {
                return s::isdigit(static_cast<unsigned char>(d)); })) {
-    // ~N, ~+N, ~-N: entries of the directory stack, $PWD being entry 0.
-    vec<str> stack;
-    if (auto pwd = param("PWD")) stack.push_back(*pwd);
-    stack.insert(stack.end(), ctx.dirstack.begin(), ctx.dirstack.end());
+    // ~N (up to two digits), ~+N, ~-N: entries of the directory stack, the
+    // shell's directory being entry 0, ~-N counting from the end
+    // (PUSHD_MINUS swaps + and -), as zsh's dstackent.
     s::size_t n = s::strtoul(str(digits).c_str(), nullptr, 10);
-    if (n >= stack.size())
+    s::size_t size = ctx.dirstack.size() + 1;
+    if (n >= size) {
+      if (not ctx.opts.nomatch()) return {};
       return s::unexpected(subst_error("not enough directory stack entries."));
-    dir = name[0] == '-' ? stack[stack.size() - 1 - n] : stack[n];
+    }
+    if (name[0] == (ctx.opts.get(OPT_PUSHDMINUS) ? '+' : '-')) n = size - 1 - n;
+    dir = n == 0 ? ctx.params.pwd() : ctx.dirstack[n - 1];
   } else if (name.size() >= 2 and name[0] == '[' and name.back() == ']' and f.unlit(p + 1)
              and f.unlit(end - 1)) {
     // `~[name]`: zsh_directory_name's `n` (its first word).

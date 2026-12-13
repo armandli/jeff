@@ -45,23 +45,23 @@ TEST(Prompt, B35UnknownEscapesExpandToNothing) {
 TEST(Prompt, B34DirectoriesWithNumericArguments) {
   Shell sh;
   sh.params.set_scalar("HOME", "/Users/nobody");
-  sh.params.set_scalar("PWD", "/usr/local/bin");
+  sh.params.set_pwd("/usr/local/bin");
   EXPECT_EQ(P(sh, "%1~|%2~|%-1~|%2d|%-2/|%c|%C|%.|%3c"),
             "bin|local/bin|/usr|local/bin|/usr/local|bin|bin|bin|/usr/local/bin");
   sh.params.set_scalar("HOME", "/usr");
   EXPECT_EQ(P(sh, "%~|%1~|%2~|%3~"), "~/local/bin|bin|local/bin|~/local/bin");
-  sh.params.set_scalar("PWD", "/usr");
+  sh.params.set_pwd("/usr");
   EXPECT_EQ(P(sh, "%~|%1~|%-1~|%/"), "~|~|~|/usr");
-  sh.params.set_scalar("PWD", "/");
+  sh.params.set_pwd("/");
   EXPECT_EQ(P(sh, "%~|%1~|%-1~|%/|%c"), "/|/|/|/|/");
 }
 
 TEST(Prompt, B36TildeOnlyAtAComponentBoundary) {
   Shell sh;
   sh.params.set_scalar("HOME", "/Users/a");
-  sh.params.set_scalar("PWD", "/Users/ab");
+  sh.params.set_pwd("/Users/ab");
   EXPECT_EQ(P(sh, "%~"), "/Users/ab");
-  sh.params.set_scalar("PWD", "/Users/a/x");
+  sh.params.set_pwd("/Users/a/x");
   EXPECT_EQ(P(sh, "%~"), "~/x");
 }
 
@@ -85,7 +85,7 @@ TEST(Prompt, Conditionals) {
 TEST(Prompt, Truncation) {
   Shell sh;
   sh.params.set_scalar("HOME", "/Users/nobody");
-  sh.params.set_scalar("PWD", "/usr/local/bin");
+  sh.params.set_pwd("/usr/local/bin");
   EXPECT_EQ(P(sh, "%5<..<abcdefghij|%5>..>abcdefghij|%5<<abcdefghij%<<xyz|%10<…<%~"),
             "..ij|abc..fghijxyz|…local/bin");
   EXPECT_EQ(P(sh, "%3>>abcdef%>>|end"), "abc|end");

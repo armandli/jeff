@@ -215,9 +215,7 @@ int builtin_jobs(vec<str>& args, ExecContext& ctx) {
     s::printf("%s\n", table.format(j, long_fmt, pgid).c_str());
     // -d: where it was started (zsh's printjob with lng & 4).
     if (dirs) {
-      auto pwd = ctx.params.lookup("PWD");
-      str dir = not j.pwd.empty() ? j.pwd : pwd and pwd->get().is_set() ? pwd->get().scalar()
-                                                                       : str{};
+      const str& dir = not j.pwd.empty() ? j.pwd : ctx.params.pwd();
       s::printf("(pwd : %s)\n", tilde_abbrev(ctx.params, dir).c_str());
     }
     s::fflush(stdout);

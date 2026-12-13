@@ -503,9 +503,8 @@ void register_parameter_module(ModuleManager& mm) {
         {}, {}, {},
       };
     };
-    hash_special(ctx, out, "jobdirs", READONLY, job_handlers([c](const Job&) {
-      auto p = c->params.lookup("PWD");
-      return p ? p->get().scalar() : str{};
+    hash_special(ctx, out, "jobdirs", READONLY, job_handlers([c](const Job& j) {
+      return j.pwd.empty() ? c->params.pwd() : j.pwd;
     }));
     hash_special(ctx, out, "jobstates", READONLY,
                  job_handlers([c](const Job& j) { return job_state(*c, j); }));
