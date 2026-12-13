@@ -184,20 +184,29 @@ struct JobTable {
     mHeld.clear();
     mExpected.clear();
     mSubshell = mOwnWaited = false;
+    mMarking  = true;
   }
   // A forked subshell's table, as zsh's clearjobtab leaves it: no jobs,
   // job 1 taken by the subshell itself (its own jobs count from 2), the
   // current and previous job numbers as they were, and a job started in
-  // the background marking nothing (spawnjob in a subshell).
-  void enter_subshell() noexcept {
+  // the background marking nothing (spawnjob in a subshell), but in one
+  // the shell became as its last command (`fake`: zsh's ESUB_FAKE leaves
+  // subsh unset).  `pwd`: where it starts (own_pwd).
+  void enter_subshell(str pwd, bool fake) noexcept {
     mTable.clear();
     mRemembered.clear();
     mChildEvents = 0;
     mHeld.clear();
     mExpected.clear();
+    mOwnPwd    = s::move(pwd);
     mSubshell  = true;
     mOwnWaited = false;
+    mMarking   = fake and mMarking;   // (subsh stays set in a subshell)
   }
+  // The directory of the subshell's own job for `jobs -d`: where the
+  // subshell started (zsh gives it the directory a first `cd` leaves,
+  // setjobpwd, and shows the shell's until then: the same one).
+  const str& own_pwd() const noexcept { return mOwnPwd; }
   // A copy of the table shows a job a forked shell goes on after as zsh's
   // oldjobtab has it: that shell's job, the stages of the pipeline it ran
   // in and the shell, stopped, with the whole command's text.
@@ -334,8 +343,10 @@ private:
   int      mPrevious = 0;
   int      mChildEvents = 0;   // see take_child_events
   s::uint32_t mSerials = 0;    // the last Job::serial given
+  str      mOwnPwd;            // see own_pwd
   bool     mSubshell = false;  // see enter_subshell
   bool     mOwnWaited = false; // see own_slot
+  bool     mMarking  = true;   // spawned moves the marks (not in a subshell)
 };
 
 extern JobTable Jobs;

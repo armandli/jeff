@@ -67,10 +67,10 @@ void for_each_named(const char* name, vec<str> specs, ExecContext& ctx, int& rc,
   }
 }
 
-// `%1` (or `1`) naming a subshell's own job 1 (JobTable::own_slot).
+// `%1` naming a subshell's own job 1 (JobTable::own_slot); a bare `1` is
+// no job spec (zsh's getjob), and to wait and kill a pid.
 bool names_own_slot(const ExecContext& ctx, strv spec) {
-  if (spec.starts_with('%')) spec.remove_prefix(1);
-  return spec == "1" and ctx.jobs.own_slot(1);
+  return spec == "%1" and ctx.jobs.own_slot(1);
 }
 
 }  // namespace
@@ -222,14 +222,25 @@ int builtin_jobs(vec<str>& args, ExecContext& ctx) {
     j.flags &= ~(JOB_CHANGED | JOB_BGSUPER);
     if (j.is_done() and not parents) ctx.jobs.remove(id);
   };
+  // The subshell's own job (zsh's clearjobtab's) has no line, but -d
+  // shows its directory (zsh's printjob of a job without processes).
+  auto list_own = [&] {
+    if (dirs and (running or not stopped))
+      s::printf("(pwd : %s)\n", tilde_abbrev(ctx.params, ctx.jobs.own_pwd()).c_str());
+  };
   if (i < args.size()) {
     vec<str> specs{args.begin() + static_cast<s::ptrdiff_t>(i), args.end()};
-    // (The subshell's own job, where specs name its jobs: nothing listed.)
+    // (The subshell's own job, where specs name its jobs.)
     if (ctx.opts.monitor() or not ctx.jobs_copied)
-      s::erase_if(specs, [&](const str& spec) { return names_own_slot(ctx, spec); });
+      s::erase_if(specs, [&](const str& spec) {
+        if (not names_own_slot(ctx, spec)) return false;
+        list_own();
+        return true;
+      });
     if (specs.empty()) return 0;
     for_each_named("jobs", s::move(specs), ctx, rc, list, &named);
   } else {
+    if (not parents and ctx.jobs.own_slot(1)) list_own();
     for (int id : table.ids()) {
       const Job& j = table.get(id)->get();
       if (j.is_async() or j.is_stopped()) list(id);
@@ -353,6 +364,9 @@ int wait_job(ExecContext& ctx, int jid) {
 static int wait_for(vec<str>& args, ExecContext& ctx) {
   if (args.size() > 1 and args[1] == "--") args.erase(args.begin() + 1);
   if (args.size() <= 1) {
+    // The subshell's own job 1 first, which has nothing to wait for (zsh's
+    // zwaitjob deletes it).
+    if (ctx.jobs.own_slot(1)) ctx.jobs.own_slot_waited();
     for (int id : ctx.jobs.ids()) {
       auto found = ctx.jobs.get(id);
       if (not found or not found->get().is_async()) continue;

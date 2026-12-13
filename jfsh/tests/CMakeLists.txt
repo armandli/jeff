@@ -61,6 +61,7 @@ add_executable(jfsh_tests
   prefix_assign_m20t_test.cpp
   subscript_errors_m20u_test.cpp
   dirs_m20v_test.cpp
+  small_leftovers_m20w_test.cpp
   signals_test.cpp
   startup_test.cpp
   subst_m13_test.cpp

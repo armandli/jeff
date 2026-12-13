@@ -139,9 +139,9 @@ static str pad9(str s) {
 
 int JobTable::find_free_slot() noexcept {
   // Slot 0 is permanently reserved so job ids start at 1; in a subshell 1
-  // is the subshell's own.
+  // is the subshell's own until a `wait` deletes it.
   // A slot a running pipeline holds (reserve) is taken too.
-  int first = mSubshell ? 2 : 1;
+  int first = mSubshell and not mOwnWaited ? 2 : 1;
   int i = first;
   for (; i < static_cast<int>(mTable.size()); ++i)
     if (mTable[static_cast<s::size_t>(i)].job_id == 0 and not holds(i)) return i;
@@ -300,7 +300,7 @@ void JobTable::free_sub_slot(int slot) noexcept {
 void JobTable::spawned(int id) noexcept {
   // zsh's spawnjob: a background job becomes the current one unless that
   // is stopped, else the previous one unless that is; not in a subshell.
-  if (mSubshell) return;
+  if (not mMarking) return;
   auto stopped = [&](int k) { return live(k) and mTable[static_cast<s::size_t>(k)].is_stopped(); };
   if (not stopped(mCurrent)) {
     mCurrent  = id;
@@ -504,7 +504,10 @@ Result<int> JobTable::find(strv spec) const {
     return s::unexpected(ShellError{ErrorKind::ExecError, s::move(msg)});
   };
   strv s = spec;
-  if (s.starts_with('%')) s.remove_prefix(1);
+  // Without a `%` it is a command's name (zsh's getjob): `jobs 1` looks
+  // for a job `1 …`.
+  bool name = not s.starts_with('%');
+  if (not name) s.remove_prefix(1);
   auto shown = [&](int k) {
     return live(k) and not (mTable[static_cast<s::size_t>(k)].flags & JOB_SUBSLOT);
   };
@@ -517,9 +520,10 @@ Result<int> JobTable::find(strv spec) const {
     if (not shown(k) and not own_slot(k)) return fail(str(spec) + ": no such job");
     return k;
   };
-  if (s.empty() or s == "%" or s == "+") return named(mCurrent, "no current job");
-  if (s == "-") return named(mPrevious, "no previous job");
-  if (s::all_of(s.begin(), s.end(),
+  if (not name and (s.empty() or s == "%" or s == "+"))
+    return named(mCurrent, "no current job");
+  if (not name and s == "-") return named(mPrevious, "no previous job");
+  if (not name and s::all_of(s.begin(), s.end(),
                 [](char c) { return s::isdigit(static_cast<unsigned char>(c)); })) {
     int n = 0;
     for (char c : s) {
@@ -532,7 +536,7 @@ Result<int> JobTable::find(strv spec) const {
       return fail(str(spec) + ": no such job");
     return n;
   }
-  bool anywhere = s.starts_with('?');
+  bool anywhere = not name and s.starts_with('?');
   strv needle = anywhere ? s.substr(1) : s;
   for (auto it = mTable.rbegin(); it != mTable.rend(); ++it) {
     if (not it->job_id or not (it->is_async() or it->is_stopped())) continue;

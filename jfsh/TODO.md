@@ -11025,10 +11025,8 @@ in `tests/small_classes_m20o_test.cpp`.
     prompt shows `> `.  zsh pushes it in 38 places of its lexer and
     parser; jfsh's is_incomplete would have to give that stack for the
     point where the input ends.
-- From 20n's approving review, as on main:
-  - job numbers inside a backgrounded `( … )`/`{ … }` are one too high,
-    and `wait %%` in a subshell fails (`( sleep 0.1 & jobs; … ) & wait`
-    gives zsh `[2]`, jfsh `[3]`);
+- From 20n's approving review, as on main (job numbers in a backgrounded
+  `( … )`/`{ … }` and `wait %%` in a subshell: done in 20w):
   - `;#` or a here-document holding `)` in a nested `$((` that is
     commands runs mis-split text where zsh gives a parse error;
   - parsing scripts dense with `$((` costs about 25% more than main
@@ -11735,7 +11733,138 @@ themselves, as after 20u (jfsh's whole suite 2345 tests, 14 new).  Tests
   LostCurrentDirectory; Prompt.* and
   Subst.TildeExpansion now set the shell's directory, not $PWD)
 
-**Left after 20v**
+**Phase 20w — done** (branch `jfsh-m20w-small-leftovers`): a second sweep
+of small differences from the Left lists (20s was the first).  zsh's
+Test/ suite: 2055 of 2110 passing, 43 listed, 12 skipping themselves, as
+after 20v (jfsh's whole suite 2355 tests, 10 new).  Tests
+`SmallLeftoversM20w.*` in `tests/small_leftovers_m20w_test.cpp`.
+- `case` after an error (20s's Left), as zsh's execcase under errflag: a
+  bad pattern or an error in a pattern's (or the word's) expansion no
+  longer ends the case.  The arm's later alternatives and the later arms
+  are traced and tried as written (`trace_written`, zsh's
+  quote_tokenized_output of the lexer's text: `"a\ b"`, `\\*`,
+  `$(echo\ hi)`, `$(\(1+2\))`), what a failed substitution left of its
+  word being the text before it (`errored_text`: `x${x:y:z}y` is `x`, a
+  group `b|x`; `~nouser` and `=nope|b` whole); nothing is expanded, and an
+  arm matches only as plain text (`errored_match`: zsh's patmatch stops
+  under errflag, a pure string compares), its body not run.  The status
+  is then 0 unless an arm matched, which leaves it as it was, but for an
+  empty body, 0 (zsh's execlist of an empty list); main made it 0 always
+  (`false; case a in ([) ;; (a) print;; esac` is 1 interactively), and
+  `${x?}` there 1 (zsh: 0).
+- A case pattern `(\<tab>)` (20s's Left): zsh's par_case drops the blanks
+  before a `(…)`'s `|` and `)` quoted or not, so the `\` left quotes
+  nothing and the alternative matches the empty string; jfsh's parser
+  already left the `\` (and `functions` prints it, as zsh does), the
+  expansion now drops it.  `\<space>` the same; `\<newline>` is a line
+  continuation, as before; without the parentheses (`x\ )`) nothing
+  changes, as in zsh.
+- AUTO_CD (20v's Left), zsh's execcmd and cancd/cancd2: in a shell reading
+  commands from standard input, a word alone without redirections that is
+  no function, builtin or command (a hashed one that can't be run is
+  dropped first; `..` and words with a `/` aren't looked up) but a
+  searchable directory, logically from the shell's directory (fixdir),
+  else through $cdpath (not for `./x`, `../x`), else CDABLE_VARS, runs
+  `cd -- dir` (traced so), printing where it went for $cdpath and
+  CDABLE_VARS (zsh's doprintdir -1: ExecContext::autocd_prints, which
+  that cd alone reads; builtins/dirs.cpp's cd_able_vars is now shared); a
+  relative word that can be run is not a directory to it.  The builtin
+  runs, not a function named cd (zsh's builtintab lookup), and with cd
+  disabled the command `cd` is looked for; $_ stays the word typed.
+  After `command`, `noglob`, `-` and `exec` too; not after `builtin`, nor
+  in a -c string (round 1's review: a cd function ran, the next cd
+  printed its directory, $_ was the directory).
+- ERR_EXIT after an error that ends the line (20v's Left): zsh's execlist
+  still looks at the status under errflag, so an interactive shell, an
+  `eval` or a function goes no further: it exits with the status, without
+  the ZERR or EXIT trap or zshexit (realexit; `errexit_on_error`), also
+  after `lost current directory`.  In a && / || chain the line's error
+  is followed through it, each pipeline reached "running" (a 0 status
+  made 1), a `&&` after a failure skipping the next: `echo ${x?} || true`
+  exits, `echo ${x?} && true` doesn't, and `[[ -q x ]] || echo` keeps its
+  2.  `!` doesn't invert after an error (`! echo ${x?}` is 1, as zsh's
+  execpline), nor does ERR_EXIT act there; assignments alone after
+  `${x?}` have zsh's errflag, 5, as their status (`x=${y?}` exits 5
+  interactively; execsimple's), but 1 with an array among them
+  (`a=(${y?})`, `x=${y?} a=(1)`: execcmd_exec's, round 1's review).
+- zsh's this_noerrexit (found while doing the above): once a compound
+  command (`{ }`, if, a loop, case) or a `!` before the last pipeline has
+  run, ZERR, ERR_EXIT and ERR_RETURN stay off until the list's next
+  sublist starts, also past an `eval`, a sourced file or a function that
+  ran one last (unless it returned with `return`), a trap keeping its
+  own: `setopt errexit; { true } && false`, `eval '! true'`, `f() { ! true
+  }; f`, `true | { true } && false` go on (main exited).
+  `mThisNoErrexit`, cleared in exec_list, set by a `!` in exec_sublist
+  and by the constructs as they end (exec_compound's SetOnExit), as zsh's
+  execcursh, execif, execwhile, execcase, execfor, execselect and
+  execrepeat: not by a for or select that returns before its body (a list
+  written empty, `for x in; do`, or for select one that expands to
+  nothing), nor by an error in their words or count, nor by the `{ … }` of
+  a function with redirections (zsh's body itself, known by its place,
+  redir_body_at, so a DEBUG trap's `{ }` doesn't take it: round 2's
+  review); this replaces the
+  guess from the command's type (failure_counts), round 1's review.
+- `read -t` (20u's Left): its number is an arithmetic expression (zsh's
+  matheval: `read -t '1 @'` is `bad math expression: illegal character:
+  @`, ending the line; `-t 1+1`, `-t 0+.1` wait), a negative one no wait;
+  -k's is a number, read by zstrtol (`number expected after -k: 1 @`,
+  `number truncated after 19 digits`).  Both are taken as zsh's
+  execbuiltin takes an optional numeric argument: the rest of the word
+  when it starts with a digit (`-t1x` is a math error, main's `bad option:
+  -x`), else the next word when that does (`-t .1` leaves `.1` a name);
+  a `-` and a digit is no option (`read -t -1 x`: `not an identifier:
+  -1`).
+- A glob qualifier right after `=(…)` or `<(…)`/`>(…)` (20v's Left) is part
+  of the word, as zsh's lexer reads it: `print =(echo hi)(:t)`, `cat
+  <(echo)(N)` (main: `no matches found: (:t)`, the parser had two words).
+  Where one can't be used (`[[ -f =(echo hi)(:a) ]]`) the message names
+  the word from it to its end, as zsh's.  A `}` ending a word is no token
+  of its own before a process substitution (`echo a}<(b)`, (z) of
+  `{a}>(b)`: `{` `a}>(b)`), as zsh's lexer has it.
+- The jobs of a subshell (20o's Left, from 20n's review; 20v's): a lone
+  `( … ) &` or `{ … } &` is the forked subshell's own job 1, as zsh's
+  clearjobtab in the child, so its jobs count from 2 (main: 3); a `( … )`
+  the shell becomes as its last command (zsh's ESUB_FAKE, `jfsh -c '( …
+  )'`) has its background jobs mark the current and previous job, so
+  `wait %%` works there (zsh's subsh stays unset, but not inside a forked
+  one: `( true; ( … ) ); true`, round 2's review); a forked one doesn't,
+  as before (the Left entry's `+` was only zsh's fake subshell).  `jobs
+  -d` lists the subshell's own job as zsh's printjob does a job without
+  processes, `(pwd : dir)` alone (where the subshell started: zsh's
+  setjobpwd gives it the directory a first cd leaves), also for `jobs -d
+  %1` (not a bare `1`), until a `wait` deletes it; the next job then
+  takes number 1 (round 2's review).  Without a `%` a job spec is a
+  command's name, as zsh's getjob has it: `jobs 1`, `disown 1` are `job
+  not found: 1` (main took the number).  The numbering inside a `( … )`
+  that isn't backgrounded already agreed.
+- (z) of `{fd}>x` (20q's Left): `{fd}` and the operator are two words, as
+  zsh's lexer gives them (`echo {fd}>>x` is `echo` `{fd}` `>>` `x`), and in
+  command position a word's `{` is one of its own (`{` `fd` `}` `>` `x`,
+  `{a b}` is `{` `a` `b` `}`); not a redirection's target (`<five>
+  {six}`), nor under IGNORE_BRACES, nor `{b}<(c)`.
+- ModulesM11Review.LookaheadEndsAndCommandSubstitutions takes the two
+  messages of `a[x&]=1` (one from a background job) in either order.
+- Probes: 279 lines of this phase's (scratch p20w/t/all.txt, 558 runs, -c
+  and -i) match zsh but for the new Left items below and noise (pids,
+  temporary names); 41 interactive AUTO_CD lines (p20w/t/ac3.zsh, ac5.zsh)
+  and the case blank files match.  20v's directory corpus (344 lines, d1-d9, e1,
+  d5 interactive) now differs in one line only, the startup item in Left
+  (AUTO_CD's matches).  The corpora still on disk (1010 files and lines:
+  p20h to p20u, tests/compat, 20t's and 20u's lists) against main: 19
+  changed, none a regression: 3 fixed ((z) of `{fd}>`, a nesting-depth
+  message), the rest temporary names, timing and random numbers (after
+  round 1 the same, p20n/r1/jb1.zsh's job race flipping as on main).
+- Timing (best CPU of 15, `env -i PATH=/usr/bin:/bin`, 200000 passes):
+  a case of four arms 0.459 s (main 0.457, zsh 0.471), one with a group
+  0.501 (0.497, 0.458); 300000 `true; : $i; f` 0.735 (0.734); a && / ||
+  / `{ }` / `!` chain 0.536 (0.535); `true; :` under AUTO_CD 0.358
+  (0.354).
+- (CaseTraceGoesOnAfterAnError, CaseStatusAfterAnError,
+  CasePatternBackslashBlank, AutoCd, ErrExitAfterALineError, ThisNoErrexit,
+  ReadTimeoutIsArithmetic, GlobQualifierAfterProcessSubstitution,
+  JobsInASubshell, ZSplitOfAnFdRedirection)
+
+**Left after 20w**
 - The skip list has no `M20:` entry left.  V01zmodload (`harness:`), the
   platform and self-skipping entries stay, and D03's `zsh-fails:` one.
 - 20o's Left list, above, as it stands.
@@ -11745,8 +11874,7 @@ themselves, as after 20u (jfsh's whole suite 2345 tests, 14 new).  Tests
   silently and reads are empty (each operation opens the path); zsh's
   GDBM keeps the unlinked inode.  Keeping an fd for the lock and opening
   the database through it would need dbopen() on a descriptor.
-- Found in 20q:
-  - (z) of `{fd}>x` is `{ fd } >` in zsh, `{fd}>` in jfsh, as on main.
+- Found in 20q ((z) of `{fd}>x`: done in 20w):
   - modules' `zsh_isident` (zselect, sysread, strftime -s, zcurses) and
     completion's names still take any byte past ASCII as a letter.
 - Found in 20r:
@@ -11769,13 +11897,8 @@ themselves, as after 20u (jfsh's whole suite 2345 tests, 14 new).  Tests
     `f() { setopt localoptions; unsetopt banghist }; f` in an interactive
     shell on stdin its (q) no longer escapes `!` while (qqqq) still does;
     jfsh escapes it in both (a quirk, not copied).
-- Found in 20s:
-  - xtrace of `case` after an error: zsh still writes the arm's later
-    alternatives once a bad pattern is told (`case a ([` message ` |
-    b)`), writes a group's `=cmd` alternative as written after `cmd|…
-    not found`, and goes on tracing the later arms after an error in a
-    pattern's expansion (`($x[)` then `(a)`, whose body doesn't run);
-    jfsh closes the line with `)` and ends the case.
+- Found in 20s (xtrace of `case` after an error and a case pattern
+  `\<tab>`: done in 20w):
   - From 20s's round 2 review, as on main: `a=(x;;y)` in a function's
     body is a parse error in zsh; jfsh takes the function (the assignment
     fails when run) and writes it `a=(x y)`.
@@ -11783,8 +11906,6 @@ themselves, as after 20u (jfsh's whole suite 2345 tests, 14 new).  Tests
     costs about 3-4% in a loop of group arms; a lazy path (no `$`, `` ` ``,
     `~` or `=` in the group, not tracing) could stop at the first match,
     but would then not compile, and report, a bad pattern after it.
-  - A case pattern `\<tab>` matches the empty string in zsh (and traces
-    as nothing); in jfsh it is a backslash, as on main.
   - The status after an error in typeset's assignments with the reserved
     word disabled (`disable -r typeset`) is 0 in zsh, 1 in jfsh (the
     words are then a builtin's, expanded as typeset's).
@@ -11892,17 +12013,11 @@ themselves, as after 20u (jfsh's whole suite 2345 tests, 14 new).  Tests
     (`a=(x b c); b=2; ${a[1+,$b]=y}`, `${a[1+,"2"]::=y}`), zsh's -c line
     goes on with status 0, the error told once; jfsh tells it twice and
     ends the line (main: once, ending it).
-  - `read -t '1 @'` evaluates the timeout in zsh (a math error); jfsh
-    says `not an identifier: 1 @`, as on main.
   - A glob qualifier's command (`*(e:cmd:)`) in a word before a `~` or
     `=` that fails runs in jfsh (each word is globbed in turn, its error
     held); zsh does every `~` and `=` first and globs nothing then.
-- Found in 20v:
-  - AUTO_CD isn't done at all: zsh (reading commands from stdin) changes
-    to a directory given as a command alone, through $cdpath and
-    CDABLE_VARS too (exec.c's cancd, printing where it went); jfsh says
-    `command not found`.  The pieces are in builtins/dirs.cpp now
-    (fixdir, the cd itself); the hook in command lookup is not.
+- Found in 20v (AUTO_CD, ERR_EXIT after a line error, `=(…)(:t)` and
+  `jobs -d` in a subshell: done in 20w):
   - At startup zsh takes the password file's home directory (getpwuid)
     for its directory when it names the current one, before $PWD; jfsh
     takes $HOME, to save the 1 ms getpwuid costs, so the two differ only
@@ -11914,16 +12029,37 @@ themselves, as after 20u (jfsh's whole suite 2345 tests, 14 new).  Tests
     piece fails the shell stays part of the way along while its own
     directory still names the old one, as zsh's does (no way back without
     a descriptor; lost_directory could be used, but zsh doesn't).
-  - An error that ends the line doesn't trigger ERR_EXIT in an
-    interactive shell: `printf 'PS1=; PS2=; unsetopt zle\nsetopt
-    errexit\necho ${x?boom}\necho next $?\n' | jfsh -f -i` prints `next
-    1` where zsh exits (as on main; also after `lost current
-    directory`).
-  - `print =(echo hi)(:t)`: zsh applies the glob qualifier to the
-    temporary file's name; jfsh (as main) says `no matches found: (:t)`.
-  - `jobs -d` in a subshell: zsh writes `(pwd : …)` for the subshell's
-    own job slot first (`(sleep 1 & jobs -d)`), and marks the job `+`;
-    jfsh doesn't (the subshells' job numbering of the Left lists).
+- Found in 20w:
+  - A group arm of `case` that matches before a bad alternative (`case a
+    in (a|[) ;; esac`): zsh compiles the group as one pattern, `bad
+    pattern: a|[`; jfsh compiles each alternative as it tries it and
+    matches `a` (as on main).  Checking every alternative would cost the
+    lookups of those after the match in each loop of group arms.
+  - ERR_EXIT (any failure, not only after an error) leaves through zsh's
+    realexit: the EXIT trap runs, but neither zshexit, the logout files
+    nor the history save; jfsh runs zshexit and the rest of its exit (as
+    on main).  After a line error (no EXIT trap either in zsh) jfsh skips
+    the EXIT trap and zshexit, but still reads the logout files and saves
+    the history.
+  - From round 1's review, as on main:
+    - `time { sleep 0.1 & jobs; wait } & wait` numbers the job `[3]`,
+      zsh `[2]` (the timed job's slot in the child).
+    - `echo {a}<(echo b)` is `redirection {a}<(echo b) is not supported
+      yet` in jfsh; zsh takes it as a word (`{a}/dev/fd/11`).
+    - `echo hi | read -t x` (or `-t 0`, `-tr`, `-t 0-1`): zsh finds the
+      line there, jfsh's poll, made before the first stage writes, finds
+      nothing (status 1); a timing difference, not the parsing.
+    - `read -k 0` reads nothing with status 1 in zsh, 0 in jfsh; `-k` past
+      what an int holds runs zsh out of memory (jfsh reads nothing).
+  - From round 2's review, none a regression:
+    - With `disable cd`, AUTO_CD through $cdpath leaves zsh's doprintdir
+      set, so the next `cd ~` prints its directory; a zsh leak, not copied.
+    - `read -t 9223372036854775808` and `-t 1e400`: zsh's timeout
+      overflows and it reads nothing, status 1; jfsh reads, status 0.
+    - An interactive `. ./s` whose s runs `echo ${y?b}`: zsh exits 126;
+      jfsh goes on (as main).
+    - `echo }<(echo y)` is a parse error in jfsh; zsh gives `}/dev/fd/N`.
+    - (z) of `{ a }<(b)`: one word in zsh, two in jfsh.
 
 ### R. System 1 router and LLM agent (jfsh-specific track)
 
