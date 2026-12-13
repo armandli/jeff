@@ -58,18 +58,15 @@ long param_long(const ParamTable& params, strv name) {
   return s::strtol(param_str(params, name).c_str(), nullptr, 10);
 }
 
-// $PWD with $HOME replaced by `~`, or a named directory by `~name` (only
-// at a component boundary, B36), as zsh's finddir.
+// `dir` (the shell's directory) with $HOME replaced by `~`, or a named
+// directory by `~name` (only at a component boundary, B36), as zsh's
+// finddir.
 str tilde_path(const ParamTable& params, const str& dir) {
   return params.named_dirs().abbreviate(dir, param_str(params, "HOME"));
 }
 
-str current_dir(const ParamTable& params) {
-  str pwd = param_str(params, "PWD");
-  if (not pwd.empty()) return pwd;
-  char buf[4096];
-  return ::getcwd(buf, sizeof buf) ? str(buf) : str(".");
-}
+// The shell's own directory (zsh's pwd), not $PWD.
+const str& current_dir(const ParamTable& params) { return params.pwd(); }
 
 // The last `n` components of `path` (n > 0) or the first -n (n < 0); the
 // whole path when it has no more than that.  A leading `~` counts as a

@@ -487,6 +487,16 @@ struct ParamTable {
   // since.
   bool home_null() const noexcept { return mHomeNull; }
   void no_home() noexcept { mHomeNull = true; }
+  // The shell's own idea of the current directory (zsh's pwd): set at
+  // startup and by each change of directory, read by `~+`, a relative cd,
+  // pwd, dirs and the prompt's %~ and %/.  $PWD is only set from it, so
+  // assigning, unsetting or making it local changes neither.  A table no
+  // shell started with reads the real directory the first time.
+  const str& pwd() const {
+    if (mPwd.empty()) read_pwd();
+    return mPwd;
+  }
+  void set_pwd(str dir) { mPwd = s::move(dir); }
   // Runs the locale's setters (core/locale.h) for the assignments and
   // unsets of $LANG, $LC_ALL and $LC_* noted (note_assigned) and done
   // since: the table's own operations end with it, typeset calls it once
@@ -562,6 +572,8 @@ struct ParamTable {
   s::uint32_t new_flags() const noexcept { return all_export() ? +PM_EXPORTED : 0; }
 
 protected:
+  // Sets mPwd from getcwd(), else to `.` (see pwd).
+  void read_pwd() const;
   // What a reference finds of a name (upscope): `param`, and whether
   // there is any parameter of that name (`any`).
   struct Found {
@@ -659,6 +671,7 @@ private:
   // again when that scope ends.  Each is (base, scope index, name).
   vec<s::tuple<int, int, str>> mScopeRefs;
   NamedDirs             mNamedDirs;
+  mutable str           mPwd;   // see pwd
   int                   mNoRefs = 0;     // NoRefs alive
   bool                  mLocaleSetters = true;   // see locale_setters
   bool                  mHomeNull = false;   // see home_null

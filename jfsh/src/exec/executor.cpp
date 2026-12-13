@@ -4719,8 +4719,7 @@ bool Executor::expand_command(vec<str>& args,
 bool Executor::check_rm_all(str dir) {
   int tty = mCtx.signals.tty_fd();
   if (tty < 0) return true;
-  auto pwd = mCtx.params.lookup("PWD");
-  str here = pwd ? pwd->get().scalar() : str("/");
+  const str& here = mCtx.params.pwd();
   if (dir.empty())               dir = here;
   else if (not dir.starts_with('/')) dir = (here == "/" ? str{} : here) + "/" + dir;
   // Up to 101 names, the dot files only under GLOB_DOTS.
@@ -6592,15 +6591,11 @@ static int exec_program(const str& path, vec<str> argv, vec<str>& env,
   return (err == EACCES or err == ENOEXEC) ? 126 : 127;
 }
 
-// zsh's zexecve: the program finds its own path in $_ (absolute, from $PWD
-// when it is relative).
-static void put_underscore(vec<str>& env, const str& path) {
+// zsh's zexecve: the program finds its own path in $_ (absolute, from the
+// shell's directory `pwd` when it is relative).
+static void put_underscore(vec<str>& env, const str& path, const str& pwd) {
   str value = path;
-  if (not path.starts_with('/')) {
-    auto pwd = s::find_if(env.begin(), env.end(),
-                          [](const str& e) { return e.starts_with("PWD="); });
-    value = (pwd != env.end() ? pwd->substr(4) : str(".")) + "/" + path;
-  }
+  if (not path.starts_with('/')) value = pwd + "/" + path;
   s::erase_if(env, [](const str& e) { return e.starts_with("_="); });
   env.push_back("_=" + value);
 }
@@ -6779,7 +6774,7 @@ void Executor::exec_external_child(const vec<str>&         args,
     _exit(kind == ErrorKind::PermissionDenied ? 126 : kind == ErrorKind::ExecError ? 1 : 127);
   }
   vec<str> env = mCtx.params.make_envp();
-  put_underscore(env, **found);
+  put_underscore(env, **found, mCtx.params.pwd());
   if (not named.renames()) _exit(exec_program(**found, args, env, args[0], mCtx.params));
   drop_argv0(env, mCtx.opts);
   vec<str> argv = args;
@@ -6858,7 +6853,7 @@ int Executor::exec_replace(const vec<str>& args, vec<Assignment> assigns,
   leave_shell(true);
   // `exec -c`: an empty environment, without even the assignments.
   vec<str> env = clear_env ? vec<str>{} : mCtx.params.make_envp();
-  if (not clear_env) put_underscore(env, *path);
+  if (not clear_env) put_underscore(env, *path, mCtx.params.pwd());
   drop_argv0(env, mCtx.opts);
   vec<str> argv_s = args;
   argv_s[0] = named.argv0(args[0]);

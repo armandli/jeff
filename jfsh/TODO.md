@@ -11038,11 +11038,10 @@ in `tests/small_classes_m20o_test.cpp`.
     in the shell 300 `read x < <(echo $i)` 0.28-0.29 s (main 0.27 s).
     (`x=1 &` done in 20s.)
 - Found in 20o, as on main (xtrace of `case`, `~` without $HOME, `-v`
-  and `${+…}` of an association's search, `A+=x f`: done in 20s): `cd
-  -s` doesn't walk a $CDPATH entry's path without links
-  (cd_try_chdir does), nor CDABLE_VARS'.  Under KSH_ARRAYS `(( h = 3 ))`
-  of an association reads `$h` as its first value in jfsh's key order,
-  zsh's hash order.
+  and `${+…}` of an association's search, `A+=x f`: done in 20s; `cd -s`
+  through $CDPATH and CDABLE_VARS: done in 20v): under KSH_ARRAYS `(( h =
+  3 ))` of an association reads `$h` as its first value in jfsh's key
+  order, zsh's hash order.
 - 20o's review rounds: round 1 gave traps an empty cmdstack, sent a
   second bound with flags (`[[ -v a[2,(i)3] ]]`) back to `${+…}` (it was
   read as arithmetic), and placed a scalar range's `+=` by its end.
@@ -11633,7 +11632,110 @@ after 20t (jfsh's whole suite 2331 tests, 15 new).  Tests
   BreakWithAMathError, ExitTrapAfterABadCount, ModuleMathErrorsAreTold,
   SubstitutionsBeforeGlobbing, PreviousDirectoryIsTheShells)
 
-**Left after 20u**
+**Phase 20v — done** (branch `jfsh-m20v-dirs`): the shell's own idea of
+its directory and the directory builtins, from the Left lists after 20o and
+20u.  zsh's Test/ suite: 2055 of 2110 passing, 43 listed, 12 skipping
+themselves, as after 20u (jfsh's whole suite 2345 tests, 14 new).  Tests
+`DirsM20v.*` in `tests/dirs_m20v_test.cpp`.
+- The shell keeps its own current directory (`ParamTable::pwd`, zsh's
+  `pwd`; ExecContext::oldpwd, 20u's, is the previous one): set at startup
+  (the home directory, else the environment's $PWD when it names this
+  directory, else the real path) and by each change of directory; `~+`,
+  `~N`, a relative cd, `cd old new`, pwd, dirs, the prompt's %~ %/ %d %c
+  and %(/…)/%(~…) tests, `jobs -d`, $jobdirs, `rm *`'s count and the `_`
+  a program is given read it, not $PWD, which is only set from it:
+  `PWD=/x; print ~+; cd .` keeps the shell's (main read $PWD, or the real
+  path where $PWD named another directory), as do `unset PWD`, `local
+  PWD`, `PWD=(a b)`.  A table no shell started with (the test fixture)
+  reads the real directory the first time.
+- cd, chdir, pushd and popd are zsh's bin_cd with cd_get_dest,
+  cd_do_chdir, cd_able_vars, cd_try_chdir, cd_new_pwd, fixdir and lchdir
+  ported (`ChangeDir` in builtins/dirs.cpp, the stack a list with the
+  shell's directory pushed on top while it runs), which fixed:
+  - `pushd -` (and `popd -`): the shell's previous directory (main: `no
+    such file or directory: -`).
+  - fixdir: `x/..` goes only when x is a directory, else the path is
+    tried as written (`cd nope/..`, `cd f/..`, `cd a/nope/../b`: `no such
+    file or directory`; main cleaned them as text), and `..` there, or
+    with the shell's directory `.`, chases links; a directory removed
+    under the shell keeps its logical path for `cd .`, and `cd ..` from
+    it lands on the real parent (main went to `/`).
+  - `cd -s` through a $CDPATH entry walks that entry's path without links
+    too, and through CDABLE_VARS; the error names the argument (`CDPATH=
+    /tmp/p20v; cd -s a`: `not a directory: a`), the errno being the
+    first one not ENOENT, as zsh's.
+  - CDABLE_VARS takes the name before the first `/`: `v=/tmp/p20v; cd v/a`,
+    `hash -d nd=…; cd nd/`, `cd root` (`permission denied`).
+  - The options are zsh's per builtin (cd, chdir and pushd `qsPL`, popd
+    `q`), a word with another letter being the first argument: `popd -s`
+    and `popd -P` change to the same directory as `popd x` does (status
+    0); popd takes one argument (`too many arguments`); -P wins over -L
+    whatever their order (`cd -LP`).
+  - The stack after a failure, as zsh leaves it: a failed popd drops the
+    entry, a failed `pushd` alone the entry it tried (the current
+    directory takes its place), a failed `cd +N` leaves it.  `cd +0`
+    drops the top entry without AUTO_PUSHD; `cd ''` and `cd` with an empty
+    $HOME change to the same directory (OLDPWD set, chpwd run); `dirs -c
+    x` sets the stack to `x`, `dirs -v`/`-p` with arguments print it;
+    `pwd -rL` and `-LP` are physical.
+  - `~N`, `~+N`, `~-N` swap + and - under PUSHD_MINUS, `~N` takes at most
+    two digits (`~123` is a user), and one past the stack is left as
+    written without NOMATCH (zsh's dstackent).
+  - DIRSTACKSIZE is evaluated as zsh's getiparam does (`DIRSTACKSIZE=2+2`
+    keeps three entries; main read 2), an error told and ending the line.
+  - Paths longer than PATH_MAX (round 1's review): a change of directory
+    goes a piece at a time when chdir() says ENAMETOOLONG (zsh's zchdir),
+    and the real directory, where getcwd() fails, is found by walking up
+    from it, each parent searched for the inode below (zsh's zgetdir;
+    `walk_up_cwd`: the entries whose d_ino is the inode looked at first,
+    as zsh does, then every entry, as a firmlink's d_ino (/Users, /private,
+    /opt in / on macOS) isn't the directory's; 2000 `cd $n; cd ..` 1456
+    characters deep take 2.94 s, zsh 3.06, round 2's review having found
+    the scan of every entry 12-15% slower), so the shell's directory
+    follows: six directories of 200 characters deep `cd ..` leaves 1005
+    characters of $PWD as in zsh (round 1 had kept the old directory while the real one
+    went on down; main refused past PATH_MAX), `pwd -P` works there, and
+    `cd` to an absolute path of 1800 characters works.
+  - `cd -s` failing in a directory that can be searched but not read
+    (chmod 300 or 100) goes back there: the directory is opened with
+    O_SEARCH, else gone back to by the shell's path (zsh's restoredir);
+    when neither works (`chmod 000 .`), `lost current directory: …:
+    changed to …`, the home directory or `/` (an empty $HOME) becoming the
+    shell's, and the line ends with nothing more told (zsh's errflag: no
+    `cd:` error after it, round 2's review), the errno named being the
+    walk's, or for a part that isn't a directory the one left before it
+    (`permission denied` from opening `.`), as zsh's (round 1's review:
+    the shell stayed where the walk stopped).
+- An unquoted `(` ends a tilde's name, as zsh's isend: `~+(:A)`, `~(:t)`,
+  `~-(:t)`, `~1(:A)` apply the glob qualifier (main and round 1: `no
+  matches found`).
+- Probes: a directory corpus of 344 lines (p20v/corp/d1-d9.txt and
+  e1.txt, -c and,
+  for d5, -i, each in a new tree with links, run by p20v/corp/dp.py)
+  matches zsh in every line but two (main: 95 differ): `HOME=$T/r
+  PWD=$T/l zsh -fc 'print $PWD'` from T/r, where zsh tries the password
+  file's home before $PWD and jfsh $HOME, and AUTO_CD (both in Left).
+  The corpora of the earlier phases still on disk (937 files under p20h
+  to p20u, tests/compat, 20t's and 20u's lists: 991 files, 2701 files and
+  lines; most of 20s's and 20u's scratch lists are gone) against main: 17
+  changed (16 after round 1), none a regression: the names of temporary
+  directories in messages, timing, random numbers, a job race.  Round 1's
+  review: 222 probes of its own (scratchpad p1-p7.txt) match zsh but for
+  the startup item in Left and the environment's order (Left after 20t).
+- Timing (best CPU of 8, `env -i PATH=/usr/bin:/bin`): 50000 `cd l/a; cd
+  ../..` 0.53 s (main 0.71, zsh 0.61), `cd -q r; cd -q ..` 0.38 (0.58,
+  0.47), `pushd -q r; popd -q` 0.34 (0.48, 0.43): main read $PWD and
+  stat()ed it and `.` on every call; 100000 `print -P '%~ %/ %1~'` 0.31
+  (0.32), `: ~+` 0.108 (0.112).
+- (PushdMinusIsThePreviousDirectory, TheShellsOwnDirectory,
+  ALogicalParentMustBeADirectory, ARemovedDirectory, CdSNamesTheArgument,
+  CdableVarsWithAPath, PopdPushdAndCdEdgeCases, DirsAndPwdOptions,
+  TildeStackEntries, AnUnreadableDirectory, PathsLongerThanPathMax,
+  ReadersOfTheShellsDirectory, GlobQualifierAfterATilde,
+  LostCurrentDirectory; Prompt.* and
+  Subst.TildeExpansion now set the shell's directory, not $PWD)
+
+**Left after 20v**
 - The skip list has no `M20:` entry left.  V01zmodload (`harness:`), the
   platform and self-skipping entries stay, and D03's `zsh-fails:` one.
 - 20o's Left list, above, as it stands.
@@ -11792,12 +11894,36 @@ after 20t (jfsh's whole suite 2331 tests, 15 new).  Tests
     ends the line (main: once, ending it).
   - `read -t '1 @'` evaluates the timeout in zsh (a math error); jfsh
     says `not an identifier: 1 @`, as on main.
-  - `pushd -` pushes zsh's oldpwd; jfsh has no `-` for pushd (`no such
-    file or directory: -`), as on main.  `~+` and a relative cd read
-    $PWD, where zsh has its own pwd (`PWD=/x; print ~+`).
   - A glob qualifier's command (`*(e:cmd:)`) in a word before a `~` or
     `=` that fails runs in jfsh (each word is globbed in turn, its error
     held); zsh does every `~` and `=` first and globs nothing then.
+- Found in 20v:
+  - AUTO_CD isn't done at all: zsh (reading commands from stdin) changes
+    to a directory given as a command alone, through $cdpath and
+    CDABLE_VARS too (exec.c's cancd, printing where it went); jfsh says
+    `command not found`.  The pieces are in builtins/dirs.cpp now
+    (fixdir, the cd itself); the hook in command lookup is not.
+  - At startup zsh takes the password file's home directory (getpwuid)
+    for its directory when it names the current one, before $PWD; jfsh
+    takes $HOME, to save the 1 ms getpwuid costs, so the two differ only
+    when $HOME isn't that home and both it and $PWD name this directory
+    by different paths (`HOME=$PWD/ zsh -fc 'print $PWD'` drops the
+    slash in zsh, which never read $HOME there; jfsh keeps it).
+  - A path longer than PATH_MAX changed to a piece at a time (zchdir)
+    from a directory that can't be opened (`chmod 000 .`): when a later
+    piece fails the shell stays part of the way along while its own
+    directory still names the old one, as zsh's does (no way back without
+    a descriptor; lost_directory could be used, but zsh doesn't).
+  - An error that ends the line doesn't trigger ERR_EXIT in an
+    interactive shell: `printf 'PS1=; PS2=; unsetopt zle\nsetopt
+    errexit\necho ${x?boom}\necho next $?\n' | jfsh -f -i` prints `next
+    1` where zsh exits (as on main; also after `lost current
+    directory`).
+  - `print =(echo hi)(:t)`: zsh applies the glob qualifier to the
+    temporary file's name; jfsh (as main) says `no matches found: (:t)`.
+  - `jobs -d` in a subshell: zsh writes `(pwd : …)` for the subshell's
+    own job slot first (`(sleep 1 & jobs -d)`), and marks the job `+`;
+    jfsh doesn't (the subshells' job numbering of the Left lists).
 
 ### R. System 1 router and LLM agent (jfsh-specific track)
 

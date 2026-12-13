@@ -253,7 +253,8 @@ void init_shell_params(ExecContext& ctx) {
       PM_INTEGER | PM_EXPORTED | PM_SPECIAL);
   shlvl.base = 10;
 
-  // $PWD keeps the path the user took (through symlinks): the home
+  // The shell's own directory (ParamTable::pwd, which $PWD is set from)
+  // keeps the path the user took (through symlinks): the home
   // directory, else the environment's $PWD, when it names this directory
   // (zsh's ispwd); else the real path.  $OLDPWD starts the same, whatever
   // the environment says.  (zsh takes the home directory from the password
@@ -283,6 +284,7 @@ void init_shell_params(ExecContext& ctx) {
   exported("PWD", pwd);
   exported("OLDPWD", pwd);
   ctx.oldpwd = pwd;
+  params.set_pwd(s::move(pwd));
   // Mail is new when written after the shell started.
   ctx.loop.last_mailcheck = s::time(nullptr);
   if (auto m = params.lookup("MAILCHECK"); not m or not m->get().is_set())

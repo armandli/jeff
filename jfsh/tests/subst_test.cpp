@@ -301,7 +301,7 @@ TEST(Subst, BraceExpansion) {
 TEST(Subst, TildeExpansion) {
   Shell sh;
   sh.params.assign("HOME", str("/home/t"), PM_SCALAR);
-  sh.params.assign("PWD", str("/w"), PM_SCALAR);
+  sh.params.set_pwd("/w");
   EXPECT_EQ(out(sh, "echo ~ ~/x ~+ a~ '~' \\~ \"~\""), "/home/t /home/t/x /w a~ ~ ~ ~\n");
   sh.run("p=~/a:~/b; q=x~");
   EXPECT_EQ(sh.get("p"), "/home/t/a:/home/t/b");

@@ -1026,11 +1026,9 @@ protected:
   // `{ … }` alone, not the outermost one, gives up its slot as it starts
   // (deletejob), so the commands in it take their jobs' numbers from it.
   void free_command_slot() noexcept;
-  // Notes $PWD as the directory job `jid` runs in (`jobs -d`).
+  // Notes the shell's directory as the one job `jid` runs in (`jobs -d`).
   void note_job_pwd(int jid) {
-    auto j = mCtx.jobs.get(jid);
-    auto p = mCtx.params.lookup("PWD");
-    if (j and p and p->get().is_set()) j->get().pwd = p->get().scalar();
+    if (auto j = mCtx.jobs.get(jid)) j->get().pwd = mCtx.params.pwd();
   }
   bool timing_job() const noexcept {
     return not mJobTimings.empty() and mJobTimings.back().depth == mPlineDepth;
