@@ -676,6 +676,8 @@ void install_special_params(ExecContext& ctx) {
       };
     }
     store(initial);
+    // (Each name's environment entry changes only when it is assigned.)
+    if (ctx.zsh_params) params.share_string({"histchars", "HISTCHARS"}, "histchars");
   }
   // What a command of nothing but redirections runs, and where `=(…)`
   // puts its files, as zsh starts them.

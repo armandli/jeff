@@ -309,6 +309,21 @@ struct ParamTable {
   // scopes: what a prefix assignment's copy stands for.
   optref<Param> lookup_below_prefix(strv name) noexcept;
 
+  // zsh's save_params for `p`, a special (or one side of a tie) that an
+  // assignment in front of a command changes in place: its value and
+  // flags are put back on the innermost parameter of that name when the
+  // command's prefix scope ends (restore_params).
+  // False, with nothing saved, when the current scope is no prefix scope.
+  bool save_in_place(const Param& p);
+  // typeset making a function's local over `copy`, a prefix assignment's
+  // copy of a parameter outside the function: zsh had assigned that
+  // parameter in place, and its restore_params then finds the local.  The
+  // copy goes; a `special` one's value goes to what it stands for (the
+  // local is given back that one's value when the prefix scope ends); a
+  // plain one's makes a global when it stands for nothing (the local is
+  // unset then), else the local goes then.
+  void release_copy(Param& copy, bool special);
+
   // Follows named reference `ref` (zsh's resolve_nameref_rec): each name
   // is found among the parameters of that name in the scope the reference
   // was bound to (its `base`), or with PM_UPPER below the reference's own
@@ -353,11 +368,13 @@ struct ParamTable {
 
   // Array assignment (`name=(…)`, `name+=(…)`), with set_scalar's scoping
   // and readonly rules.  An existing associative array takes the words as
-  // key/value pairs.
+  // key/value pairs.  `unique` false: the array's -U doesn't apply (the
+  // words of a tie's scalar, which goes by its own -U).
   Result<void> set_array(
     strv name,
     vec<str> words,
-    bool append = false);
+    bool append = false,
+    bool unique = true);
 
   // `name[first,last]=value`: elements first … last (zsh's 1-based
   // indexes, a negative one counting from the end, kept in 32 bits as
@@ -462,6 +479,9 @@ struct ParamTable {
   // quoting reads per word.
   s::uint64_t hist_generation() const noexcept { return mHistGen; }
   void note_histchars() noexcept { ++mHistGen; }
+  // Keeps `name`'s environment entry at `value` until it is assigned again
+  // (zsh's environment holds what export_param read).
+  void pin_env(const str& name, str value) { mEnvPinned[name] = s::move(value); }
   // zsh's `home` is null: a shell not started as zsh had no $HOME from
   // the environment (no_home at startup), and none was assigned or unset
   // since.
@@ -572,8 +592,9 @@ protected:
   }
   // lookup() for an assignment to `name`: through its named references
   // to the parameter they stand for.  A reference that finds nothing (-u)
-  // fails quietly.
-  Result<Assigned> assign_lookup(strv name);
+  // fails quietly.  `get` false: no getter runs (a tie's scalar still
+  // says whether its array is set).
+  Result<Assigned> assign_lookup(strv name, bool get = true);
   // Whether a local of the same name hides `p`.
   bool hidden(const Param& p) noexcept {
     auto r = lookup_ref(p.name);
@@ -588,6 +609,21 @@ protected:
   bool locale_setter(strv name);
 
 private:
+  // What a prefix scope ending puts back (save_in_place, release_copy).
+  struct PrefixRestore {
+    enum class Kind : s::uint8_t {
+      Value,    // the saved value and flags, through the setter
+      Tie,      // a tie's scalar: its array's words, and its flags
+      Remove,   // the local goes (zsh's saved copy takes its place)
+      Unset,    // the local is unset (zsh's removelist)
+    };
+    ParamValue  value;
+    str         name;
+    int         scope = 0;   // the prefix scope's index
+    s::uint32_t flags = 0;
+    Kind        kind  = Kind::Value;
+  };
+
   // locale_setter for the parameter `p`.
   bool locale_setter_of(const Param& p) const noexcept;
   // check_warn's work, with an option on.
@@ -595,10 +631,13 @@ private:
   // Records the parameter seen from here as the last writer of `name`
   // (mEnvOwner).
   void note_env_owner(strv name);
+  // pop_scope() of prefix scope `scope`: its restores, in the order made.
+  void restore_prefix(int scope);
 
   // mScopes[0] = global; mScopes.back() = innermost local
   vec<HashTable<Param>> mScopes;
   vec<int>              mPrefixScopes;   // indexes of prefix scopes, ascending
+  vec<PrefixRestore>    mPrefixRestores;   // by scope, ascending
   umap<str, str>        mEnvPinned;   // environment entries kept as they were
   HashTable<str>        mTies;        // each side of a tie → the other side
   // The mTies entries a function's tie replaced (a local `typeset -T Y x`

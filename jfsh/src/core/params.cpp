@@ -1,3 +1,4 @@
+#include <cassert>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
@@ -253,6 +254,153 @@ optref<Param> ParamTable::lookup_below_prefix(strv name) noexcept {
   return s::nullopt;
 }
 
+// The flags restore_params gives back besides the value (zsh sets them all;
+// the others are jfsh's own or don't change while the command runs).
+constexpr s::uint32_t RESTORED_FLAGS = PM_EXPORTED | PM_UNSET | PM_READONLY | PM_NO_ENV;
+constexpr s::uint32_t TYPE_FLAGS = PM_SCALAR | PM_INTEGER | PM_FLOAT | PM_ARRAY | PM_HASH;
+
+bool ParamTable::save_in_place(const Param& p) {
+  if (mPrefixScopes.empty() or mPrefixScopes.back() != current_scope()) return false;
+  int at = current_scope();
+  for (const auto& r : mPrefixRestores)
+    if (r.scope == at and r.name == p.name) return true;
+  auto q = lookup_raw(p.name);
+  if (not q) return true;
+  Param& v = q->get();
+  // A tie's scalar: the words of the array it reads (tied_array, as its
+  // setter finds it), put back as they are (no join and split of a long
+  // $PATH).
+  if ((v.flags & PM_TIED) and v.is_scalar() and v.handlers and v.handlers->tied_set)
+    if (auto partner = tied_partner(v.name))
+      if (Param* a = tied_array(*partner, v.flags & PM_SPECIAL, v.scope); a and a->is_array()) {
+        mPrefixRestores.push_back({a->value, v.name, at, v.flags, PrefixRestore::Kind::Tie});
+        return true;
+      }
+  // (The getter's value, as zsh's copyparam takes it, set or not.  Only the
+  // name assigned: a tie's other side, exported by `tt+=x f`, stays so.)
+  s::uint32_t flags = v.flags;
+  v.flags &= ~PM_UNSET;
+  refresh(v);
+  v.flags = flags;
+  mPrefixRestores.push_back({v.value, v.name, at, flags});
+  return true;
+}
+
+void ParamTable::release_copy(Param& copy, bool special) {
+  int si = scope_of(copy);
+  if (si <= 0) return;
+  str name = copy.name;
+  Param* below = nullptr;
+  for (int j = si - 1; j >= 0 and not below; --j) {
+    auto& sc = mScopes[static_cast<s::size_t>(j)];
+    auto it = sc.find(name);
+    if (it != sc.end() and not hidden_private(it->second, j, local_scope())) below = &it->second;
+  }
+  PrefixRestore r{{}, name, si, 0, PrefixRestore::Kind::Remove};
+  note_assigned(name);
+  if (below and (special or (below->flags & PM_SPECIAL))) {
+    // zsh assigned the special itself, which keeps the value once the local
+    // made over it is gone; the local has the old one back at the end.
+    refresh(*below);
+    r.value = below->value;
+    r.flags = below->flags;
+    r.kind  = PrefixRestore::Kind::Value;
+    auto* a = s::get_if<vec<str>>(&copy.value);
+    if (below->handlers and a and below->handlers->set_array) {
+      below->handlers->set_array(*a);
+    } else if (below->handlers and not a and below->handlers->set_scalar) {
+      below->handlers->set_scalar(copy.scalar());
+    } else {
+      below->value = copy.value;
+      below->flags = (below->flags & ~(TYPE_FLAGS | PM_UNSET | PM_DEFAULTED))
+                   | (copy.flags & (TYPE_FLAGS | PM_UNSET));
+    }
+    below->flags |= copy.flags & PM_EXPORTED;
+  } else if (not below) {
+    // The global zsh's assignment made, which stays.
+    Param& g = mScopes.front()[name];
+    g.name  = name;
+    g.value = copy.value;
+    g.flags = copy.flags & ~(PM_LOCAL | PM_ZSH_SPECIAL);
+    g.scope = 0;
+    g.base  = copy.base;
+    g.width = copy.width;
+    r.kind  = PrefixRestore::Kind::Unset;
+  }
+  auto pos = s::find_if(mPrefixRestores.begin(), mPrefixRestores.end(),
+                        [si](const PrefixRestore& x) { return x.scope > si; });
+  mPrefixRestores.insert(pos, s::move(r));
+  mScopes[static_cast<s::size_t>(si)].erase(name);
+  flush_locale();
+}
+
+void ParamTable::restore_prefix(int scope) {
+  auto first = s::find_if(mPrefixRestores.begin(), mPrefixRestores.end(),
+                          [scope](const PrefixRestore& x) { return x.scope >= scope; });
+  if (first == mPrefixRestores.end()) return;
+  vec<PrefixRestore> todo(s::make_move_iterator(first),
+                          s::make_move_iterator(mPrefixRestores.end()));
+  mPrefixRestores.erase(first, mPrefixRestores.end());
+  for (auto& r : todo) {
+    // The innermost parameter of the name now (zsh's getnode).
+    int at = -1;
+    HashTable<Param>::iterator it;
+    for (int i = static_cast<int>(mScopes.size()) - 1; i >= 0 and at < 0; --i) {
+      auto& sc = mScopes[static_cast<s::size_t>(i)];
+      it = sc.find(r.name);
+      if (it != sc.end() and not hidden_private(it->second, i, local_scope())) at = i;
+    }
+    if (at < 0) continue;
+    Param& p = it->second;
+    if (r.kind != PrefixRestore::Kind::Tie) note_assigned(r.name);
+    switch (r.kind) {
+    case PrefixRestore::Kind::Remove:
+      if (at > 0) mScopes[static_cast<s::size_t>(at)].erase(it);
+
+    break; case PrefixRestore::Kind::Unset:
+      // (Whatever is innermost, as zsh's removelist: the global a copy
+      // made once the local is gone.)
+      p.flags &= ~PM_READONLY;
+      (void)unset_at(at, it);
+
+    break; case PrefixRestore::Kind::Value: {
+      auto* a = s::get_if<vec<str>>(&r.value);
+      if (p.handlers and a and p.handlers->set_array) {
+        p.handlers->set_array(*a);
+      } else if (p.handlers and not a and p.handlers->set_scalar) {
+        p.handlers->set_scalar(Param{r.name, r.value, r.flags & ~PM_UNSET, 0, {}, {}, {}, {}}
+                                   .scalar());
+      } else {
+        p.value = s::move(r.value);
+        p.flags = (p.flags & ~TYPE_FLAGS) | (r.flags & TYPE_FLAGS);
+      }
+      p.flags = (p.flags & ~RESTORED_FLAGS) | (r.flags & RESTORED_FLAGS);
+    }
+
+    break; case PrefixRestore::Kind::Tie: {
+      // The words the scalar's setter would make of their join: for a
+      // special none is one empty word (zsh's colonsplit); a user's tie
+      // has its words back as they were.  Not set again when unchanged.
+      auto partner = tied_partner(r.name);
+      Param* a = partner ? tied_array(*partner, p.flags & PM_SPECIAL, p.scope) : nullptr;
+      auto& words = s::get<vec<str>>(r.value);
+      if (words.empty() and (p.flags & PM_SPECIAL)) words.emplace_back();
+      if (a and not (a->is_set() and a->is_array() and a->array_ref() == words)) {
+        note_assigned(r.name);
+        note_assigned(*partner);
+        a->set(s::move(words));
+        a->flags &= ~PM_UNSET;
+      }
+      p.flags = (p.flags & ~RESTORED_FLAGS) | (r.flags & RESTORED_FLAGS);
+    }
+
+    break; default:
+      assert(false); // should never get here
+    }
+  }
+  flush_locale();
+}
+
 int ParamTable::scope_of(const Param& p) const noexcept {
   for (int i = static_cast<int>(mScopes.size()) - 1; i >= 0; --i) {
     const auto& sc = mScopes[static_cast<s::size_t>(i)];
@@ -466,7 +614,7 @@ static ShellError quiet_error(str msg = {}) {
   return ShellError{ErrorKind::Warning, s::move(msg)};
 }
 
-Result<ParamTable::Assigned> ParamTable::assign_lookup(strv name) {
+Result<ParamTable::Assigned> ParamTable::assign_lookup(strv name, bool get) {
   auto ref = lookup_ref(name);
   if (ref and (ref->get().flags & PM_NAMEREF) and mNoRefs == 0) {
     Target t = assign_target(name);
@@ -476,7 +624,8 @@ Result<ParamTable::Assigned> ParamTable::assign_lookup(strv name) {
   }
   // Not a reference: as lookup() (a module's mark brings its module in).
   if (ref and (ref->get().flags & PM_AUTOLOAD)) return Assigned{lookup(name), str(name)};
-  if (ref) refresh(ref->get());
+  if (ref and get) refresh(ref->get());
+  else if (ref) sync_tie(ref->get());
   return Assigned{ref, str(name)};
 }
 
@@ -516,7 +665,8 @@ opt<ShellError> ParamTable::restricted(strv name) const {
 Result<void> ParamTable::set_scalar(
     strv as_named, str value, bool append) {
   LocaleFlush flush{*this};
-  auto found = assign_lookup(as_named);
+  // (No getter: the value is replaced, and `+=` reads it below.)
+  auto found = assign_lookup(as_named, false);
   if (not found) return s::unexpected(found.error());
   str name = s::move(found->name);
   if (auto e = restricted(name)) return s::unexpected(*e);
@@ -741,7 +891,7 @@ Result<void> ParamTable::set_slice(
 }
 
 Result<void> ParamTable::set_array(
-    strv as_named, vec<str> words, bool append) {
+    strv as_named, vec<str> words, bool append, bool unique) {
   LocaleFlush flush{*this};
   str name(as_named);
   // Through a named reference: the parameter it stands for (one a local
@@ -853,7 +1003,7 @@ Result<void> ParamTable::set_array(
       words = s::move(old);
     }
     // typeset -U: only the first of each value is kept.
-    if (p.flags & PM_UNIQUE) {
+    if ((p.flags & PM_UNIQUE) and unique) {
       vec<str> kept;
       for (auto& w : words)
         if (s::find(kept.begin(), kept.end(), w) == kept.end()) kept.push_back(s::move(w));
@@ -1113,23 +1263,19 @@ void ParamTable::tie(Param& scalar, str array, char sep) {
         if (s::find(kept.begin(), kept.end(), w) == kept.end()) kept.push_back(s::move(w));
       ws = s::move(kept);
     }
-    // The array a plain name finds is set as any array (typeset -U,
-    // read-only); one a hiding local shadows is set where it is.
+    // The array a plain name finds is set as any array; one a hiding local
+    // shadows, or a read-only one, is set where it is (zsh's colonarrsetfn
+    // and tiedarrsetfn write the array's storage, whatever its flags).
+    // The array's -U doesn't apply: they read the scalar's.
     Param* a = find();
     auto seen = lookup_raw(array);
-    if (not a or (seen and &seen->get() == a)) {
-      (void)set_array(array, s::move(ws));
+    if (not a or (seen and &seen->get() == a and not a->is_readonly())) {
+      (void)set_array(array, s::move(ws), false, false);
       return;
     }
-    if (a->is_readonly()) return;
     note_assigned(array);
-    if (a->flags & PM_UNIQUE) {
-      vec<str> kept;
-      for (auto& w : ws)
-        if (s::find(kept.begin(), kept.end(), w) == kept.end()) kept.push_back(s::move(w));
-      ws = s::move(kept);
-    }
     a->set(s::move(ws));
+    a->flags &= ~PM_UNSET;
   };
   // Unsetting a special's scalar unsets its array: the next assignment to
   // either makes the pair again.  (unset() ends a user's tie itself.)
@@ -1236,6 +1382,8 @@ void ParamTable::pop_scope() {
       }
   auto gone = s::move(mScopes.back());
   mScopes.pop_back();
+  // What was assigned in place is put back (zsh's restore_params).
+  if (prefix and not mPrefixRestores.empty()) restore_prefix(static_cast<int>(mScopes.size()));
   // What a prefix assignment hid is assigned back (zsh's restore_params):
   // the last write of its name.
   if (prefix and mPrivates > 0)

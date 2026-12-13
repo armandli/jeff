@@ -402,6 +402,17 @@ static int typeset_one_param(strv cmd, strv arg, const TypesetAttrs& attrs,
                and (ctx.params.lookup_raw(name)->get().flags & PM_AUTOLOAD);
   auto existing = attrs.global ? (tried ? ctx.params.lookup_raw(name) : ctx.params.lookup(name))
                                : ctx.params.lookup_local(name);
+  // A prefix assignment's copy of a parameter outside the function (`x=5
+  // local x`, `IFS=: eval 'local IFS'`) is no local of it: zsh assigned
+  // that parameter in place and makes the local over it.
+  while (not attrs.global and existing and ctx.params.local_scope() > 0
+         and existing->get().scope < ctx.params.local_scope()
+         and ctx.params.in_prefix_scope(existing->get())) {
+    auto below = ctx.params.lookup_below_prefix(name);
+    ctx.params.release_copy(existing->get(),
+                            zsh_special_param(below ? &below->get() : nullptr, name));
+    existing = ctx.params.lookup_local(name);
+  }
   // One TYPESET_TO_UNSET left unset is made anew, as an unset one (zsh's
   // createparam): its type and attributes go, read-only and exported too.
   if (existing and existing->get().is_defaulted()

@@ -11380,7 +11380,101 @@ suite: 2055 of 2110 passing, 43 listed, 12 skipping themselves, as after
   StatusAfterABadSubstitution, ControlByteInAMessage,
   BangInAnArrayAssignment, HistoryCharacterOfLocalsAsMade)
 
-**Left after 20s**
+**Phase 20t — done** (branch `jfsh-m20t-prefix-assign`): assignments in
+front of a command, from the Left lists of 20r and 20s.  zsh's Test/
+suite: 2055 of 2110 passing, 43 listed, 12 skipping themselves, as after
+20s (jfsh's whole suite 2316 tests, 12 new).  Tests `PrefixAssignM20t.*` in
+`tests/prefix_assign_m20t_test.cpp`.
+- A special with a setter, or one side of a tie (a special's or a
+  user's `typeset -T`), is assigned in place in front of a builtin or
+  function and put back when the command's prefix scope ends, as zsh's
+  save_params and restore_params: `ParamTable::save_in_place` records the
+  getter's value and the flags before any assignment of the command is
+  made (`HISTCHARS=@ histchars='#' cmd` puts back both), `restore_prefix`
+  (from pop_scope) gives them back, in assignment order, through the
+  setter of the innermost parameter of that name then.  Only the name
+  assigned is put back, as zsh's: a tie's other side, exported by `tt+=b
+  f`, stays exported; `MANPATH=/m f` leaves `manpath=( '' )`.  Other
+  parameters keep 20r's copies.  So `HISTCHARS=@ f` has `$histchars` (and
+  the character quoting uses) `@` in f, and an `unset histchars` there
+  stays (the four other cases of 20r's Left list match); `PATH=/x f` shows
+  `export -T PATH path=( /x )`; `FPATH=/x g` with `local fpath` in g reads
+  the local; `tt+=b f` is `export -T TT tt=( a b )`, TT in the
+  environment; `RANDOM=5 f` is seeded, `SECONDS=50 f` counts from 50,
+  `OPTIND=3 f` is reset for f; `PROMPT=yy f` shows in `$PS1`.  A special
+  array assigned in place stays an array and isn't exported
+  (`pipestatus=5 f`).  The 20r failures don't come back: a read-only
+  `$histchars` doesn't stop `HISTCHARS=@`, the environment of each name
+  changes only when it is assigned (`histchars`/`HISTCHARS` share_string),
+  and the order the scope ends in doesn't matter.  As zsh's export_param,
+  an exported special's getter runs once it is assigned and the
+  environment keeps that value (`ParamTable::pin_env`; `RANDOM=5 env` is
+  18499).
+- What is saved is the getter's value even of a name that is unset (zsh's
+  copyparam), with its unset flag: `unset HISTCHARS; histchars=%;
+  HISTCHARS=@ :` leaves `%` (round 1).  A tie's scalar saves the words of
+  the array its setter writes (`tied_array`) and puts them back as they
+  are, nothing when they are unchanged, instead of a join and a split
+  (round 1: `PATH=$PATH f` with 42 entries had been 65% slower).
+- A tie's scalar assigned goes by its own -U, not its array's (zsh's
+  colonarrsetfn and tiedarrsetfn; `ParamTable::set_array`'s `unique`):
+  `typeset -U path; PATH=/usr/bin:$PATH cmd` keeps both, as `PATH=/c:/c`
+  alone now does (round 1; main deduplicated the latter, and the copies
+  hid it in front of a command).
+- A tie's scalar writes its array whatever the array's flags, as zsh's
+  colonarrsetfn and tiedarrsetfn: `readonly path; PATH=/x cmd` runs cmd
+  with `/x` (round 2: the setter had refused in place, which main's copy
+  hid), and `readonly path; PATH=/x` alone now assigns, as zsh (main left
+  the value).  The empty word put back for an empty array is a special's
+  alone (zsh's colonsplit): a user's tie has its words back as they were
+  (round 2: `typeset -T TT tt; TT=x :` had left `$#tt` 1).
+- Two prefix assignments of a plain name around a local (`x=5 eval 'x=6
+  local x'`): the outer one's restore unsets whatever is innermost, the
+  global the inner one made too, as zsh's removelist (round 1).
+- A local typeset makes over a prefix assignment's copy of a parameter
+  outside the function (`x=5 local x`, `IFS=: eval 'local IFS'`) is a new
+  local, as zsh's assignment in place leaves it (`release_copy`): the copy
+  goes; for one of zsh's specials its value goes to what it stood for,
+  which keeps it once the function is done, and the local has the old
+  value back when the command is (`f(){ IFS=: local IFS; … }` leaves IFS
+  `:`; `PATH=/x local PATH=/usr/bin` leaves `/x`); a plain one that stood
+  for nothing makes the global (`typeset x=5` after f) and the local is
+  unset then (`typeset -p x` in f prints nothing, status 0); one that
+  stood for a parameter has the local go then (`typeset -g x=1`).  `local
+  -F SECONDS` under `SECONDS=100 g` is allowed (no copy any more).
+- Under KSH_ARRAYS a word assigned in front of a function makes the
+  parameter anew, an exported scalar, also where it is the function's
+  under POSIX_BUILTINS (`A=(1); A+=x f` is `export A=x` there and after;
+  `emulate sh`, `emulate ksh`, `typeset -i A=3; A+=1 f` is `export A=1`);
+  a special is unset first and stays special (`path+=/x f` is `path=( /x
+  )`), as zsh's addvars.
+- `exec x=1 &`, `command x=1 &`, `noglob x=1 &`, `{fd}>/dev/null &` already
+  matched zsh in `-c`, script and `-i` mode: `command not found: x=1` (or
+  `fd`), status 127 for `wait $!`; 20s's Left entry said otherwise.
+- Probes: the 20r/20s rounds' (r3–r7, h11–h14) and corpora against main:
+  1669 lines and files, 29 fixed, no regression; a generated corpus of 63
+  names in 18 prefix forms (1134 lines): 190 fixed, 51 changed (zsh's
+  values jfsh doesn't keep, fpath defaults, random numbers), no
+  regression.  The review probes (rv/a1–a11, b1–b5; rv2/c1–c5): 220 and
+  106 as zsh, the one regression each the nested-copies case left (see
+  Left), the other differences zsh's crashes, timing, random numbers or
+  as on main.
+- Timing (best CPU of 8, 200000 passes, `env -i PATH=/usr/bin:/bin`):
+  `x=1 :` 0.20 s (main 0.20), `x=1 f` 0.32 s (0.32); 100000 of `IFS=: :;
+  SECONDS=1 f` 0.29 s (0.26), `PATH=$PATH f` 0.24 s (0.22); with a $PATH
+  of 42 entries `PATH=$PATH f` 1.34 s (1.12) and `PATH=$PATH :` 1.28 s
+  (1.06): the assignment splits the words into the array in place, as
+  zsh's setter, where main's copy kept the string.  An assignment's
+  lookup runs no getter (assign_one, `set_scalar`'s `assign_lookup`):
+  the value is replaced.
+- (LocalOverACopy, LocalOverATiedSpecial, HistoryCharactersAssignedInPlace,
+  HistoryCharacterQuotedInPlace, KshArraysMakeAScalar,
+  TiedPairAssignedInPlace, SpecialsWithSettersInPlace,
+  ReadOnlyArrayOfATie, EmptyArrayOfATiePutBack,
+  TiedScalarGoesByItsOwnUnique, UnsetNameAndNestedCopiesPutBack,
+  AssignmentWordsInTheBackground)
+
+**Left after 20t**
 - The skip list has no `M20:` entry left.  V01zmodload (`harness:`), the
   platform and self-skipping entries stay, and D03's `zsh-fails:` one.
 - 20o's Left list, above, as it stands.
@@ -11409,19 +11503,6 @@ suite: 2055 of 2110 passing, 43 listed, 12 skipping themselves, as after
     in-process rigs aren't interactive shells reading stdin.
   - zsh's FC_LINE (REC_EXACT with AUTO_MENU: the word inserted is not
     taken as an exact match next time) is not done.
-  - A prefix assignment's copy of `HISTCHARS` is a plain parameter, as
-    on main: `HISTCHARS=@ f` leaves `$histchars` (and the character
-    quoting uses) `!^#` inside f, where zsh's is `@`;
-    in `u() { unset histchars; … }; HISTCHARS=@ u` `$HISTCHARS` is `@`
-    in jfsh, `!^#` in zsh (`$histchars` is unset in both); `unset
-    histchars; h() { histchars=% }; HISTCHARS=@ h` gives `% %` for both
-    names, zsh `!^# !^#`.  In `f() { unset histchars; HISTCHARS=Q; … };
-    histchars=@ f` zsh's (q) escapes Q, jfsh's `!` (a handler-less copy
-    that is unset reads as the defaults).  `HISTCHARS=@ f` with `unset
-    HISTCHARS; HISTCHARS=V` inside: zsh's character is V, jfsh's `!`
-    (`$histchars` is `!^#` there on main too).  Copies that keep the
-    setter (tried in 20r's review) need care with readonly, the
-    environment, unset and the order the scope ends in.
   - From 20r's review: zsh doesn't build its typtab again when
     LOCAL_OPTIONS puts BANGHIST back at a function's end, so after
     `f() { setopt localoptions; unsetopt banghist }; f` in an interactive
@@ -11438,16 +11519,12 @@ suite: 2055 of 2110 passing, 43 listed, 12 skipping themselves, as after
     from the subscript's text, so a `}` or `"` in the pattern is a bad
     substitution (`typeset -A h=(c '}'); [[ -v 'h[(R)}]' ]]`: zsh 0);
     (r), (i) and (k) going through `${h[…]+1}` do the same, as on main.
-  - From 20s's review, as on main: `setopt posixbuiltins ksharrays;
-    A=(1); A+=x f` (also under `emulate sh` or `ksh`) is `export A=x` in
-    zsh, `A=(1x)` in jfsh.  `n='a[2][2]'; : ${(P)n::=Q}` is `not an
+  - From 20s's review, as on main: `n='a[2][2]'; : ${(P)n::=Q}` is `not an
     identifier` in zsh, jfsh assigns `a[2]`.  `n='a[]'; ${(P)n}` is
     `invalid subscript` in zsh, `bad math expression: empty string` in
     jfsh; `${a[1,}` `invalid subscript` in zsh, `bad substitution` in
     jfsh.  `print * ${x@}` with no match: zsh's substitution error, the
-    status kept (3 after `return 3`), jfsh's `no matches found`, 1.
-    `{fd}>/dev/null &`, `exec x=1 &`, `command x=1 &`, `noglob x=1 &`
-    run silently in zsh, jfsh says `command not found`.  `cd /;
+    status kept (3 after `return 3`), jfsh's `no matches found`, 1.  `cd /;
     OLDPWD=/tmp; print ~-` is zsh's own previous directory, jfsh's
     `$OLDPWD`.
   - From 20s's round 2 review, as on main: `[[ -v a[1X] ]]` (X a byte
@@ -11462,17 +11539,6 @@ suite: 2055 of 2110 passing, 43 listed, 12 skipping themselves, as after
     writes it as it is.  `a=(x;;y)` in a function's body is a parse error in zsh;
     jfsh takes the function (the assignment fails when run) and writes
     it `a=(x y)`.
-  - From 20s's round 3 review, as on main (zsh's result, then jfsh's):
-    `f(){ IFS=: eval "local IFS; typeset -p IFS" }; f` is `typeset
-    IFS=''`, jfsh `typeset -g IFS=:` (and `SECONDS=5 eval "local
-    SECONDS…"`: zsh makes the local, jfsh doesn't); `f(){ PATH=/x local
-    PATH=/usr/bin; …}; f; print $PATH` is `/x`, jfsh `/usr/bin:/bin`;
-    `f(){ x=5 local x; typeset -p x }` prints nothing with status 0, jfsh
-    `no such variable` with 1; `f(){ FPATH=/x g }; g(){ local fpath;
-    typeset -p FPATH }` is `export -T FPATH fpath=(  )`, jfsh `export
-    FPATH=/x` (MANPATH and a `typeset -T` pair alike); `SECONDS=100 g`
-    with `local -F SECONDS` in g is allowed, jfsh says `can't change type
-    of a special parameter`.
   - A group arm of `case` is expanded whole before it is tried, which
     costs about 3-4% in a loop of group arms; a lazy path (no `$`, `` ` ``,
     `~` or `=` in the group, not tracing) could stop at the first match,
@@ -11486,9 +11552,50 @@ suite: 2055 of 2110 passing, 43 listed, 12 skipping themselves, as after
     word disabled (`disable -r typeset`) is 0 in zsh, 1 in jfsh (the
     words are then a builtin's, expanded as typeset's).
   - `n:`/`b:` flags on an (r) search starting a number's range are not
-    read.  A tied array added to in front of a function (`tt+=b f`) shows
-    as `export -T TT tt` in zsh (zsh 5.9 crashes on `TT+=c f`); jfsh
-    keeps the copy plain, as on main.
+    read.
+- Found in 20t:
+  - A user's tie assigned in front of a command (`tt+=b f`, `TT+=c f`):
+    zsh 5.9 crashes, or drops the tie on restore (TT a plain `a:b`, tt
+    left as the command left it, empty when untouched: `typeset -T TT tt;
+    tt=(a b); TT=x f; print $#tt` is 0); jfsh puts the value back on the
+    name assigned, the tie as it was (zsh's intent), the other side still
+    exported, as zsh's restore leaves a special's (`2 a b a:b` there).
+    Main matched zsh when f empties tt (`f(){ tt=() }`: 0), by accident:
+    its copy never touched tt.
+  - A user's tie over a read-only array assigned in front of a function or
+    builtin (`typeset -T TT tt=(a); readonly tt; TT=x f`, `TT=x :`): zsh
+    5.9's restore fails with `read-only variable: tt`, ending the line, TT
+    left `x`; jfsh puts `a` back silently (as main did).
+  - `_=u cmd`: zsh sets `$_` to the command's last word before it runs;
+    jfsh's `$_` in it is `u` (put back after it now; main kept `u`).
+  - A local made over a prefix assignment's copy of one of zsh's
+    specials jfsh doesn't keep (COLUMNS, LINES, WORDCHARS, FUNCNEST,
+    KEYTIMEOUT) is unset in jfsh after the command; zsh's is the special,
+    with its value (main said `no such variable`).  A local `SHLVL` there
+    shows `-ix` where zsh's is `-i10 -x` (jfsh's local SHLVL is plain).
+  - `ARGC` is not read-only in jfsh: `ARGC=3 local ARGC` is `read-only
+    variable: ARGC` in zsh, as on main.
+  - The environment's order: zsh's environ has names in the order first
+    exported (`HISTCHARS=@ histchars=% env` lists HISTCHARS first); jfsh's
+    is its table's, as on main.
+  - Two prefix assignments of a name around a local when the name has a
+    global (`x=0; f(){ x=5 eval 'x=6 local x; typeset -p x' }`): zsh's
+    inner restore puts back the outer one's value (`typeset -g x=5`),
+    jfsh shows the global (`x=0`; main gave zsh's, the local acting on
+    the copy).  The local's release would need the outer copy's value
+    put where the local was, at its level, which the outer restore must
+    then unset; left (from round 1's review).
+  - From round 1's review (contrived): `f(){ SECONDS=100 local -F
+    SECONDS=3 }; f; print ${SECONDS%.*}` is 0 in zsh, 100 in jfsh;
+    `RANDOM=5 local RANDOM` draws a different number of times;
+    `${parameters[IFS]}` under `IFS=: f` is `scalar-export-special` in
+    zsh, `scalar-export` in jfsh (IFS is a plain parameter in jfsh);
+    `trap 'print $PATH' EXIT; PATH=/x eval 'exit 2'` prints `/x` in zsh,
+    the value put back in jfsh, as on main; `path=(/y) env` still finds
+    env, its path looked up before the assignment, as on main.
+  - `export SECONDS; SECONDS=5 f`: zsh's environment has the value its
+    restore set (0) until the next assignment; jfsh's reads the clock
+    again (as main's, whose value was older).
 
 ### R. System 1 router and LLM agent (jfsh-specific track)
 

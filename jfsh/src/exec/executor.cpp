@@ -92,8 +92,8 @@ static WarnState warn_state() {
 // asks for it per word: the first of $histchars is looked up again only
 // when the table says $histchars or $HISTCHARS may have changed (an
 // assignment, an unset, a scope begun or ended: a prefix assignment's
-// copy has no setter).  The cache is dropped whenever an Executor comes
-// or goes (a shell made where the last one was is another).
+// copy of a plain local has no setter).  The cache is dropped whenever an
+// Executor comes or goes (a shell made where the last one was is another).
 static struct {
   const ExecContext* ctx = nullptr;
   s::uint64_t        gen = 0;
@@ -5694,15 +5694,31 @@ static Result<void> assign_one(ExecContext& ctx, const Assignment& a) {
   }
   // (One TYPESET_TO_UNSET left unset keeps its type, as does a special:
   // `unset SHLVL; SHLVL=2` is an integer.)
-  if (auto p = ctx.params.lookup(a.name);
+  // (The getter runs for a number alone, which `+=` adds to.)
+  if (auto p = ctx.params.lookup_noget(a.name);
       p and (p->get().is_set() or p->get().is_defaulted() or (p->get().flags & PM_SPECIAL))) {
     Param& old = p->get();
-    if (old.is_integer() or old.is_float()) return set_numeric(ctx, old, a);
+    if (old.is_integer() or old.is_float())
+      return set_numeric(ctx, ctx.params.lookup(a.name)->get(), a);
     // (Under KSH_ARRAYS `+=` adds to element 0: ParamTable::set_scalar.)
     if (a.append and old.is_array() and not ctx.opts.get(OPT_KSH_ARRAYS))
       return ctx.params.set_array(a.name, {a.value}, true);
   }
   return ctx.params.set_scalar(a.name, a.value, a.append);
+}
+
+// A special with a setter, or one side of a tie, is assigned in place in
+// front of a command and put back when it is done, as zsh's save_params
+// and restore_params: the other names of its storage ($histchars and
+// $HISTCHARS, a tie's other side) and the locals made over it see the
+// value.  Not $UID and its kin (prefix_param), nor what an earlier
+// assignment of the command made in its scope.
+static bool assigned_in_place(const ParamTable& params, const Param& o) {
+  if (o.name == "UID" or o.name == "EUID" or o.name == "GID" or o.name == "EGID") return false;
+  if (params.in_current_scope(o)) return false;
+  return (o.flags & PM_TIED)
+      or ((o.flags & PM_SPECIAL) and o.handlers
+          and (o.handlers->set_scalar or o.handlers->set_array));
 }
 
 // In front of a command, `name` is first copied into the command's own
@@ -5728,9 +5744,37 @@ static Result<void> prefix_param(ParamTable& params, const Assignment& a, bool e
   // zsh's does.
   bool own_id = name == "UID" or name == "EUID" or name == "GID" or name == "EGID";
   Param* p = nullptr;
-  // (`fresh`: a new scalar stands for an ordinary parameter instead.)
-  if (fresh and outer and (outer->get().flags & PM_SPECIAL)) fresh = false;
-  if (outer and params.in_current_scope(outer->get())) {
+  bool keeps_array = false;   // a special array assigned in place stays one
+  // (`fresh`: a new scalar stands for an ordinary parameter instead; a
+  // special is unset, as zsh's addvars does under KSH_ARRAYS, and stays.)
+  bool ksh_unset = fresh and outer and (outer->get().flags & PM_SPECIAL);
+  if (ksh_unset) fresh = false;
+  if (outer and not fresh and assigned_in_place(params, outer->get())
+      and params.save_in_place(outer->get())) {
+    if (ksh_unset) (void)params.unset(name);
+    p = &outer->get();
+    keeps_array = p->is_array();
+    // An assignment of a word to a tie's array exports the scalar (zsh's
+    // arrfixenv under the ALLEXPORT addvars sets).
+    if (exported and not a.array and p->is_array())
+      if (auto partner = params.tied_partner(name))
+        if (auto sp = params.lookup_raw(*partner)) sp->get().flags |= PM_EXPORTED;
+  } else if (outer and fresh and params.local_scope() == params.current_scope()) {
+    // With no scope of its own (a function under POSIX_BUILTINS) the
+    // parameter itself is unset and made anew (a local stays, unset).
+    (void)params.unset(name);
+    if (auto again = params.lookup(name)) {
+      p = &again->get();
+      p->value = str{};
+      p->flags = PM_SCALAR | PM_UNSET | (p->flags & (PM_LOCAL | PM_PRIVATE | PM_HIDE));
+    } else {
+      Param g;
+      g.name = name;
+      params.put_global(s::move(g));
+      p = &params.lookup_raw(name)->get();
+    }
+  } else if (outer and params.in_current_scope(outer->get())) {
+    if (ksh_unset and params.local_scope() == params.current_scope()) (void)params.unset(name);
     p = &outer->get();   // made by an earlier assignment of this command
   } else if (outer and fresh) {
     p = &params.assign(name, str{}, PM_SCALAR | PM_UNSET | (outer->get().flags & PM_LOCAL));
@@ -5753,7 +5797,8 @@ static Result<void> prefix_param(ParamTable& params, const Assignment& a, bool e
     p = &params.assign(name, str{}, PM_SCALAR | PM_UNSET);
     p->scope = 0;
   }
-  if (exported and not a.array and not (a.append and p->is_array())) p->flags |= PM_EXPORTED;
+  if (exported and not a.array and not (a.append and p->is_array()) and not keeps_array)
+    p->flags |= PM_EXPORTED;
   return {};
 }
 
@@ -5857,6 +5902,19 @@ Executor::AssignResult Executor::apply_assigns(vec<Assignment>& assigns, AssignT
   // The status as the assignments go (zsh's cmdoutval): the last command
   // substitution's, 1 after a warned failure if it was 0.
   opt<int> status;
+  // What is assigned in place is saved before any assignment is made
+  // (zsh's save_params): `HISTCHARS=@ histchars='#' cmd` puts back both
+  // as they were.
+  bool ksh_fresh = to == AssignTo::Exported and mCtx.opts.get(OPT_KSH_ARRAYS);
+  if (to != AssignTo::Shell)
+    for (const auto& a : assigns) {
+      if (a.subscript) continue;
+      auto o = mCtx.params.lookup_raw(a.name);
+      if (not o or o->get().is_readonly()) continue;
+      bool fresh = ksh_fresh and not a.array and not (o->get().flags & PM_SPECIAL);
+      if (not fresh and assigned_in_place(mCtx.params, o->get()))
+        (void)mCtx.params.save_in_place(o->get());
+    }
   for (auto& a : assigns) {
     ex.clear_subst_status();
     auto r = expand_assignment(ex, a, true);
@@ -5886,6 +5944,15 @@ Executor::AssignResult Executor::apply_assigns(vec<Assignment>& assigns, AssignT
     if (r and to == AssignTo::Shell and mCtx.params.warns())
       mCtx.params.check_warn(a.name, assign_kind(a), not a.subscript);
     if (r) r = assign_one(mCtx, a);
+    // zsh's export_param reads what it exports: a special's getter runs
+    // (`RANDOM=5 f` has drawn once), and the environment keeps that value
+    // until the special is assigned (put back, for one assigned in place).
+    if (r and to == AssignTo::Exported and not a.array and not a.subscript)
+      if (auto raw = mCtx.params.lookup_raw(a.name);
+          raw and raw->get().handlers and not (raw->get().flags & PM_TIED)
+          and not mCtx.params.in_prefix_scope(raw->get()))
+        if (auto q = mCtx.params.lookup(a.name); q and q->get().is_exported() and q->get().is_set())
+          mCtx.params.pin_env(q->get().name, q->get().scalar());
     if (not r) {
       zwarn(r.error());
       rc = 1;
