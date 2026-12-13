@@ -303,7 +303,8 @@ struct Reader {
     bool gap   = false;
     for (s::size_t i = 0; i < raw.size(); ++i) {
       char c = raw[i];
-      if (not quote and depth == 0 and (c == ' ' or c == '\t' or c == '\n')) {
+      // (A `;` separates words too: zsh's par_nl_wordlist.)
+      if (not quote and depth == 0 and (c == ' ' or c == '\t' or c == '\n' or c == ';')) {
         gap = not out.empty();
         continue;
       }

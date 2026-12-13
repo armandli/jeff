@@ -563,7 +563,7 @@ int bin_sysread(vec<str>& args, ExecContext& ctx) {
   if (ops.isset('t')) {
     auto to = math_eval(ops.arg('t'), ctx.params, math_options(ctx), &ctx.modules.math_funcs());
     if (not to) {
-      zwarn(to.error().message);
+      zwarn(to.error());
       return 1;
     }
     int to_int = to->is_float ? static_cast<int>(1000 * to->d) : 1000 * static_cast<int>(to->i);
@@ -732,7 +732,7 @@ int bin_sysseek(vec<str>& args, ExecContext& ctx) {
   auto pos = math_eval(args[static_cast<s::size_t>(first)], ctx.params, math_options(ctx),
                        &ctx.modules.math_funcs());
   if (not pos) {
-    zwarn(pos.error().message);
+    zwarn(pos.error());
     return 1;
   }
   return ::lseek(fd, static_cast<off_t>(pos->as_int()), w) == -1 ? 2 : 0;

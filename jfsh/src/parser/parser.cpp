@@ -1103,6 +1103,14 @@ bool Parser::par_simple() {
     }
     break;
   }
+  // Assignments and redirections alone don't go in the background: zsh's
+  // par_simple finds the `&` (`&|`, `&!`, named `&|`) where the command
+  // word would be.
+  if (words.empty() and (nassign > 0 or nredir > 0) and at(TokType::TK_AMP)) {
+    LexToken near = mLex.peek();
+    if (near.text == "&!") near.text = "&|";
+    return error_near(near);
+  }
   // `name ( )`; under SH_GLOB only `name()` (zsh's INOUTPAR), so the `(`
   // of `echo (a|b)` is the error.
   // Redirections before it are the function's (only redirections were

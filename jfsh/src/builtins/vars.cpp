@@ -193,7 +193,7 @@ static int typeset_nameref(strv cmd, strv arg, const TypesetAttrs& attrs, ExecCo
   }
   if (has_value) {
     if (auto r = params.set_ref(*pm, s::move(value)); not r) {
-      zwarn(r.error().message);
+      zwarn(r.error());
       ctx.aborting = true;
       return 1;
     }
@@ -279,7 +279,7 @@ static int typeset_one_param(strv cmd, strv arg, const TypesetAttrs& attrs,
       s::size_t flags_len = note_written_subscript(a, sub);
       auto key = Expander(*ctx.executor, ctx).subscript(sub.substr(flags_len));
       if (not key) {
-        zwarn(key.error().message);
+        zwarn(key.error());
         ctx.aborting = ctx.abort_line = true;
         return 1;
       }
@@ -291,7 +291,7 @@ static int typeset_one_param(strv cmd, strv arg, const TypesetAttrs& attrs,
     if (auto r = ctx.executor->assign_expanded(a); not r) {
       // zsh's zerr from the assignment: the line ends; the status is 1
       // only for a read-only parameter (its error sets it), else 0.
-      zwarn(r.error().message);
+      zwarn(r.error());
       ctx.aborting = ctx.abort_line = true;
       return readonly ? 1 : 0;
     }
@@ -354,7 +354,7 @@ static int typeset_one_param(strv cmd, strv arg, const TypesetAttrs& attrs,
           ph.flags &= ~attrs.off;
           if (has_value) {
             if (auto r = ctx.params.set_ref(ph, s::move(value)); not r) {
-              zwarn(r.error().message);
+              zwarn(r.error());
               ctx.aborting = true;
               return 1;
             }
@@ -447,7 +447,7 @@ static int typeset_one_param(strv cmd, strv arg, const TypesetAttrs& attrs,
       made_arg = name + "=" + ep->scalar();
     existing->get().flags &= ~PM_READONLY;
     if (auto r = ctx.params.unset_param(existing->get()); not r) {
-      zwarn(r.error().message);
+      zwarn(r.error());
       ctx.aborting = true;
       return 1;
     }
@@ -606,7 +606,7 @@ static int typeset_one_param(strv cmd, strv arg, const TypesetAttrs& attrs,
     if (attrs.global) {
       // A caller's private parameter can't be made global here: zsh's zerr.
       if (auto r = ctx.params.set_scalar(name, ""); not r) {
-        zwarn(r.error().message);
+        zwarn(r.error());
         ctx.aborting = ctx.abort_line = true;
         return 1;
       }
@@ -617,10 +617,15 @@ static int typeset_one_param(strv cmd, strv arg, const TypesetAttrs& attrs,
       // doesn't say otherwise): it starts empty and has its value back at
       // the end.  A view with no setter ($commands) just stays a view
       // (_command_names' `local -A +h commands`).
-      Param* special = outer and (outer->get().flags & PM_SPECIAL) and outer->get().handlers
+      // (Over a prefix assignment's copy, which has no handlers, what the
+      // copy stands for: zsh's copy of a special is special.)
+      optref<Param> below = outer and ctx.params.in_prefix_scope(outer->get())
+                                ? ctx.params.lookup_below_prefix(name)
+                                : outer;
+      Param* special = below and (below->get().flags & PM_SPECIAL) and below->get().handlers
                            and not (attrs.on & PM_HIDE)
-                           and (not (outer->get().flags & PM_HIDE) or (attrs.off & PM_HIDE))
-                       ? &outer->get() : nullptr;
+                           and (not (below->get().flags & PM_HIDE) or (attrs.off & PM_HIDE))
+                       ? &below->get() : nullptr;
       // A value for a local of one of zsh's read-only specials
       // (PM_READONLY_SPECIAL) is refused: the line ends, and the function
       // with status 0 (typeset_single's zerr).  Without a value it is
@@ -738,7 +743,7 @@ static int typeset_one_param(strv cmd, strv arg, const TypesetAttrs& attrs,
     // A bad expression is zsh's zerr: the line ends, the parameter is 0
     // and typeset doesn't fail for it.
     if (not v) {
-      zwarn(v.error().message);
+      zwarn(v.error());
       ctx.aborting = true;
       return MathNum::of(s::int64_t{0});
     }
@@ -1638,7 +1643,7 @@ int typeset_common(vec<str>& args, ExecContext& ctx, strv implied) {
     if (lift)
       if (auto q = ctx.params.lookup(aname)) q->get().flags |= PM_READONLY;
     if (not r) {
-      zwarn(r.error().message);
+      zwarn(r.error());
       ctx.aborting = true;
       auto q = ctx.params.lookup(aname);
       if (hash_scope >= 0 and q and q->get().scope == hash_scope) rc = 1;
@@ -1749,7 +1754,7 @@ int builtin_unset(vec<str>& args, ExecContext& ctx) {
       // returnval is only for a bad pattern or no match.
       for (const auto& v : victims)
         if (auto r = ctx.params.unset(v, ref); not r) {
-          zwarn(r.error().message);
+          zwarn(r.error());
           abort.fatal = true;
         }
       continue;
@@ -1765,7 +1770,7 @@ int builtin_unset(vec<str>& args, ExecContext& ctx) {
           and (raw->get().handlers->unset_elem or raw->get().handlers->readonly_elem)) {
         if (auto r = ctx.params.unset_element(base, key); not r) {
           // zsh's zerr: the line ends, unset's status stays 0.
-          zwarn(r.error().message);
+          zwarn(r.error());
           abort.fatal = true;
           continue;
         }
@@ -1835,7 +1840,7 @@ int builtin_unset(vec<str>& args, ExecContext& ctx) {
         a.array     = prm.is_array();
         if (a.array) a.elements = {str{}};
         if (auto r = ctx.executor->assign_expanded(a); not r) {
-          zwarn(r.error().message);
+          zwarn(r.error());
           rc = 1;
         }
       }
@@ -1876,7 +1881,7 @@ int builtin_unset(vec<str>& args, ExecContext& ctx) {
       continue;
     }
     if (auto r = ctx.params.unset(name, ref); not r) {
-      zwarn(r.error().message);
+      zwarn(r.error());
       // A read-only other side of a tie ends the line with status 0, as
       // zsh's error from inside the special's unset does.
       if (r.error().kind != ErrorKind::PermissionDenied) rc = 1;

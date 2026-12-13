@@ -140,6 +140,8 @@ struct Expander {
 
   // Status of the last command substitution run, if any.
   opt<int> subst_status() const noexcept { return mSubstStatus; }
+  // words_into failed globbing (no match, a bad qualifier), not expanding.
+  bool glob_failed() const noexcept { return mGlobFailed; }
 
   // Empty words are kept (see mKeepEmpty).
   bool keep_empty() const noexcept { return mKeepEmpty; }
@@ -184,6 +186,7 @@ private:
   bool         mKeepEmpty = false;
   // A glob in words_into matched nothing and was removed (NULL_GLOB, (N)).
   bool         mGlobRemoved = false;
+  bool         mGlobFailed = false;   // see glob_failed
   bool         mRmStar = false;   // see rm_star
   opt<bool>    mTypesetWords;   // see typeset_words
   opt<int>     mCshList;   // see csh_list_begin

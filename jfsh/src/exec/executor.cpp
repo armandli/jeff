@@ -109,9 +109,9 @@ static BangChar bang_state() {
     k.c = '!';   // unset: the defaults
     // (The special's storage holds the value for both names, whatever its
     // own unset flag says: `unset histchars; HISTCHARS=Q` is Q.)
-    if (const Param* h = c.params.lookup_unhidden("histchars");
-        h and (h->is_set() or h->handlers)) {
-      str v = h->scalar();
+    if (auto h = c.params.lookup_special("histchars");
+        h and (h->get().is_set() or h->get().handlers)) {
+      str v = h->get().scalar();
       k.c = v.empty() ? '\0' : v[0];
     }
     k.ctx = &c;
@@ -514,6 +514,7 @@ static str errno_text(int err);
 static str trace_assigns(const vec<Assignment>& assigns);
 static int trace_fd(const SavedFds& saved);
 static void write_trace(str line, int fd);
+static str trace_pattern(strv pat, bool start);
 static bool posix_special(const BuiltinDef& def);
 static bool is_executable_file(const str& path);
 static Result<str> search_path(strv name, const vec<str>& dirs, HashTable<str>* hash);
@@ -778,8 +779,12 @@ int Executor::exec_simple_command(vec<str>&         args,
   // line, as zsh's errflag does: a non-interactive shell exits.
   if (not expanded) {
     if (fatal) mCtx.aborting = mCtx.abort_line = true;
-    // The status a forked pipeline stage exits with.
-    return mCtx.last_exit = 1;
+    // An error in a word keeps a status that isn't 0, a command
+    // substitution's before it too (zsh's `if (!lastval) lastval = 1`:
+    // zerr doesn't set it); else, as for globbing, 1.  (The status a
+    // forked pipeline stage exits with.)
+    int st = s::exchange(mWordsFailed, false) ? subst_status.value_or(mCtx.last_exit) : 1;
+    return mCtx.last_exit = st ? st : 1;
   }
   // What a trap did during an expansion (`$(kill -USR1 $$)`), checked after
   // the words and again after the assignments in front of a builtin or
@@ -823,9 +828,12 @@ int Executor::exec_simple_command(vec<str>&         args,
     s::size_t placed = 0;
     for (auto& a : typeset_args) {
       if (auto r = expand_assignment(ex, a); not r) {
-        zwarn(r.error().message);
-        // As any expansion error, this ends the command line.
+        zwarn(r.error());
+        // As any expansion error, this ends the command line, the status
+        // left as it is, even 0 (zsh expands them past execcmd_exec's
+        // `if (!lastval) lastval = 1`, see mWordsFailed).
         mCtx.aborting = true;
+        typeset_failed = ex.subst_status().value_or(mCtx.last_exit);
         return false;
       }
       // A TRAPxxx that failed in a `$( … )`: typeset doesn't run, with
@@ -972,7 +980,7 @@ int Executor::exec_simple_command(vec<str>&         args,
         s::fflush(nullptr);
         ::_exit(*rc & 0xff);
       }
-      zwarn(path.error().message);
+      zwarn(path.error());
       return path.error().kind == ErrorKind::PermissionDenied ? 126 : 127;
     }
     args[0] = *path;
@@ -1890,7 +1898,7 @@ s::int64_t Executor::report_threshold(strv name) {
   // and counts as 0.
   auto v = math_eval(p->get().scalar(), mCtx.params, math_options(mCtx),
                      &mCtx.modules.math_funcs());
-  if (not v) zwarn(v.error().message);
+  if (not v) zwarn(v.error());
   return v ? v->as_int() : 0;
 }
 
@@ -2554,7 +2562,7 @@ bool Executor::loop_values(ExecState& es, WordCode head,
   Expander ex{*this, mCtx};
   auto expanded = ex.words(raw);
   if (not expanded) {
-    zwarn(expanded.error().message);
+    zwarn(expanded.error());
     mCtx.aborting = mCtx.abort_line = true;
     return false;
   }
@@ -2631,7 +2639,7 @@ int Executor::exec_for_cond(ExecState& es, WordCode head) {
     auto v = ex.math(expr);
     if (not v) {
       // As in zsh, an arithmetic error ends the command line.
-      zwarn(v.error().message);
+      zwarn(v.error());
       mCtx.aborting = mCtx.abort_line = true;
       return false;
     }
@@ -2714,7 +2722,7 @@ int Executor::exec_case(ExecState& es, WordCode head, bool exiting) {
   // An error in the word or a pattern ends the line with status 0, as no
   // arm ran (zsh's execcase); `${x?}` keeps its 1.
   auto fail = [&](const ShellError& e) {
-    zwarn(e.message);
+    zwarn(e);
     mCtx.aborting = mCtx.abort_line = true;
     es.pc = end;
     if (mCtx.hard_error) return 1;
@@ -2739,28 +2747,77 @@ int Executor::exec_case(ExecState& es, WordCode head, bool exiting) {
   int  rc   = 0;
   bool fall = false;
   CmdPush cs(mCtx.cmdstack, CS_CASE);
+  vec<str> group;   // a group's alternatives' patterns (kept for each arm)
+  str      rest;    // the text after a group's first alternative
   while (es.pc < end) {
     WordCode arm = es.fetch();
     s::size_t next = es.pc + wc_cmd_skip(arm);
     bool match = fall;
     s::size_t words_at = es.pc;
-    s::size_t k = 0;
     vec<str> alts = fetch_words(es);
-    // `(a|b)`: zsh's one pattern for the group (see Expander::pattern).
+    // `(a|b)`: zsh's one pattern for the group (see Expander::pattern),
+    // expanded whole before it is tried.
     bool grouped = (wc_cmd_type(arm) & WC_CASE_GROUPED) and alts.size() > 1;
-    str rest;
-    if (grouped)
-      for (s::size_t j = 1; j < alts.size(); ++j) rest += (j > 1 ? "|" : "") + alts[j];
-    for (const auto& word : alts) {
-      s::size_t at = words_at + 1 + k++;
-      if (match) break;
-      auto pat = not grouped ? ex.pattern(word)
-               : k == 1 ? ex.pattern(word, rest) : ex.pattern(word, {}, false);
-      if (not pat) return fail(pat.error());
-      const CompiledPattern& cp = kept_pattern(*es.prog, at, word, *pat);
+    // Under XTRACE each arm tried is a line, as zsh's execcase: `case
+    // word (pat | pat)`, a group's alternatives joined by `|`, up to the
+    // one that matches; it waits in the pending trace meanwhile (so a
+    // message from a pattern shows in the middle of it).
+    bool tracing = not match and mCtx.opts.xtrace();
+    if (tracing) xtrace_pending() += trace_prompt() + "case " + *subject + " (";
+    auto fail_arm = [&](const ShellError& e) {
+      int r = fail(e);
+      if (tracing and not mCtx.exit_now) write_trace(")", STDERR_FILENO);
+      return r;
+    };
+    group.clear();
+    if (grouped and not match) {
+      // (Only a `~` or `=cmd` at its start reads the text after the first
+      // alternative; any other just needs some.)
+      rest = "|";
+      if (alts[0].starts_with('~') or alts[0].starts_with('=')) {
+        rest.clear();
+        for (s::size_t j = 1; j < alts.size(); ++j) rest += (j > 1 ? "|" : "") + alts[j];
+      }
+      for (s::size_t k = 0; k < alts.size(); ++k) {
+        auto pat = k == 0 ? ex.pattern(alts[k], rest) : ex.pattern(alts[k], {}, false);
+        if (not pat) {
+          // zsh traces what the group's expansion gave before the error.
+          int r = fail(pat.error());
+          if (tracing and not mCtx.exit_now) {
+            str done;
+            for (s::size_t j = 0; j < group.size(); ++j)
+              done += trace_pattern(group[j], j == 0) + "|";
+            write_trace(done + ")", STDERR_FILENO);
+          }
+          return r;
+        }
+        group.push_back(s::move(*pat));
+      }
+      for (s::size_t k = 0; tracing and k < group.size(); ++k)
+        xtrace_pending() += (k ? "|" : "") + trace_pattern(group[k], k == 0);
+    }
+    for (s::size_t k = 0; k < alts.size() and not match; ++k) {
+      s::size_t at = words_at + 1 + k;
+      str one;
+      if (not grouped) {
+        auto pat = ex.pattern(alts[k]);
+        if (not pat) return fail_arm(pat.error());
+        if (tracing) xtrace_pending() += (k ? " | " : "") + trace_pattern(*pat, true);
+        one = s::move(*pat);
+      }
+      const str& pat = grouped ? group[k] : one;
+      const CompiledPattern& cp = kept_pattern(*es.prog, at, alts[k], pat);
       if (cp.bad()) {
-        // As in zsh: the command line ends, with status 0.
-        zwarnf("bad pattern: %s", glob_unescape(*pat).c_str());
+        // As in zsh: the command line ends, with status 0.  A group is
+        // named whole.
+        str shown = glob_unescape(pat);
+        if (grouped) {
+          shown.clear();
+          for (s::size_t j = 0; j < group.size(); ++j)
+            shown += (j ? "|" : "") + glob_unescape(group[j]);
+        }
+        zwarnf("bad pattern: %s", shown.c_str());
+        if (tracing) write_trace(")", STDERR_FILENO);
         mCtx.aborting = mCtx.abort_line = true;
         es.pc = end;
         return 0;
@@ -2771,6 +2828,7 @@ int Executor::exec_case(ExecState& es, WordCode head, bool exiting) {
         set_match_params(mCtx.params, cp, *subject, 0, subject->size(), pm,
                          mCtx.opts.get(OPT_KSH_ARRAYS));
     }
+    if (tracing) write_trace(")", STDERR_FILENO);
     if (not match) {
       es.pc = next;
       continue;
@@ -2957,7 +3015,7 @@ int Executor::exec_repeat(ExecState& es, WordCode head) {
   auto text = ex.scalar(es.fetch_str());
   Result<MathNum> count = text ? ex.eval_math(*text) : s::unexpected(text.error());
   if (not count) {
-    zwarn(count.error().message);
+    zwarn(count.error());
     mCtx.aborting = mCtx.abort_line = true;
     es.pc = end;
     return 1;
@@ -3036,7 +3094,7 @@ int Executor::exec_funcdef(ExecState& es, WordCode head) {
     auto args = ex.words(raw);
     if (not args) {
       // The command line ends, as for any command's words.
-      zwarn(args.error().message);
+      zwarn(args.error());
       mCtx.aborting = mCtx.abort_line = true;
       return 1;
     }
@@ -3069,7 +3127,7 @@ int Executor::exec_funcdef(ExecState& es, WordCode head) {
   Expander ex{*this, mCtx};
   auto names = ex.words(raw);
   if (not names) {
-    zwarn(names.error().message);
+    zwarn(names.error());
     mCtx.aborting = mCtx.abort_line = true;
     es.pc = end;
     return 1;
@@ -3146,14 +3204,15 @@ int Executor::exec_cond(ExecState& es, WordCode head) {
 // quote_tokenized_output: what is active in the pattern as it is, a
 // quoted special character (or blank) escaped, a quoted tab, newline or
 // carriage return as `$'\t'`, and so on.
-static str trace_pattern(strv pat) {
+// `start`: the pattern starts there (a group's later alternative doesn't).
+static str trace_pattern(strv pat, bool start) {
   str out;
   for (s::size_t i = 0; i < pat.size(); ++i) {
     char c = pat[i];
     bool quoted = c == '\\' and i + 1 < pat.size();
     if (quoted) c = pat[++i];
     else if (c != ' ' and c != '\t' and c != '\n' and c != '\r' and c != '$'
-             and not (c == '=' and i == 0)) {
+             and not (c == '=' and i == 0 and start)) {
       out += c;
       continue;
     }
@@ -3167,7 +3226,7 @@ static str trace_pattern(strv pat) {
         out += '\\';
 
       break; case '=':
-        if (i <= 1) out += '\\';
+        if (i <= 1 and start) out += '\\';
 
       break; default: break;
     }
@@ -3255,7 +3314,7 @@ static str pattern_as_written(strv w) {
 // condition goes on with the word as written.
 Result<str> Executor::no_job_procsubst(Result<str> r, strv word) {
   if (r or r.error().kind != ErrorKind::ProcSubstNoJob) return r;
-  zwarn(r.error().message);
+  zwarn(r.error());
   mCtx.aborting = mCtx.abort_line = true;
   mCondNoJobFailed = true;
   return str(word);
@@ -3301,7 +3360,7 @@ int Executor::exec_cond_leaf(ExecState& es, WordCode head) {
   };
   // A failed expansion ends the command line, as for a simple command.
   auto fail = [&](const ShellError& e) {
-    zwarn(e.message);
+    zwarn(e);
     mCtx.aborting = mCtx.abort_line = true;
     return finish(1);
   };
@@ -3370,7 +3429,7 @@ int Executor::exec_cond_leaf(ExecState& es, WordCode head) {
         side[k] = *v;
         continue;
       }
-      zwarn(v.error().message);
+      zwarn(v.error());
       mCtx.aborting = mCtx.abort_line = true;
       break;
     }
@@ -3415,12 +3474,12 @@ int Executor::exec_cond_leaf(ExecState& es, WordCode head) {
       auto shown = pattern(rhs_word);
       if (not shown) {
         // zsh shows the word as it is when its expansion fails.
-        zwarn(shown.error().message);
+        zwarn(shown.error());
         note(rhs_word);
         mCtx.aborting = mCtx.abort_line = true;
         return finish(1);
       }
-      note(trace_pattern(*shown));
+      note(trace_pattern(*shown, true));
     }
     mCondNoJobFailed = false;
     auto pat = pattern(rhs_word);
@@ -3481,7 +3540,7 @@ int Executor::exec_arith(ExecState& es, WordCode) {
   if (end_trace.on) {
     auto t = ex.heredoc(expr);
     if (not t) {
-      zwarn(t.error().message);
+      zwarn(t.error());
       return 2;
     }
     traced = s::move(*t);
@@ -3508,7 +3567,7 @@ int Executor::exec_arith(ExecState& es, WordCode) {
   if (take_trap_return())
     mCtx.return_val = v ? (v->truthy() ? 0 : 1) : 2;
   if (not v) {
-    zwarn(v.error().message);
+    zwarn(v.error());
     return 2;
   }
   return v->truthy() ? 0 : 1;
@@ -4345,7 +4404,7 @@ bool Executor::apply_redirects(const vec<Redirection>& redirs,
     if (not expanded) {
       // As an error expanding it beforehand: the line ends, but for a
       // here-document's (expand_command's `fatal`).
-      zwarn(expanded.error().message);
+      zwarn(expanded.error());
       if (r.type != REDIR_HEREDOC and r.type != REDIR_HEREDOCD and r.type != REDIR_HERESTR)
         mCtx.aborting = mCtx.abort_line = true;
       return abandon();
@@ -4477,7 +4536,7 @@ bool Executor::expand_command(vec<str>& args,
   // child: the shell's line goes on.
   bool forked = false;
   auto fail = [&](const ShellError& e) {
-    zwarn(e.message);
+    zwarn(e);
     subst_status = ex.subst_status();
     if (forked) {
       fatal = false;
@@ -4490,6 +4549,13 @@ bool Executor::expand_command(vec<str>& args,
     // (zsh 5.9), so the shell doesn't exit for it.
     if (not fatal and mCtx.exit_now) mCtx.exiting = mCtx.exit_now = false;
     return false;
+  };
+  // An error expanding a word (not globbing it) leaves the status as it
+  // is unless it is 0 (zsh's execcmd_exec; see mWordsFailed).
+  mWordsFailed = false;
+  auto fail_words = [&](const ShellError& e) {
+    mWordsFailed = not ex.glob_failed();
+    return fail(e);
   };
   // The arguments are expanded first, then the redirection targets; the
   // assignments come last, as they are made (apply_assigns).  Once the
@@ -4523,7 +4589,7 @@ bool Executor::expand_command(vec<str>& args,
     if (globbing) mCtx.opts.unset(OPT_GLOB);
     auto r = ex.words_into(s::span<const str>(&args[i], 1), all, false, named ? nullptr : &tokens);
     if (globbing) mCtx.opts.set(OPT_GLOB);
-    if (not r) return fail(r.error());
+    if (not r) return fail_words(r.error());
     if (counts) counts->push_back(all.size() - before);
     if (named) continue;
     if (all.size() == before) empties.push_back(before);
@@ -4553,7 +4619,7 @@ bool Executor::expand_command(vec<str>& args,
   if (rm) ex.rm_star(true);
   if (i < args.size()) {
     if (auto r = ex.words_into(s::span<const str>(args).subspan(i), all); not r)
-      return fail(r.error());
+      return fail_words(r.error());
   }
   if (rm) {
     Precommands pc = parse_precommands(all, noglob);
@@ -5268,7 +5334,19 @@ static Result<void> assign_element(ExecContext& ctx, const Assignment& a) {
     // `j[0,-1]` (KSH_ARRAYS: `j[0,-1]`).
     bool whole_range = false;
     s::size_t comma = plain and a.subscript_comma ? top_comma(key) : str::npos;
-    if (comma != str::npos) {
+    // An (i)/(I) search can't start a range (zsh's getindex; the number
+    // is left as it is here).
+    if (not plain and (f.kind == 'i' or f.kind == 'I') and a.subscript_comma
+        and top_comma(f.rest) != str::npos)
+      return s::unexpected(ShellError{ErrorKind::ExecError, "invalid subscript"});
+    if (comma != str::npos and a.subscript_hi_flags
+        and written_flags_length(strv(key).substr(comma + 1)) > 0) {
+      // A second bound that is a search (`j[1,(r)x]`) finds an index in
+      // the number's text, never -1: a slice, which `=` assigns whole.
+      auto lo = eval(strv(key).substr(0, comma));
+      if (not lo) return s::unexpected(lo.error());
+      if (ctx.lookup_failing()) return {};
+    } else if (comma != str::npos) {
       // A range: each bound once, as getarg reads them (`j[i++,-1]`).
       auto lo = eval(strv(key).substr(0, comma));
       if (not lo) return s::unexpected(lo.error());
@@ -5282,6 +5360,25 @@ static Result<void> assign_element(ExecContext& ctx, const Assignment& a) {
       if (not a.append and lo->as_int() == 0 and hi->as_int() == 0 and not zero_ok)
         return s::unexpected(ShellError{ErrorKind::ExecError,
             a.name + ": assignment to invalid subscript range"});
+    } else if (not plain and (f.kind == 'r' or f.kind == 'R') and a.subscript_comma
+               and top_comma(f.rest) != strv::npos) {
+      // `j[(r)5,-1]`: the search finds a character of the number's text
+      // (zsh's getarg, KSH_ARRAYS or not), and from the first (0 for none
+      // going back) to -1 is the whole value.
+      s::size_t k = top_comma(f.rest);
+      strv pattern = f.rest.substr(0, k), hi_text = f.rest.substr(k + 1);
+      SubscriptSearch q{f.kind, f.exact, 1, s::nullopt};
+      bool mb = ctx.opts.multibyte();
+      auto pat = CompiledPattern::compile(pattern, false, ctx.opts.extended_glob(), mb);
+      s::int64_t found = subscript_search(q, nullptr, p->get().scalar(), pattern, pat, mb);
+      opt<s::int64_t> hi;
+      if (written_flags_length(hi_text) == 0) {
+        auto h = eval(hi_text);
+        if (not h) return s::unexpected(h.error());
+        hi = h->as_int();
+      }
+      if (ctx.lookup_failing()) return {};
+      whole_range = hi == -1 and found <= 1;
     } else if (plain or not (f.kind or f.words)) {
       auto n = eval(plain ? strv(key) : f.rest);
       if (not n) return s::unexpected(n.error());
@@ -5372,9 +5469,17 @@ static Result<void> assign_element(ExecContext& ctx, const Assignment& a) {
   };
   if (not f.literal and f.kind) {
     auto [lo_text, hi_text] = split_comma(f.rest);
-    // An (i)/(I) search gives an index, which can't start a range.
-    if (hi_text and (f.kind == 'i' or f.kind == 'I'))
+    // An (i)/(I) search gives an index, which can't start a range: zsh's
+    // getindex says so, but leaves the value at the index found, which
+    // the assignment still goes through (`a[(i)c,(i)d]+=x` in an eval
+    // is `a[(i)c]+=x`, `3x`), before the error ends the line.
+    if (hi_text and (f.kind == 'i' or f.kind == 'I')) {
+      Assignment single = a;
+      single.subscript = key.substr(0, key.size() - f.rest.size()) + str(lo_text);
+      single.subscript_comma = single.subscript_hi_flags = false;
+      if (auto r = assign_element(ctx, single); not r) return r;
       return s::unexpected(ShellError{ErrorKind::ExecError, "invalid subscript"});
+    }
     auto lo = search_index(f, lo_text);
     if (not lo) return s::unexpected(lo.error());
     first = last = *lo;
@@ -5604,8 +5709,12 @@ static Result<void> assign_one(ExecContext& ctx, const Assignment& a) {
 // scope with the outer parameter's value, type and attributes (not
 // readonly: an assignment to that fails), so assigning to the copy acts
 // as on the original and the original comes back afterwards.
-static Result<void> prefix_param(ParamTable& params, const str& name, bool exported,
+// An array assigned, or a word added to an array (which stays one), is
+// not exported: zsh's addvars exports through ALLEXPORT, which only
+// createparam and setstrvalue heed.
+static Result<void> prefix_param(ParamTable& params, const Assignment& a, bool exported,
                                  bool fresh) {
+  const str& name = a.name;
   // A caller's private parameter can't be shadowed either.
   if (params.private_blocks(name))
     return s::unexpected(ShellError{ErrorKind::ExecError,
@@ -5644,7 +5753,7 @@ static Result<void> prefix_param(ParamTable& params, const str& name, bool expor
     p = &params.assign(name, str{}, PM_SCALAR | PM_UNSET);
     p->scope = 0;
   }
-  if (exported) p->flags |= PM_EXPORTED;
+  if (exported and not a.array and not (a.append and p->is_array())) p->flags |= PM_EXPORTED;
   return {};
 }
 
@@ -5769,7 +5878,7 @@ Executor::AssignResult Executor::apply_assigns(vec<Assignment>& assigns, AssignT
     // Under KSH_ARRAYS a scalar there replaces the parameter, not its
     // element 0 (zsh's addvars unsets it first).
     if (r and to != AssignTo::Shell and not a.subscript)
-      r = prefix_param(mCtx.params, a.name, to == AssignTo::Exported,
+      r = prefix_param(mCtx.params, a, to == AssignTo::Exported,
                        to == AssignTo::Exported and not a.array
                        and mCtx.opts.get(OPT_KSH_ARRAYS));
     bool was_aborting = mCtx.aborting;
@@ -5778,7 +5887,7 @@ Executor::AssignResult Executor::apply_assigns(vec<Assignment>& assigns, AssignT
       mCtx.params.check_warn(a.name, assign_kind(a), not a.subscript);
     if (r) r = assign_one(mCtx, a);
     if (not r) {
-      zwarn(r.error().message);
+      zwarn(r.error());
       rc = 1;
       // zsh's zwarn, or no message: the line goes on, the status 1.
       if (r.error().kind == ErrorKind::Warning) {
@@ -6551,7 +6660,7 @@ void Executor::exec_external_child(const vec<str>&         args,
       s::fflush(nullptr);
       _exit(*rc & 0xff);
     }
-    zwarn(found->error().message);
+    zwarn(found->error());
     ErrorKind kind = found->error().kind;
     _exit(kind == ErrorKind::PermissionDenied ? 126 : kind == ErrorKind::ExecError ? 1 : 127);
   }
@@ -6629,7 +6738,7 @@ int Executor::exec_replace(const vec<str>& args, vec<Assignment> assigns,
       s::fflush(nullptr);
       ::_exit(*rc & 0xff);
     }
-    zwarn(path.error().message);
+    zwarn(path.error());
     return fail(path.error().kind == ErrorKind::PermissionDenied ? 126 : 127);
   }
   leave_shell(true);

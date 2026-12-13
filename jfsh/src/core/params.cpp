@@ -215,22 +215,42 @@ optref<Param> ParamTable::lookup_ref(strv name) noexcept {
   return s::nullopt;
 }
 
-const Param* ParamTable::lookup_unhidden(strv name) const noexcept {
-  if (mScopes.empty()) return nullptr;
+optref<const Param> ParamTable::lookup_special(strv name) const noexcept {
+  if (mScopes.empty()) return s::nullopt;
   str key(name);
-  // A local of a hidden global is hidden too (zsh's local takes PM_HIDE
-  // from it).
-  auto global = mScopes[0].find(key);
-  bool hidden_global = global != mScopes[0].end() and (global->second.flags & PM_HIDE);
+  // A prefix assignment's copy is special when what it shadows is (zsh's
+  // copy of a special keeps its gsu): the innermost copy waits for that.
+  const Param* copy = nullptr;
   for (int i = static_cast<int>(mScopes.size()) - 1; i >= 0; --i) {
     const auto& sc = mScopes[static_cast<s::size_t>(i)];
     auto it = sc.find(key);
-    if (it == sc.end() or (i > 0 and (hidden_global or (it->second.flags & PM_HIDE)))
-        or hidden_private(it->second, i, local_scope()))
+    if (it == sc.end() or hidden_private(it->second, i, local_scope())) continue;
+    if (i > 0 and s::find(mPrefixScopes.begin(), mPrefixScopes.end(), i) != mPrefixScopes.end()) {
+      if (not copy) copy = &it->second;
       continue;
-    return &it->second;
+    }
+    // A local zsh made plain (-h, or over a hidden one: typeset gave it
+    // no handlers) is passed by, whatever its PM_HIDE says now, and so
+    // are the copies over it.
+    if (i > 0 and not it->second.handlers) {
+      copy = nullptr;
+      continue;
+    }
+    return s::cref(copy ? *copy : it->second);
   }
-  return nullptr;
+  return s::nullopt;
+}
+
+optref<Param> ParamTable::lookup_below_prefix(strv name) noexcept {
+  str key(name);
+  for (int i = static_cast<int>(mScopes.size()) - 1; i >= 0; --i) {
+    if (s::find(mPrefixScopes.begin(), mPrefixScopes.end(), i) != mPrefixScopes.end()) continue;
+    auto& sc = mScopes[static_cast<s::size_t>(i)];
+    auto it = sc.find(key);
+    if (it == sc.end() or hidden_private(it->second, i, local_scope())) continue;
+    return s::ref(it->second);
+  }
+  return s::nullopt;
 }
 
 int ParamTable::scope_of(const Param& p) const noexcept {
@@ -1299,7 +1319,7 @@ void ParamTable::rebind_refs() {
       continue;
     pm.base = 0;
     if (auto r = bind_ref(pm); not r) {
-      zwarn(r.error().message);
+      zwarn(r.error());
       ++ref_errors;
     }
   }

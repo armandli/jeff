@@ -11,6 +11,7 @@
 #include <cstdint>
 
 #include <jfsh/core/aliases.h>
+#include <jfsh/core/types.h>
 
 namespace jfsh {
 
@@ -69,8 +70,16 @@ str nice_format(strv text);
 // byte as a signed char.  `^X` for a control character, `\n`, `\t`; a
 // byte from 0x80 to 0xbf `\M-` and the character 0x40 above it (but 0x84
 // to 0xa2, which zsh keeps metafied, `\M-C` for its Meta byte), one from
-// 0xc0 `^` and the byte 0xc0 below it (what zsh 5.9 prints).
+// 0xc0 `^` and the byte 0xc0 below it, which zsh 5.9 writes as it is
+// (`^` and 0x03 for 0xc3): a message that has it says where in its
+// ShellError::raw_tail (zerr_char_raw), and zwarn(const ShellError&)
+// writes it so; written any other way it goes through nicezputs.
 str zerr_char(char c);
+// Whether zerr_char(c) ends in a byte written as it is.
+bool zerr_char_raw(char c) noexcept;
+
+// zwarn of an error's message, its raw_tail byte written as it is.
+void zwarn(const ShellError& e);
 
 // What xtrace has written of a line not finished yet: zsh's buffered
 // stderr between printprompt4 and the end of a `[[ … ]]` or `(( … ))`
