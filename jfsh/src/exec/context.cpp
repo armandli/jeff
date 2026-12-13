@@ -34,7 +34,7 @@
 namespace jfsh {
 
 void ExecContext::assign_failed(const ShellError& e, bool line) {
-  if (not e.message.empty()) zwarn(e.message);
+  if (not e.message.empty()) zwarn(e);
   if (e.kind == ErrorKind::Warning) return;
   aborting = true;
   abort_line = abort_line or line;

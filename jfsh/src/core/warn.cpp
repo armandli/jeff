@@ -171,14 +171,30 @@ void zwarn(strv msg) {
 
 str nice_format(strv text) { return nice(text); }
 
+bool zerr_char_raw(char c) noexcept { return static_cast<unsigned char>(c) >= 0xc0; }
+
+void zwarn(const ShellError& e) {
+  strv msg = e.message;
+  // (Only where zerr_char's `^` and control byte are.)
+  auto tail = static_cast<s::size_t>(e.raw_tail);
+  if (e.raw_tail < 0 or msg.size() < tail + 2 or msg[msg.size() - tail - 2] != '^'
+      or static_cast<unsigned char>(msg[msg.size() - tail - 1]) >= 0x20) {
+    zwarn(msg);
+    return;
+  }
+  // The one byte zerr_char gave as it is; the rest through nicezputs.
+  s::size_t at = msg.size() - 1 - tail;
+  put(prefix(nullptr, -1) + nice(msg.substr(0, at)) + msg[at] + nice(msg.substr(at + 1)) + '\n');
+}
+
 str zerr_char(char c) {
   auto b = static_cast<unsigned char>(c);
   str out;
   if (b >= 0xc0) {
     // wcs_nicechar's `^` for a code below 0x20, then the code plus 0x40
-    // written out as it is.
+    // written out as it is (a NUL too; see zerr_char_raw).
     out += '^';
-    if (b > 0xc0) out += static_cast<char>(b - 0xc0);
+    out += static_cast<char>(b - 0xc0);
     return out;
   }
   // zsh keeps 0x83 to 0xa2 metafied: %c gets the Meta byte, 0x83.

@@ -672,7 +672,7 @@ int cond_completion(strv op, const vec<str>& args, ExecContext& ctx) {
     }
     auto n = Expander(*ctx.executor, ctx).arith(count);
     if (not n) {
-      zwarn(n.error().message);
+      zwarn(n.error());
       ctx.aborting = true;
       return 1;
     }

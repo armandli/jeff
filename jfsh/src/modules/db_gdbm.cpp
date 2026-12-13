@@ -303,7 +303,7 @@ int builtin_ztie(vec<str>& args, ExecContext& ctx) {
   // (A read-only one is zsh's zerr: the command line ends.)
   if (auto p = ctx.params.lookup_raw(name); p and p->get().is_set()) {
     if (auto r = ctx.params.unset(name); not r) {
-      zwarn(r.error().message);
+      zwarn(r.error());
       ctx.aborting = true;
       return 1;
     }
@@ -383,7 +383,7 @@ int builtin_zuntie(vec<str>& args, ExecContext& ctx) {
     // (A read-only one is zsh's zerr: the command line ends once the
     // rest are done.)
     if (auto r = ctx.params.unset(name); not r) {
-      zwarn(r.error().message);
+      zwarn(r.error());
       ret = 1;
       ctx.aborting = true;
     }

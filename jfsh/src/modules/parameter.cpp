@@ -213,7 +213,7 @@ opt<int> job_of(const ExecContext& ctx, const str& key) {
   if (*end) {
     auto r = job_table(ctx).find(key);
     if (not r) {
-      zwarn(r.error().message);
+      zwarn(r.error());
       return s::nullopt;
     }
     job = *r;

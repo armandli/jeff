@@ -215,7 +215,7 @@ int compctl_read(strv cmd, const vec<str>& names, const CompctlReadOpts& o, Exec
     return 0;
   }
   if (o.array and not o.echo_only) {
-    if (auto r = ctx.params.set_array(reply, cl.words); not r) zwarn(r.error().message);
+    if (auto r = ctx.params.set_array(reply, cl.words); not r) zwarn(r.error());
     return 0;
   }
   for (const auto& w : cl.words) echo(w);

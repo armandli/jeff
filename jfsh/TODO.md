@@ -11035,16 +11035,11 @@ in `tests/small_classes_m20o_test.cpp`.
     (0.15 s vs 0.12 s for 30k lines); 20o's cmdstack costs about 2% in
     a 200k-iteration loop of if/elif/&&/||/case/{ }/while and a call
     (1.66-1.70 s, main 1.64-1.65 s), and parsing a process substitution
-    in the shell 300 `read x < <(echo $i)` 0.28-0.29 s (main 0.27 s);
-  - `x=1 &` (an assignment-only command in the background) is a parse
-    error in zsh and runs in jfsh.
-- Found in 20o, as on main: xtrace doesn't show `case`'s word and
-  pattern (zsh's `case a (a)`).  A `~` when $HOME was never set goes from
-  the words in zsh (`print -l a ~ b`: two lines), an empty word in jfsh.
-  `[[ -v h[(R)x] ]]` on an association is true in jfsh (no value matches:
-  zsh false), and `${+h[(r)x]}` 0 (zsh 1).  `A+=x f` (an array, a
-  function) leaves A exported in the function in jfsh (zsh: `array`, not
-  exported).  `cd -s` doesn't walk a $CDPATH entry's path without links
+    in the shell 300 `read x < <(echo $i)` 0.28-0.29 s (main 0.27 s).
+    (`x=1 &` done in 20s.)
+- Found in 20o, as on main (xtrace of `case`, `~` without $HOME, `-v`
+  and `${+…}` of an association's search, `A+=x f`: done in 20s): `cd
+  -s` doesn't walk a $CDPATH entry's path without links
   (cd_try_chdir does), nor CDABLE_VARS'.  Under KSH_ARRAYS `(( h = 3 ))`
   of an association reads `$h` as its first value in jfsh's key order,
   zsh's hash order.
@@ -11140,17 +11135,12 @@ its 7 entries off.  Tests `GdbmM20p.*` in `tests/gdbm_m20p_test.cpp`
 - Found in 20p: `local` of a tied hash in a function copies the tie (a
   special's local, as jfsh makes for every special with handlers); zsh's
   newspecial does too, but its copyparam reads and then replaces the
-  database, untested.  `integer j; j[(r)5,-1]+=1` adds in zsh (the search
-  gives index 1, the whole range); jfsh refuses it as a slice, and
-  `j[1,(r)x]+=1` is bad math in jfsh where zsh says slice.  A `private`
-  local tied stays private in jfsh; zsh's createhash on one is
-  unchecked (no gdbm in /bin/zsh).  The tests run on dbopen here: the
-  GDBM build is untested.
-- Found in 20p's review, as on main: a word added through a range of two
-  index searches is the index plus the word in zsh (`a=(a b c d); eval
-  'a[(i)c,(i)d]+=x'` gives `a b 3x d`; KSH_ARRAYS `a b 2x d`: getarg's
-  index taken as the old element's text); jfsh leaves the array as it
-  was.  (Written outside `eval`, both say `invalid subscript`.)
+  database, untested.  (`j[(r)5,-1]+=1` and `j[1,(r)x]+=1`: done in
+  20s.)  A `private` local tied stays private in jfsh; zsh's createhash
+  on one is unchecked (no gdbm in /bin/zsh).  The tests run on dbopen
+  here: the GDBM build is untested.
+- (A word added through a range of two index searches, from 20p's
+  review: done in 20s.)
 
 **Phase 20q — done** (branch `jfsh-m20q-multibyte`): the multibyte class
 of 20a's skip list.  zsh's Test/suite: 2051 of 2110 passing, 47 listed,
@@ -11295,30 +11285,115 @@ listed `zsh-fails:`, a category of its own in skip.txt's header, so no
 - (BraceCharacterRangeShowsControls, HistoryCharacterQuotedWhenInteractive,
   ListingColourCodesTakeNoRoom, NextCompletionStartsAtTheInsertedEnd)
 
-**Left after 20r**
+**Phase 20s — done** (branch `jfsh-m20s-small-leftovers`): the small
+differences earlier M20 phases left in their Left lists.  zsh's Test/
+suite: 2055 of 2110 passing, 43 listed, 12 skipping themselves, as after
+20r (none of the skip list's entries was among these; jfsh's whole suite
+2304 tests, 11 new).  Tests `SmallLeftoversM20s.*` in
+`tests/small_leftovers_m20s_test.cpp`.
+- A search of a set association is set whether it finds anything or not
+  (zsh's fetchvalue keeps the association as the value): `${+h[(r)x]}`
+  is 1 (`(i)`, `(k)` too), `${h[(r)x]-d}` empty, no `parameter not set`
+  under NO_UNSET.  `[[ -v h[(R)x] ]]` is issetvar's: true when the search
+  finds something, for R I K as for r i k (it was always true for those).
+- In front of a command an array assigned, or a word added to an array
+  (`A+=x f`, which stays an array), is not exported: zsh's addvars exports
+  through ALLEXPORT, which only createparam and setstrvalue heed.
+- xtrace of `case` (zsh's execcase): each arm tried is a line, `case word
+  (pat | pat)` up to the alternative that matches, a group `(a|b)` joined
+  by `|`, the pattern as quote_tokenized_output writes it (the existing
+  trace_pattern; `=` escaped only at a pattern's start).  The line waits
+  in the pending trace, so a message or a command substitution's trace
+  shows in the middle of it, as zsh's stdio buffer does.  A group is now
+  expanded whole before it is tried (`(a|$(cmd))` runs cmd when `a`
+  matches, as zsh's one pattern), and a bad pattern in it is named whole
+  (`bad pattern: b|[`).
+- Under SH_FILE_EXPANSION (sh and ksh emulation, where $HOME may never be
+  set) a `~` that gives nothing leaves no word (`print -l a ~ b`: two
+  lines, `a=(~ q)` one element); zsh mode keeps the empty word, as zsh.
+- Assignments or redirections alone followed by `&`, `&|` or `&!` (named
+  `&|`) are a parse error, as zsh's par_simple: `x=1 &`, `>f &`, `cat |
+  x=1 &`, `! x=1 &`.
+- An (i)/(I) search starting a range in an assignment: zsh's getindex
+  says `invalid subscript` but leaves the value at the index found, which
+  the assignment goes through first (`a[(i)c,(i)d]+=x` is `a[(i)c]+=x`,
+  `a b 3x d`; `=x`, `+=(x y)`, a scalar's, typeset's and `(( a[(i)c,2] =
+  7 ))` too), then the error ends the line.  On a number it is `invalid
+  subscript` with nothing assigned (zsh's `j[(i)5,(i)d]=7` makes j 0, not
+  copied).  A number's range with a search as its second bound is no
+  arithmetic (`j[1,(r)x]+=1` is a slice, `=1` assigns), and with an (r)
+  or (R) search starting it the search finds a character of the number's
+  text: from the first (or none going back) to -1 is the whole value
+  (`integer j=5; j[(r)5,-1]+=1` is 6).
+- `${(P)n}` reads one subscript, as zsh's fetchvalue (`n='a[2][2]'` is
+  `${a[2]}`, the rest left); one never closed (`n='a[2'`) is `invalid
+  subscript` for a parameter that is set (the line ends), nothing for one
+  that isn't.
+- The status after an error expanding a command's words (a bad
+  substitution or modifier, bad math, `${x?}` in an interactive shell)
+  stays as it was unless it was 0, a command substitution's in the words
+  counting (zsh's zerr doesn't set lastval; execcmd_exec makes a 0 into
+  1): `(zq_nocmd; print ${zq_a@})` exits 127.  Glob errors, redirections
+  and assignments still give 1 (`Expander::glob_failed()`); typeset's
+  assignments leave even 0, as zsh expands them past that point.
+- zerr's `%c` (`zerr_char()`) writes a byte from 0xc0 as `^` and the
+  byte 0xc0 below it as it is, a NUL too (`$(( 1 é ))` in C: `^` and
+  0x03).  The error carries where that byte is (`ShellError::raw_tail`,
+  bytes before the message's end: set by Arith's `bad_char` and
+  `fail_from`, math_eval and `modifier_error`), and `zwarn(const
+  ShellError&)` writes it as it is when a `^` and a control byte are
+  there; the places that printed `zwarn(x.error().message)` print the
+  error.  Any other path, or an error never told, goes through
+  nicezputs: no state outside the error.  (Round 1 had an in-band mark,
+  U+FFFF, that text from elsewhere could carry; round 2 a global that an
+  untold error, `${(#)x}`'s, left for a later `cd` naming `^` and ESC.)
+- In an array assignment `!` and `{` are words and `;` separates them, as
+  zsh's par_nl_wordlist (`typeset -A h=(a !)`, `a=(x; y)`); a function's
+  text writes `a=(x !)` (round 1).
+- The history character is the innermost `$histchars` zsh holds special,
+  which it decides when a local is made: the global, a local typeset made
+  special (it has the special's handlers: not `local -h`, nor a local
+  over a hidden one), or a prefix assignment's copy of one of those (a
+  copy over a plain local is passed by with it; round 1: every copy had
+  counted, `fm() { local -h histchars=Y; histchars=Z t }` escaped Z)
+  (`ParamTable::lookup_special`, was lookup_unhidden, an
+  `optref<const Param>`).  A local typeset makes over a prefix copy
+  looks past the copies (`ParamTable::lookup_below_prefix`) to decide
+  whether it is the special's, as zsh's copy of a special is special
+  (round 2: `fr(){ histchars=Z fr2 }; fr2(){ local histchars=W; … }`
+  took Z; also `SECONDS=100 f` with `local SECONDS` in f is `typeset
+  -i10 SECONDS=0`, a plain empty scalar on main).  PM_HIDE set later
+  (`typeset -g -h` on a special local) changes nothing, as in zsh.  The
+  four cases of 20r's Left list match zsh, and 20r's r6/r7 probes are as
+  on main or better.
+- Timing (best CPU of 8): a 300000-pass loop of `case` with a group arm
+  0.68 s (main 0.65 s: a group's patterns are now all expanded and kept;
+  round 1 keeps the vector across arms and builds the text after the
+  first alternative only for a `~` or `=` there), without one 0.65 s
+  (main 0.64 s); a loop of simple commands and assignments 0.53 s (main
+  0.52 s).
+- Round 1 also: an expansion error in a group's later alternative traces
+  the alternatives expanded before it (`case a (<msg>b|)`).
+- (SearchOfAnAssociationIsSet, ArrayInFrontOfAFunctionNotExported,
+  CaseIsTraced, TildeWithoutHome, AssignmentsAloneInTheBackground,
+  RangeStartedByAnIndexSearch, IndirectSubscriptNeverClosed,
+  StatusAfterABadSubstitution, ControlByteInAMessage,
+  BangInAnArrayAssignment, HistoryCharacterOfLocalsAsMade)
+
+**Left after 20s**
 - The skip list has no `M20:` entry left.  V01zmodload (`harness:`), the
   platform and self-skipping entries stay, and D03's `zsh-fails:` one.
 - 20o's Left list, above, as it stands.
 - 20p's Left list, as it stands (its items from 20o's review, the
-  `local` of a tied hash, `j[(r)5,-1]+=1`, the GDBM build untested, and
-  a word added through a range of two index searches).
+  `local` of a tied hash, the GDBM build untested).
 - From 20p's review: once a dbopen-tied file is deleted, stores fail
   silently and reads are empty (each operation opens the path); zsh's
   GDBM keeps the unlinked inode.  Keeping an fd for the lock and opening
   the database through it would need dbopen() on a descriptor.
 - Found in 20q:
-  - zsh's `%c` writes the control character after its `^` as it is
-    (`$(( 1 é ))` in C: `^` and 0x03); jfsh's messages go through
-    nicezputs whole, so it shows as `^^C`.
-  - `${(P)n}` with a `[` never closed (`n='a[2'`) is `invalid subscript`
-    in zsh (the line ends); jfsh's value is unset.
   - (z) of `{fd}>x` is `{ fd } >` in zsh, `{fd}>` in jfsh, as on main.
   - modules' `zsh_isident` (zselect, sysread, strftime -s, zcurses) and
     completion's names still take any byte past ASCII as a letter.
-  - A bad substitution or modifier keeps the status before it in zsh
-    (zerr doesn't set lastval): `(zq_nocmd; print ${zq_a@})` exits 127,
-    jfsh 1, as on main (seen in round 1 with `zq_é̀=1`, whose combining
-    mark ends the name).
 - Found in 20r:
   - A listing line wider than the screen wraps in zsh (complist writes
     it whole); jfsh cuts it at the width (keeping its colour codes).
@@ -11328,8 +11403,6 @@ listed `zsh-fails:`, a category of its own in skip.txt's header, so no
   - Under NO_MULTIBYTE in a UTF-8 locale zsh's character range of high
     bytes gives odd text (`{$'\xe9'..$'\xea'}` is `^) ^*`); jfsh's
     is `\M-i \M-j`.
-  - `typeset -A h=(a !)` (a bare `!` in an array assignment) is a parse
-    error in jfsh; zsh takes `!` as a word.
   - The completion system's own quoting (`comp_quote`) always escapes
     `!`: with BANGHIST unset zsh inserts `qx!y` for a file `qx!y`, jfsh
     `qx\!y` (as zsh with it set).  It could ask `bang_char()`, but the
@@ -11349,20 +11422,73 @@ listed `zsh-fails:`, a category of its own in skip.txt's header, so no
     (`$histchars` is `!^#` there on main too).  Copies that keep the
     setter (tried in 20r's review) need care with readonly, the
     environment, unset and the order the scope ends in.
-  - The hidden-local rule for the history character looks at the
-    global's PM_HIDE as it is now, where zsh decides when the local is
-    made.  The character (q) escapes, zsh against jfsh: a hidden global
-    X with `local +h histchars=Y`: Y, X; a plain X with `local -h
-    histchars=Y` and an inner `local histchars=Z`: X, Z; `local -h` Y
-    with an inner `local +h` Z: `!`, Z; `typeset -g -h` in a function
-    with a local Y: Y, X or Z.  A later fix: skip a local without
-    handlers (typeset gives a local handlers just when zsh's would be
-    special), keeping prefix copies.
   - From 20r's review: zsh doesn't build its typtab again when
     LOCAL_OPTIONS puts BANGHIST back at a function's end, so after
     `f() { setopt localoptions; unsetopt banghist }; f` in an interactive
     shell on stdin its (q) no longer escapes `!` while (qqqq) still does;
     jfsh escapes it in both (a quirk, not copied).
+- Found in 20s:
+  - xtrace of `case` after an error: zsh still writes the arm's later
+    alternatives once a bad pattern is told (`case a ([` message ` |
+    b)`), writes a group's `=cmd` alternative as written after `cmd|…
+    not found`, and goes on tracing the later arms after an error in a
+    pattern's expansion (`($x[)` then `(a)`, whose body doesn't run);
+    jfsh closes the line with `)` and ends the case.
+  - `[[ -v h[(R)pat] ]]` on an association builds `"${#${(@)h[…]}}"`
+    from the subscript's text, so a `}` or `"` in the pattern is a bad
+    substitution (`typeset -A h=(c '}'); [[ -v 'h[(R)}]' ]]`: zsh 0);
+    (r), (i) and (k) going through `${h[…]+1}` do the same, as on main.
+  - From 20s's review, as on main: `setopt posixbuiltins ksharrays;
+    A=(1); A+=x f` (also under `emulate sh` or `ksh`) is `export A=x` in
+    zsh, `A=(1x)` in jfsh.  `n='a[2][2]'; : ${(P)n::=Q}` is `not an
+    identifier` in zsh, jfsh assigns `a[2]`.  `n='a[]'; ${(P)n}` is
+    `invalid subscript` in zsh, `bad math expression: empty string` in
+    jfsh; `${a[1,}` `invalid subscript` in zsh, `bad substitution` in
+    jfsh.  `print * ${x@}` with no match: zsh's substitution error, the
+    status kept (3 after `return 3`), jfsh's `no matches found`, 1.
+    `{fd}>/dev/null &`, `exec x=1 &`, `command x=1 &`, `noglob x=1 &`
+    run silently in zsh, jfsh says `command not found`.  `cd /;
+    OLDPWD=/tmp; print ~-` is zsh's own previous directory, jfsh's
+    `$OLDPWD`.
+  - From 20s's round 2 review, as on main: `[[ -v a[1X] ]]` (X a byte
+    from 0xc0) tells a math error where zsh says nothing; `shift 1X`
+    goes on with the line where zsh ends it; `[[ 1X -eq 1 ]]` has status
+    0, zsh's 1; zformat's and zsh/example's `-len` drop math errors zsh
+    prints.  `let '1 X'; echo $?` is 0 in zsh, which goes on, 1 in jfsh;
+    `[[ 1 -eq '1 X' ]]` has status 0 in zsh, 1 in jfsh (the reverse of
+    `[[ 1X -eq 1 ]]`); `shift`, `return` and `exit` with `'1 X'` name
+    themselves in jfsh's message (`shift:`, `f:return:`, `exit:`) and
+    write the byte as `^^[`, where zsh has no builtin's prefix and
+    writes it as it is.  `a=(x;;y)` in a function's body is a parse error in zsh;
+    jfsh takes the function (the assignment fails when run) and writes
+    it `a=(x y)`.
+  - From 20s's round 3 review, as on main (zsh's result, then jfsh's):
+    `f(){ IFS=: eval "local IFS; typeset -p IFS" }; f` is `typeset
+    IFS=''`, jfsh `typeset -g IFS=:` (and `SECONDS=5 eval "local
+    SECONDS…"`: zsh makes the local, jfsh doesn't); `f(){ PATH=/x local
+    PATH=/usr/bin; …}; f; print $PATH` is `/x`, jfsh `/usr/bin:/bin`;
+    `f(){ x=5 local x; typeset -p x }` prints nothing with status 0, jfsh
+    `no such variable` with 1; `f(){ FPATH=/x g }; g(){ local fpath;
+    typeset -p FPATH }` is `export -T FPATH fpath=(  )`, jfsh `export
+    FPATH=/x` (MANPATH and a `typeset -T` pair alike); `SECONDS=100 g`
+    with `local -F SECONDS` in g is allowed, jfsh says `can't change type
+    of a special parameter`.
+  - A group arm of `case` is expanded whole before it is tried, which
+    costs about 3-4% in a loop of group arms; a lazy path (no `$`, `` ` ``,
+    `~` or `=` in the group, not tracing) could stop at the first match,
+    but would then not compile, and report, a bad pattern after it.
+  - A case pattern `\<tab>` matches the empty string in zsh (and traces
+    as nothing); in jfsh it is a backslash, as on main.
+  - `${a[(i)c,(i)d]::=y}` and `${(P)n::=v}` with `n='a[2'`: zsh tells
+    the error twice (or `invalid subscript` and `not an identifier`) and
+    assigns the element in the first; jfsh tells one and assigns nothing.
+  - The status after an error in typeset's assignments with the reserved
+    word disabled (`disable -r typeset`) is 0 in zsh, 1 in jfsh (the
+    words are then a builtin's, expanded as typeset's).
+  - `n:`/`b:` flags on an (r) search starting a number's range are not
+    read.  A tied array added to in front of a function (`tt+=b f`) shows
+    as `export -T TT tt` in zsh (zsh 5.9 crashes on `TT+=c f`); jfsh
+    keeps the copy plain, as on main.
 
 ### R. System 1 router and LLM agent (jfsh-specific track)
 

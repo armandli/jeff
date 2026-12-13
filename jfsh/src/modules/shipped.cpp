@@ -65,7 +65,7 @@ void register_core_modules(ModuleManager& mm) {
     out.on_boot = [&ctx] {
       if (auto r = ctx.params.set_array("zle_bracketed_paste", {"\x1b[?2004h", "\x1b[?2004l"});
           not r) {
-        zwarn(r.error().message);
+        zwarn(r.error());
         ctx.aborting = true;
       }
     };

@@ -1308,6 +1308,9 @@ private:
   // The command exec_simple_cmd is about to run was parsed as the reserved
   // word typeset (WC_TYPESET); exec_simple_command takes it.
   bool           mTypesetCmd = false;
+  // expand_command failed expanding a word, not globbing it or in a
+  // redirection: the status stays unless it is 0.
+  bool           mWordsFailed = false;
   s::uint8_t     mTrapChain = 0;   // run_trap handling what came during a trap
   s::uint16_t    mChildOwed   = 0;   // CHLD trap runs held back while it ran
   bool           mCondTrace   = false;     // the [[ ]] being run is traced

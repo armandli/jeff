@@ -353,7 +353,7 @@ struct Printf {
   MathNum math(const str& a) {
     auto v = math_eval(a, ctx.params, math_options(ctx), &ctx.modules.math_funcs());
     if (not v) {
-      zwarn(v.error().message);
+      zwarn(v.error());
       rc = 1;
       return MathNum::of(s::int64_t{0});
     }

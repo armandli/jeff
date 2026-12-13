@@ -168,7 +168,7 @@ bool fc_pop(ExecContext& ctx, bool save = true) {
     ctx.history->set_options(opts);
     // (An exit for a signal doesn't rewrite it: HFILE_NO_REWRITE.)
     if (auto r = ctx.history->save(file, HistSave::Options, false, ctx.signal_exit); not r)
-      zwarn(r.error().message);
+      zwarn(r.error());
   }
   ctx.history->pop_stack();
   HistStackParams saved = s::move(ctx.hist_stack_params.back());
@@ -216,7 +216,7 @@ int fc_common(vec<str>& args, ExecContext& ctx, bool list_mode) {
     auto r = o.has('R') ? hist.load(file, skip_old)
            : hist.save(file, o.has('A') ? HistSave::Append : HistSave::Rewrite, skip_old);
     // zsh's savehistfile reports with zerr and fc goes on with 0.
-    if (not r and not o.has('R')) zwarn(r.error().message);
+    if (not r and not o.has('R')) zwarn(r.error());
     return 0;
   }
   vec<str> rest(args.begin() + static_cast<s::ptrdiff_t>(o.next), args.end());

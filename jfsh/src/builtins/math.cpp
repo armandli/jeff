@@ -339,6 +339,17 @@ struct Arith {
     if (err.empty()) err = s::move(msg);
   }
   void bad(strv msg) { fail("bad math expression: " + str(msg)); }
+  // `illegal character: c`, c as zsh's %c (its raw byte last).
+  void bad_char(char c) {
+    bool first = err.empty();
+    bad("illegal character: " + zerr_char(c));
+    if (first and zerr_char_raw(c)) raw_tail = 0;
+  }
+  // A nested evaluation's error.
+  void fail_from(Arith& sub) {
+    if (err.empty()) raw_tail = sub.raw_tail;
+    fail(s::move(sub.err));
+  }
 
   char at(s::size_t k) const noexcept { return k < s.size() ? s[k] : '\0'; }
 
@@ -482,6 +493,7 @@ struct Arith {
   Pooled<Entry>                        stack;
   int                                  level;
   int                                  lastbase = -1;
+  s::int32_t                           raw_tail = -1;   // see ShellError::raw_tail
   int                                  sp     = -1;
   int                                  noeval = 0;     // > 0: parse, don't evaluate
   Tok                                  mtok   = T_EOI;
@@ -503,7 +515,7 @@ MathNum Arith::eval_text(strv text, bool index) {
   Arith sub{text, params, opts, funcs, scratch, level + 1};
   sub.arg = index;
   MathNum v = sub.matheval();
-  if (sub.failed()) fail(s::move(sub.err));
+  if (sub.failed()) fail_from(sub);
   return v;
 }
 
@@ -551,8 +563,27 @@ bool Arith::resolve(Entry& e, bool write) {
       return true;
     }
     str flags(sub);
-    for (s::size_t k = 1; k < flags.size() and flags[k] != ')'; ++k)
+    char kind = 0;
+    s::size_t k = 1;
+    for (; k < flags.size() and flags[k] != ')'; ++k) {
+      if (strv("rRiI").find(flags[k]) != strv::npos) kind = flags[k];
       flags[k] = flags[k] == 'r' ? 'i' : flags[k] == 'R' ? 'I' : flags[k];
+    }
+    // An (i)/(I) search can't start a range: zsh's getindex says so, but
+    // the value is left at the index found, which is still assigned.
+    bool bad_range = false;
+    if (kind == 'i' or kind == 'I') {
+      for (s::size_t depth = 0; ++k < flags.size();) {
+        char c = flags[k];
+        if (c == '(' or c == '[') ++depth;
+        else if ((c == ')' or c == ']') and depth > 0) --depth;
+        else if (c == ',' and depth == 0) {
+          flags.resize(k);
+          bad_range = true;
+          break;
+        }
+      }
+    }
     auto found = opts.flagged_element(str(name), flags);
     if (not found) {
       fail(found.error().message);
@@ -560,6 +591,7 @@ bool Arith::resolve(Entry& e, bool write) {
     }
     e.first = e.last = s::strtoll(found->c_str(), nullptr, 10);
     e.slot = Slot::Index;
+    if (bad_range) fail("invalid subscript");
     return true;
   }
   if (auto p = params.lookup(name); p and p->get().is_hash()) {
@@ -1441,14 +1473,14 @@ MathNum Arith::callmathfunc(strv text) {
     sub.pos = a;
     argv.push_back(sub.mathevall(sub.arg_prec()));
     if (sub.failed()) {
-      fail(s::move(sub.err));
+      fail_from(sub);
       return {};
     }
     a = sub.pos;
     if (sub.mtok != T_COMMA) break;
   }
   if (a < args.size()) {
-    bad("illegal character: " + zerr_char(args[a]));
+    bad_char(args[a]);
     return {};
   }
   auto argc = static_cast<int>(argv.size());
@@ -1622,7 +1654,7 @@ MathNum Arith::matheval() {
   if (s.empty()) return MathNum::of(s::int64_t{0});
   MathNum v = mathevall(top_prec());
   if (pos < s.size() and not failed() and not arg)
-    bad("illegal character: " + zerr_char(s[pos]));
+    bad_char(s[pos]);
   return v;
 }
 
@@ -1706,8 +1738,11 @@ Result<MathNum> math_eval(strv expr, ParamTable& params, const MathOptions& opts
   --scratch.depth;
   if (opts.last_base) *opts.last_base = a.lastbase;
   if (opts.output) *opts.output = scratch.output;
-  if (a.failed())
-    return s::unexpected(ShellError{ErrorKind::BadSubstitution, s::move(a.err)});
+  if (a.failed()) {
+    ShellError e{ErrorKind::BadSubstitution, s::move(a.err)};
+    e.raw_tail = a.raw_tail;
+    return s::unexpected(s::move(e));
+  }
   return v;
 }
 

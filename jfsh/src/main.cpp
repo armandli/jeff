@@ -309,7 +309,7 @@ int main(int argc, char* argv[]) {
     if (auto r = history.save(hist_opts.histfile, jfsh::HistSave::Options, false,
                               ctx.signal_exit);
         not r)
-      jfsh::zwarn(r.error().message);
+      jfsh::zwarn(r.error());
   };
   ctx.loop.save_history = write_history;
 
@@ -621,7 +621,7 @@ int main(int argc, char* argv[]) {
         auto r = history.expand_line(text, before, true, hist_quote);
         if (not r) {
           if (not r.error().message.empty())
-            jfsh::zwarn(r.error().message);
+            jfsh::zwarn(r.error());
           ctx.last_exit = 1;
           hist_failed = true;
           return text;

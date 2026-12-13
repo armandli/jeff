@@ -163,6 +163,29 @@ static char search_flag(strv sub, str* as_index) {
   return kind;
 }
 
+// The subscript `sub` of an association with its search flag made the
+// one that finds every match (r R i I k K: R, I, K), for zsh's issetvar,
+// whose test on such a value is that its end (getvaluearr's count of
+// matches + 1) is past 1; none when the subscript has no search.
+static opt<str> hash_search_all(strv sub) {
+  if (sub.empty() or sub[0] != '(') return s::nullopt;
+  bool found = false;
+  str out(sub);
+  for (s::size_t k = 1; k < sub.size() and sub[k] != ')'; ++k) {
+    char c = sub[k];
+    if ((c == 'n' or c == 'b' or c == 's') and k + 1 < sub.size()) {
+      auto close = sub.find(sub[k + 1], k + 2);
+      if (close == strv::npos) return s::nullopt;
+      k = close;
+    } else if (strv("rRiIkK").find(c) != strv::npos) {
+      found = true;
+      out[k] = static_cast<char>(c & ~0x20);
+    }
+  }
+  if (not found) return s::nullopt;
+  return out;
+}
+
 // `-v name[sub]` on an array, as zsh's issetvar reads the value getindex
 // leaves: true when the slice's end (a count from either end) is within
 // the array.  `[@]` is false (an extracted value whose end is -1), `[*]`
@@ -188,7 +211,7 @@ static int array_slice_set(Executor& exec, ExecContext& ctx, strv name, strv sub
     auto r = ex.scalar("${" + str(name) + "[" + as_index + "]}");
     ctx.opts.assign(OPT_KSH_ARRAYS, ksh);
     if (not r) {
-      zwarn(r.error().message);
+      zwarn(r.error());
       return 2;
     }
     s::int64_t idx = s::strtoll(r->c_str(), nullptr, 10);
@@ -320,6 +343,17 @@ int cond_unary(strv op, const str& arg, ExecContext& ctx,
           if (r >= 0) return r == 2 ? 1 : r;
         } else if (p and p->get().is_hash()) {
           if (sub == "@") return 1;   // as on an array
+          // A search: true when it finds anything (`${+…}` is always 1).
+          if (auto all = ctx.executor ? hash_search_all(sub) : s::nullopt) {
+            Expander ex{*ctx.executor, ctx};
+            auto r = ex.scalar("\"${#${(@)" + base + "[" + *all + "]}}\"");
+            if (not r) {
+              zwarn(r.error());
+              ctx.aborting = ctx.abort_line = true;
+              return 1;
+            }
+            return status(*r != "0");
+          }
         }
       }
       if ((digits or arg.find('[') != str::npos) and ctx.executor) {
@@ -328,7 +362,7 @@ int cond_unary(strv op, const str& arg, ExecContext& ctx,
         auto r = ex.scalar("${" + arg + "+1}");
         if (not r) {
           // A bad subscript ($@'s math): told, and the line ends, status 1.
-          zwarn(r.error().message);
+          zwarn(r.error());
           ctx.aborting = ctx.abort_line = true;
           return 1;
         }
@@ -343,7 +377,7 @@ int cond_unary(strv op, const str& arg, ExecContext& ctx,
       // The descriptor is an arithmetic expression.
       auto fd = math_eval(arg, ctx.params, math_options(ctx), &ctx.modules.math_funcs());
       if (not fd) {
-        zwarn(fd.error().message);
+        zwarn(fd.error());
         return 2;
       }
       s::int64_t n = fd->as_int();

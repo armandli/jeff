@@ -55,6 +55,9 @@ struct ShellError {
   ErrorKind kind    = ErrorKind::None;
   str       message;
   int       code    = 0;    // errno or exit code
+  // A byte of `message` zsh's %c writes as it is (zerr_char): this many
+  // bytes before its end, or -1.  zwarn(const ShellError&) reads it.
+  s::int32_t raw_tail = -1;
 
   static ShellError from_errno(ErrorKind k, const char* ctx) noexcept;
 };

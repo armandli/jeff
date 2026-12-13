@@ -142,7 +142,7 @@ static int loop_control(vec<str>& args, ExecContext& ctx,
     auto v = arith_eval(args[1], ctx.params, math_options(ctx),
                         &ctx.modules.math_funcs());
     if (not v) {
-      zwarn(v.error().message);
+      zwarn(v.error());
       return fail();
     }
     if (*v < 1) {
@@ -190,7 +190,7 @@ int builtin_let(vec<str>& args, ExecContext& ctx) {
     // goes on (zsh's bin_let clears errflag).
     if (ctx.take_lookup_error()) return 1;
     if (not v) {
-      zwarn(v.error().message);
+      zwarn(v.error());
       return 1;
     }
     last = *v;

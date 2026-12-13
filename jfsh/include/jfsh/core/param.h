@@ -299,10 +299,15 @@ struct ParamTable {
   // they stand for (zsh's getnode); lookup_local doesn't, nor lookup_ref:
   // the innermost parameter called `name` itself (zsh's getnode2).
   optref<Param> lookup_ref(strv name) noexcept;
-  // The innermost parameter called `name` that isn't a hidden local
-  // (`local -h`, or a local of a hidden global: either drops a special's
-  // meaning; a hidden global keeps it), or null.
-  const Param* lookup_unhidden(strv name) const noexcept;
+  // The innermost parameter called `name` that zsh holds special: the
+  // global, a local typeset made special (with the special's handlers:
+  // not `local -h`, nor a local over a hidden one, as zsh decides when
+  // the local is made), or a prefix assignment's copy of one of those;
+  // or null.
+  optref<const Param> lookup_special(strv name) const noexcept;
+  // The innermost parameter called `name` outside the commands' prefix
+  // scopes: what a prefix assignment's copy stands for.
+  optref<Param> lookup_below_prefix(strv name) noexcept;
 
   // Follows named reference `ref` (zsh's resolve_nameref_rec): each name
   // is found among the parameters of that name in the scope the reference

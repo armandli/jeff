@@ -187,7 +187,9 @@ bool unclosed_command_subst(strv w) {
     else    token = strv("#-=?|*^~[]()$\"'\\`").find(c) != strv::npos;
   }
   if (c == 0 or token) return subst_error("unrecognized modifier");
-  return subst_error("unrecognized modifier `" + zerr_char(c) + "'");
+  ShellError e = subst_error("unrecognized modifier `" + zerr_char(c) + "'");
+  if (zerr_char_raw(c)) e.raw_tail = 1;
+  return e;
 }
 
 // zsh's check_colon_subscript: where the expression that ${x:offset} (or
@@ -2936,9 +2938,11 @@ struct Scan {
       v.make_scalar(type_of(name));
       return v;
     }
+    bool subscripted = false;   // element_view read the subscript
     if (auto ev = element_view(name, ref, j)) {
       if (not *ev) return s::unexpected(ev->error());
       v = s::move(**ev);
+      subscripted = true;
     } else {
       v = get_param(name, fl);
     }
@@ -2950,16 +2954,19 @@ struct Scan {
       str first = v.arr.empty() ? str{} : v.arr[0];
       v.make_scalar(s::move(first));
     }
-    // Text after the name and its subscripts is left alone, as zsh's
-    // fetchvalue leaves it (`h!x`, or `hä` with no wide identifiers).
-    while (j < ref.size() and ref[j] == '[') {
+    // One subscript, as zsh's fetchvalue reads; text after it is left
+    // alone (`h!x`, `a[2][1]`, or `hä` with no wide identifiers).  One
+    // never closed is an invalid subscript, of a parameter that is set.
+    if (not subscripted and j < ref.size() and ref[j] == '[') {
       s::size_t e = find_close(ref, j);
-      if (e == strv::npos) return Value{};
+      if (e == strv::npos) {
+        if (not v.set) return Value{};
+        return s::unexpected(subst_error("invalid subscript"));
+      }
       bool all = false;
       if (auto r = apply_subscript(v, ref.substr(j + 1, e - j - 1), name, all); not r)
         return s::unexpected(r.error());
       if (all) res.keep_separate = true;
-      j = e + 1;
     }
     return v;
   }
@@ -3508,15 +3515,16 @@ struct Scan {
           if (want_values or not want_keys) out.push_back(val);
         }
       }
+      // A search of an association is set whether it finds anything or
+      // not (zsh's fetchvalue leaves the association itself as the
+      // value): `${+h[(r)x]}` is 1, `${h[(r)x]-d}` empty.
+      v.set = true;
       if (kind == 'R' or kind == 'I' or kind == 'K') {
-        v.set = true;
         v.make_array(s::move(out));
       } else if (want_keys and want_values and out.size() >= 2) {
         // (kv) with (r): the first hit's key and value.
-        v.set = true;
         v.make_array({out[0], out[1]});
       } else {
-        v.set = not out.empty();
         v.make_scalar(out.empty() ? str{} : out.front());
       }
       return {};
@@ -4251,7 +4259,7 @@ struct Scan {
   // message, and the expansion goes on.
   static Result<void> warned(Result<void> r) {
     if (r or r.error().kind != ErrorKind::Warning) return r;
-    if (not r.error().message.empty()) zwarn(r.error().message);
+    if (not r.error().message.empty()) zwarn(r.error());
     return {};
   }
 
@@ -5329,7 +5337,7 @@ struct Scan {
         // (as in the subscripts below).
         if (not *el and not rebuilt.empty() and not name_ended
             and el->error().message.starts_with("bad math expression")) {
-          zwarn(el->error().message);
+          zwarn(el->error());
           *el = Value{};
         }
         if (not *el) return s::unexpected(el->error());
@@ -5400,7 +5408,7 @@ struct Scan {
         if (not unnamed or name_ended
             or not r.error().message.starts_with("bad math expression"))
           return s::unexpected(r.error());
-        zwarn(r.error().message);
+        zwarn(r.error());
         v = Value{};
       }
       if (all) res.keep_separate = true;
@@ -5676,8 +5684,11 @@ struct Scan {
             if (nounset_error)
               return s::unexpected(subst_error(label + ": parameter not set"));
             s::size_t c1 = o == ':' ? 0 : colon_subscript_end(rest);
-            if (c1 == strv::npos)
-              return s::unexpected(subst_error("unrecognized modifier `" + zerr_char(o) + "'"));
+            if (c1 == strv::npos) {
+              ShellError e = subst_error("unrecognized modifier `" + zerr_char(o) + "'");
+              if (zerr_char_raw(o)) e.raw_tail = 1;
+              return s::unexpected(s::move(e));
+            }
             Result<s::int64_t> off = s::int64_t{0};
             if (c1 > 0) off = arith(rest.substr(0, c1));
             if (not off) return s::unexpected(off.error());
@@ -7990,7 +8001,10 @@ Result<void> Expander::words_into(s::span<const str> words, vec<str>& out, bool 
         auto gp = GlobPattern::compile(f.as_pattern());
         gp.text = f.text;
         auto matches = glob_expand(gp, opts, &glob_hooks());
-        if (not matches) return s::unexpected(matches.error());
+        if (not matches) {
+          mGlobFailed = true;
+          return s::unexpected(matches.error());
+        }
         if (matches->empty()) mGlobRemoved = true;
         for (auto& m : *matches) out.push_back(s::move(m));
         continue;
@@ -7999,7 +8013,10 @@ Result<void> Expander::words_into(s::span<const str> words, vec<str>& out, bool 
     }
     if (tokens) tokens->resize(out.size(), kept_token);
   }
-  if (bad_csh_glob == 1) return s::unexpected(ShellError{ErrorKind::BadPattern, "no match"});
+  if (bad_csh_glob == 1) {
+    mGlobFailed = true;
+    return s::unexpected(ShellError{ErrorKind::BadPattern, "no match"});
+  }
   return {};
 }
 
@@ -8153,7 +8170,10 @@ Result<str> Expander::sh_file_expansion(const str& w, bool assign, bool value) {
         if (w[i] == ':') starts.push_back(i + 1);
     }
   }
+  // (Nothing for an empty one, so a word that is only that goes as an
+  // empty expansion does: `~` with $HOME never set.)
   auto quoted = [](const str& text) {
+    if (text.empty()) return str{};
     str q = "'";
     for (char c : text) q += c == '\'' ? str("'\\''") : str(1, c);
     return q + "'";
@@ -8297,7 +8317,11 @@ Result<vec<str>> Expander::array_elements(strv src, vec<KeyedWord>* keyed) {
   for (;;) {
     auto tok = lex.next_token();
     if (tok.is_eof()) break;
-    if (tok.is_newline()) continue;
+    // zsh's par_nl_wordlist: a newline or `;` separates the words, `!`
+    // and `{` are words of their own.
+    if (tok.is_newline() or tok.type == TokType::TK_SEMI) continue;
+    if (tok.type == TokType::TK_BANG or tok.type == TokType::TK_LBRACE)
+      tok.type = TokType::TK_WORD;
     // `(<(cmd))`: a process substitution as an element.
     bool procsubst = tok.type == TokType::TK_REDIR and tok.text.size() > 2
                  and tok.text[1] == '(' and tok.text.back() == ')';
