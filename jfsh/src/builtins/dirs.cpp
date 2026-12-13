@@ -148,8 +148,17 @@ bool change_dir(strv cmd, const str& target, const CdOptions& o, ExecContext& ct
   }
   str now = physical or ctx.opts.get(OPT_CHASEDOTS) ? physical_cwd() : lexical_clean(path);
   if (now.empty()) now = physical_cwd();
-  (void)ctx.params.set_scalar("OLDPWD", old);
-  (void)ctx.params.set_scalar("PWD", now);
+  // As zsh's set_pwd_env: $PWD and $OLDPWD are set from the shell's own
+  // record, and exported when they aren't; a read-only one is an error
+  // that ends the line (the directory changed).
+  ctx.oldpwd = old;
+  for (auto [name, value] : {s::pair<strv, const str*>{"PWD", &now}, {"OLDPWD", &ctx.oldpwd}}) {
+    if (auto r = ctx.params.set_scalar(name, *value); not r) {
+      if (not ctx.aborting) zwarn(r.error());
+      ctx.aborting = ctx.abort_line = true;
+    }
+    if (auto p = ctx.params.lookup_raw(name)) p->get().flags |= PM_EXPORTED;
+  }
   // As zsh's cd_new_pwd: printed when interactive or under POSIX_CD.
   if (print and (ctx.opts.interactive() or ctx.opts.get(OPT_POSIXCD)) and not o.silent
       and not ctx.opts.get(OPT_CDSILENT))
@@ -322,7 +331,8 @@ int cd_common(vec<str>& args, ExecContext& ctx, bool pushd) {
       return 0;
     }
   } else if (rest[0] == "-" and not pushd) {
-    target = param_value(ctx.params, "OLDPWD");
+    // zsh's own previous directory, not $OLDPWD.
+    target = ctx.oldpwd;
     if (target.empty()) return builtin_error(cmd, "no previous directory");
     print = true;
   } else if (auto idx = ctx.opts.get(OPT_POSIXCD)

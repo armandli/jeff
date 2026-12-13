@@ -336,6 +336,10 @@ struct ExecContext {
   uset<str>          disabled_functions{};
   AliasTable         aliases = default_aliases();
   vec<str>           dirstack{};   // pushd/popd, without $PWD ($dirstack)
+  // zsh's own previous directory (its oldpwd), which `~-` and `cd -` read:
+  // the starting one, then the one each change of directory left.  $OLDPWD
+  // is only set from it.
+  str                oldpwd{};
   // In a subshell of a shell with MONITOR and without POSIX_JOBS, that
   // shell's jobs as they were at the fork, for `jobs` to list (zsh's
   // oldjobtab); empty otherwise.
@@ -881,11 +885,18 @@ protected:
   // A loop that an error ended has status 1, as in zsh; one a TRAPxxx's
   // failure ended has the trap's (zsh's trapreturn breaks out of the
   // loops and leaves lastval).
-  int loop_status(int rc) const noexcept {
+  // `broke`: a `break` that came with the error (`break '1 @'`) left the
+  // loop, which keeps its status (zsh's loops look at breaks before
+  // errflag); take_broke_on_error() tells.
+  int loop_status(int rc, bool broke) const noexcept {
     if (mCtx.line_suspended) return rc;
     if (mCtx.aborting and mCtx.trap_status >= 0) return mCtx.last_exit;
+    if (broke) return rc;
     return mCtx.aborting and not mCtx.interrupt ? 1 : rc;
   }
+  // Whether the last loop_done() left its loop by a `break` after an error
+  // (and forgets it).
+  bool take_broke_on_error() noexcept { return s::exchange(mBrokeOnError, false); }
   int exec_for     (ExecState& es, WordCode head, bool exiting);
   int exec_for_cond(ExecState& es, WordCode head);
   int exec_case    (ExecState& es, WordCode head, bool exiting);
@@ -918,8 +929,16 @@ protected:
   bool interrupted() const noexcept {
     return mCtx.exiting or mCtx.returning or mCtx.aborting or mCtx.break_level > 0;
   }
+  // An error (zsh's ERRFLAG_ERROR alone) ends the line: not an interrupt,
+  // a stop, an exit or a failed TRAPxxx.
+  bool line_error() const noexcept {
+    return mCtx.aborting and not mCtx.interrupt and not mCtx.line_suspended
+       and not mCtx.exiting and mCtx.trap_status < 0;
+  }
   // After a loop's body: whether the loop stops.  Consumes one level of a
-  // pending `break N`/`continue N`.
+  // pending `break N`/`continue N`, also after an error, as zsh's loops
+  // (a `break` that leaves this loop then sets mBrokeOnError for
+  // loop_status).
   bool loop_done() noexcept;
   // A trap's `return` came while a for, case, repeat, select or `for (( ))`
   // word was expanded in a function: the command doesn't run and the
@@ -1316,6 +1335,7 @@ private:
   bool           mCondTrace   = false;     // the [[ ]] being run is traced
   bool           mCondNoJob   = false;     // it runs as a simple sublist
   bool           mCondNoJobFailed = false;   // an operand hit ProcSubstNoJob
+  bool           mBrokeOnError = false;   // see loop_done
   // `case` and `[[ = ]]` patterns compiled, by their text after expansion
   // and the options compile() takes (cached_pattern).
   HashTable<CompiledPattern> mPatterns;

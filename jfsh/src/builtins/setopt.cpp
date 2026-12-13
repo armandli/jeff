@@ -718,7 +718,12 @@ int builtin_shift(vec<str>& args, ExecContext& ctx) {
   if (i < args.size() and not names_array(args[i])) {
     auto v = arith_eval(args[i], ctx.params, math_options(ctx),
                         &ctx.modules.math_funcs());
-    if (not v) return builtin_error(cmd, v.error().message);
+    // zsh's zerr in mathevali: no `shift:`, and the line ends.
+    if (not v) {
+      zwarn(v.error());
+      ctx.aborting = ctx.abort_line = true;
+      return 1;
+    }
     n = *v;
     ++i;
   }

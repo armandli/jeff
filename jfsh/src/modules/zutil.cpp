@@ -473,8 +473,7 @@ s::size_t zformat_substring(ExecContext& ctx, strv in, s::size_t pos, const vec<
             actval = right ? testval < actval : testval >= actval;
           } else {
             if (right) testval = -testval;
-            auto v = math_eval(*spec, ctx.params, math_options(ctx), &ctx.modules.math_funcs());
-            actval = static_cast<int>(v ? v->as_int() : 0) - testval;
+            actval = static_cast<int>(math_eval_told(*spec, ctx)) - testval;
           }
         } else {
           actval = presence ? not right : testval;

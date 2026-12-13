@@ -11474,7 +11474,166 @@ suite: 2055 of 2110 passing, 43 listed, 12 skipping themselves, as after
   TiedScalarGoesByItsOwnUnique, UnsetNameAndNestedCopiesPutBack,
   AssignmentWordsInTheBackground)
 
-**Left after 20t**
+**Phase 20u — done** (branch `jfsh-m20u-subscript-errors`): the
+subscript and math-error items of the Left lists after 20s and 20t.  zsh's
+Test/ suite: 2055 of 2110 passing, 43 listed, 12 skipping themselves, as
+after 20t (jfsh's whole suite 2331 tests, 15 new).  Tests
+`SubscriptErrorsM20u.*` in `tests/subscript_errors_m20u_test.cpp`.
+- A name to assign to takes one subscript and nothing after it (zsh's
+  isident): `${a[2][2]::=Q}`, and through (P) `n='a[2][2]'`, is `not an
+  identifier: a[2][2]`, nothing assigned (main assigned `a[2]`).
+- A subscript never closed in `${…}` is `invalid subscript` (zsh's
+  getindex), not `bad substitution`: `${a[1,}`, `${a[}`, `"${a[1}"`,
+  `${#a[1,}`, `${+a[1}`, `${${a}[1}`, `${u[1,}`.  An empty one in a (P)
+  name (`n='a[]'`) is too, for a parameter that is set (parse_subscript
+  takes it for none); `${a[]}` written in place is still `bad math
+  expression: empty string`.
+- zsh's paramsubst goes on to the operator after an error fetching the
+  value (errflag is set, but nothing checks it there), and decides from
+  the value, as for any other: an index's arithmetic that fails (any of
+  mathevalarg's errors: a bad base, the recursion limit, an unknown
+  function, a read-only variable, an empty index) is read as 0, as zsh's
+  getarg goes on, the later ones then 0 unevaluated (`Scan::zero_math`,
+  the error held in `Expander::held_index_error` and cleared on every way
+  out; on only when an assignment operator follows a name's subscripts,
+  not a (P) name's, not for a special or positional parameter or a number,
+  whose assignment zsh reads otherwise, nor under (t), nor under (A) for a
+  scalar, nor for a later subscript on an array value before `=`, where
+  zsh's [0] is set); `=` then assigns when the value is unset, `:=` when
+  unset or empty, `::=` always.  An invalid subscript (an (i) search
+  starting a range, a (P) name never closed or empty: `invalid_sub`) leaves a
+  value only `::=` assigns over.  The fetch's error is told, then the
+  assignment's, and the line ends either way: `${a[1+]::=y}` and
+  `${a[1+]=y}` (a[0] is unset) say it twice; under KSH_ARRAYS, or on a
+  scalar's (w) words, or for `${a[-4,-1+]:=y}` (one empty element, below)
+  the value is set and `=`/`:=` say it once; `${a[2][1+]:=y}` goes on to
+  `not an identifier: a[2][1+]`; `${a[(i)c,(i)d]::=y}` assigns `a[3]` and
+  says `invalid subscript` twice; `n='a[2'; ${(P)n::=v}` says `invalid
+  subscript` then `not an identifier: a[2`.  An empty subscript is no
+  name to assign to (`not an identifier: u[]`), unsaid after an error
+  fetching it.  The element assignment's empty index is mathevalarg's
+  `bad math expression: empty string` (`a[$e]=y`; main said `assignment to
+  invalid subscript range`).  The subscript `::=` assigns through keeps its
+  flags as written, as `name[sub]=word` (note_written_subscript):
+  `${a[(i)c]::=y}`, `${a[2,(i)d]::=y}`, `${h[(e)k]::=w}` (main took the
+  flags for math or a key's text).  (Round 1 tagged the failure's site
+  and round 2's review found it assigning where zsh's value is set.)
+- A range of an array that starts before it, or past its end and is more
+  than one long, is one empty element, as zsh's getarrvalue, under
+  KSH_ARRAYS too (`a=(x b c)`: `"${(@)a[-4,1]}"` and `"${(@)a[5,6]}"` are
+  one empty word, `${#a[5,6]}` 1, and `${a[-4,0]:=y}` assigns nothing;
+  main gave none).  `[0]` and `[0,0]` of a parameter (a scalar's, an
+  array's range) are unset, as zsh's VALFLAG_EMPTY, unless KSH_ARRAYS or
+  KSH_ZERO_SUBSCRIPT count them (`s=abc; ${s[0]=y}` is `assignment to
+  invalid subscript range`); a later subscript's [0] is set.  A search of
+  an association that makes a range (`${+h[(i)c,(i)d]}`) is set, as any
+  search of one.  A table of 14 by 11 ranges of an array and a scalar,
+  with and without KSH_ARRAYS, matches zsh (main: 98 cells differ).
+- `${(A)a[2]::=y z}` puts the words into that element or slice, as
+  `a[2]=(y z)` (main replaced the whole array, losing the rest).  As
+  zsh's multsub and arrasg, an (A) operand is a list of words when an
+  unquoted array, command substitution or split value made it (isarr),
+  also through a nested `${…}` whose operand gave none (`${s:-$e}`,
+  `${u-$e}`, round 5's review), none if they are all empty (`f=("");
+  ${(A)g::=$f}`, `${(A)g::=$(true)}`, a split of blanks `${=s}`: `( )`),
+  else one word, an empty one too
+  (`${(A)a[2]::=}` is `x '' c`, `${(A)a::=}` `( '' )`, `$f""`, `"$f"`,
+  `$s`, `$f$s` `( '' )`): `Field::array_landed` marks the fields such a
+  value lands in (a scalar after it clears it), and `Value::no_word` is an
+  operand of only marked empty unquoted ones (round 4 had marked only
+  empty arrays, and `${(A)g::=$(cmd)}` with no output gave `( '' )`).
+- A scalar's (or number's) index past its end, as an (r) search that
+  finds nothing gives, is set and empty (`${+s[(r)x]}` is 1, so
+  `${n[(r)x]=y}` assigns nothing; main: unset, and round 3's flags kept
+  in the assignment had assigned `n=0`); an (R)'s 0 is not set.
+- [[ -v ]] reads the subscript as it is (`Expander::subscripted`, the
+  value through apply_subscript, a special association's key through
+  element_view), not `${…}` text made of it: a `}`, `"` or `)` in an (r),
+  (R), (i), (I), (k) or (K) pattern; a bound of a scalar's or array's range
+  is expanded as a subscript (its quotes stay: `a['1']` is zsh's bad math)
+  and evaluated as zsh's mathevalarg, so a byte from 0xc0 ends it with no
+  error (`[[ -v a[1X] ]]` is 0).  About 25% faster on a loop of -v tests.
+- An (r) or (R) search starting a number's range reads its (n:N:) and
+  (b:N:) (`integer j=525; j[(Rn:2:)5,-1]+=1` is 526).
+- Math errors where zsh's matheval or mathevali keeps going: the value is
+  the one read before text left over (`1 @` is 1, `last_math_value()`),
+  else 0.  `let '1 @'` is status 0 (the expressions after an error are
+  0); `[[ 1X -eq 1 ]]` 1 and `[[ 1 -eq 1X ]]` 0 (the right side after a
+  bad left one is 0), the line ending.  shift, return, exit, break and
+  continue tell the error as zerr (no builtin's name, the byte written as
+  %c does, through ShellError::raw_tail) and end the line; return and
+  exit still go with the value (`exit '5 @'` exits 5, the EXIT trap seeing
+  5), break and continue too (`for …; do break '1 @'; done` is status 0:
+  zsh's loops look at breaks before errflag: loop_done now consumes a
+  level after an error, and `take_broke_on_error()` tells loop_status;
+  also a `break` in a while's condition, round 1).  An `exit` or `return`
+  with a bad count in a -c string still runs the EXIT trap (round 1:
+  exec_parsed had marked it run, as for other errors).  zformat's ternary, zsh/example's
+  `-len` and [[ -t ]] tell the error and end the line (`math_eval_told`;
+  a later one in the same line is silent and 0).
+- The next pipeline of a && / || chain after an error makes a 0 status 1
+  (zsh's execcmd_exec under errflag), as it did after a failed autoload:
+  `[[ 1 -eq '1 @' ]] && print y` is 1 (`Executor::line_error`).
+- Every word's substitutions come before any word's braces, `~`, `=` and
+  globbing (zsh's prefork, then globlist): `f; print * ${x@}` in a
+  directory where `*` matches nothing is the bad substitution with f's
+  status, `print x* $(touch xq)` lists xq; a glob's error waits for the
+  later words' `~` and `=` errors (`print * ~nouser` is the user's).
+  Words are scanned ahead only when a word with a pattern character, `~`
+  or `=` written outside quotes and substitutions (or, under GLOB_SUBST,
+  any substitution, or one starting `${~`) comes before one that
+  substitutes (`scan_ahead`, `may_glob`, a judgement on the text as
+  written; round 1 had scanned ahead for any later `$`).  Words it judges
+  not to glob are globbed in turn (see Left).
+- `~-` and `cd -` are the shell's own previous directory
+  (`ExecContext::oldpwd`, zsh's oldpwd: the starting directory, then the
+  one each change of directory left), not $OLDPWD, which is only set from
+  it: assigning, unsetting or making it local changes neither.  A change
+  of directory exports $PWD and $OLDPWD again (zsh's set_pwd_env: `unset
+  OLDPWD; cd /` shows `export OLDPWD=…`), and a read-only one is `read-only
+  variable: OLDPWD`, ending the line.
+- Probes: the corpora of 20s and 20t, tests/compat, 20s's error corpus
+  and a new one of 103 lines (p20u/corp/errs2.txt) against main: 3706
+  lines and files, 59 fixed, no regression (the changed and flagged ones
+  are random numbers, timing, gdbm and the binary's name); the new corpus
+  matches zsh in every line.  The review corpus (2376): 6 changed, none
+  a regression: timing, gdbm, job races, the order of a process
+  substitution's trace line, and zz8.zsh, 300 nested `$((echo`, whose
+  error now is zsh's `parse error near )` (plus a second line) where
+  main's stack ran out first, the depth following frame sizes.  The
+  findings of round 1 (an `exit` with a bad count skipping the EXIT trap
+  in -c, a second error after an empty subscript, `${a[1,2+]=y}` told
+  twice, a `break` in a while's condition) and round 2 (`=`/`:=` assigning
+  after a failed index where zsh's value is set: KSH_ARRAYS, (w), a range
+  before the array; a later or (P) subscript's error; an empty index in
+  the assignment) were regressions against main, fixed.
+- Timing (best CPU of 8 or 10, `env -i PATH=/usr/bin:/bin`): 200000
+  passes of three [[ -v ]] tests 0.44 s (main 0.61 s), with searches
+  0.58 s (0.72);
+  `:` 0.144 s (0.143), `: a` 0.161 s (0.159), `: $i` 0.202 s (0.199),
+  `: a b c $i d` 0.271 s (0.265), `: $a $b $c` 0.278 s (0.271): 1-2.5%
+  that stays with the words_into changes even on the one-pass path (the
+  original words_into in the same build is at par).  Round 6, best of
+  12: `: $a[1] ${a[-1]}` ×300000 0.493 s (main 0.469, +5%), `: $e x$f "$f"
+  ${f:-d}` ×200000 +4-5%, `: ${s[2]}` ×300000 +3-4%, `: $i` +2-3%, `: $a
+  $a $a` +1%, and without a command word's expansion `x=${a[2]}
+  y=${a[(i)z]} z=${a[2,3]}` ×200000 +0.7%: 1-6%, most of it per word in
+  words_into.  Looked for: removing the zero_math scope, the held-error
+  checks and the `=` scan changes nothing measurable, nor does Landed;
+  the words_into rewrite with its pass ahead (now only when a word before
+  the last substituting one may glob outside quotes and substitutions:
+  `may_glob`, `$a[1]`'s brackets are none) is 2-3% against main's loop in
+  the same build; the rest is spread thin (malloc +0.9% of samples, no
+  one function), not found.
+- (OneSubscriptToAssignTo, EmptyOrUnclosedSubscript,
+  AssignmentAfterAFetchError, RangeOutsideAnArray,
+  WhatGoesOnToTheAssignment, SetTestReadsTheSubscriptAsItIs,
+  SearchFlagsOnANumbersRange, LetKeepsTheValueBeforeLeftOverText,
+  NumericConditionAfterAMathError, ShiftReturnExitMathErrors,
+  BreakWithAMathError, ExitTrapAfterABadCount, ModuleMathErrorsAreTold,
+  SubstitutionsBeforeGlobbing, PreviousDirectoryIsTheShells)
+
+**Left after 20u**
 - The skip list has no `M20:` entry left.  V01zmodload (`harness:`), the
   platform and self-skipping entries stay, and D03's `zsh-fails:` one.
 - 20o's Left list, above, as it stands.
@@ -11515,44 +11674,18 @@ suite: 2055 of 2110 passing, 43 listed, 12 skipping themselves, as after
     not found`, and goes on tracing the later arms after an error in a
     pattern's expansion (`($x[)` then `(a)`, whose body doesn't run);
     jfsh closes the line with `)` and ends the case.
-  - `[[ -v h[(R)pat] ]]` on an association builds `"${#${(@)h[…]}}"`
-    from the subscript's text, so a `}` or `"` in the pattern is a bad
-    substitution (`typeset -A h=(c '}'); [[ -v 'h[(R)}]' ]]`: zsh 0);
-    (r), (i) and (k) going through `${h[…]+1}` do the same, as on main.
-  - From 20s's review, as on main: `n='a[2][2]'; : ${(P)n::=Q}` is `not an
-    identifier` in zsh, jfsh assigns `a[2]`.  `n='a[]'; ${(P)n}` is
-    `invalid subscript` in zsh, `bad math expression: empty string` in
-    jfsh; `${a[1,}` `invalid subscript` in zsh, `bad substitution` in
-    jfsh.  `print * ${x@}` with no match: zsh's substitution error, the
-    status kept (3 after `return 3`), jfsh's `no matches found`, 1.  `cd /;
-    OLDPWD=/tmp; print ~-` is zsh's own previous directory, jfsh's
-    `$OLDPWD`.
-  - From 20s's round 2 review, as on main: `[[ -v a[1X] ]]` (X a byte
-    from 0xc0) tells a math error where zsh says nothing; `shift 1X`
-    goes on with the line where zsh ends it; `[[ 1X -eq 1 ]]` has status
-    0, zsh's 1; zformat's and zsh/example's `-len` drop math errors zsh
-    prints.  `let '1 X'; echo $?` is 0 in zsh, which goes on, 1 in jfsh;
-    `[[ 1 -eq '1 X' ]]` has status 0 in zsh, 1 in jfsh (the reverse of
-    `[[ 1X -eq 1 ]]`); `shift`, `return` and `exit` with `'1 X'` name
-    themselves in jfsh's message (`shift:`, `f:return:`, `exit:`) and
-    write the byte as `^^[`, where zsh has no builtin's prefix and
-    writes it as it is.  `a=(x;;y)` in a function's body is a parse error in zsh;
-    jfsh takes the function (the assignment fails when run) and writes
-    it `a=(x y)`.
+  - From 20s's round 2 review, as on main: `a=(x;;y)` in a function's
+    body is a parse error in zsh; jfsh takes the function (the assignment
+    fails when run) and writes it `a=(x y)`.
   - A group arm of `case` is expanded whole before it is tried, which
     costs about 3-4% in a loop of group arms; a lazy path (no `$`, `` ` ``,
     `~` or `=` in the group, not tracing) could stop at the first match,
     but would then not compile, and report, a bad pattern after it.
   - A case pattern `\<tab>` matches the empty string in zsh (and traces
     as nothing); in jfsh it is a backslash, as on main.
-  - `${a[(i)c,(i)d]::=y}` and `${(P)n::=v}` with `n='a[2'`: zsh tells
-    the error twice (or `invalid subscript` and `not an identifier`) and
-    assigns the element in the first; jfsh tells one and assigns nothing.
   - The status after an error in typeset's assignments with the reserved
     word disabled (`disable -r typeset`) is 0 in zsh, 1 in jfsh (the
     words are then a builtin's, expanded as typeset's).
-  - `n:`/`b:` flags on an (r) search starting a number's range are not
-    read.
 - Found in 20t:
   - A user's tie assigned in front of a command (`tt+=b f`, `TT+=c f`):
     zsh 5.9 crashes, or drops the tie on restore (TT a plain `a:b`, tt
@@ -11596,6 +11729,75 @@ suite: 2055 of 2110 passing, 43 listed, 12 skipping themselves, as after
   - `export SECONDS; SECONDS=5 f`: zsh's environment has the value its
     restore set (0) until the next assignment; jfsh's reads the clock
     again (as main's, whose value was older).
+- Found in 20u:
+  - `may_glob` judges some words non-globbing that zsh globs after every
+    word's substitutions, so on the one-pass path they are globbed before
+    a later `$(…)` runs (the error order is unaffected; as on main): `p='a*';
+    print -r ${^~p} $(touch a3)` is `a1 a2 a3` in zsh, `a1 a2` in jfsh, and
+    so are `${=~p}` and `${(j: :)~p}`; an operand's glob (`${u:-a*}`,
+    `${u-a*}`, `${u:-"a"*}`, `${x:+a*}`, `${${u:-a*}}`); under KSH_ARRAYS
+    `$a[12]`, a glob in zsh, skipped as a subscript; `"a\"b"*`, `$'a\'b'*`
+    and `$(echo "(")a*`, whose `*` the scan misses as it reads no escapes
+    in quotes or substitutions.
+  - `${(s: :)${u:-a*}}` never globs in jfsh (prints `a*`); zsh gives `a1 a2
+    a3` (as on main).
+  - Perf: the two-pass words_into and the per-`${…}` checks (zero_math,
+    the held error, `[0]` and the (r) set test, Landed) cost, best of 10
+    CPU over 200000 passes (round 7's review): `: $a[1] ${a[-1]}` +3.9%,
+    `: $e x$f "$f" ${f:-d}` +4.8%, `: ${s[2]}` +1.7%, `: $i` +1.3%, `: $a
+    $a $a` +2.5%, `print $a $b` +0.8%, a function call +0.4%, scripts of
+    30000 lines +1.1 to 1.3%; spread over both, no single cause found
+    (accepted).
+  - An element assignment whose index's arithmetic fails still assigns
+    in zsh, the index read as 0, after telling the error: `a[-4,-1+]=y`
+    and `${a[1,2+]:=y}` put `y` in at the start, under KSH_ARRAYS
+    `a[1+]=q` replaces the first, `s[(w)1+]=z` the first word; jfsh's
+    assigns nothing, as on main.  A written range with an empty bound
+    (`a[$e,2]=y`, `a[1,$e]=q`) is `operand expected at `,2'` in jfsh,
+    zsh's `empty string`, as on main.
+  - Errors in a nested substitution in the subscript (`${a[$((1+))]=y}`,
+    `${a[${b[1+]}]=y}`, `${a[${b[1+]=1}]=y}`) and in a search's (n:N:)
+    (`${a[(n:1+:r)x]::=y}`) end the expansion in jfsh; zsh goes on to
+    the assignment and tells the errors again (as on main).
+  - After a failed index, zsh's assignment creates an unset name as an
+    empty array (`${u[1+]=y}`, `${(A)u[1+]=y}`: `typeset -a u=( )`) and
+    a number's sets it to 0 (`integer n=5; ${n[(w)1+]::=7}`, and `::=` /
+    `:=` after a range's failed end); `${(A)s[1+]=y}` on a scalar tells
+    the error again; jfsh tells it once and leaves them (as on main).
+  - With an empty index: `integer i=5; e=; i[$e]=y` and `${n[$e]:=7}` say
+    `assignment to invalid subscript range` in jfsh, zsh's `bad math
+    expression: empty string`; `typeset`/`local`/`export a[$e]=y` say `bad
+    math expression…` with status 0, zsh's `not an identifier: a[]`,
+    status 1; a literal `a[]=y`, `h[]=y` (jfsh assigns the empty key) and
+    `(( a[$e]=5 ))` are `not an identifier: a[]` in zsh (as on main).
+  - `${a[1+]?msg}` and `${a[1+]:?}`: zsh's `-c` shell exits; jfsh goes on.
+    `${a[0]=${a[1+]}}`: zsh goes on to assign; jfsh stops.
+  - `${+name=word}` and `${#name=word}` assign in zsh (`${+b=y}` is `y`);
+    jfsh's `+` and `#` take no operator after them, as on main, so after a
+    failed index they tell the error once where zsh does twice.
+  - After an error fetching the value, zsh's `::=` assigns its operand
+    under errflag: quotes kept and command substitutions not run
+    (`${a[(i)c,(i)d]::='q r'}` assigns `'q r'`, `::=$(cmd)x` the text
+    `$(cmd)x`); jfsh expands the operand as usual.
+  - `${(A)=d::=}` is `( )` in jfsh, `( '' )` in zsh (as on main), and so
+    are other operands whose empty result zsh takes as one empty word:
+    a split of an empty scalar (`x=; ${(A)g::=${=x}}`, `${(s:,:)x}`,
+    `${(z)x}`, `${(f)x}`, `${s}${=s}`, `${=${s:-$e}}`, `${=f}` and
+    `${(f)f}` of `f=("")`); under RC_EXPAND_PARAM with `f=("")` `$f`,
+    `x$e`, `$f$f`; under GLOB_SUBST `$f`, `${=f}`; under SH_WORD_SPLIT
+    `$s$f` and `$f$s`.
+  - After a failed first bound of a range whose second has an expansion
+    (`a=(x b c); b=2; ${a[1+,$b]=y}`, `${a[1+,"2"]::=y}`), zsh's -c line
+    goes on with status 0, the error told once; jfsh tells it twice and
+    ends the line (main: once, ending it).
+  - `read -t '1 @'` evaluates the timeout in zsh (a math error); jfsh
+    says `not an identifier: 1 @`, as on main.
+  - `pushd -` pushes zsh's oldpwd; jfsh has no `-` for pushd (`no such
+    file or directory: -`), as on main.  `~+` and a relative cd read
+    $PWD, where zsh has its own pwd (`PWD=/x; print ~+`).
+  - A glob qualifier's command (`*(e:cmd:)`) in a word before a `~` or
+    `=` that fails runs in jfsh (each word is globbed in turn, its error
+    held); zsh does every `~` and `=` first and globs nothing then.
 
 ### R. System 1 router and LLM agent (jfsh-specific track)
 

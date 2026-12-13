@@ -111,20 +111,22 @@ int source_common(vec<str>& args, ExecContext& ctx, bool cwd_first) {
 }
 
 // `exit`/`return`'s argument, an arithmetic expression; the last status
-// without one.
+// without one.  A bad one is zsh's zerr in mathevali (no builtin's name;
+// the line ends), and bin_break goes on with the value read before text
+// left over (`exit '5 @'` exits 5), else 0.
 opt<int> status_arg(vec<str>& args, ExecContext& ctx) {
   if (args.size() > 2) {
     builtin_error(args[0], "too many arguments");
     return s::nullopt;
   }
   if (args.size() < 2) return ctx.last_exit;
-  auto v = arith_eval(args[1], ctx.params, math_options(ctx),
-                      &ctx.modules.math_funcs());
+  auto v = math_eval(args[1], ctx.params, math_options(ctx), &ctx.modules.math_funcs());
   if (not v) {
-    builtin_error(args[0], v.error().message);
-    return s::nullopt;
+    zwarn(v.error());
+    ctx.aborting = ctx.abort_line = true;
+    return static_cast<int>(last_math_value().as_int());
   }
-  return static_cast<int>(*v);
+  return static_cast<int>(v->as_int());
 }
 
 // What `functions` prints for an autoload function not yet loaded.

@@ -1748,6 +1748,15 @@ Result<MathNum> math_eval(strv expr, ParamTable& params, const MathOptions& opts
 
 MathNum last_math_value() noexcept { return Pools.last; }
 
+s::int64_t math_eval_told(strv expr, ExecContext& ctx) {
+  if (ctx.aborting) return 0;
+  auto v = math_eval(expr, ctx.params, math_options(ctx), &ctx.modules.math_funcs());
+  if (v) return v->as_int();
+  zwarn(v.error());
+  ctx.aborting = ctx.abort_line = true;
+  return last_math_value().as_int();
+}
+
 Result<s::int64_t> arith_eval(strv expr, ParamTable& params, const MathOptions& opts,
                               const MathFuncRegistry* funcs) {
   auto v = math_eval(expr, params, opts, funcs);
