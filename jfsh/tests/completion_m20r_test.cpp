@@ -63,7 +63,7 @@ TEST(CompletionM20r, HistoryCharactersBackAfterAPrefixAssignment) {
          "f() { local histchars=%; HISTCHARS=@ histchars='#' :; print -r -- $histchars }; f\n"
          "histchars='#' HISTCHARS=@ :; print -r -- $histchars",
          "!^#\n!^#\n!^# !^#\n%\n!^#\n");
-  // The prefix copies are plain: a read-only $histchars doesn't stop
+  // Assigned in place (20t): a read-only $histchars doesn't stop
   // `HISTCHARS=…`, and each name is exported with its own value.
   expect(sh, "(readonly histchars; HISTCHARS=@ :; print -r -- C $? $histchars)", "C 0 !^#\n");
   expect(sh, "HISTCHARS=@ histchars=% env | grep -i '^histchars=' | sort",
