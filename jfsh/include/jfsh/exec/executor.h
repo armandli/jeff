@@ -225,6 +225,9 @@ struct ExecContext {
   // ttyctl -f / -u: the terminal's settings frozen (jfsh's editor sets the
   // terminal up for each line itself, so only ttyctl reads it).
   bool tty_frozen   = false;
+  // AUTO_CD found the directory it runs `cd` on through $cdpath or
+  // CDABLE_VARS: that cd prints where it went (zsh's doprintdir -1).
+  bool autocd_prints = false;
   // Set by `${x?}`, zsh's ERRFLAG_HARD: unlike other errors it ends more
   // than an `eval` (builtin_eval clears it before running and reads it).
   bool hard_error  = false;
@@ -677,8 +680,9 @@ struct Executor {
   // forgotten, $ZSH_SUBSHELL one more (not `again`: a pipeline stage's
   // child reset once more as the subshell it runs).  exit_child ends such
   // a child with status `rc` (or its `exit` / `return` status) after
-  // running an EXIT trap it set.
-  void enter_child(ChildKind kind, bool again = false);
+  // running an EXIT trap it set.  `fake`: the shell itself becomes the
+  // `( … )` it runs last (zsh's ESUB_FAKE).
+  void enter_child(ChildKind kind, bool again = false, bool fake = false);
   [[noreturn]] void exit_child(int rc);
   // `.`/`source`: runs the file at `path` in this shell, with `args` (if
   // any) as the positional parameters meanwhile.  `name` is what errors
@@ -922,9 +926,10 @@ protected:
   int exec_always  (ExecState& es, WordCode head, bool exiting);
 
   // The values a `for`/`select` loops over; false (after printing the
-  // error) when their expansion fails.
+  // error) when their expansion fails.  `written_none`, when given, is set
+  // when the list is written and empty (`for x in; do`).
   bool loop_values(ExecState& es, WordCode head, vec<str>& names,
-                   vec<str>& values);
+                   vec<str>& values, bool* written_none = nullptr);
   // True while a break, continue, return or exit is unwinding the lists.
   bool interrupted() const noexcept {
     return mCtx.exiting or mCtx.returning or mCtx.aborting or mCtx.break_level > 0;
@@ -972,6 +977,8 @@ protected:
   str current_job_text() const;
   // The failing status `rc` of a command: ZERR, then ERR_EXIT/ERR_RETURN.
   void on_command_error(int rc);
+  // … or of one an error ended the line: ERR_EXIT alone.
+  void errexit_on_error(int rc);
   // `traced` is the command's xtrace text, printed (by the child) once
   // the assignments are made; nullptr when not tracing or already traced.
   // `lookup`: the command as already looked up (`command -p`).
@@ -1185,6 +1192,8 @@ public:
   // `parse error in process substitution` when `tell`: null.
   ProgRef parse_procsubst(strv src, bool tell);
   bool is_builtin(strv name) const noexcept;
+  // AUTO_CD: a word alone naming a directory made `cd -- dir`.
+  bool autocd(vec<str>& args, bool functions);
   int  call_builtin(
     strv name,
     vec<str>& args,
@@ -1334,6 +1343,10 @@ private:
   bool           mCondNoJob   = false;     // it runs as a simple sublist
   bool           mCondNoJobFailed = false;   // an operand hit ProcSubstNoJob
   bool           mBrokeOnError = false;   // see loop_done
+  // zsh's this_noerrexit: a compound command (exec_compound) or a `!`
+  // before the last pipeline was run since the list's last sublist
+  // started (exec_sublist).
+  bool           mThisNoErrexit = false;
   // `case` and `[[ = ]]` patterns compiled, by their text after expansion
   // and the options compile() takes (cached_pattern).
   HashTable<CompiledPattern> mPatterns;

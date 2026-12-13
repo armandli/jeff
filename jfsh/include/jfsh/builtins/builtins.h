@@ -83,6 +83,9 @@ int builtin_cd        (vec<str>&, ExecContext&);
 int builtin_pushd     (vec<str>&, ExecContext&);
 int builtin_popd      (vec<str>&, ExecContext&);
 int builtin_dirs      (vec<str>&, ExecContext&);
+// AUTO_CD: the directory a command word names, run as `cd -- dir`;
+// `prints` set when found through $cdpath or CDABLE_VARS.
+opt<str> autocd_dir(const str& word, ExecContext& ctx, bool& prints);
 
 // Job control
 int builtin_bg        (vec<str>&, ExecContext&);

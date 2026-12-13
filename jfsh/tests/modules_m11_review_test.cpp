@@ -647,7 +647,11 @@ TEST(ModulesM11Review, LookaheadEndsAndCommandSubstitutions) {
   EXPECT_EQ(one("typeset -A h2; h2[$(print a | tr a b)]=1; print -r -- ${(kv)h2}"), "b 1\n");
   EXPECT_EQ(one("typeset -A h3; h3[$(print a >/dev/null; print c)]=1; print -r -- ${(kv)h3}"),
             "c 1\n");
-  EXPECT_EQ(sh.run("a[x&]=1").err, "jfsh:1: bad pattern: a[x\njfsh:1: command not found: ]=1\n");
+  // (`a[x` runs in the background: its message and the foreground's come
+  // in either order.)
+  str err = sh.run("a[x&]=1; wait").err;
+  str bg = "jfsh:1: bad pattern: a[x\n", fg = "jfsh:1: command not found: ]=1\n";
+  EXPECT_TRUE(err == bg + fg or err == fg + bg) << err;
   EXPECT_EQ(one("typeset -A h4; h4[<1-2>]=1; print -r -- ${(kv)h4}"), "<1-2> 1\n");
   EXPECT_EQ(one("typeset -A h5; h5[(<1-2>)]=1; print -r -- ${(kv)h5}"), "(<1-2>) 1\n");
   // Only `${` opens a brace that holds blanks.

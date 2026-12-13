@@ -1797,7 +1797,7 @@ struct Scan {
         // substitutions; without one, this is text.
         if (s::size_t j = find_close(w, i + 1); j != strv::npos) {
           if (ex.process_substitution_no_job())
-            return s::unexpected(procsubst_here_error(w.substr(i, j - i + 1)));
+            return s::unexpected(procsubst_here_error(w.substr(i)));   // (to the word's end)
           auto prog = ex.exec().parse_procsubst(w.substr(i + 2, j - i - 2), false);
           if (not prog) return s::unexpected(subst_error("parse error in process substitution"));
           put(strv(ex.exec().procsubst(c, *prog)), true);
@@ -7174,6 +7174,15 @@ struct Scan {
         command = true;
         continue;
       }
+      // In command position (not a redirection's target) a word's `{` is a
+      // token of its own (zsh's gettokstr: `{fd}>x` is `{` `fd` `}` `>`
+      // `x`); the rest is lexed again.
+      if (command and not redir_target and raw.size() > 1 and raw[0] == '{'
+          and not (lex_opts and lex_opts->get(OPT_IGNOREBRACES))) {
+        out.emplace_back("{");
+        auto at = static_cast<s::size_t>(raw.data() - s.data());
+        return {s.substr(at, 1), at + 1, true, paren_command};
+      }
       if (tok.type == TokType::TK_DLPAREN) return arith_words(lex, s, raw, for_at, out);
       const str& w = tok.text;
       // `(` and `)` with only blanks between are one word (`f() {`).
@@ -7224,8 +7233,18 @@ struct Scan {
         return {s.substr(at), s.size(), command};
       }
       if (not array) {
-        if (w == "&!") out.emplace_back("&|");   // as zsh writes it
-        else out.emplace_back(raw.find('#') != strv::npos and raw != w ? str(raw) : w);
+        if (w == "&!") {
+          out.emplace_back("&|");   // as zsh writes it
+        } else if (auto e = w.find('}'); tok.type == TokType::TK_REDIR and w.starts_with('{')
+                                          and e != str::npos and e + 1 < w.size()
+                                          and w.find('(', e) == str::npos) {
+          // `{fd}>`: zsh's lexer gives the word and the operator; its
+          // parser makes the pair the redirection.
+          out.emplace_back(w.substr(0, e + 1));
+          out.emplace_back(w.substr(e + 1));
+        } else {
+          out.emplace_back(raw.find('#') != strv::npos and raw != w ? str(raw) : w);
+        }
         continue;
       }
       out.push_back(w.substr(0, k + 2));

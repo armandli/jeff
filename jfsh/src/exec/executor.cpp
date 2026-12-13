@@ -517,6 +517,10 @@ static str trace_assigns(const vec<Assignment>& assigns);
 static int trace_fd(const SavedFds& saved);
 static void write_trace(str line, int fd);
 static str trace_pattern(strv pat, bool start);
+static strv errored_text(strv w);
+static bool ends_in_lone_backslash(strv w);
+static bool errored_match(strv w, strv subject);
+static str trace_written(strv w);
 static bool posix_special(const BuiltinDef& def);
 static bool is_executable_file(const str& path);
 static Result<str> search_path(strv name, const vec<str>& dirs, HashTable<str>* hash);
@@ -664,6 +668,29 @@ int Executor::exec_failed(bool special) {
     mCtx.loop.skip_zshexit = true;
   }
   return 1;
+}
+
+// AUTO_CD, as zsh's execcmd: a word alone (no redirections) that names no
+// function, builtin or command, but a directory (autocd_dir), becomes `cd
+// -- dir`.  A hashed command that can't be run is dropped from the table
+// first, as zsh does.  `functions`: a function may be the command.
+bool Executor::autocd(vec<str>& args, bool functions) {
+  const str& w = args[0];
+  if (w.empty()) return false;
+  if (functions and not mCtx.disabled_functions.contains(w)
+      and (mCtx.functions.contains(w) or mCtx.autoloads.contains(w)))
+    return false;
+  if (not mCtx.disabled_builtins.contains(w) and is_builtin(w)) return false;
+  if (w.find('/') == str::npos and w != "..") {
+    auto& hash = command_hash();
+    if (auto it = hash.find(w); it != hash.end() and not is_executable_file(it->second))
+      hash.erase(it);
+    if (find_command(w)) return false;
+  }
+  auto dir = autocd_dir(w, mCtx, mCtx.autocd_prints);
+  if (not dir) return false;
+  args = {"cd", "--", s::move(*dir)};
+  return true;
 }
 
 // A builtin or function after `exec` runs in the shell, which then exits
@@ -940,6 +967,21 @@ int Executor::exec_simple_command(vec<str>&         args,
     mCtx.underscore = args.back();
   }
   if (bare_prefix) return 0;
+  // (What AUTO_CD found the directory through goes to the cd it runs and
+  // no further.)
+  struct ClearAutocd {
+    ~ClearAutocd() { if (on) ctx.autocd_prints = false; }
+    ExecContext& ctx;
+    bool         on = false;
+  } clear_autocd{mCtx};
+  if (args.size() == 1 and redirs.empty() and only != Only::Builtin
+      and mCtx.opts.get(OPT_AUTOCD) and mCtx.opts.get(OPT_SHINSTDIN)
+      and autocd(args, only == Only::Any and not via_command and not typeset_cmd)) {
+    // zsh's execcmd takes the builtin itself, not a function; a disabled
+    // one leaves the command to be looked for.
+    only = mCtx.disabled_builtins.contains("cd") ? Only::External : Only::Builtin;
+    clear_autocd.on = true;
+  }
 
   // xtrace shows the words without the precommand modifiers, and comes
   // before the command runs.  With assignments in front, it waits until
@@ -1026,8 +1068,15 @@ int Executor::exec_simple_command(vec<str>&         args,
     if (replace) saved.commit();
     s::fflush(nullptr);
     // A failed expansion or a readonly name ends the command line (not a
-    // failure zsh only warns of).
-    if (rc != 0 and not assigned.warned) mCtx.aborting = true;
+    // failure zsh only warns of).  After `${x?}` the status is zsh's
+    // errflag, ERRFLAG_ERROR|ERRFLAG_HARD, but with an array among them
+    // (zsh's execcmd_exec, not execsimple) 1.
+    if (rc != 0 and not assigned.warned) {
+      mCtx.aborting = true;
+      bool any_array = s::any_of(assigns.begin(), assigns.end(),
+                                 [](const Assignment& a) { return a.array; });
+      if (mCtx.hard_error and not any_array) rc = 5;
+    }
     // (After failures zsh only warns of, the status is in subst_status.)
     if (assigned.warned) rc = 0;
     // An error that ended the line while the values were expanded (zsh's
@@ -1367,6 +1416,7 @@ int Executor::exec_list(ExecState& es, ExecFlags flags) {
     WordCode w = es.fetch();
     if (wc_code(w) != WC_LIST) break;  // WC_END
     s::size_t end = es.pc + wc_list_skip(w);
+    mThisNoErrexit = false;
     // DEBUG runs before each command, with its text in $ZSH_DEBUG_CMD,
     // or after it under NO_DEBUG_BEFORE_CMD, as in zsh; $LINENO is the
     // command's line by then (execlist's lnp1).
@@ -1469,7 +1519,10 @@ int Executor::exec_list(ExecState& es, ExecFlags flags) {
             else                                    break;
           mForkedSimple = pc < code.size() and (wc_code(code[pc]) == WC_SIMPLE
                                                 or wc_code(code[pc]) == WC_TYPESET);
-          mOwnJob = mForkedSimple;
+          // So is any lone sublist (`( … )`, `{ … }`, `if … fi`): the
+          // subshell's own job 1 (zsh's clearjobtab in the child), its jobs
+          // from 2.
+          mOwnJob = true;
         }
         exit_child(exec_sublist(se, static_cast<ExecFlags>(
                                       EF_NOERRCHECK | EF_EXITING | (lone ? +EF_NOFORK : 0))));
@@ -1550,28 +1603,22 @@ bool Executor::loop_done() noexcept {
   return false;
 }
 
-// Runs a chain of pipelines joined by && / ||.  A pipeline whose connector
-// rules it out is skipped, but the chain goes on: in `false && a || b`, `a`
-// is skipped and `b` runs.
-// Whether a failure of the pipeline at `pc` (a WC_PIPE) is one ZERR and
-// ERR_EXIT act on.  As in zsh: simple commands (function calls included),
-// pipelines, `( … )`, `[[ … ]]`, `(( … ))` and `{ … } always { … }` are
-// (zsh's exectry doesn't set this_noerrexit); `{ … }`, if, loops and case
-// are not, since the failing command inside them already was.
-static bool failure_counts(const CompiledProgram& prog, s::size_t pc) {
-  WordCode pipe = prog.prog[pc];
-  if (wc_pipe_count(pipe) != 1) return true;
-  s::size_t i = pc + 1;
-  while (i < prog.prog.size() and wc_code(prog.prog[i]) == WC_REDIR) i += 2;
-  if (i >= prog.prog.size()) return true;
-  switch (wc_code(prog.prog[i])) {
-    case WC_IF: case WC_WHILE: case WC_FOR: case WC_FOR_COND: case WC_CASE:
-    case WC_SELECT: case WC_REPEAT: case WC_CURSH:
-      return false;
-    default:
-      return true;
-  }
+// Whether `at` is the `{ … }` that is a function's body with redirections
+// (`f() { … } >x`), zsh's function body itself rather than an execcursh:
+// the first command of such a body.
+static bool redir_body_at(const CompiledProgram& prog, s::size_t at) {
+  if (not prog.redir_body) return false;
+  s::size_t pc = 3;   // past WC_LIST, WC_SUBLIST and WC_PIPE
+  while (pc < prog.prog.size() and wc_code(prog.prog[pc]) == WC_REDIR) pc += 2;
+  return pc == at;
 }
+
+// Sets `flag` as it goes, when `on` (see exec_compound).
+struct SetOnExit {
+  ~SetOnExit() { if (on) flag = true; }
+  bool& flag;
+  bool  on = true;
+};
 
 void Executor::on_command_error(int rc) {
   // ZERR and ERR_EXIT are off anywhere inside a condition or a && / ||
@@ -1612,6 +1659,21 @@ void Executor::on_command_error(int rc) {
   }
 }
 
+// An error ended the line (in an interactive shell, or one an `eval`
+// or a function goes on after): zsh's execlist still looks at the status
+// for ERR_EXIT, but under its errflag no ZERR or EXIT trap runs and the
+// shell leaves at once (realexit: no zshexit either).
+void Executor::errexit_on_error(int rc) {
+  if (mCtx.noerrexit > 0 or mCtx.in_startup or not mCtx.opts.errexit()) return;
+  mCtx.exiting  = mCtx.exit_now = true;
+  mCtx.exit_val = rc;
+  mExitTrapRan  = true;
+  mCtx.loop.skip_zshexit = true;
+}
+
+// Runs a chain of pipelines joined by && / ||.  A pipeline whose connector
+// rules it out is skipped, but the chain goes on: in `false && a || b`, `a`
+// is skipped and `b` runs.
 int Executor::exec_sublist(ExecState& es, ExecFlags flags) {
   int  rc   = 0;
   bool skip = false;
@@ -1640,10 +1702,15 @@ int Executor::exec_sublist(ExecState& es, ExecFlags flags) {
       // off ZERR and ERR_EXIT; everything the others run is exempt.
       // (`time ! cmd` negates inside the timed command: no exemption.)
       bool exempt = type != WC_SUBLIST_END or (f & WC_SUBLIST_NOT);
-      bool counts = failure_counts(*es.prog, es.pc);
       auto runs   = mCtx.code_runs;
       mCtx.err_reported = false;
       if (exempt) { ++mCtx.noerrexit; ++mCtx.noerrreturn; }
+      // ZERR, ERR_EXIT and ERR_RETURN stay off for the rest of the list's
+      // sublist after a compound command (zsh's this_noerrexit, which
+      // exec_compound's constructs set as they end: `{ true } && false`,
+      // `eval '! true'`) or once a `!` before its last pipeline starts;
+      // each list run inside starts it again.
+      if (type == WC_SUBLIST_END and (f & WC_SUBLIST_NOT)) mThisNoErrexit = true;
       mSimpleSublist = f & WC_SUBLIST_SIMPLE;
       mTimeNext = f & WC_SUBLIST_TIMED;
       // The last pipeline of an exiting list, not negated nor timed, may
@@ -1666,8 +1733,8 @@ int Executor::exec_sublist(ExecState& es, ExecFlags flags) {
       // replace it, as zsh's lastval.
       if (mCtx.aborting and mCtx.trap_status >= 0) rc = mCtx.last_exit;
       // zsh inverts only without an error pending (`! [[ -n $x ]]` after a
-      // failed autoload is 1).
-      if ((f & WC_SUBLIST_NOT) and not mCtx.lookup_failing()) {
+      // failed autoload is 1, `! echo ${x?}` 1).
+      if ((f & WC_SUBLIST_NOT) and not mCtx.lookup_failing() and not line_error()) {
         rc = (rc == 0) ? 1 : 0;
         // `! return 3` returns 0 (zsh's execpline inverts lastval).
         if (mCtx.returning) mCtx.return_val = rc;
@@ -1679,18 +1746,38 @@ int Executor::exec_sublist(ExecState& es, ExecFlags flags) {
       // A `return N` is a failure too, at the function's own level (zsh's
       // execlist looks at lastval after it).
       bool stopped = mCtx.exiting or mCtx.aborting or mCtx.break_level > 0;
-      if (rc != 0 and not exempt and counts and not stopped and not (flags & EF_NOERRCHECK))
-        on_command_error(rc);
+      if (rc != 0 and not exempt and not mThisNoErrexit and not (flags & EF_NOERRCHECK)) {
+        if (not stopped) on_command_error(rc);
+        else if (line_error()) errexit_on_error(rc);
+      }
     }
     es.pc = end;
     if (mCtx.signals.has_pending()) handle_signals();
     if (mCtx.aborting and mCtx.trap_status >= 0) rc = mCtx.last_exit;   // as above
-    // The next pipeline of a && / || chain with an error pending (a failed
-    // autoload, `[[ 1 -eq '1 @' ]]`'s math): zsh's execcmd_exec for it
-    // makes a 0 status 1, and the line ends.
-    if (type != WC_SUBLIST_END and (mCtx.lookup_failing() or line_error())
-        and ((type == WC_SUBLIST_AND) == (rc == 0)))
-      return mCtx.last_exit = rc ? rc : 1;
+    // With an error pending in a && / || chain (a failed autoload, `[[ 1
+    // -eq '1 @' ]]`'s math) the line ends, but zsh's execlist goes on
+    // through the chain first: each pipeline it reaches "runs" failing
+    // (execcmd_exec under errflag makes a 0 status 1), so a `&&` after one
+    // skips the next, a `||` reaches it.  ERR_EXIT then looks at the status
+    // if the last one is reached (not after a `!`, nor after a compound
+    // command).
+    if (type != WC_SUBLIST_END and (mCtx.lookup_failing() or line_error())) {
+      int       st = rc;
+      WordCode  t  = type;
+      for (s::size_t pc = end;;) {
+        bool     reached = (t == WC_SUBLIST_AND) == (st == 0);
+        WordCode w2 = es.prog->prog[pc], f2 = wc_sublist_flags(w2);
+        if (reached and st == 0) st = 1;
+        t = f2 & WC_SUBLIST_TYPE;
+        if (t == WC_SUBLIST_END) {
+          if (reached and not (f2 & WC_SUBLIST_NOT) and not mThisNoErrexit and line_error())
+            errexit_on_error(st);
+          break;
+        }
+        pc += 1 + wc_sublist_skip(w2);
+      }
+      return mCtx.last_exit = st;
+    }
     if (interrupted()) return rc;
     if (type == WC_SUBLIST_END) return rc;
     if (not skip)
@@ -2380,6 +2467,13 @@ int Executor::exec_compound(ExecState& es, ExecFlags flags, bool simple) {
   // The shell is done after it (EF_EXITING): the list a `{ }`, if, case,
   // for or `always` runs last is too (zsh's do_exec).
   bool exiting = flags & EF_EXITING;
+  // ZERR, ERR_EXIT and ERR_RETURN stay off for the rest of the list's
+  // sublist after a `{ }`, if, case, while, or a for, select or repeat that
+  // got past its words (zsh's this_noerrexit, set as they end).
+  SetOnExit no_errexit{mThisNoErrexit, wc_code(head) == WC_IF or wc_code(head) == WC_WHILE
+                                         or wc_code(head) == WC_CASE
+                                         or (wc_code(head) == WC_CURSH
+                                             and not redir_body_at(*es.prog, es.pc - 1))};
   switch (wc_code(head)) {
     case WC_IF:       return exec_if(es, head, exiting);
     case WC_WHILE:    return exec_while(es, head);
@@ -2579,13 +2673,14 @@ int Executor::exec_while(ExecState& es, WordCode head) {
 
 bool Executor::loop_values(ExecState& es, WordCode head,
                            vec<str>& names,
-                           vec<str>& values) {
+                           vec<str>& values, bool* written_none) {
   names = fetch_words(es);
   if (wc_cmd_type(head) == WC_FOR_ARGS) {
     values = mCtx.positional;
     return true;
   }
   auto raw = fetch_words(es);
+  if (written_none) *written_none = raw.empty();
   Expander ex{*this, mCtx};
   auto expanded = ex.words(raw);
   if (not expanded) {
@@ -2602,10 +2697,18 @@ bool Executor::loop_values(ExecState& es, WordCode head,
 int Executor::exec_for(ExecState& es, WordCode head, bool exiting) {
   s::size_t end = es.pc + wc_cmd_skip(head);
   vec<str> names, values;
-  if (not loop_values(es, head, names, values)) {
+  bool written_none = false;
+  if (not loop_values(es, head, names, values, &written_none)) {
     es.pc = end;
     return 1;
   }
+  // (zsh's execfor returns before its this_noerrexit for a list written
+  // empty.)
+  if (written_none) {
+    es.pc = end;
+    return 0;
+  }
+  SetOnExit no_errexit{mThisNoErrexit};   // see exec_compound
   if (trap_returned_in_words()) {
     es.pc = end;
     return 0;
@@ -2679,6 +2782,7 @@ int Executor::exec_for_cond(ExecState& es, WordCode head) {
     es.pc = end;
     return 1;
   }
+  SetOnExit no_errexit{mThisNoErrexit};   // see exec_compound
   if (trap_returned_in_words()) {
     es.pc = end;
     return 0;
@@ -2746,30 +2850,47 @@ const CompiledPattern& Executor::kept_pattern(const CompiledProgram& prog, s::si
 int Executor::exec_case(ExecState& es, WordCode head, bool exiting) {
   s::size_t end = es.pc + wc_cmd_skip(head);
   Expander ex{*this, mCtx};
-  // An error in the word or a pattern ends the line with status 0, as no
-  // arm ran (zsh's execcase); `${x?}` keeps its 1.
+  // An error in the word or a pattern ends the line, but zsh's execcase
+  // goes on under its errflag: nothing more is expanded or run, while the
+  // arms are still tried as written (errored_text, errored_match) and
+  // traced.  The status is then 0 unless an arm matched, which leaves it
+  // as it was.  True when the shell leaves at once (`${x?}` in a script):
+  // nothing more is done.
+  bool erred = false, matched = false;
   auto fail = [&](const ShellError& e) {
     zwarn(e);
+    erred = true;
     mCtx.aborting = mCtx.abort_line = true;
-    es.pc = end;
-    if (mCtx.hard_error) return 1;
-    mCtx.last_exit = 0;
-    return 0;
+    return mCtx.exit_now;
   };
-  auto subject = ex.scalar(es.fetch_str());
-  if (not subject) return fail(subject.error());
-  // A TRAPxxx that failed in the word ends the line with status 0 (zsh's
-  // execcase doesn't check errflag); a trap's `return` there makes the
-  // function return 0.
-  if ((mCtx.aborting and mCtx.trap_failed) or trap_returned_in_words()) {
+  auto finish = [&] {
     es.pc = end;
-    return mCtx.last_exit = 0;
-  }
-  // An autoloaded parameter its module didn't define ends the line with 0
-  // (zsh's execcase: no pattern matches under errflag, so lastval is 0).
-  if (mCtx.lookup_failing()) {
-    es.pc = end;
-    return mCtx.last_exit = 0;
+    if (mCtx.exit_now) return 1;
+    if (not matched) mCtx.last_exit = 0;
+    return mCtx.last_exit;
+  };
+  strv written = es.fetch_str();
+  auto subject = ex.scalar(written);
+  str  word;
+  if (subject) {
+    word = s::move(*subject);
+    // A TRAPxxx that failed in the word ends the line with status 0 (zsh's
+    // execcase doesn't check errflag); a trap's `return` there makes the
+    // function return 0.
+    if ((mCtx.aborting and mCtx.trap_failed) or trap_returned_in_words()) {
+      es.pc = end;
+      return mCtx.last_exit = 0;
+    }
+    // An autoloaded parameter its module didn't define ends the line with
+    // 0 (zsh's execcase: no pattern matches under errflag, so lastval is
+    // 0).
+    if (mCtx.lookup_failing()) {
+      es.pc = end;
+      return mCtx.last_exit = 0;
+    }
+  } else {
+    if (fail(subject.error())) return finish();
+    word = errored_text(written);
   }
   int  rc   = 0;
   bool fall = false;
@@ -2785,55 +2906,79 @@ int Executor::exec_case(ExecState& es, WordCode head, bool exiting) {
     // `(a|b)`: zsh's one pattern for the group (see Expander::pattern),
     // expanded whole before it is tried.
     bool grouped = (wc_cmd_type(arm) & WC_CASE_GROUPED) and alts.size() > 1;
+    // zsh's par_case drops the blanks before a `(…)`'s `|` and `)`, quoted
+    // or not: a `\` left there quotes nothing (`(\<tab>)` matches the empty
+    // string), so it goes before the alternative is expanded.
+    bool closed = wc_cmd_type(arm) & WC_CASE_GROUPED;
+    auto expand = [&](s::size_t k) {
+      strv w = alts[k];
+      if (closed and w.ends_with('\\') and ends_in_lone_backslash(w)) w.remove_suffix(1);
+      return w;
+    };
     // Under XTRACE each arm tried is a line, as zsh's execcase: `case
     // word (pat | pat)`, a group's alternatives joined by `|`, up to the
     // one that matches; it waits in the pending trace meanwhile (so a
     // message from a pattern shows in the middle of it).
     bool tracing = not match and mCtx.opts.xtrace();
-    if (tracing) xtrace_pending() += trace_prompt() + "case " + *subject + " (";
-    auto fail_arm = [&](const ShellError& e) {
-      int r = fail(e);
-      if (tracing and not mCtx.exit_now) write_trace(")", STDERR_FILENO);
-      return r;
+    if (tracing) xtrace_pending() += trace_prompt() + "case " + word + " (";
+    // What is left of a pattern after an error (all of it once one was
+    // told before it), traced and tried as zsh's execcase does then.
+    auto errored = [&](strv text, bool failed, bool sep) {
+      strv left = failed ? errored_text(text) : text;
+      if (tracing) xtrace_pending() += (sep ? " | " : "") + trace_written(left);
+      match = errored_match(left, word);
     };
     group.clear();
     if (grouped and not match) {
-      // (Only a `~` or `=cmd` at its start reads the text after the first
-      // alternative; any other just needs some.)
-      rest = "|";
-      if (alts[0].starts_with('~') or alts[0].starts_with('=')) {
-        rest.clear();
-        for (s::size_t j = 1; j < alts.size(); ++j) rest += (j > 1 ? "|" : "") + alts[j];
-      }
-      for (s::size_t k = 0; k < alts.size(); ++k) {
-        auto pat = k == 0 ? ex.pattern(alts[k], rest) : ex.pattern(alts[k], {}, false);
-        if (not pat) {
-          // zsh traces what the group's expansion gave before the error.
-          int r = fail(pat.error());
-          if (tracing and not mCtx.exit_now) {
-            str done;
-            for (s::size_t j = 0; j < group.size(); ++j)
-              done += trace_pattern(group[j], j == 0) + "|";
-            write_trace(done + ")", STDERR_FILENO);
-          }
-          return r;
+      bool failed = false;
+      if (not erred) {
+        // (Only a `~` or `=cmd` at its start reads the text after the
+        // first alternative; any other just needs some.)
+        rest = "|";
+        if (alts[0].starts_with('~') or alts[0].starts_with('=')) {
+          rest.clear();
+          for (s::size_t j = 1; j < alts.size(); ++j) (rest += j > 1 ? "|" : "") += expand(j);
         }
-        group.push_back(s::move(*pat));
+        for (s::size_t k = 0; k < alts.size(); ++k) {
+          auto pat = k == 0 ? ex.pattern(expand(k), rest) : ex.pattern(expand(k), {}, false);
+          if (not pat) {
+            if (fail(pat.error())) return finish();
+            failed = true;
+            break;
+          }
+          group.push_back(s::move(*pat));
+        }
       }
-      for (s::size_t k = 0; tracing and k < group.size(); ++k)
-        xtrace_pending() += (k ? "|" : "") + trace_pattern(group[k], k == 0);
+      if (erred) {
+        // zsh's group is one pattern: what its expansion left of it.
+        str all;
+        for (s::size_t k = 0; k < alts.size(); ++k) all += (k ? "|" : "") + alts[k];
+        errored(all, failed, false);
+      } else {
+        for (s::size_t k = 0; tracing and k < group.size(); ++k)
+          xtrace_pending() += (k ? "|" : "") + trace_pattern(group[k], k == 0);
+      }
     }
-    for (s::size_t k = 0; k < alts.size() and not match; ++k) {
+    for (s::size_t k = 0; k < alts.size() and not match and not (grouped and erred); ++k) {
+      if (erred) {
+        errored(alts[k], false, k);
+        continue;
+      }
       s::size_t at = words_at + 1 + k;
+      strv raw = expand(k);
       str one;
       if (not grouped) {
-        auto pat = ex.pattern(alts[k]);
-        if (not pat) return fail_arm(pat.error());
+        auto pat = ex.pattern(raw);
+        if (not pat) {
+          if (fail(pat.error())) return finish();
+          errored(alts[k], true, k);
+          continue;
+        }
         if (tracing) xtrace_pending() += (k ? " | " : "") + trace_pattern(*pat, true);
         one = s::move(*pat);
       }
       const str& pat = grouped ? group[k] : one;
-      const CompiledPattern& cp = kept_pattern(*es.prog, at, alts[k], pat);
+      const CompiledPattern& cp = kept_pattern(*es.prog, at, raw, pat);
       if (cp.bad()) {
         // As in zsh: the command line ends, with status 0.  A group is
         // named whole.
@@ -2844,15 +2989,14 @@ int Executor::exec_case(ExecState& es, WordCode head, bool exiting) {
             shown += (j ? "|" : "") + glob_unescape(group[j]);
         }
         zwarnf("bad pattern: %s", shown.c_str());
-        if (tracing) write_trace(")", STDERR_FILENO);
+        erred = true;
         mCtx.aborting = mCtx.abort_line = true;
-        es.pc = end;
-        return 0;
+        continue;
       }
       PatternMatch pm;
-      match = cp.matches(*subject, &pm);
+      match = cp.matches(word, &pm);
       if (match)
-        set_match_params(mCtx.params, cp, *subject, 0, subject->size(), pm,
+        set_match_params(mCtx.params, cp, word, 0, word.size(), pm,
                          mCtx.opts.get(OPT_KSH_ARRAYS));
     }
     if (tracing) write_trace(")", STDERR_FILENO);
@@ -2860,13 +3004,18 @@ int Executor::exec_case(ExecState& es, WordCode head, bool exiting) {
       es.pc = next;
       continue;
     }
+    matched = true;
     // Only an arm ended by `;;` can be the shell's last (zsh's execcase).
+    // After an error the body isn't run (zsh's execlist under errflag),
+    // but an empty one still makes the status 0.
     bool last = exiting and wc_case_end(arm) == WC_CASE_BREAK;
-    rc = exec_list(es, last ? EF_EXITING : EF_NONE);
-    if (interrupted() or wc_case_end(arm) == WC_CASE_BREAK) break;
+    if (not erred) rc = exec_list(es, last ? EF_EXITING : EF_NONE);
+    else if (wc_code(es.prog->prog[es.pc]) != WC_LIST) mCtx.last_exit = 0;
+    if ((interrupted() and not erred) or wc_case_end(arm) == WC_CASE_BREAK) break;
     fall  = wc_case_end(arm) == WC_CASE_FALL;
     es.pc = next;
   }
+  if (erred) return finish();
   es.pc = end;
   return rc;
 }
@@ -2961,6 +3110,7 @@ int Executor::exec_select(ExecState& es, WordCode head) {
     es.pc = end;
     return 0;
   }
+  SetOnExit no_errexit{mThisNoErrexit};   // see exec_compound
   // The menu in columns down then across, as wide as $COLUMNS allows and
   // $LINES - 2 rows at a time from row `start`; the row to go on from, 0
   // when all are shown (zsh's selectlist).
@@ -3050,6 +3200,7 @@ int Executor::exec_repeat(ExecState& es, WordCode head) {
     es.pc = end;
     return 1;
   }
+  SetOnExit no_errexit{mThisNoErrexit};   // see exec_compound
   if (trap_returned_in_words()) {
     es.pc = end;
     return 0;
@@ -3086,7 +3237,7 @@ int Executor::exec_subsh(ExecState& es, WordCode head, ExecFlags flags) {
     es.pc = end;
     return 1;
   }
-  if (in_place) enter_child(ChildKind::Subshell);
+  if (in_place) enter_child(ChildKind::Subshell, false, true);
   // A foreground pipeline's stage kept every trap; as the subshell it is,
   // it resets them now.
   if (pid == 0 and s::exchange(mStageChild, false)) enter_child(ChildKind::Subshell, true);
@@ -3261,6 +3412,167 @@ static str trace_pattern(strv pat, bool start) {
       break; default: break;
     }
     out += c;
+  }
+  return out;
+}
+
+// Whether a word ends in a `\` that quotes nothing (an odd number of them
+// at its end).
+static bool ends_in_lone_backslash(strv w) {
+  s::size_t n = 0;
+  while (n < w.size() and w[w.size() - 1 - n] == '\\') ++n;
+  return n % 2 == 1;
+}
+
+// What zsh's substitution leaves of a word as written when it fails: it
+// cuts the text at the first substitution (`$`, `` ` ``) not in single
+// quotes, so `x${a[1+]}y` is `x`; a word with none (`~nouser`, `=nope`)
+// is left whole.
+static strv errored_text(strv w) {
+  bool dq = false;
+  for (s::size_t i = 0; i < w.size(); ++i) {
+    char c = w[i];
+    if (c == '\\') ++i;
+    else if (c == '"') dq = not dq;
+    else if (c == '\'' and not dq) {
+      auto q = w.find('\'', i + 1);
+      if (q == strv::npos) break;
+      i = q;
+    } else if (c == '$' or c == '`') return w.substr(0, i);
+  }
+  return w;
+}
+
+// Whether a pattern as written matches the word under zsh's errflag: its
+// patmatch then stops at once, so only a pure string (no active pattern
+// character or substitution) can match, as the same text.
+static bool errored_match(strv w, strv subject) {
+  str  text;
+  bool dq = false;
+  for (s::size_t i = 0; i < w.size(); ++i) {
+    char c = w[i];
+    if (c == '\\' and i + 1 == w.size()) break;
+    if (c == '\\') {
+      char n = w[++i];
+      if (n == '\n') continue;
+      if (dq and n != '$' and n != '`' and n != '"' and n != '\\') text += c;
+      text += n;
+    } else if (c == '"') {
+      dq = not dq;
+    } else if (dq) {
+      if (c == '$' or c == '`') return false;
+      text += c;
+    } else if (c == '\'') {
+      auto q = w.find('\'', i + 1);
+      if (q == strv::npos) return false;
+      text.append(w.substr(i + 1, q - i - 1));
+      i = q;
+    } else if (strv("*?[]()|<>^#~$`{}").find(c) != strv::npos or (c == '=' and i == 0)) {
+      return false;
+    } else {
+      text += c;
+    }
+  }
+  return text == subject;
+}
+
+// A character zsh's quote_tokenized_output writes as it is not active.
+static void trace_literal(str& out, char c) {
+  if (c == '\t' or c == '\n' or c == '\r') {
+    out += c == '\t' ? "$'\\t'" : c == '\n' ? "$'\\n'" : "$'\\r'";
+    return;
+  }
+  if (strv("\\<>(|)^#~[]*?$ ").find(c) != strv::npos) out += '\\';
+  out += c;
+}
+
+// The index of the `)` closing the `(` at w[i], quotes skipped (or the
+// end).
+static s::size_t paren_close(strv w, s::size_t i) {
+  int depth = 0;
+  for (; i < w.size(); ++i) {
+    char c = w[i];
+    if (c == '\\') ++i;
+    else if (c == '\'' or c == '"') {
+      auto q = w.find(c, i + 1);
+      if (q == strv::npos) return w.size();
+      i = q;
+    } else if (c == '(') ++depth;
+    else if (c == ')' and --depth == 0) return i;
+  }
+  return w.size();
+}
+
+// A pattern as written as zsh's quote_tokenized_output shows it when its
+// singsub, under errflag, left it as the lexer made it: zsh's tokens (the
+// quotes, `\`, `$`, `` ` `` and the active pattern characters) as written,
+// other special characters escaped, a command or math substitution's text
+// within its parentheses (`$((1+2))` is `$(\(1+2\))`) and $'…''s as quoted.
+static str trace_written(strv w) {
+  str  out;
+  bool dq = false;
+  // `…`'s text from w[at], the first `` ` ``, or $(…)'s, from its `(`:
+  // as quoted.  Where it ends.
+  auto tick = [&](s::size_t at) {
+    out += '`';
+    for (++at; at < w.size() and w[at] != '`'; ++at) {
+      if (w[at] == '\\' and at + 1 < w.size()) trace_literal(out, w[at++]);
+      trace_literal(out, w[at]);
+    }
+    if (at < w.size()) out += '`';
+    return at;
+  };
+  auto cmd = [&](s::size_t at) {
+    s::size_t close = paren_close(w, at);
+    out += '(';
+    for (s::size_t j = at + 1; j < close; ++j) trace_literal(out, w[j]);
+    if (close < w.size()) out += ')';
+    return close;
+  };
+  for (s::size_t i = 0; i < w.size(); ++i) {
+    char c = w[i];
+    if (c == '\\') {
+      // (One that quotes nothing, left by par_case, is zsh's Bnull.)
+      if (i + 1 == w.size()) {
+        out += c;
+        break;
+      }
+      char n = w[++i];
+      if (n == '\n') continue;
+      if (dq and n != '$' and n != '`' and n != '"' and n != '\\') {
+        trace_literal(out, c);
+        --i;
+        continue;
+      }
+      out += '\\';
+      trace_literal(out, n);
+    } else if (c == '"') {
+      dq = not dq;
+      out += c;
+    } else if (c == '$') {
+      out += c;
+      if (i + 1 < w.size() and w[i + 1] == '(') i = cmd(i + 1);
+      else if (not dq and i + 1 < w.size() and w[i + 1] == '\'') {
+        out += '\'';
+        for (i += 2; i < w.size() and w[i] != '\''; ++i) {
+          if (w[i] == '\\' and i + 1 < w.size()) trace_literal(out, w[i++]);
+          trace_literal(out, w[i]);
+        }
+        if (i < w.size()) out += '\'';
+      }
+    } else if (c == '`') {
+      i = tick(i);
+    } else if (dq) {
+      trace_literal(out, c);
+    } else if (c == '\'') {
+      out += c;
+      for (++i; i < w.size() and w[i] != '\''; ++i) trace_literal(out, w[i]);
+      if (i < w.size()) out += c;
+    } else if (c == ' ' or c == '\t' or c == '\n') {
+      trace_literal(out, c);
+    } else {
+      out += c;
+    }
   }
   return out;
 }
@@ -6299,6 +6611,9 @@ int Executor::call_function(const ProgRef& body,
   if (mCtx.returning) {
     mCtx.returning = mCtx.return_line = false;
     rc = mCtx.return_val;
+    // (zsh's doshfunc: a function made to return leaves its caller
+    // sensitive to ERR_EXIT and ERR_RETURN again.)
+    mThisNoErrexit = false;
   }
 
   // `disable -p` goes back under LOCAL_PATTERNS as the function ends it
@@ -7210,7 +7525,7 @@ void Executor::fill_command_hash(bool keep) {
 
 // ---- Job control and signals -----------------------------------------------
 
-void Executor::enter_child(ChildKind kind, bool again) {
+void Executor::enter_child(ChildKind kind, bool again, bool fake) {
   bool keep_jc = s::exchange(mKeepJobControl, false);
   sigset_t keep = mCtx.signals.child_reset(kind, mCtx.opts.get(OPT_POSIXTRAPS), keep_jc);
   // The terminal child_reset closed is the line editor's too: no longer
@@ -7242,7 +7557,7 @@ void Executor::enter_child(ChildKind kind, bool again) {
       mCtx.parent_jobs.on_sub_done = nullptr;
       mCtx.parent_jobs.as_superjobs();
     }
-    mCtx.jobs.enter_subshell();
+    mCtx.jobs.enter_subshell(mCtx.params.pwd(), fake);
   }
   if (not keep_jc) mCtx.opts.assign(OPT_MONITOR, false);
   mExitTrapRan = false;
@@ -7777,6 +8092,7 @@ void Executor::run_trap(int sig) {
   if (outer_sig_in_exit) mSigTrapInExit = true;
   int  saved_status = mCtx.last_exit;
   bool saved_err    = mCtx.err_reported;
+  bool saved_noerrexit = mThisNoErrexit;   // zsh's execsave
   bool was_returning = mCtx.returning;
   // A `return` on its way out (a trap's that ended a `read`) waits while
   // the trap runs, which runs its commands (zsh's dotrapargs keeps retflag
@@ -7866,6 +8182,7 @@ void Executor::run_trap(int sig) {
     }
   }
   mCtx.err_reported = saved_err;
+  mThisNoErrexit    = saved_noerrexit;
   --mTrapDepth;
   mInTrap[static_cast<s::size_t>(sig)] = false;
   mCtx.signals.end_trap(sig);   // a `trap - SIG` in it takes effect now

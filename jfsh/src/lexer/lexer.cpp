@@ -152,6 +152,19 @@ static bool next_is(InputSource& src, int c) {
   return n == c;
 }
 
+// `<(` or `>(` comes next: a process substitution.
+static bool procsubst_follows(InputSource& src) {
+  int n = src.next_char();
+  if (n != '<' and n != '>') {
+    src.unget(n);
+    return false;
+  }
+  int m = src.next_char();
+  src.unget(m);
+  src.unget(n);
+  return m == '(';
+}
+
 // A `(` that starts a group comes next: `(` not followed by `)`, which
 // would make zsh's INOUTPAR.  (`}(x)` is one word in zsh; `}()` is `}`.)
 static bool group_follows(InputSource& src) {
@@ -1412,8 +1425,9 @@ LexToken Lexer::read_token_raw() {
           return {TokType::TK_WORD, str(1, static_cast<char>(c)), mSrc.line()};
         LexToken tok = read_redir(c);
         // A process substitution with more of the word after it
-        // (`<(cmd)x`) is a word.
+        // (`<(cmd)x`, a glob qualifier `<(cmd)(:t)`) is a word.
         if (tok.text.size() > 2 and tok.text[1] == '(') {
+          if (group_follows(mSrc)) return read_word(mSrc.next_char(), s::move(tok.text));
           int after = mSrc.next_char();
           if (after != -1 and not is_word_break(after)) return read_word(after, s::move(tok.text));
           mSrc.unget(after);
@@ -1631,12 +1645,14 @@ LexToken Lexer::read_word(int first_char, str prefix) {
         }
       }
       // `=(` at the start of a word is zsh's =(cmd) substitution: a token
-      // of its own, unless more of the word follows (`=(cmd)x`).
+      // of its own, unless more of the word follows (`=(cmd)x`, a glob
+      // qualifier `=(cmd)(:t)`).
       if (text == "=" and c == '(') {
         text += '(';
         if (not read_cmdsubst(mSrc, text, true)) mIncomplete = true;
+        bool group = group_follows(mSrc);
         c = mSrc.next_char();
-        if (c == -1 or is_word_break(c)) {
+        if (c == -1 or (is_word_break(c) and not group)) {
           mSrc.unget(c);
           return {TokType::TK_REDIR, text, ln};
         }
@@ -1770,8 +1786,10 @@ LexToken Lexer::read_word(int first_char, str prefix) {
         } else if (not text.empty()) {
           int n = mSrc.next_char();
           mSrc.unget(n);
-          // (Not before a group: `a}(x)` is one word, as `}(x)` is.)
-          if (n == -1 or (is_word_break(n) and not group_follows(mSrc))) {
+          // (Not before a group: `a}(x)` is one word, as `}(x)` is; nor
+          // before a process substitution, which goes on the word: `a}<(x)`.)
+          if (n == -1 or (is_word_break(n) and not group_follows(mSrc)
+                          and not procsubst_follows(mSrc))) {
             mSrc.unget(c);
             break;
           }

@@ -1,7 +1,8 @@
 // The directory builtins are derived from zsh 5.9's bin_cd, cd_get_dest,
 // cd_do_chdir, cd_able_vars, cd_try_chdir, cd_new_pwd, fixdir, bin_dirs and
-// bin_pwd in Src/builtin.c, lchdir in Src/utils.c, and zgetdir, zgetcwd and
-// zchdir in Src/compat.c.  zsh's copyright and licence:
+// bin_pwd in Src/builtin.c, lchdir in Src/utils.c, zgetdir, zgetcwd and
+// zchdir in Src/compat.c, and AUTO_CD's cancd and cancd2 in Src/exec.c.
+// zsh's copyright and licence:
 //
 // The Z Shell is copyright (c) 1992-2017 Paul Falstad, Richard Coleman,
 // Zoltán Hidvégi, Andrew Main, Peter Stephenson, Sven Wischnowsky, and
@@ -240,6 +241,30 @@ FixedDir fixdir(strv src, const str& pwd, bool chase_dots_opt) {
   }
 }
 
+// zsh's cd_able_vars: under CDABLE_VARS, `name/rest` with name the
+// named directory `~name` would give.
+opt<str> cd_able_var(const str& dest, ExecContext& ctx) {
+  if (not ctx.opts.get(OPT_CDABLEVARS)) return s::nullopt;
+  s::size_t slash = s::min(dest.find('/'), dest.size());
+  auto dir = named_dir(dest.substr(0, slash), ctx);
+  if (dir and slash < dest.size()) *dir += dest.substr(slash);
+  return dir;
+}
+
+// zsh's cancd2: whether `path` is a directory that can be searched, as the
+// shell's directory makes it logical (unless links or dots are chased).
+bool can_cd(const str& path, const ExecContext& ctx) {
+  str full = path;
+  if (not ctx.opts.get(OPT_CHASEDOTS) and not ctx.opts.get(OPT_CHASELINKS)) {
+    const str& pwd = ctx.params.pwd();
+    if (path.empty() or path[0] != '/') full = (pwd.size() > 1 ? pwd : str{}) + "/" + path;
+    full = fixdir(full, pwd, false).path;
+  }
+  struct stat st{};
+  return ::access(full.c_str(), X_OK) == 0 and ::stat(full.c_str(), &st) == 0
+         and S_ISDIR(st.st_mode);
+}
+
 // The shell's directory and the stack on one line (zsh's printdirstack),
 // the directories abbreviated with `~` unless `full_paths`.
 void print_stack(const ExecContext& ctx, bool full_paths) {
@@ -290,6 +315,7 @@ ChangeDir::ChangeDir(strv cmd, CdFunc func, ExecContext& ctx)
   : mCtx(ctx),
     mCmd(cmd),
     mStack(s::make_move_iterator(ctx.dirstack.begin()), s::make_move_iterator(ctx.dirstack.end())),
+    mPrint(s::exchange(ctx.autocd_prints, false)),
     mFunc(func) {}
 
 int ChangeDir::run(const vec<str>& argv, bool hard, bool chase, bool quiet) {
@@ -437,15 +463,7 @@ opt<str> ChangeDir::do_chdir(const str& dest) {
   return s::nullopt;
 }
 
-// zsh's cd_able_vars: under CDABLE_VARS, `name/rest` with name the
-// named directory `~name` would give.
-opt<str> ChangeDir::able_var(const str& dest) {
-  if (not set(OPT_CDABLEVARS)) return s::nullopt;
-  s::size_t slash = s::min(dest.find('/'), dest.size());
-  auto dir = named_dir(dest.substr(0, slash), mCtx);
-  if (dir and slash < dest.size()) *dir += dest.substr(slash);
-  return dir;
-}
+opt<str> ChangeDir::able_var(const str& dest) { return cd_able_var(dest, mCtx); }
 
 // zsh's cd_try_chdir: changes to `dest` after `prefix` (a $cdpath entry,
 // relative ones from the shell's directory), else after the shell's
@@ -669,6 +687,34 @@ int cd_common(vec<str>& args, ExecContext& ctx, CdFunc func) {
 }  // namespace
 
 int builtin_cd(vec<str>& args, ExecContext& ctx) { return cd_common(args, ctx, CdFunc::Cd); }
+
+// zsh's cancd: the directory a command word names for AUTO_CD (relative
+// ones from here, else through $cdpath unless it starts with `./` or `../`,
+// else CDABLE_VARS), or none: also for a relative word that can be run.
+// `prints`: found through $cdpath or CDABLE_VARS (zsh's doprintdir -1).
+opt<str> autocd_dir(const str& word, ExecContext& ctx, bool& prints) {
+  if (not word.empty() and word[0] == '/') return can_cd(word, ctx) ? opt<str>(word) : s::nullopt;
+  if (can_cd(word, ctx)) return word;
+  if (::access(word.c_str(), X_OK) == 0) return s::nullopt;
+  // (zsh's test: `..` alone is not one of them.)
+  bool nocdpath = word.starts_with("./") or word == "." or word.starts_with("../");
+  if (not nocdpath) {
+    for (const str& base : colon_list(ctx.params, "cdpath", "CDPATH")) {
+      if (base.size() + word.size() + 1 >= PATH_MAX) continue;
+      str path = base.empty() ? word : base + "/" + word;
+      if (can_cd(path, ctx)) {
+        prints = true;
+        return path;
+      }
+    }
+  }
+  if (auto dir = cd_able_var(word, ctx); dir and can_cd(*dir, ctx)) {
+    prints = true;
+    return dir;
+  }
+  return s::nullopt;
+}
+
 int builtin_pushd(vec<str>& args, ExecContext& ctx) {
   return cd_common(args, ctx, CdFunc::Pushd);
 }

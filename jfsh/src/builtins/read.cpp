@@ -47,6 +47,7 @@
 #include <chrono>
 
 #include <jfsh/builtins/builtins.h>
+#include <jfsh/builtins/math.h>
 #include <jfsh/builtins/util.h>
 #include <jfsh/core/aliases.h>
 #include <jfsh/core/warn.h>
@@ -162,17 +163,20 @@ int interrupted_status(const ExecContext& ctx) {
   return ctx.aborting ? 128 + SIGINT : 1;
 }
 
-// A number right after the option letter (`-k3`, `-t0.5`), or in the next
-// word when that is all digits.
+// An optional numeric argument (zsh's execbuiltin, `%` in its option
+// spec): the rest of the word when it starts with a digit (`-k3`,
+// `-t0.5`, `-t1+1`), else the next word when that does (the rest of this
+// one then dropped).
 opt<str> optional_number(const vec<str>& args, s::size_t& i, strv rest, s::size_t& k) {
-  s::size_t n = 0;
-  while (n < rest.size() and (s::isdigit(static_cast<unsigned char>(rest[n])) or rest[n] == '.')) ++n;
-  if (n) {
-    k += n;
-    return str(rest.substr(0, n));
+  auto digit = [](strv w) {
+    return not w.empty() and s::isdigit(static_cast<unsigned char>(w[0]));
+  };
+  if (digit(rest)) {
+    k += rest.size();
+    return str(rest);
   }
-  if (rest.empty() and i + 1 < args.size() and not args[i + 1].empty()
-      and args[i + 1].find_first_not_of("0123456789.") == str::npos) {
+  if (i + 1 < args.size() and digit(args[i + 1])) {
+    k += rest.size();
     return args[++i];
   }
   return s::nullopt;
@@ -251,6 +255,7 @@ int builtin_read(vec<str>& args, ExecContext& ctx) {
   char   delim   = '\n';
   str    delim_mb;   // a multibyte delimiter: its bytes
   double timeout = -1;
+  opt<str> k_arg, t_arg;   // the numbers after -k and -t
   int    fd      = STDIN_FILENO;
   bool   fd_given = false;
   bool   coproc   = false;   // -p: the coprocess's output, before any -u
@@ -260,6 +265,9 @@ int builtin_read(vec<str>& args, ExecContext& ctx) {
     const str& a = args[i];
     if (a == "--" or a == "-") { ++i; break; }
     if (a.size() < 2 or a[0] != '-') break;
+    // A digit after the `-` is no option (zsh's execbuiltin): `read -t -1`
+    // reads into `-1`.
+    if (s::isdigit(static_cast<unsigned char>(a[1]))) break;
     // `--r` is `-r` (zsh's execbuiltin skips one dash).
     for (s::size_t k = a[1] == '-' ? 2 : 1; k < a.size(); ++k) {
       char c = a[k];
@@ -271,16 +279,14 @@ int builtin_read(vec<str>& args, ExecContext& ctx) {
         case 'q': query = true; break;
         case 'e': echo_only = true; break;
         case 'E': echo_too = true; break;
-        case 'k': {
-          auto n = optional_number(args, i, rest, k);
-          nchars = n ? static_cast<s::size_t>(s::strtoul(n->c_str(), nullptr, 10)) : 1;
+        case 'k':
+          k_arg  = optional_number(args, i, rest, k);
+          nchars = 1;
           break;
-        }
-        case 't': {
-          auto n = optional_number(args, i, rest, k);
-          timeout = n ? s::strtod(n->c_str(), nullptr) : 0;
+        case 't':
+          t_arg   = optional_number(args, i, rest, k);
+          timeout = 0;
           break;
-        }
         case 'd': case 'u': {
           str value;
           if (not rest.empty()) value = str(rest);
@@ -310,6 +316,12 @@ int builtin_read(vec<str>& args, ExecContext& ctx) {
           return 1;
       }
     }
+  }
+  if (k_arg) {
+    // (zsh's zstrtol, which warns of a number too long.)
+    auto n = zstrtol(*k_arg, 0, 10);
+    if (n.end != k_arg->size()) return builtin_error(cmd, "number expected after -k: " + *k_arg);
+    nchars = static_cast<s::size_t>(s::max<s::int64_t>(n.value, 0));
   }
   // -p beats -u; `-u p` is -p (zsh's bin_read).
   if (coproc or u_value == "p") {
@@ -357,6 +369,17 @@ int builtin_read(vec<str>& args, ExecContext& ctx) {
       names[0].resize(q);
       if (names[0].empty()) names[0] = "REPLY";
     }
+  // -t's seconds are an arithmetic expression (zsh's matheval): an error
+  // ends the line.  A negative one is no wait.
+  if (t_arg) {
+    auto v = math_eval(*t_arg, ctx.params, math_options(ctx), &ctx.modules.math_funcs());
+    if (not v) {
+      zwarn(v.error());
+      ctx.aborting = ctx.abort_line = true;
+      return 1;
+    }
+    timeout = s::max(0.0, v->as_float());
+  }
 
   // What a `-t` read held (read_byte) comes once it is done: a job's
   // report under NOTIFY, then the CHLD trap.
