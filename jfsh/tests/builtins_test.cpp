@@ -1031,10 +1031,9 @@ TEST(BuiltinsM7Review, BuiltinsAsZshC) {
     {"echo '\\E|\\q|\\101|\\0101|\\x41'",
      "\\E|\\q|\\101|A|A\n",
      ""},
-    {"print '\\E|\\q|\\101|\\0101|\\M-a|\\C-a|\\C-?|\\x41|\\08' | od -An -c",
-     "         033   |   q   |   A   |  \\b   1   | 341   | 001   |"
-     " 177   |   A\n           |  \\0   8  \\n                       "
-     "                         \n\n",
+    {"print '\\E|\\q|\\101|\\0101|\\M-a|\\C-a|\\C-?|\\x41|\\08' | od -An -c | t"
+     "r -d ' \\n'; print",
+     "033|q|A|\\b1|341|001|177|A|\\08\\n\n",
      ""},
     {"print 'a\\c' b; echo",
      "a\n",
@@ -1074,9 +1073,8 @@ TEST(BuiltinsM7Review, BuiltinsAsZshC) {
     {"printf '%q\\n' $'\\x80' $'\\x01'",
      "$'\\200'\n$'\\001'\n",
      ""},
-    {"printf '%c|%5c|%c|\\n' abc x '' | od -An -c",
-     "           a   |                   x   |  \\0   |  \\n        "
-     "            \n\n",
+    {"printf '%c|%5c|%c|\\n' abc x '' | od -An -tx1 | tr -d ' \\n'; print",
+     "617c20202020787c007c0a\n",
      ""},
     {"printf '%5.2s|%-4s|\\n' éèà ab",
      "   éè|ab  |\n",
@@ -1237,17 +1235,18 @@ TEST(BuiltinsM7Review, BuiltinsAsZshC) {
     {"fc -W /dev/null; echo st $?",
      "st 0\n",
      ""},
-    {"( mkdir b; ln -s /bin/ls b/l; ln -s l b/m; PATH=$PWD/b:$PATH"
-     "; whence -S m | sed \"s#$PWD#P#g\"; whence -s m | sed \"s#$PWD#"
-     "P#g\" )",
-     "P/b/m -> P/b/l -> /bin/ls\nP/b/m -> /bin/ls\n",
+    // (Commands of their own: where /bin/ls leads varies.)
+    {"( mkdir r b; : > r/x; chmod +x r/x; ln -s $PWD/r/x b/l; ln -s l b/m; PATH=$PWD/b:$PA"
+     "TH; whence -S m | sed \"s#$PWD#P#g\"; whence -s m | sed \"s#$PWD#P#g\" )",
+     "P/b/m -> P/b/l -> P/r/x\nP/b/m -> P/r/x\n",
      ""},
-    {"( mkdir b c; ln -s /bin/ls c/l; ln -s ../c/l b/m; PATH=$PWD/"
-     "b:$PATH; whence -S m | sed \"s#$PWD#P#g\" )",
-     "P/b/m -> P/b/../c/l -> /bin/ls\n",
+    {"( mkdir r b c; : > r/x; chmod +x r/x; ln -s $PWD/r/x c/l; ln -s ../c/l b/m; PATH=$P"
+     "WD/b:$PATH; whence -S m | sed \"s#$PWD#P#g\" )",
+     "P/b/m -> P/b/../c/l -> P/r/x\n",
      ""},
-    {"whence -S ls; whence -s ls",
-     "/bin/ls\n/bin/ls -> /bin/ls\n",
+    {"( mkdir r; : > r/x; chmod +x r/x; PATH=$PWD/r; whence -S x | /usr/bin/sed \"s#$PWD#P#g"
+     "\"; whence -s x | /usr/bin/sed \"s#$PWD#P#g\" )",
+     "P/r/x\nP/r/x -> P/r/x\n",
      ""},
     {"f() { autoload -X x; echo rc $?; }; f 2>/dev/null; echo next",
      "rc 1\nnext\n",
@@ -1954,10 +1953,11 @@ TEST(BuiltinsM17a, PrintReadAndPrintf) {
     {"print --abc; echo rc $?; print --x y; echo rc $?",
      "rc 0\nrc 1\n",
      "jfsh:print:1: positive integer expected after -x: y\n"},
-    {"for f in %0600d %.600f %600c %-600d %.1000e %0600x %2147483647d; do x=$(printf $f 1); "
+    // (Not %2147483647d: macOS's snprintf refuses it, glibc's writes 2 GB,
+    // and zsh does what the C library does.)
+    {"for f in %0600d %.600f %600c %-600d %.1000e %0600x; do x=$(printf $f 1); "
      "echo $f ${#x}; done; x=$(printf \"%*d\" 600 1); echo ${#x}",
-     "%0600d 600\n%.600f 602\n%600c 600\n%-600d 600\n%.1000e 1006\n%0600x 600\n%2147483647d"
-     " 0\n600\n",
+     "%0600d 600\n%.600f 602\n%600c 600\n%-600d 600\n%.1000e 1006\n%0600x 600\n600\n",
      ""},
     {"suspend x; echo $?",
      "1\n",
@@ -2113,7 +2113,8 @@ TEST(BuiltinsM17a, ReviewRound1) {
     {"TIMEFMT='[%J]'; time /usr/bin/true | /usr/bin/false; echo $? $pipestatus",
      "1 1\n",
      "[/usr/bin/true]\n[/usr/bin/false]\n"},
-    {"TIMEFMT=%J; time time; TIMEFMT=; time !; echo $?",
+    // (`time` the command made one that is quiet everywhere.)
+    {"hash time=/usr/bin/true; TIMEFMT=%J; time time; TIMEFMT=; time !; echo $?",
      "1\n",
      "time\n"},
     {"TIMEFMT='[%J]'; f() { time /usr/bin/true; }; f; :",
@@ -2234,8 +2235,9 @@ TEST(BuiltinsM17b, LastCommandRunsInPlaceOfAForkedChild) {
     {"REPORTTIME=0; TIMEFMT=\"[%J]\"; x=$(/usr/bin/true; /usr/bin/true); echo e",
      "e\n",
      "[]\n"},
-    {"export SHLVL=1; ( sh -c 'echo $SHLVL' ); SHLVL=1; cat < <(sh -c 'echo $SHLVL')",
-     "2\n2\n",
+    // (printenv: whether sh counts itself in $SHLVL varies.)
+    {"export SHLVL=1; ( printenv SHLVL ); SHLVL=1; cat < <(printenv SHLVL)",
+     "1\n1\n",
      ""},
   });
 }
@@ -2247,8 +2249,9 @@ TEST(BuiltinsM17b, LastCommandOfMinusCRunsInPlaceOfTheShell) {
   EXPECT_EQ(run_binary("REPORTTIME=0; TIMEFMT=\"[%J]\"; /usr/bin/true; :").first, "[]\n");
   EXPECT_EQ(run_binary("REPORTTIME=0; TIMEFMT=\"[%J]\"; trap \"echo t\" EXIT; /usr/bin/true").first,
             "[]\nt\n");
-  EXPECT_EQ(run_binary("SHLVL=1; sh -c \"echo \\$SHLVL\"").first, "1\n");
-  EXPECT_EQ(run_binary("SHLVL=1; ( sh -c \"echo \\$SHLVL\" )").first, "1\n");
+  EXPECT_EQ(run_binary("SHLVL=1; printenv SHLVL").first, "0\n");
+  EXPECT_EQ(run_binary("SHLVL=1; ( printenv SHLVL )").first, "0\n");
+  EXPECT_EQ(run_binary("SHLVL=1; printenv SHLVL; :").first, "1\n");
   // The command is the shell's own process.
   auto [o, rc] = run_binary("echo $$; sh -c \"echo \\$\\$\"");
   auto nl = o.find('\n');
@@ -2516,8 +2519,10 @@ TEST(BuiltinsM17b, ReviewRound1) {
      "echo kept",
      "kept\n",
      ""},
-    {"RANDOM=1; f() { local RANDOM=5 }; f; a=$RANDOM; RANDOM=1; b=$RANDOM; c=$RANDOM; [[ $a == $c "
-     "]] && echo one",
+    // Restored by seeding with the value read when it was made local
+    // (rand()'s sequences differ: the seed is made explicit).
+    {"RANDOM=1; f() { local RANDOM=5 }; f; a=$RANDOM; RANDOM=1; s=$RANDOM; RANDOM=$s; c=$RANDO"
+     "M; [[ $a == $c ]] && echo one",
      "one\n",
      ""},
   });

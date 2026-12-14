@@ -5,6 +5,8 @@
 // in-process Shell fixture; a tree's commands run in a subshell that cds
 // there, as the fixture does not restore the directory.
 
+#include <sys/stat.h>
+
 #include <filesystem>
 
 #include <gtest/gtest.h>
@@ -811,6 +813,17 @@ TEST(ExpansionM13Review, QualifierOwners) {
   EXPECT_EQ(r.rc, 0);
 }
 
+namespace {
+
+// Whether the symbolic links made in `dir` have every permission: Linux's
+// do, macOS's take the umask's (and so aren't world-writable).
+bool links_are_0777(const TempDir& dir) {
+  struct stat st{};
+  return ::lstat((dir.path / "l").c_str(), &st) == 0 and (st.st_mode & 07777) == 0777;
+}
+
+}  // namespace
+
 TEST(ExpansionM13Review, QualifierModes) {
   Utf8Ctype loc;
   Shell sh;
@@ -830,19 +843,19 @@ TEST(ExpansionM13Review, QualifierModes) {
                   R"zsh(*(f:a=r,u+w:); print *(f:o-w:); print *(f.u+s.); print )zsh"
                   R"zsh(*(f[g+s]); print *(f=755); print *(f+?7?); print *(f:gu+x:); )zsh"
                   R"zsh(print *(f{u+t}); print *(f{+t}))zsh"));
-  EXPECT_EQ(r.out, "big p s0\n"
-                  "h s1k\n"
-                  "big h p s0 s1k\n"
-                  "x\n"
-                  "d dl e g l ld s3k st x\n"
-                  "\n"
-                  "big d dl e g h l ld p s0 s1k s3k x\n"
-                  "x\n"
-                  "g\n"
-                  "d dl e l ld s3k x\n"
-                  "st\n"
-                  "d dl e g l ld s3k st x\n"
-                  "big d dl e g h l ld p s0 s1k s3k st x\n");
+  bool open = links_are_0777(dir);
+  EXPECT_EQ(r.out, str("big p s0\n"
+                       "h s1k\n"
+                       "big h p s0 s1k\n"
+                       "x\n"
+                       "d dl e g l ld s3k st x\n"
+                       "\n")
+                 + (open ? "big d e g h p s0 s1k s3k x\n" : "big d dl e g h l ld p s0 s1k s3k x\n")
+                 + "x\n"
+                   "g\n"
+                 + (open ? "d e s3k x\n" "dl l ld st\n" : "d dl e l ld s3k x\n" "st\n")
+                 + "d dl e g l ld s3k st x\n"
+                   "big d dl e g h l ld p s0 s1k s3k st x\n");
   EXPECT_EQ(r.err, "jfsh:1: invalid mode specification\n");
   EXPECT_EQ(r.rc, 1);
 }
@@ -864,18 +877,19 @@ TEST(ExpansionM13Review, QualifierModeBits) {
                   R"zsh(200203010000 st; print *(s); print *(S); print *(t); print )zsh"
                   R"zsh(*(r); print *(w); print *(x); print *(R); print *(W); print )zsh"
                   R"zsh(*(X); print *(A); print *(I); print *(E))zsh"));
+  str world_writable = links_are_0777(dir) ? "dl l ld st\n" : "st\n";
   EXPECT_EQ(r.out, "x\n"
-                  "g\n"
-                  "st\n"
-                  "big d dl e g h l ld p s0 s1k s3k st x\n"
-                  "big d dl e g h l ld p s0 s1k s3k st x\n"
-                  "d dl e g l ld s3k st x\n"
-                  "big d dl e l ld p s0 s3k st x\n"
-                  "st\n"
-                  "d dl e l ld s3k st x\n"
-                  "big d dl e g l ld p s0 s3k st x\n"
-                  "st\n"
-                  "d dl e g l ld s3k st x\n");
+                   "g\n"
+                   "st\n"
+                   "big d dl e g h l ld p s0 s1k s3k st x\n"
+                   "big d dl e g h l ld p s0 s1k s3k st x\n"
+                   "d dl e g l ld s3k st x\n"
+                   "big d dl e l ld p s0 s3k st x\n"
+                 + world_writable
+                 + "d dl e l ld s3k st x\n"
+                   "big d dl e g l ld p s0 s3k st x\n"
+                 + world_writable
+                 + "d dl e g l ld s3k st x\n");
   EXPECT_EQ(r.err, "");
   EXPECT_EQ(r.rc, 0);
 }
@@ -896,7 +910,7 @@ TEST(ExpansionM13Review, QualifierDirsLinksDevices) {
                   R"zsh(200201010000 d; touch -t 200202010000 e; touch -t )zsh"
                   R"zsh(200203010000 st; print *(F); print *(^F); print *(/F); print )zsh"
                   R"zsh(*(-/F); print *(.l2); print *(.l+1); print *(.l-2); )zsh"
-                  R"zsh(dev=$(stat -f %d s0 2>/dev/null || stat -c %d s0); print )zsh"
+                  R"zsh(dev=$(stat -c %d s0 2>/dev/null || stat -f %d s0); print )zsh"
                   R"zsh(*(.d$dev))zsh"));
   EXPECT_EQ(r.out, "d\n"
                   "big dl e g h l ld p s0 s1k s3k st x\n"
@@ -1172,13 +1186,20 @@ TEST(ExpansionM13Review, Round2CasePathsIgnoresCaseOfPatterns) {
   Shell sh;
   TempDir dir;
   auto r = sh.run(in(dir, R"zsh(mkdir -p Abc/Def; touch Abc/Def/g Abc/Def/H; setopt )zsh"
-                  R"zsh(nocaseglob casepaths; print -r -- 1 ab?/D?F/G; print -r -- 2 )zsh"
+                  R"zsh(nocaseglob casepaths; print -r -- 1 ab?/D?F/G(N); print -r -- 2 )zsh"
                   R"zsh(*/*/h(N); setopt extendedglob; print -r -- 3 (#I)ab?/*/g(N) )zsh"
                   R"zsh((ab?/)#Def/g(N); unsetopt nocaseglob; print -r -- 4 ab?/*/g(N))zsh"));
-  EXPECT_EQ(r.out, "1 Abc/Def/G\n"
-                  "2 Abc/Def/h\n"
-                  "3 Abc/Def/g Abc/Def/g\n"
-                  "4\n");
+  // A component with no pattern in it is looked up as written: found
+  // where the file system ignores case (macOS's), not where it doesn't.
+  bool ignores_case = sf::exists(dir.path / "aBC");
+  EXPECT_EQ(r.out, ignores_case ? "1 Abc/Def/G\n"
+                                  "2 Abc/Def/h\n"
+                                  "3 Abc/Def/g Abc/Def/g\n"
+                                  "4\n"
+                                : "1\n"
+                                  "2\n"
+                                  "3 Abc/Def/g Abc/Def/g\n"
+                                  "4\n");
   EXPECT_EQ(r.err, "");
   EXPECT_EQ(r.rc, 0);
 }
@@ -1742,16 +1763,15 @@ TEST(ExpansionM13Review, Round6IfsWithoutMultibyte) {
   Utf8Ctype loc;
   Shell sh;
   auto r = sh.run(R"zsh(setopt nomultibyte; IFS=é; s=aébéc; a=($=s); print ${#a} )zsh"
-                  R"zsh("${s[(w)2]}"; set -- a b; print -r -- "$*" | od -An -c; )zsh"
+                  R"zsh("${s[(w)2]}"; set -- a b; print -r -- "$*" | od -An -tx1 | )zsh"
+                  R"zsh(tr -d ' \n'; print; )zsh"
                   R"zsh(setopt multibyte; a=($=s); print ${#a}; IFS=$'\351'; )zsh"
                   R"zsh(s=$'a\351b'; a=($=s); print ${#a}; IFS=$'x\351'; )zsh"
                   R"zsh(s=$'axb\351c'; a=($=s); print ${#a}; IFS='  '; s=' a  b '; )zsh"
                   R"zsh(a=($=s); print ${#a}; IFS=': :'; s='a : b'; a=($=s); print )zsh"
                   R"zsh(${#a})zsh");
   EXPECT_EQ(r.out, "1 a\xc3""\xa9""b\xc3""\xa9""c\n"
-                  "           a 303   b  \\n                                    "
-                  "            \n"
-                  "\n"
+                  "61c3620a\n"
                   "3\n"
                   "1\n"
                   "2\n"

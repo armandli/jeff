@@ -1,0 +1,16 @@
+single $v double a b dollar	singleA back\slash $v
+nested "quotes" and 'single' it's
+a\ b 'a b' "a b" $'a b' 'a b' 'a b'
+tab$'\t'here $'tab\there'
+inner "quoted"
+backtick
+a_b a b
+x y z
+[x y]
+[z]
+[x y]
+[x y z]
+$HOME is not expanded \n stays
+abc \a\b\c
+a
+b

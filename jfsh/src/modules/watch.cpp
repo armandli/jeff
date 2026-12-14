@@ -208,7 +208,9 @@ const char* watchlog2(bool inout, const Login& u, const char* fmt, bool prnt, in
         s::time_t when = inout ? u.time : s::time(nullptr);
         struct tm tm{};
         ::localtime_r(&when, &tm);
-        str buf = ztrftime(tfmt, tm);
+        // (Into 40 bytes, as zsh's; what it wrote of a time that
+        // doesn't fit.)
+        str buf = ztrftime(tfmt, tm, 0, 40).text;
         pr.out += (not buf.empty() and buf[0] == ' ') ? buf.substr(1) : buf;
       }
 

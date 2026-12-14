@@ -1750,15 +1750,7 @@ struct Scan {
           continue;
         }
         if (c == '$' and i + 1 < w.size() and w[i + 1] == '\'') {
-          mark_quoted();
-          cur().qmarks.push_back(cur().text.size());
-          s::size_t e = i + 2;
-          while (e < w.size() and w[e] != '\'') e += (w[e] == '\\') ? 2u : 1u;
-          bool bad = false;
-          put(c_escapes(w.substr(i + 2, s::min(e, w.size()) - i - 2),
-                        opts().get(OPT_POSIXSTRINGS), &bad), true);
-          if (bad) return s::unexpected(subst_error("character not in range"));
-          i = e + 1;
+          if (auto r = dollar_quote(w, i); not r) return r;
           continue;
         }
       } else {
@@ -1797,12 +1789,7 @@ struct Scan {
         // The command runs to the matching `)`, past quotes and nested
         // substitutions; without one, this is text.
         if (s::size_t j = find_close(w, i + 1); j != strv::npos) {
-          if (ex.process_substitution_no_job())
-            return s::unexpected(procsubst_here_error(w.substr(i)));   // (to the word's end)
-          auto prog = ex.exec().parse_procsubst(w.substr(i + 2, j - i - 2), false);
-          if (not prog) return s::unexpected(subst_error("parse error in process substitution"));
-          put(strv(ex.exec().procsubst(c, *prog)), true);
-          i = j + 1;
+          if (auto r = process_subst(w, i, j); not r) return r;
           continue;
         }
       }
@@ -1821,6 +1808,32 @@ struct Scan {
     return {};
   }
 
+  // (scan()'s rarer cases, out of line: scan's frame is one each nested
+  // "${…}" costs.)
+  // $'…' at w[i]; advances i past it.
+  [[gnu::noinline]] Result<void> dollar_quote(strv w, s::size_t& i) {
+    mark_quoted();
+    cur().qmarks.push_back(cur().text.size());
+    s::size_t e = i + 2;
+    while (e < w.size() and w[e] != '\'') e += (w[e] == '\\') ? 2u : 1u;
+    bool bad = false;
+    put(c_escapes(w.substr(i + 2, s::min(e, w.size()) - i - 2),
+                  opts().get(OPT_POSIXSTRINGS), &bad), true);
+    if (bad) return s::unexpected(subst_error("character not in range"));
+    i = e + 1;
+    return {};
+  }
+  // <(…), >(…) or =(…) at w[i], closed at w[j]; advances i past it.
+  [[gnu::noinline]] Result<void> process_subst(strv w, s::size_t& i, s::size_t j) {
+    if (ex.process_substitution_no_job())
+      return s::unexpected(procsubst_here_error(w.substr(i)));   // (to the word's end)
+    auto prog = ex.exec().parse_procsubst(w.substr(i + 2, j - i - 2), false);
+    if (not prog) return s::unexpected(subst_error("parse error in process substitution"));
+    put(strv(ex.exec().procsubst(w[i], *prog)), true);
+    i = j + 1;
+    return {};
+  }
+
   // `$…` or `` `…` `` at w[i]; advances i past it.
   // A substitution zsh's paramsubst gave up on without an error (its
   // noerrs, as (#) on bad arithmetic): the word ends there, as it is so far.
@@ -1831,25 +1844,7 @@ struct Scan {
   }
 
   Result<void> substitution(strv w, s::size_t& i, bool dq) {
-    if (w[i] == '`') {
-      str src;
-      s::size_t j = i + 1;
-      for (; j < w.size() and w[j] != '`'; ++j) {
-        if (w[j] == '\\' and j + 1 < w.size()
-            and (w[j + 1] == '`' or w[j + 1] == '\\' or w[j + 1] == '$'
-                 or (dq and w[j + 1] == '"'))) ++j;
-        src += w[j];
-      }
-      i = j + 1;
-      // Its text is parsed here, as zsh's getoutput does: an error in it
-      // ends the expansion (`` `echo "a` ``).
-      auto prog = ex.exec().parse_string(src, static_cast<int>(ctx().lineno));
-      if (not prog) {
-        ex.exec().report_parse_error(prog.error());
-        return s::unexpected(subst_error("parse error in command substitution"));
-      }
-      return command_output(src, dq, *prog);
-    }
+    if (w[i] == '`') return backquote(w, i, dq);
     s::size_t n = i + 1;
     if (n >= w.size()) { put('$', dq or mode != Mode::Word); ++i; return {}; }
     char c = w[n];
@@ -1884,6 +1879,35 @@ struct Scan {
       part_of_word = n != 1 or e + 1 != w.size();
       return param(w.substr(n + 1, e - n - 1), dq);
     }
+    return unbraced(w, i, dq);
+  }
+
+  // (substitution()'s other cases, out of line: its frame is one each
+  // nested ${…} costs.)
+  // `…` at w[i].
+  [[gnu::noinline]] Result<void> backquote(strv w, s::size_t& i, bool dq) {
+    str src;
+    s::size_t j = i + 1;
+    for (; j < w.size() and w[j] != '`'; ++j) {
+      if (w[j] == '\\' and j + 1 < w.size()
+          and (w[j + 1] == '`' or w[j + 1] == '\\' or w[j + 1] == '$'
+               or (dq and w[j + 1] == '"'))) ++j;
+      src += w[j];
+    }
+    i = j + 1;
+    // Its text is parsed here, as zsh's getoutput does: an error in it
+    // ends the expansion (`` `echo "a` ``).
+    auto prog = ex.exec().parse_string(src, static_cast<int>(ctx().lineno));
+    if (not prog) {
+      ex.exec().report_parse_error(prog.error());
+      return s::unexpected(subst_error("parse error in command substitution"));
+    }
+    return command_output(src, dq, *prog);
+  }
+
+  // $name and the like at w[i], unbraced.
+  [[gnu::noinline]] Result<void> unbraced(strv w, s::size_t& i, bool dq) {
+    s::size_t n = i + 1;
     // Unbraced: $name, $name[sub], $1, $?, $#name, $+name, $=name, $~name,
     // $^name, with csh-style modifiers.
     s::size_t j = unbraced_ref_end(w, n, opts().get(OPT_KSH_ARRAYS),
@@ -2308,12 +2332,11 @@ struct Scan {
   // A nested ${…} zsh gave up on without a message (its noerrs, as (#)
   // on bad arithmetic): the outer one goes on with an empty value; only
   // at the top does the word end there (cut()).
-  static Result<ParamResult> nested_or_empty(Result<ParamResult> r) {
+  [[gnu::noinline]] static void nested_or_empty(Result<ParamResult>& r) {
     if (r or r.error().kind != ErrorKind::BadSubstitution or not r.error().message.empty())
-      return r;
-    ParamResult empty;
-    empty.v.set = true;
-    return empty;
+      return;
+    r = ParamResult{};
+    r->v.set = true;
   }
 
   str option_letters() { return opts().letters(); }
@@ -4933,7 +4956,7 @@ struct Scan {
   // flags keep the number of characters, not always of bytes).  Text laid
   // out otherwise (joined) gets all its `~` and `=` back only when all of
   // the operand's were tokens.
-  void reactivate(s::size_t from_field, s::size_t from_char, const str& mask) {
+  [[gnu::noinline]] void reactivate(s::size_t from_field, s::size_t from_char, const str& mask) {
     vec<s::pair<s::size_t, s::size_t>> at;   // (field, char) of each one
     for (s::size_t k = from_field; k < fields.size(); ++k)
       for (s::size_t c = k == from_field ? from_char : 0; c < fields[k].text.size(); ++c)
@@ -5045,7 +5068,14 @@ struct Scan {
     // (PREFORK_SINGLE) also skips (s) and (f).
     auto r = param_value(t, dq, mode != Mode::Word or no_eq_split);
     if (not r) return s::unexpected(r.error());
-    auto& [v, keep_separate, split, glob, rc_expand, named] = *r;
+    put_value(*r, dq, mask);
+    return {};
+  }
+
+  // param_put()'s value laid out in the fields (out of line: param_put's
+  // frame is one each nested ${…} costs).
+  [[gnu::noinline]] void put_value(ParamResult& r, bool dq, str& mask) {
+    auto& [v, keep_separate, split, glob, rc_expand, named] = r;
     if (v.subst_code) subst_code_seen = true;
     if (v.subst_esc) subst_esc_seen = true;
     if (v.subst_cut) subst_cut_seen = true;
@@ -5060,14 +5090,14 @@ struct Scan {
         // quotes too.
         for (s::size_t k = 0; k < v.words[0].text.size(); ++k)
           put(v.words[0].text[k], literal and v.words[0].lit[k]);
-        return {};
+        return;
       }
       if (v.array) {
         put(join_words(v.arr, ifs_first()), literal);
       } else {
         put(v.scalar, literal);
       }
-      return {};
+      return;
     }
     if (dq) {
       if (v.array and keep_separate and rc_expand) {
@@ -5081,7 +5111,7 @@ struct Scan {
       } else {
         put(v.scalar, true);
       }
-      return {};
+      return;
     }
     bool lit = not glob;
     // A split of nothing (an empty scalar, or an array joined to one) is
@@ -5112,7 +5142,7 @@ struct Scan {
         parts.push_back(s::move(p.text));
       if (not parts.empty()) {
         rc_splice(parts, lit);
-        return {};
+        return;
       }
     }
     rc_expand = rc_expand and v.array;
@@ -5122,7 +5152,7 @@ struct Scan {
     if (v.words_from_value and not top) v.words.clear();
     if (not rc_expand and split and v.words_current()) {
       put_split_words(v, glob);
-      return {};
+      return;
     }
     if (not rc_expand and v.words_current()) {
       for (s::size_t k = 0; k < v.words.size(); ++k) {
@@ -5136,20 +5166,20 @@ struct Scan {
           put(ch, glob == 2 ? l and strv("{},").find(ch) != strv::npos : l);
         }
       }
-      return {};
+      return;
     }
     // zsh joins the elements, then splits the result; with $IFS set and
     // empty it keeps them apart (paramsubst's nojoin).
     if (v.array and split and not rc_expand and not ifs().empty()) {
       splice_split(join_words(v.arr, ifs_first()), lit);
-      return {};
+      return;
     }
     if (v.array and no_eq_split) {
       // Inside the `=` operand of a result that is to be split (zsh's
       // PREFORK_SINGLE) an array is its elements joined, empty ones
       // included, with no ${^…} product.
       put(strv(join_words(v.arr, ifs_first())), lit);
-      return {};
+      return;
     }
     if (v.array) {
       // Empty elements stay: one glued to text is part of a word, and an
@@ -5176,7 +5206,7 @@ struct Scan {
       } else {
         splice(parts, lit, false);
       }
-      return {};
+      return;
     }
     if (split) {
       splice_split(v.scalar, lit, v.nul_gone);
@@ -5184,7 +5214,6 @@ struct Scan {
       if (not v.no_word) cur().array_landed = false;
       put(v.scalar, lit);
     }
-    return {};
   }
   // `single`: the outermost ${…} of a word that stays one word (an
   // assignment, a here-string, a pattern), where zsh does no splitting.
@@ -5383,35 +5412,161 @@ struct Scan {
 
   Result<ParamResult> param_value(strv t, bool dq, bool single = false) {
     // Nested ${…} past what the stack holds fails instead of crashing.
-    if (stack_low()) return s::unexpected(subst_error("substitutions nested too deeply"));
+    if (stack_low()) return too_deep();
     return param_value_at(t, dq, single);
   }
+  // (Out of line, so that the error is not in the frames of param_value's
+  // callers, where it is inlined.)
+  [[gnu::noinline, gnu::cold]] static Result<ParamResult> too_deep() {
+    return s::unexpected(subst_error("substitutions nested too deeply"));
+  }
 
+  // What param_value_at() has read of a ${…} (its flags, prefix
+  // operators and subject) for param_rest() to go on with.
+  struct ParamHead {
+    ParamFlags fl;
+    Value      v;
+    str        rebuilt;               // ${${(P)n}[k]} read as ${name[k]}
+    s::size_t  i        = 0;          // how far the text is read
+    s::size_t  name_end = 0;          // … where n's value ends in it
+    s::uint8_t glob     = 0;          // see ParamResult
+    bool name_mode      = false;      // asked for a name (param_name)
+    bool nested_split   = false;      // (split_unquoted)
+    bool partial        = false;      // (part_of_word)
+    bool length         = false;      // ${#x}
+    bool plus           = false;      // ${+x}
+    bool eq_split       = false;
+    bool eq_given       = false;      // ${=x}: splits even in double quotes
+    bool rc_expand      = false;
+    bool nested         = false;      // the subject is a nested ${…}, $(…) or "…"
+    bool subject_nested = false;      // the value is a nested ${…}'s
+    bool absent_name    = false;      // the inner (P) named no parameter jfsh can have
+    bool name_ended     = false;      // … with text after its subscripts
+  };
+
+  // The (flags) at t[i] into `fl`, `i` past them.  Out of line, so that
+  // the ParamFlags result is not in param_value_at()'s frame.
+  [[gnu::noinline]] Result<void> read_flags(strv t, s::size_t& i, ParamFlags& fl) {
+    auto e = flags_end(t, i);
+    if (e == strv::npos) {
+      // Unclosed: zsh's parser stops where the flags go wrong.
+      auto f = parse_flags(t.substr(i + 1), i + 4);
+      return s::unexpected(f ? subst_error("bad substitution") : f.error());
+    }
+    auto f = parse_flags(t.substr(i + 1, e - i - 1), i + 4);
+    if (not f) return s::unexpected(f.error());
+    fl = s::move(*f);
+    i = e + 1;
+    return {};
+  }
+
+  // param_value_at()'s subject ${…} at t[h.i, e).
+  [[gnu::noinline]] Result<void> brace_subject(strv& t, s::size_t e, bool dq, ParamHead& h) {
+    strv inner = t.substr(h.i, e - h.i);
+    strv outer = flag_ctx;
+    flag_ctx = inner.substr(1);
+    // ${${(P)n}[k]}: the inner (P) gives a name, which the subscript
+    // goes with; so does the outer (k) (`${(k)${(P)n}}` gives the
+    // named association's keys, _subscript's).
+    param_name = (e < t.size() and t[e] == '[') or h.fl.keys;
+    split_unquoted = dq;
+    auto r = param_value(inner.substr(2, inner.size() - 3), dq);
+    nested_or_empty(r);
+    param_name = split_unquoted = false;
+    flag_ctx = outer;
+    if (not r) return s::unexpected(r.error());
+    return brace_value(*r, t, e, dq, h);
+  }
+
+  // The value of brace_subject()'s ${…}, `r`, as the outer one's.
+  [[gnu::noinline]] Result<void> brace_value(const ParamResult& r, strv& t, s::size_t e, bool dq,
+                                             ParamHead& h) {
+    Value& v = h.v;
+    v = nested_value(r, dq);
+    h.subject_nested = true;
+    if (r.param_name) {
+      if (v.array and v.arr.size() > 1)
+        return s::unexpected(subst_error("parameter name reference used with array"));
+      str ref = v.array ? (v.arr.empty() ? str{} : v.arr[0]) : v.scalar;
+      v = Value{};
+      if (auto rb = read_name(ref, t, h.i, e, h.rebuilt, h.name_end, h.absent_name,
+                              h.name_ended);
+          not rb)
+        return s::unexpected(rb.error());
+      else if (*rb)
+        h.nested = false;
+    }
+    // Unquoted, the inner result's empty elements go, as when it is
+    // a word list: ${#${a}}.
+    if (not dq and v.array and not v.quoted_elems) {
+      if (v.nul_elems.size() != v.arr.size()) {
+        s::erase_if(v.arr, [](const str& w) { return w.empty(); });
+      } else {
+        vec<str> kept;
+        vec<bool> nuls;
+        for (s::size_t k = 0; k < v.arr.size(); ++k) {
+          if (v.arr[k].empty() and not v.nul_at(k)) continue;
+          nuls.push_back(v.nul_at(k));
+          kept.push_back(s::move(v.arr[k]));
+        }
+        v.arr = s::move(kept);
+        v.nul_elems = s::move(nuls);
+      }
+    }
+    return {};
+  }
+
+  // param_value_at()'s subject "…": ${~"${(@s.:.)x}"} is the words of
+  // the quoted string, kept apart where (@) keeps them.
+  [[gnu::noinline]] Result<void> quoted_subject(strv inner, Value& v) {
+    Scan sub{ex, Mode::Word};
+    if (auto r = sub.scan(inner); not r) return r;
+    quoted_words(sub.fields, v);
+    return {};
+  }
+  [[gnu::noinline]] static void quoted_words(const vec<Field>& fields, Value& v) {
+    vec<str> words;
+    for (auto& f : fields)
+      if (not f.dropped and (f.quoted or not f.text.empty())) words.push_back(f.text);
+    v.set = true;
+    v.quoted_elems = true;
+    if (words.size() == 1) v.make_scalar(words[0]);
+    else                   v.make_array(s::move(words));
+  }
+
+  // param_value_at()'s subject $(…) or $((…)).
+  [[gnu::noinline]] Result<void> command_subject(strv inner, bool dq, Value& v) {
+    auto s = expand_scalar(inner, Mode::Scalar);
+    if (not s) return s::unexpected(s.error());
+    v.set = true;
+    // ${(o)$(cmd)}: unquoted, the output is split into words.
+    if (not dq and inner.starts_with("$("))
+      v.make_array(ifs_split(*s, ifs(), opts().get(OPT_MULTIBYTE)));
+    else
+      v.make_scalar(*s);
+    return {};
+  }
+
+  // Each nested ${…} costs this frame (the subject is read here), so what
+  // follows the subject is param_rest()'s, out of line.
   Result<ParamResult> param_value_at(strv t, bool dq, bool single) {
-    ParamResult res;
+    ParamHead h;
+    auto& fl = h.fl;
+    auto& v = h.v;
+    auto& i = h.i;
+    auto& nested = h.nested;
     sub_dq = dq;
     // Asked for a name; nested ${…} inside give values again.
-    bool name_mode = s::exchange(param_name, false);
-    bool nested_split = s::exchange(split_unquoted, false);
-    bool partial = part_of_word;
+    h.name_mode = s::exchange(param_name, false);
+    h.nested_split = s::exchange(split_unquoted, false);
+    h.partial = part_of_word;
     part_of_word = false;
-    s::size_t i = 0;
-    ParamFlags fl;
     // Under ksh emulation a leading `!` is (k) (zsh's paramsubst).
     if (t.size() > 1 and t[0] == '!' and opts().emulation() == OptionState::Emulation::KSH) {
       fl.keys = true;
       i = 1;
     } else if (i < t.size() and t[i] == '(') {
-      auto e = flags_end(t, i);
-      if (e == strv::npos) {
-        // Unclosed: zsh's parser stops where the flags go wrong.
-        auto f = parse_flags(t.substr(i + 1), i + 4);
-        return s::unexpected(f ? subst_error("bad substitution") : f.error());
-      }
-      auto f = parse_flags(t.substr(i + 1, e - i - 1), i + 4);
-      if (not f) return s::unexpected(f.error());
-      fl = *f;
-      i = e + 1;
+      if (auto r = read_flags(t, i, fl); not r) return s::unexpected(r.error());
     }
     struct EglobScope {
       ~EglobScope() { flag = saved; }
@@ -5422,11 +5577,13 @@ struct Scan {
     // (!): the name's named reference is read and assigned itself.
     opt<ParamTable::NoRefs> no_refs;
     if (fl.noref) no_refs.emplace(ctx().params);
-    bool length = false, plus = false;
-    bool eq_split = (opts().get(OPT_SHWORDSPLIT) and not no_shwordsplit) or force_split;
-    bool eq_given = false;   // ${=x}: splits even in double quotes
-    s::uint8_t glob = opts().get(OPT_GLOBSUBST) ? 1 : 0;   // see ParamResult
-    bool rc_expand = opts().get(OPT_RCEXPANDPARAM);
+    auto& eq_split = h.eq_split;
+    auto& eq_given = h.eq_given;
+    auto& glob = h.glob;
+    auto& rc_expand = h.rc_expand;
+    eq_split = (opts().get(OPT_SHWORDSPLIT) and not no_shwordsplit) or force_split;
+    glob = opts().get(OPT_GLOBSUBST) ? 1 : 0;
+    rc_expand = opts().get(OPT_RCEXPANDPARAM);
     // Prefix operators: ${=x} ${==x} ${~x} ${~~x} ${^x} ${^^x} ${+x} ${#x}.
     while (i + 1 < t.size()) {
       char c = t[i], n = t[i + 1];
@@ -5445,7 +5602,7 @@ struct Scan {
         bool sub   = fl.indirect and n == '$' and i + 2 < t.size()
                   and (t[i + 2] == '{' or t[i + 2] == '(');
         if (not ident and not sub) return s::unexpected(subst_error("bad substitution"));
-        plus = true;
+        h.plus = true;
         ++i;
       } else if (c == '#'
                  and (param_name_end(t, i + 1, opts().wide_idents()) > i + 1
@@ -5456,7 +5613,7 @@ struct Scan {
                       // Me And My Squiggle).
                       or (n == '#' and i + 2 == t.size())
                       or (n == ':' and i + 2 < t.size() and t[i + 2] == '-'))) {
-        length = true;
+        h.length = true;
         ++i;
       } else {
         break;
@@ -5467,9 +5624,45 @@ struct Scan {
     if (no_eq_split) eq_split = eq_given = false;
 
     // The subject: a name, a special parameter, or a nested substitution.
+    // Only `${`, `$(` and `$((` nest (zsh's paramsubst): `${$x}` is $$
+    // followed by `x`, a bad substitution.
+    if (i + 1 < t.size()
+        and ((t[i] == '$' and (t[i + 1] == '{' or t[i + 1] == '(')) or t[i] == '"')) {
+      nested = true;
+      s::size_t e = nested_end(t, i, dq);
+      strv inner = t.substr(i, e - i);
+      // (Each kind out of line: only its own locals are on the stack while
+      // the inner text is expanded.)
+      auto r = inner.size() > 2 and inner[0] == '$' and inner[1] == '{'
+                   ? brace_subject(t, e, dq, h)
+               : inner[0] == '"' ? quoted_subject(inner, v)
+                                 : command_subject(inner, dq, v);
+      if (not r) return s::unexpected(r.error());
+      if (nested) i = e;
+      // ${(P)${…}} and ${(tP)${…}} are resolved once the subscripts are
+      // applied, by indirect() below.
+    }
+    return param_rest(t, dq, single, h);
+  }
+
+  // param_value_at() after the subject: subscripts, operators, modifiers
+  // and flags.  (Not on the stack while a nested subject is expanded.)
+  [[gnu::noinline]] Result<ParamResult> param_rest(strv t, bool dq, bool single, ParamHead& h) {
+    auto& fl = h.fl;
+    auto& v = h.v;
+    auto& rebuilt = h.rebuilt;
+    auto& i = h.i;
+    auto& glob = h.glob;
+    auto& eq_split = h.eq_split;
+    auto& eq_given = h.eq_given;
+    auto& rc_expand = h.rc_expand;
+    auto& nested = h.nested;
+    bool name_mode = h.name_mode, nested_split = h.nested_split, partial = h.partial;
+    bool length = h.length, plus = h.plus, subject_nested = h.subject_nested;
+    bool absent_name = h.absent_name, name_ended = h.name_ended;
+    s::size_t name_end = h.name_end;
+    ParamResult res;
     str name;
-    Value v;
-    bool nested = false;
     bool subscripted = false;   // the first subscript is applied already
     bool fetch_told = false;    // an error fetching it, told (assigns_after)
     // Whether an assignment operator (or `?`) follows the subscripts that
@@ -5482,86 +5675,6 @@ struct Scan {
       if (ops_at == strv::npos) ops_at = subscripts_end(t, k);
       return assign_op(t.substr(ops_at));
     };
-    bool subject_nested = false;   // the value is a nested ${…}'s
-    str  rebuilt;               // ${${(P)n}[k]} read as ${name[k]}
-    s::size_t name_end = 0;     // … where n's value ends in it
-    bool absent_name = false;   // … which named no parameter jfsh can have
-    bool name_ended  = false;   // … with text after its subscripts
-    // Only `${`, `$(` and `$((` nest (zsh's paramsubst): `${$x}` is $$
-    // followed by `x`, a bad substitution.
-    if (i + 1 < t.size()
-        and ((t[i] == '$' and (t[i + 1] == '{' or t[i + 1] == '(')) or t[i] == '"')) {
-      nested = true;
-      s::size_t e = nested_end(t, i, dq);
-      strv inner = t.substr(i, e - i);
-      if (inner.size() > 2 and inner[0] == '$' and inner[1] == '{') {
-        strv outer = flag_ctx;
-        flag_ctx = inner.substr(1);
-        // ${${(P)n}[k]}: the inner (P) gives a name, which the subscript
-        // goes with; so does the outer (k) (`${(k)${(P)n}}` gives the
-        // named association's keys, _subscript's).
-        param_name = (e < t.size() and t[e] == '[') or fl.keys;
-        split_unquoted = dq;
-        auto r = nested_or_empty(param_value(inner.substr(2, inner.size() - 3), dq));
-        param_name = split_unquoted = false;
-        flag_ctx = outer;
-        if (not r) return s::unexpected(r.error());
-        v = nested_value(*r, dq);
-        subject_nested = true;
-        if (r->param_name) {
-          if (v.array and v.arr.size() > 1)
-            return s::unexpected(subst_error("parameter name reference used with array"));
-          str ref = v.array ? (v.arr.empty() ? str{} : v.arr[0]) : v.scalar;
-          v = Value{};
-          if (auto rb = read_name(ref, t, i, e, rebuilt, name_end, absent_name, name_ended);
-              not rb)
-            return s::unexpected(rb.error());
-          else if (*rb)
-            nested = false;
-        }
-        // Unquoted, the inner result's empty elements go, as when it is
-        // a word list: ${#${a}}.
-        if (not dq and v.array and not v.quoted_elems) {
-          if (v.nul_elems.size() != v.arr.size()) {
-            s::erase_if(v.arr, [](const str& e) { return e.empty(); });
-          } else {
-            vec<str> kept;
-            vec<bool> nuls;
-            for (s::size_t k = 0; k < v.arr.size(); ++k) {
-              if (v.arr[k].empty() and not v.nul_at(k)) continue;
-              nuls.push_back(v.nul_at(k));
-              kept.push_back(s::move(v.arr[k]));
-            }
-            v.arr = s::move(kept);
-            v.nul_elems = s::move(nuls);
-          }
-        }
-      } else if (inner[0] == '"') {
-        // ${~"${(@s.:.)x}"}: the words of the quoted string, kept apart
-        // where (@) keeps them.
-        Scan sub{ex, Mode::Word};
-        if (auto r = sub.scan(inner); not r) return s::unexpected(r.error());
-        vec<str> words;
-        for (auto& f : sub.fields)
-          if (not f.dropped and (f.quoted or not f.text.empty())) words.push_back(f.text);
-        v.set = true;
-        v.quoted_elems = true;
-        if (words.size() == 1) v.make_scalar(words[0]);
-        else                   v.make_array(s::move(words));
-      } else {
-        auto s = expand_scalar(inner, Mode::Scalar);
-        if (not s) return s::unexpected(s.error());
-        v.set = true;
-        // ${(o)$(cmd)}: unquoted, the output is split into words.
-        if (not dq and inner.starts_with("$("))
-          v.make_array(ifs_split(*s, ifs(), opts().get(OPT_MULTIBYTE)));
-        else
-          v.make_scalar(*s);
-      }
-      if (nested) i = e;
-      // ${(P)${…}} and ${(tP)${…}} are resolved once the subscripts are
-      // applied, by indirect() below.
-    }
     if (not nested) {
       s::size_t s = i;
       if (absent_name) {

@@ -146,8 +146,18 @@ private:
   friend struct PromptExpander;
 };
 
-// zsh's ztrftime, as %D{…} uses it (fc -t, -i, -E, -f too).
-str ztrftime(strv fmt, const struct tm& tm, long nsec = 0);
+// zsh's ztrftime into a buffer of `bufsize` bytes, the NUL included
+// (%D{…}, strftime, fc -t, zstat and watch's %T each give their own):
+// `fits` is false where zsh's returns -1, `text` then what it had written.
+struct TimeText {
+  str  text;
+  bool fits = true;
+};
+TimeText ztrftime(strv fmt, const struct tm& tm, long nsec, int bufsize);
+
+// The length of `text` as zsh keeps it, metafied (NUL and the bytes 0x83
+// to 0xa2 take two): the strlen its callers size ztrftime's buffer by.
+int metafied_size(strv text) noexcept;
 
 // The SGR sequence %F{name} (fg) or %K{name} gives, nullopt when `name`
 // is no colour (zsh's match_colour).

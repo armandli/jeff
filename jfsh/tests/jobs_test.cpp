@@ -1576,7 +1576,7 @@ TEST(TrapsM14Review, OtherTrappedSignalsStillEndWait) {
   auto r = sh.run("trap 'echo u' USR1; trap 'echo c' CHLD; sleep 1 & p=$!; "
                   "(sleep 0.2; kill -USR1 $$) & wait $p; echo $?");
   // (Whether the CHLD trap of the `( … )` job runs first depends on load.)
-  EXPECT_NE(r.out.find("u\n158\n"), str::npos) << r.out;
+  EXPECT_NE(r.out.find("u\n" + s::to_string(128 + SIGUSR1) + "\n"), str::npos) << r.out;
 }
 
 // A job that ends, and is forgotten, while `wait` waits for another still

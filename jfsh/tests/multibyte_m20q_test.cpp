@@ -190,7 +190,7 @@ TEST(MultibyteM20q, UnicodeEscapeOutOfRange) {
   Utf8Ctype utf8;
   expect(
       "(LC_ALL=C; print -r $'\\u00e9'; print after1); print st=$?\n"
-      "(LC_ALL=C; print -r $'a\\u0041b'; print -r $'\\u007f' | od -An -c)\n"
+      "(LC_ALL=C; print -r $'a\\u0041b'; print -r $'\\u007f' | od -An -c | tr -d ' \\n'; print)\n"
       "(LC_ALL=C; print -r x$'\\u00e9'y z; print after2); print st=$?\n"
       "(LC_ALL=C; x=$'\\u00e9'; print after3); print st=$?\n"
       "(LC_ALL=C; print -r \"$'\\u00e9'\")\n"
@@ -209,11 +209,11 @@ TEST(MultibyteM20q, UnicodeEscapeOutOfRange) {
       "(LC_ALL=C; print -r -- ${(g::)${:-'a\\u00e9b'}} c; print after9); print st=$?\n"
       "(LC_ALL=C; x=(a b); print ${(pj:\\u00e9:)x}; print after10); print st=$?\n"
       "print -r -- $'\\u00e9' $'\\U0001F600'\n"
-      "print -r -- $'\\U7fffffff' $'\\Uffffffff' '\\U7fffffff' | od -An -tx1\n",
+      "print -r -- $'\\U7fffffff' $'\\Uffffffff' '\\U7fffffff' | od -An -tx1 | tr -d ' \\n'; p"
+      "rint\n",
       "st=1\n"
       "aAb\n"
-      "         177  \\n                                                        \n"
-      "\n"
+      "177\\n\n"
       "st=1\n"
       "st=1\n"
       "$'\\u00e9'\n"
@@ -234,9 +234,7 @@ TEST(MultibyteM20q, UnicodeEscapeOutOfRange) {
       "st=1\n"
       "st=1\n"
       "é 😀\n"
-      "           fd  bf  bf  bf  bf  bf  20  ff  bf  bf  bf  bf  bf  20  5c  55\n"
-      "           37  66  66  66  66  66  66  66  0a                            \n"
-      "\n",
+      "fdbfbfbfbfbf20ffbfbfbfbfbf205c5537666666666666660a\n",
       "jfsh:1: character not in range\n"
       "jfsh:3: character not in range\n"
       "jfsh:4: character not in range\n"

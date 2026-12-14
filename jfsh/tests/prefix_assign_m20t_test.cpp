@@ -215,6 +215,12 @@ TEST(PrefixAssignM20t, TiedPairAssignedInPlace) {
 // the function, a special array stays one and isn't exported.
 TEST(PrefixAssignM20t, SpecialsWithSettersInPlace) {
   Shell sh;
+  // (The numbers are rand()'s, the C library's: seed 5's first three draws
+  // are taken first and the rest said in terms of them.)
+  auto r = sh.run("RANDOM=5; print $RANDOM; print $RANDOM $RANDOM");
+  auto nl = r.out.find('\n');
+  ASSERT_NE(nl, str::npos);
+  str first = r.out.substr(0, nl), next = r.out.substr(nl + 1);
   expect(sh,
          "f() { print $RANDOM $RANDOM }; RANDOM=5 f; RANDOM=5 f\n"
          "RANDOM=5 env | grep '^RANDOM='\n"
@@ -222,8 +228,7 @@ TEST(PrefixAssignM20t, SpecialsWithSettersInPlace) {
          "h() { print ${SECONDS%%.*} }; SECONDS=50 h; (( SECONDS < 50 )) && print back\n"
          "p() { typeset -p pipestatus argv; env | grep -c '^pipestatus=' }; pipestatus=5 argv=q p\n"
          "q() { print -r -- $PS1 }; PROMPT=yy q",
-         "9909 24640\n9909 24640\n"
-         "RANDOM=18499\n"
+         next + next + "RANDOM=" + first + "\n"
          "export -i10 OPTIND=1\ntypeset -i10 OPTIND=1\n"
          "50\nback\n"
          "typeset -g -a pipestatus=( 5 )\ntypeset -g -a argv=(  )\n0\n"

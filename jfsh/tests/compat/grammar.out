@@ -1,0 +1,36 @@
+start
+and-ok
+or-ok
+negated
+brace
+group
+subshell
+subshell status 3
+if-then
+elif
+a b c 
+0 1 2 
+1-2
+3-4
+while 3
+until 0
+xxx
+source
+fell-through
+first
+second
+select done: unset
+short-if
+short-for 1
+short-for 2
+empty while 0
+f called with 3 args: 1 2 3
+f returned 4
+inner
+one-liner
+anonymous arg
+7 10
+nested words
+always x=2
+co: hello
+end

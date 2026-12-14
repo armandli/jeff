@@ -1,0 +1,20 @@
+pipe status 1 pipestatus 0 1
+pipe status 0 pipestatus 1 0
+pipefail status 1
+42
+cmdsubst status 3
+assign status 1
+not found 127
+no file 127
+errexit subshell 1
+if keeps errexit off
+negation 1
+always status 1
+after always 1
+return 300 -> 300
+exit -1 -> 255
+sh exit 7
+killed 143
+wait none 0
+background 0
+background false 1

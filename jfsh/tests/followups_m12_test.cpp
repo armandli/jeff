@@ -8,6 +8,7 @@
 // like `jfsh -c`; what depends on a script's name, an interactive shell
 // or the shell exiting runs the binary.
 
+#include <csignal>
 #include <fcntl.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -484,9 +485,12 @@ TEST(FollowupsM12, ReviewRound2AsZshC) {
     EXPECT_EQ(r.out, c.out) << c.src;
     EXPECT_EQ(r.err, c.err) << c.src;
   }
-  if (utf8.ok)
-    EXPECT_EQ(sh.run("cd $'a\\xffb\\xc3c\\u200bd\\u00e9e'").err,
-              "jfsh:cd:1: no such file or directory: a\\M-^?b\\M-Cc\\u200bd\u00e9e\n");
+  // (U+0378 is unassigned, so no C library calls it printable; whether
+  // U+200B is varies.)
+  if (utf8.ok) {
+    EXPECT_EQ(sh.run("cd $'a\\xffb\\xc3c\\u0378d\\u00e9e'").err,
+              "jfsh:cd:1: no such file or directory: a\\M-^?b\\M-Cc\\u0378d\u00e9e\n");
+  }
 }
 
 // Review round 3: the assignment's own `~` and `=cmd` after `:` reach only
@@ -727,6 +731,23 @@ TEST(FollowupsM12, ReviewRound7AsZshC) {
   EXPECT_EQ(r.rc, 127);
 }
 
+namespace {
+
+// A directory with an external `alias` that prints its first argument, as
+// it reached it: the one the system may have (macOS's /usr/bin/alias runs
+// sh's builtin) isn't everywhere.
+sf::path external_alias() {
+  static TempDir dir;
+  static bool made = [] {
+    dir.file("alias", "#!/bin/sh\nprintf '%s\\n' \"$1\"\n", sf::perms::owner_all);
+    return true;
+  }();
+  (void)made;
+  return dir.path;
+}
+
+}  // namespace
+
 // Review round 8: a word read as the command (or a modifier) that gives
 // no words or keeps a token (an active glob character, a literal `-`) ends
 // the search for a BINF_MAGICEQUALS builtin; `builtin` and `exec` (with
@@ -738,6 +759,7 @@ TEST(FollowupsM12, ReviewRound8AsZshC) {
   d.file("export", "", sf::perms::owner_read | sf::perms::owner_write);
   Shell sh;
   sh.run("HOME=/h");
+  sh.run("PATH=" + external_alias().string() + ":$PATH");
   struct Case {
     const char* src;
     const char* out;
@@ -751,7 +773,7 @@ TEST(FollowupsM12, ReviewRound8AsZshC) {
       {"builtin builtin export b=~/x; echo $b", "/h/x\n"},
       {"c=(builtin); $c $c export b=~/x; echo $b", "/h/x\n"},
       {"(exec -l -a foo alias q=~/x q)", "q=/h/x\n"},
-      {"builtin command alias q=~/x q", "q='~/x'\n"},
+      {"builtin command alias q=~/x q", "q=~/x\n"},
       {"setopt magicequalsubst; echo ~:x =ls:x", "/h:x /bin/ls:x\n"},
       {"setopt magicequalsubst shfileexpansion; echo ~:x =ls:x", "/h:x /bin/ls:x\n"},
       {"setopt nonomatch magicequalsubst; echo =zz=~ =zz:~ k=~:=zz:~",
@@ -798,6 +820,7 @@ TEST(FollowupsM12, ReviewRound9AsZshC) {
     d.file(f, "", sf::perms::owner_read | sf::perms::owner_write);
   Shell sh;
   sh.run("HOME=/h");
+  sh.run("PATH=" + external_alias().string() + ":$PATH");
   struct Case {
     const char* src;
     const char* out;
@@ -805,7 +828,7 @@ TEST(FollowupsM12, ReviewRound9AsZshC) {
       {"setopt posixbuiltins; command expor? b=~/x; echo $b", "~/x\n"},
       {"(exec alia? q=~/x q)", "q='~/x'\n"},
       {"(exec - alias q=~/x q)", "q='~/x'\n"},
-      {"setopt posixbuiltins; (exec alias q=~/x q)", "q='~/x'\n"},
+      {"setopt posixbuiltins; (exec alias q=~/x q)", "q=~/x\n"},
       {"f() { echo fn \"$@\"; }; builtin noglob f; builtin noglob f a*; builtin - noglob f a*",
        "fn\nfn a*\nfn a*\n"},
       {"(exec -afoo alias q=~/x q); (exec -lafoo alias q=~/y q); (exec -al alias q=~/z q); "
@@ -937,7 +960,9 @@ TEST(FollowupsM12, AutoloadedTrapFunctions) {
   str pre = "fpath=(" + (d.path / "fp").string() + "); ";
   auto r = run_jfsh(
       {"-f", "-c", pre + "autoload TRAPUSR1; kill -USR1 $$; kill -USR1 $$; echo after"}, d.path);
-  EXPECT_EQ(r.out, "got usr1 30\ngot usr1 30\nafter\n");
+  // (Its argument is the signal's number, which varies: 30 on macOS.)
+  str usr1 = "got usr1 " + s::to_string(SIGUSR1) + "\n";
+  EXPECT_EQ(r.out, usr1 + usr1 + "after\n");
   EXPECT_EQ(r.rc, 0);
   EXPECT_EQ(run_jfsh({"-f", "-c", pre + "autoload TRAPUSR1; trap"}, d.path).out,
             "TRAPUSR1 () {\n\t# undefined\n\tbuiltin autoload -X\n}\n");

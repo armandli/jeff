@@ -71,6 +71,7 @@ add_executable(jfsh_tests
   subst_m13b_test.cpp
   subst_test.cpp
   zcompile_test.cpp
+  test_environment.cpp
 )
 target_link_libraries(jfsh_tests PRIVATE
   # jfsh_exec brings jfsh_parser, jfsh_lexer, jfsh_core, jfsh_glob, jfsh_builtins,

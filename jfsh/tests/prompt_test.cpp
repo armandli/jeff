@@ -2,6 +2,7 @@
 // `print -rP` of the same prompt (TERM=xterm-256color), except where a
 // comment says otherwise.
 
+#include <ctime>
 #include <unistd.h>
 
 #include <gtest/gtest.h>
@@ -242,7 +243,16 @@ TEST(PromptM9Review, PromptParametersAreOneAnother) {
 // with the next character (goto morefmt); at the end, a lone `%`.
 TEST(PromptM9Review, TimeFlagsGoToStrftime) {
   Shell sh;
-  EXPECT_EQ(sh.run("print -rP -- '%D{%Q|%E|%-E|%5}'").out, "Q|||%\n");
+  // What strftime makes of them is the C library's (macOS's gives `Q|||%`).
+  s::time_t now = s::time(nullptr);
+  struct tm tm{};
+  ::localtime_r(&now, &tm);
+  auto libc = [&](const char* fmt) {
+    char buf[64];
+    return str(buf, s::strftime(buf, sizeof buf, fmt, &tm));
+  };
+  EXPECT_EQ(sh.run("print -rP -- '%D{%Q|%E|%-E|%5}'").out,
+            libc("%Q") + "|" + libc("%E|") + libc("%-E|") + "%\n");
 }
 
 // The names sharing a prompt string keep their own environment entries

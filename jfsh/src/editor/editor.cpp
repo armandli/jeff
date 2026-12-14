@@ -2762,7 +2762,7 @@ str quoted(strv s) {
 }  // namespace
 
 bool Editor::w_quote_line() {
-  mBuf.text   = quoted(mBuf.text);
+  mBuf.text   = (quoted)(mBuf.text);
   mBuf.cursor = mBuf.text.size();
   return true;
 }

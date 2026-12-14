@@ -1,0 +1,20 @@
+usr1 caught
+after usr1
+TRAPUSR2 caught 1
+in f
+function exit trap
+local usr1
+usr1 caught
+zerr: status 1
+debug
+trap -- 'print "exit trap runs"' EXIT
+trap -- 'print "int trap"' INT
+trap -- 'print "usr1 caught"' USR1
+TRAPUSR2 () {
+	print "TRAPUSR2 caught $(( $1 > 0 ))"
+}
+in subshell
+subshell exit
+still here
+h returned 0
+exit trap runs
