@@ -10,6 +10,8 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <exception>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -52,6 +54,25 @@ namespace s = std;
 using jfsh::opt;
 using jfsh::str;
 using jfsh::vec;
+
+// An allocation that fails and that nothing catches ends the shell as
+// zsh's zhalloc does: zerr's "fatal error: out of heap memory", then
+// exit(1) (stdio flushed), not std::terminate's abort.  Any other
+// exception nothing catches still aborts.
+[[noreturn]] void on_terminate() noexcept {
+  if (s::exception_ptr e = s::current_exception()) {
+    try {
+      s::rethrow_exception(e);
+    } catch (const s::bad_alloc&) {
+      try {
+        jfsh::zwarn("fatal error: out of heap memory");
+      } catch (...) {}
+      s::fflush(nullptr);
+      ::_exit(1);
+    } catch (...) {}
+  }
+  s::abort();
+}
 
 // HIST_NO_FUNCTIONS's test (zsh's should_ignore_line): the first command
 // of the line is a function definition on its own, in a list zsh's parser
@@ -136,6 +157,7 @@ str param(jfsh::ParamTable& params, s::string_view name) {
 }  // namespace
 
 int main(int argc, char* argv[]) {
+  s::set_terminate(on_terminate);
   // The locale from the environment, as zsh's: the line editor measures
   // characters with wcwidth(), globs and ${(o)a} sort by its collation.
   // Numbers are formatted and read in the C locale (core/locale.h).

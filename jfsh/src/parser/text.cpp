@@ -532,7 +532,10 @@ struct Decompiler : Reader {
         while (pc < end) {
           WordCode  a    = fetch();
           s::size_t aend = pc + wc_cmd_skip(a);
-          out += " (" + patterns(a) + ") " + body();
+          // Both read from pc: the patterns come first, as separate
+          // statements, since the operands of + are unsequenced.
+          out += " (" + patterns(a) + ") ";
+          out += body();
           WordCode t = wc_case_end(a);
           out += t == WC_CASE_FALL ? " ;&" : t == WC_CASE_TESTNEXT ? " ;|" : " ;;";
           pc = aend;
