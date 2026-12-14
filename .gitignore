@@ -225,6 +225,8 @@ cmake-build-*/
 *.o
 *.a
 *.out
+# (Not jfsh's compat corpus: its .out files are the expected stdout.)
+!jfsh/tests/compat/*.out
 compile_commands.json
 
 # Model weights and checkpoints (large binaries)

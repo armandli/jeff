@@ -1,0 +1,13 @@
+-a | -b val | --long =x | rest
+specific
+value
+value
+no style
+a1b2
+alpha - first
+b     - second
+f 1
+1 1 scalar-tied-export-special
+1970-01-02
+loaded
+1 3.

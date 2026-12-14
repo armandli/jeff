@@ -1,0 +1,23 @@
+one
+two
+err
+stderr
+stdout
+here 2 set
+	tab kept
+quoted $not ${expanded}
+here string
+to allocated fd
+multi
+multi
+both
+[]
+one
+two
+../redirect.zsh:27: file exists: out.txt
+forced
+read via fd: forced
+sub-out
+sub-err
+procsubst
+same

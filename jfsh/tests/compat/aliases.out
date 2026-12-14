@@ -1,0 +1,23 @@
+hello there
+SHOUT
+suffix: file.txt
+recursion-ok
+with-space expanded
+quoted alias not expanded
+G='| tr a-z A-Z'
+hi='print hello'
+recur=recur2
+recur2='print recursion-ok'
+run-help=man
+space='print with-space '
+which-command=whence
+word=expanded
+unaliased
+ALIAS -G G='| TR A-Z A-Z'
+ALIAS RECUR=RECUR2
+ALIAS RECUR2='PRINT RECURSION-OK'
+ALIAS RUN-HELP=MAN
+ALIAS SPACE='PRINT WITH-SPACE '
+ALIAS WHICH-COMMAND=WHENCE
+ALIAS WORD=EXPANDED
+0

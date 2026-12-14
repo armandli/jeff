@@ -1,0 +1,18 @@
+no shwordsplit
+[a b c]
+[a][b][c]
+x x
+x
+2
+emulate -L restored
+q
+8
+10
+8
+../options.zsh:18: undefined_var: parameter not set
+counted
+off on
+0xFF
+aliases off
+posix
+not interactive

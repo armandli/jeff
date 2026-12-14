@@ -1,0 +1,8 @@
+status 127
+after bad substitution 1
+cd status 1
+notnum=0
+after division 1
+after readonly 1
+after ?: 1
+end

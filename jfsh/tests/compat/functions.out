@@ -1,0 +1,24 @@
+inner sees v=outer
+outer sees v=changed
+3628800
+status 7
+names names 1
+names names 2
+count=2 first=a b all=a b c
+autoloaded with 2
+auto2 body
+auto2 () {
+	print "auto2 body"
+}
+yes
+*
+glob restored
+array-local association-local
+defined inside
+defined inside
+inner2 gone
+0 1 2 3 
+first
+f1 () {
+	print "first"
+}

@@ -1,0 +1,54 @@
+one
+two
+no-newline
+a
+b
+c
+d
+1  2
+3  4
+x=1
+y=2
+%literal
+a b c
+c b a
+to-stderr
+esc	ape -n
+no nl
+   ab|cd   |00042|ff|10|1.234500e+03|3.14
+a
+b
+c
+back	slash
+a\ b
+007
+read me
+3 w2
+x / y:z
+ab
+first
+a\b
+opt=a arg=
+opt=b arg=val
+opt=c arg=
+OPTIND=5
+evaluated
+3
+z
+3 2 1
+print
+sh: command
+whence status 0
+print: builtin
+if: reserved
+alias: builtin
+ll='ls -l'
+no alias
+/tmp
+0
+1
+via-builtin
+fd3
+dirstack 0
+emulate-ok
+7

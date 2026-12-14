@@ -1,0 +1,6 @@
+f: 4
+subshell: 5
+false in a subshell: 1
+errexit: 1
+exit in a function: 6
+exit trap sees 3

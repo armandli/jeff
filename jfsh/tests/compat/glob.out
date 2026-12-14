@@ -1,0 +1,28 @@
+a.c b.c link.c
+README a.c b.c c.h dir2 link.c sub
+.hidden
+a.c b.c link.c sub/deep/y.c sub/x.c
+a.c b.c c.h
+a.c b.c
+dir2 sub
+README a.c b.c c.h
+link.c
+README a.c b.c c.h
+a b link
+end
+README c.h dir2 sub
+a.c b.c c.h link.c
+README
+a.c b.c link.c
+sub/deep/y.c
+README a.c b.c c.h
+.hidden README a.c b.c c.h dir2 link.c sub
+
+../glob.zsh:30: no matches found: none*
+none*
+c.h
+sub/
+a.c b.c link.c
+3
+deep
+*
