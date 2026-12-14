@@ -256,18 +256,24 @@ static int typeset_one_param(strv cmd, strv arg, const TypesetAttrs& attrs,
       else if (name[i] == '(') ++parens;
       else if (name[i] == ')') --parens;
     }
-    if (parens != 0) {
+    auto not_ident = [&] {
       zwarnf("not an identifier: %s", name.c_str());
       ctx.aborting = ctx.abort_line = true;
       return 1;
-    }
+    };
+    if (parens != 0) return not_ident();
     // An array value, `name[sub]=(…)`, is a slice's (zsh's assignaparam).
     const Assignment* array = ctx.typeset_array ? ctx.typeset_array->value : nullptr;
-    if (array and attrs.type and attrs.type != 'a')
+    // A scalar value for an array or association type is refused, as an
+    // array value for another type is (zsh's bin_typeset).
+    if (array ? (attrs.type and attrs.type != 'a') : (attrs.type == 'a' or attrs.type == 'A'))
       return builtin_error(cmd, name + ": inconsistent type for assignment");
     // (With no value it is set empty: zsh's assignsparam of "".)
     if (attrs.type and not array)
       return builtin_error(cmd, name + ": inconsistent array element or slice assignment");
+    // An empty subscript is none either (`typeset a[$e]=y`), once the
+    // type is checked.
+    if (lb + 2 == name.size()) return not_ident();
     Assignment a;
     if (array) {
       a = *array;

@@ -533,6 +533,12 @@ bool Arith::resolve(Entry& e, bool write) {
   if (name.size() == e.lval.size()) { e.slot = Slot::Whole; return true; }
   strv sub = lval_sub(e.lval);
   if (sub == "@" or sub == "*") { e.slot = Slot::All; return true; }
+  // An empty subscript is none: `(( a[]=5 ))` names no parameter (zsh's
+  // isident in setnparam).
+  if (write and sub.empty()) {
+    fail("not an identifier: " + str(e.lval));
+    return false;
+  }
   // Flags with no search (no r R i I k K) leave an ordinary subscript, as
   // zsh's getarg (`a[(e)2]` is a[2]); (w), (s:…:) and (f) count words
   // only when the expander reads them.

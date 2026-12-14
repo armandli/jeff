@@ -439,43 +439,51 @@ s::size_t note_written_subscript(Assignment& a, strv written) {
   return flags_len;
 }
 
-// Splits `name[sub]` in a.name into the name and its expanded subscript.
+// Whether `name[sub]` (a.name as written) names no parameter: zsh's
+// parse_subscript takes neither an empty subscript (`a[]=y`) nor one with
+// unbalanced parentheses (escaped ones don't count; `$(…)` and `${…}` are
+// skipped; quoted parentheses count, as zsh's).
+static bool bad_subscript(strv name) {
+  auto lb = name.find('[');
+  if (lb == strv::npos or name.back() != ']') return false;
+  strv raw = name.substr(lb + 1, name.size() - lb - 2);
+  if (raw.empty()) return true;
+  int parens = 0;
+  for (s::size_t i = 0; i < raw.size() and parens >= 0; ++i) {
+    char c = raw[i];
+    if (c == '\\') {
+      ++i;
+    } else if (c == '$' and i + 1 < raw.size() and (raw[i + 1] == '(' or raw[i + 1] == '{')) {
+      char open = raw[++i], close = open == '(' ? ')' : '}';
+      for (int nest = 1; nest > 0 and ++i < raw.size();) {
+        char d = raw[i];
+        if (d == '\\') {
+          ++i;
+        } else if (d == '\'') {
+          while (++i < raw.size() and raw[i] != '\'') {}
+        } else if (d == '"' or d == '`') {
+          while (++i < raw.size() and raw[i] != d)
+            if (raw[i] == '\\') ++i;
+        } else if (d == open) {
+          ++nest;
+        } else if (d == close) {
+          --nest;
+        }
+      }
+    } else if (c == '(') {
+      ++parens;
+    } else if (c == ')') {
+      --parens;
+    }
+  }
+  return parens != 0;
+}
+
+// Splits `name[sub]` in a.name into the name and its expanded subscript
+// (one bad_subscript doesn't take: the callers ask first).
 static Result<void> expand_subscript(Expander& ex, Assignment& a) {
   if (auto lb = a.name.find('['); lb != str::npos and a.name.back() == ']') {
     strv raw = strv(a.name).substr(lb + 1, a.name.size() - lb - 2);
-    // zsh's parse_subscript: unbalanced parentheses (escaped ones don't
-    // count) make no subscript, so the word is no identifier.
-    // `$(…)` and `${…}` are skipped; quoted parentheses count, as zsh's.
-    int parens = 0;
-    for (s::size_t i = 0; i < raw.size() and parens >= 0; ++i) {
-      char c = raw[i];
-      if (c == '\\') {
-        ++i;
-      } else if (c == '$' and i + 1 < raw.size() and (raw[i + 1] == '(' or raw[i + 1] == '{')) {
-        char open = raw[++i], close = open == '(' ? ')' : '}';
-        for (int nest = 1; nest > 0 and ++i < raw.size();) {
-          char d = raw[i];
-          if (d == '\\') {
-            ++i;
-          } else if (d == '\'') {
-            while (++i < raw.size() and raw[i] != '\'') {}
-          } else if (d == '"' or d == '`') {
-            while (++i < raw.size() and raw[i] != d)
-              if (raw[i] == '\\') ++i;
-          } else if (d == open) {
-            ++nest;
-          } else if (d == close) {
-            --nest;
-          }
-        }
-      } else if (c == '(') {
-        ++parens;
-      } else if (c == ')') {
-        --parens;
-      }
-    }
-    if (parens != 0)
-      return s::unexpected(ShellError{ErrorKind::ExecError, "not an identifier: " + a.name});
     // Flags as written stay as written (no quote removal in a separator,
     // `(pws:\t:)`); the rest is expanded, its quotes kept (zsh's getarg).
     s::size_t flags_len = note_written_subscript(a, raw);
@@ -490,7 +498,11 @@ static Result<void> expand_subscript(Expander& ex, Assignment& a) {
 // Expands an assignment's value in place: a scalar without splitting, an
 // array like command arguments.
 static Result<void> expand_assignment(Expander& ex, Assignment& a, bool glob_assign = false) {
-  if (auto r = expand_subscript(ex, a); not r) return r;
+  // A name that is no identifier (`a[]`, `a[(]`) is refused once the
+  // value is expanded (zsh's addvars: `a[]=$(cmd)` runs cmd).
+  bool bad = bad_subscript(a.name);
+  if (not bad)
+    if (auto sub = expand_subscript(ex, a); not sub) return sub;
   if (a.array) {
     a.keyed.clear();
     auto el = ex.array_elements(a.value, &a.keyed);
@@ -508,6 +520,7 @@ static Result<void> expand_assignment(Expander& ex, Assignment& a, bool glob_ass
       }
     }
   }
+  if (bad) return s::unexpected(ShellError{ErrorKind::ExecError, "not an identifier: " + a.name});
   return {};
 }
 
@@ -856,7 +869,13 @@ int Executor::exec_simple_command(vec<str>&         args,
     Expander ex{*this, mCtx};
     s::size_t placed = 0;
     for (auto& a : typeset_args) {
-      if (auto r = expand_assignment(ex, a); not r) {
+      // An empty subscript stays for the builtin to refuse (after its
+      // readonly and local checks).
+      bool no_sub = a.name.ends_with("[]");
+      if (no_sub) a.name.resize(a.name.size() - 2);
+      auto r = expand_assignment(ex, a);
+      if (no_sub) a.name += "[]";
+      if (not r) {
         zwarn(r.error());
         // As any expansion error, this ends the command line, the status
         // left as it is, even 0 (zsh expands them past execcmd_exec's
@@ -5598,6 +5617,15 @@ static s::size_t top_comma(strv text) {
 // $mapfile — or of an ordinary array, which grows to fit.  On a scalar the
 // subscript picks a character.
 static Result<void> assign_element(ExecContext& ctx, const Assignment& a) {
+  // An index's value, or, when its arithmetic failed, 0 once the error is
+  // told: the assignment goes on, the line ending after it (`told`).
+  bool told = false;
+  auto told_zero = [&]<typename T>(Result<T> r) -> T {
+    if (r) return *r;
+    zwarn(r.error());
+    told = true;
+    return T{};
+  };
   // One of zsh's scalar specials jfsh keeps as a plain parameter, unset
   // (a special's node, $RPROMPT's, keeps its shared string):
   // zsh's node is a scalar, so `LANG[2]=x` sets characters, not elements.
@@ -5672,6 +5700,22 @@ static Result<void> assign_element(ExecContext& ctx, const Assignment& a) {
     auto eval = [&](strv text) {
       return math_eval(text, ctx.params, mo, &ctx.modules.math_funcs());
     };
+    // An index through told_zero (an empty one is mathevalarg's error);
+    // `zeroed(true)` then sets the number to 0.
+    auto eval_told = [&](strv text) {
+      if (not text.empty()) return told_zero(eval(text));
+      ShellError empty{ErrorKind::ExecError, "bad math expression: empty string"};
+      return told_zero(Result<MathNum>(s::unexpected(s::move(empty))));
+    };
+    auto zeroed = [&](bool set) -> Result<void> {
+      if (set and not a.append and not a.array) {
+        Assignment zero = a;
+        zero.subscript.reset();
+        zero.value = "0";
+        if (auto r = set_numeric(ctx, p->get(), zero); not r) return r;
+      }
+      return s::unexpected(ShellError{ErrorKind::ExecError, {}});
+    };
     bool zero_ok = ctx.opts.get(OPT_KSH_ARRAYS) or ctx.opts.get(OPT_KSH_ZERO_SUBSCRIPT);
     // `+=` adds to the number only through a range that is the whole
     // value, as zsh's getindex leaves it (start 0, end -1): `j[1,-1]`,
@@ -5692,16 +5736,19 @@ static Result<void> assign_element(ExecContext& ctx, const Assignment& a) {
       if (ctx.lookup_failing()) return {};
     } else if (comma != str::npos) {
       // A range: each bound once, as getarg reads them (`j[i++,-1]`).
-      auto lo = eval(strv(key).substr(0, comma));
-      if (not lo) return s::unexpected(lo.error());
-      auto hi = eval(strv(key).substr(comma + 1));
-      if (not hi) return s::unexpected(hi.error());
+      // One whose arithmetic fails is told and read as 0 (the second then
+      // unevaluated), and the assignment goes on, its value read as
+      // arithmetic under the error: 0 (`j[2,1+]=7`).  [0,0] assigns
+      // nothing.
+      auto lo = eval_told(strv(key).substr(0, comma));
+      auto hi = told ? MathNum{} : eval_told(strv(key).substr(comma + 1));
+      if (told) return zeroed(lo.as_int() != 0 or hi.as_int() != 0);
       if (ctx.lookup_failing()) return {};
       bool ksh = ctx.opts.get(OPT_KSH_ARRAYS);
-      whole_range = hi->as_int() == -1
-                and (lo->as_int() == 0 or (lo->as_int() == 1 and not ksh));
+      whole_range = hi.as_int() == -1
+                and (lo.as_int() == 0 or (lo.as_int() == 1 and not ksh));
       // (`+=` through `[0,0]` is a slice, below.)
-      if (not a.append and lo->as_int() == 0 and hi->as_int() == 0 and not zero_ok)
+      if (not a.append and lo.as_int() == 0 and hi.as_int() == 0 and not zero_ok)
         return s::unexpected(ShellError{ErrorKind::ExecError,
             a.name + ": assignment to invalid subscript range"});
     } else if (not plain and (f.kind == 'r' or f.kind == 'R') and a.subscript_comma
@@ -5734,8 +5781,15 @@ static Result<void> assign_element(ExecContext& ctx, const Assignment& a) {
       }
       if (ctx.lookup_failing()) return {};
       whole_range = hi == -1 and found <= 1;
+    } else if (not plain and f.words and not f.kind) {
+      // (w): the index is read for its errors (`j[(w)1+]=7` sets 0).
+      eval_told(f.rest.substr(0, top_comma(f.rest)));
+      if (told) return zeroed(true);
     } else if (plain or not (f.kind or f.words)) {
-      auto n = eval(plain ? strv(key) : f.rest);
+      strv text = plain ? strv(key) : f.rest;
+      if (text.empty())   // mathevalarg's (`i[$e]=5`)
+        return s::unexpected(ShellError{ErrorKind::ExecError, "bad math expression: empty string"});
+      auto n = eval(text);
       if (not n) return s::unexpected(n.error());
       // A setter in it that failed ($UID's) ended the line already.
       if (ctx.lookup_failing()) return {};
@@ -5772,6 +5826,9 @@ static Result<void> assign_element(ExecContext& ctx, const Assignment& a) {
     return n->as_int();
   };
   s::int64_t first, last;
+  // (An index whose arithmetic fails is told and read as 0, a later bound
+  // then 0 unevaluated, and the assignment goes on, as zsh's getarg under
+  // errflag: `a[2,1+]=y` puts y in before a[2]; told_zero, above.)
   // Flags as written: a search (r R i I) picks the element, as
   // ${a[(i)pat]} finds it; the others drop off with their arguments,
   // leaving the index (on a scalar, w and s:x: count words).
@@ -5790,16 +5847,8 @@ static Result<void> assign_element(ExecContext& ctx, const Assignment& a) {
   // 0): the first match, one past the end for r i, none (0) for R I.
   auto search_index = [&](const WrittenFlags& g, strv pattern) -> Result<s::int64_t> {
     SubscriptSearch q{g.kind, g.exact, 1, s::nullopt};
-    if (not g.nth_expr.empty()) {
-      auto nth = math(g.nth_expr);
-      if (not nth) return s::unexpected(nth.error());
-      q.nth = *nth;
-    }
-    if (not g.begin_expr.empty()) {
-      auto beg = math(g.begin_expr);
-      if (not beg) return s::unexpected(beg.error());
-      q.begin = *beg;
-    }
+    if (not g.nth_expr.empty()) q.nth = told ? 0 : told_zero(math(g.nth_expr));
+    if (not g.begin_expr.empty()) q.begin = told ? 0 : told_zero(math(g.begin_expr));
     bool mb = ctx.opts.multibyte();
     auto pat = CompiledPattern::compile(pattern, false, ctx.opts.extended_glob(), mb);
     static const vec<str> NONE;
@@ -5863,8 +5912,7 @@ static Result<void> assign_element(ExecContext& ctx, const Assignment& a) {
     }
   } else if (not f.literal and f.words and scalar) {
     // s[(w)2]=x: the second word of the scalar is replaced.
-    auto nth = math(split_comma(idx).first);
-    if (not nth) return s::unexpected(nth.error());
+    s::int64_t nth = told_zero(math(split_comma(idx).first));
     str text = p->get().scalar();
     vec<s::pair<s::size_t, s::size_t>> spans;   // [begin, end) of each word
     if (f.sep.empty()) {
@@ -5891,29 +5939,22 @@ static Result<void> assign_element(ExecContext& ctx, const Assignment& a) {
     if (count == 0)
       return s::unexpected(ShellError{ErrorKind::ExecError,
           a.name + ": assignment to invalid subscript range"});
-    s::int64_t w = s::clamp<s::int64_t>(*nth < 0 ? *nth + count + 1 : *nth, 1, count);
+    s::int64_t w = s::clamp<s::int64_t>(nth < 0 ? nth + count + 1 : nth, 1, count);
     auto [wb, we] = spans[static_cast<s::size_t>(w - 1)];
     str v = a.append ? text.substr(wb, we - wb) + a.value : a.value;
-    return ctx.params.set_scalar(a.name, text.substr(0, wb) + v + text.substr(we));
+    auto r = ctx.params.set_scalar(a.name, text.substr(0, wb) + v + text.substr(we));
+    if (r and told) return s::unexpected(ShellError{ErrorKind::ExecError, {}});
+    return r;
   } else {
     s::size_t comma = top_comma(idx);
     // As zsh's getindex, an index from an expansion stops at its first
     // top-level comma (`i=2,3; a[$i]=x` sets a[2]); only a comma written
     // in the subscript makes a range (`a[2,3]=x`).
     bool range = comma != str::npos and a.subscript_comma;
-    // A range with a bound left out (`a[2,]=x`) is bad arithmetic, as in
-    // zsh, where an empty expression would otherwise be 0.
-    auto blank = [](strv text) { return text.find_first_not_of(" \t\n") == strv::npos; };
-    if (range and (blank(idx.substr(0, comma)) or blank(idx.substr(comma + 1))))
-      if (auto whole = math(idx); not whole) return s::unexpected(whole.error());
-    auto lo = math(idx.substr(0, comma));
-    if (not lo) return s::unexpected(lo.error());
-    first = last = *lo;
-    if (range) {
-      auto hi = high_bound(idx.substr(comma + 1));
-      if (not hi) return s::unexpected(hi.error());
-      last = *hi;
-    }
+    // A bound left out (`a[2,]=x`, `a[$e,2]=x`) is mathevalarg's empty
+    // string.
+    first = last = told_zero(math(idx.substr(0, comma)));
+    if (range) last = told ? 0 : told_zero(high_bound(idx.substr(comma + 1)));
   }
   // KSH_ARRAYS subscripts start at 0; KSH_ZERO_SUBSCRIPT takes a[0] for a[1].
   if (ctx.opts.get(OPT_KSH_ARRAYS)) {
@@ -5929,6 +5970,14 @@ static Result<void> assign_element(ExecContext& ctx, const Assignment& a) {
   }
   // A setter in the subscript that failed ($UID's) ended the line already.
   if (ctx.lookup_failing()) return {};
+  // (After a failed index, [0] assigns nothing, its error unsaid; an
+  // unset name is made an empty array first, as zsh's assignaparam.)
+  ShellError silent{ErrorKind::ExecError, {}};
+  if (told and first == 0 and last == 0) {
+    if (not p or not p->get().is_declared())
+      if (auto r = ctx.params.set_array(a.name, {}, false); not r) return r;
+    return s::unexpected(silent);
+  }
   // A word added through a range that is the whole array (zsh's start 0,
   // end -1: `a[1,-1]+=x`) is a new last element, as `a+=x`; under
   // KSH_ARRAYS it goes onto the first element.
@@ -5937,9 +5986,11 @@ static Result<void> assign_element(ExecContext& ctx, const Assignment& a) {
     if (not ksh) return ctx.params.set_array(a.name, {a.value}, true);
     last = 1;
   }
-  return ctx.params.set_slice(a.name, first, last,
-                              a.array ? a.elements : vec<str>{a.value}, a.append, a.array,
-                              ctx.opts.multibyte());
+  auto r = ctx.params.set_slice(a.name, first, last,
+                                a.array ? a.elements : vec<str>{a.value}, a.append, a.array,
+                                ctx.opts.multibyte());
+  if (r and told) return s::unexpected(silent);
+  return r;
 }
 
 bool refuses_array(ExecContext& ctx, strv name) {
@@ -6204,7 +6255,9 @@ bool Executor::assign_named(Assignment a, bool warn) {
     return false;
   }
   Result<void> r;
-  if (kind == NameKind::Element) {
+  if (kind == NameKind::Element and bad_subscript(a.name)) {
+    r = s::unexpected(ShellError{ErrorKind::ExecError, "not an identifier: " + a.name});
+  } else if (kind == NameKind::Element) {
     Expander ex{*this, mCtx};
     r = expand_subscript(ex, a);
   }
