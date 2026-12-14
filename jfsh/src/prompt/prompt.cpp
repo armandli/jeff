@@ -103,11 +103,25 @@ str path_components(const str& path, int n) {
 
 // zsh's ztrftime: strftime with zsh's own %. (fractions of a second, %3.
 // for milliseconds), %N, %f, %K, %L and the padding of %e %k %l, the rest
-// left to strftime.
-str format_time(strv fmt, const struct tm& tm, long nsec) {
-  str out;
+// left to strftime; written into `bufsize` bytes as zsh's, which counts
+// two for each conversion, its digits for %. and %N, one for each other
+// character and one for the NUL, and gives strftime what is left.
+TimeText format_time(strv fmt, const struct tm& tm, long nsec, int bufsize) {
+  TimeText r;
+  str& out = r.text;
+  // zsh's ztrftimebuf: false when `n` more, and the NUL, don't fit.
+  auto room = [&](int n) {
+    if (bufsize <= n) return false;
+    bufsize -= n;
+    return true;
+  };
+  auto fail = [&] {
+    r.fits = false;
+    return r;
+  };
   for (s::size_t i = 0; i < fmt.size();) {
     if (fmt[i] != '%') {
+      if (not room(1)) return fail();
       out += fmt[i++];
       continue;
     }
@@ -126,15 +140,36 @@ str format_time(strv fmt, const struct tm& tm, long nsec) {
         i = dend;
       }
     }
+    if (not room(2)) return fail();
+    // strftime with what is left of the buffer (the two counted for the
+    // conversion given back); one that fails is zsh's -1, one that writes
+    // nothing an empty result, except %p and %P (a locale may have no
+    // AM/PM).
+    auto by_strftime = [&]() -> bool {
+      str  buf(static_cast<s::size_t>(bufsize) + 2, '\0');
+      buf[0] = '\1';
+      char conv = fmt[i - 1];
+      s::size_t n = s::strftime(buf.data(), buf.size(), str(fmt.substr(start, i - start)).c_str(),
+                                &tm);
+      if (n == 0 and (buf[0] or (conv != 'p' and conv != 'P'))) {
+        if (buf[0]) {
+          r.fits = false;
+        } else {
+          out.clear();
+        }
+        return false;
+      }
+      out.append(buf.data(), n);
+      bufsize -= static_cast<int>(n) - 2;
+      return true;
+    };
     // GNU padding flags and the like: strftime's.
     bool plain = i - start == 1 or (i - start == 2 and strip) or (i < fmt.size() and fmt[i] == '.');
     if (not plain) {
       while (i < fmt.size() and strv("OE^#_-0123456789").find(fmt[i]) != strv::npos) ++i;
       if (i < fmt.size()) {
         ++i;
-        char buf[256];
-        s::size_t n = s::strftime(buf, sizeof buf, str(fmt.substr(start, i - start)).c_str(), &tm);
-        out.append(buf, n);
+        if (not by_strftime()) return r;
         continue;
       }
     }
@@ -155,6 +190,7 @@ str format_time(strv fmt, const struct tm& tm, long nsec) {
       case '.': {
         long f = nsec;
         if (digs < 0 or digs > 9) digs = 9;
+        if (not room(digs)) return fail();
         if (digs < 9) {
           long max = 100000000;
           for (int t = 8 - digs; t; --t) {
@@ -194,6 +230,7 @@ str format_time(strv fmt, const struct tm& tm, long nsec) {
         break;
       }
       case 'N': {
+        if (not room(9)) return fail();
         char buf[16];
         s::snprintf(buf, sizeof buf, "%09ld", nsec);
         out += buf;
@@ -212,14 +249,11 @@ str format_time(strv fmt, const struct tm& tm, long nsec) {
         }
         ++i;
         [[fallthrough]];
-      default: {
-        char buf[256];
-        s::size_t n = s::strftime(buf, sizeof buf, str(fmt.substr(start, i - start)).c_str(), &tm);
-        out.append(buf, n);
-      }
+      default:
+        if (not by_strftime()) return r;
     }
   }
-  return out;
+  return r;
 }
 
 struct Now {
@@ -315,7 +349,18 @@ opt<str> color_spec(strv name, bool fg, const PromptHooks* hooks = nullptr) {
 
 }  // namespace
 
-str ztrftime(strv fmt, const struct tm& tm, long nsec) { return format_time(fmt, tm, nsec); }
+TimeText ztrftime(strv fmt, const struct tm& tm, long nsec, int bufsize) {
+  return format_time(fmt, tm, nsec, bufsize);
+}
+
+int metafied_size(strv text) noexcept {
+  int n = 0;
+  for (char ch : text) {
+    auto b = static_cast<unsigned char>(ch);
+    n += b == 0 or (b >= 0x83 and b <= 0xa2) ? 2 : 1;
+  }
+  return n;
+}
 
 opt<str> prompt_color(strv name, bool fg) { return color_spec(name, fg); }
 
@@ -713,7 +758,15 @@ struct PromptExpander {
 
   str time_text(strv fmt) const {
     auto now = local_now();
-    return format_time(fmt, now.tm, now.nsec);
+    // zsh's putpromptchar: strftime won't say how much room it needs, so
+    // 8, 16, then 32 bytes for each of the format's; past that, what the
+    // last try wrote.
+    TimeText t;
+    for (int j = 0, size = metafied_size(fmt) * 8; j < 3; ++j, size *= 2) {
+      t = format_time(fmt, now.tm, now.nsec, size);
+      if (t.fits) break;
+    }
+    return s::move(t.text);
   }
 
   vec<str> psvar() const {

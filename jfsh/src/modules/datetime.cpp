@@ -100,7 +100,15 @@ int output_strftime(strv nam, const vec<str>& argv, const ZOps& ops, ExecContext
         return mod_error(nam, argv[2] + ": invalid nanosecond value");
     }
   }
-  str buffer = ztrftime(argv[0], tm, ts.tv_nsec);
+  // zsh's reply_strftime: 8 bytes for each of the format's, doubled up
+  // to three times; a format whose text still doesn't fit is an error.
+  TimeText t;
+  for (int x = 0, size = metafied_size(argv[0]) * 8; x < 4; ++x, size *= 2) {
+    t = ztrftime(argv[0], tm, ts.tv_nsec, size);
+    if (t.fits) break;
+  }
+  if (not t.fits) return mod_error(nam, "bad/unsupported format: '" + argv[0] + "'");
+  str& buffer = t.text;
   if (scalar) {
     (void)ctx.executor->assign_var(*scalar, s::move(buffer), true);
   } else {

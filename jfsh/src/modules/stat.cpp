@@ -112,9 +112,9 @@ str stattimeprint(time_t tim, long nsecs, int flags, const str& timefmt) {
     struct tm tm{};
     if (flags & STF_GMT) ::gmtime_r(&tim, &tm);
     else                 ::localtime_r(&tim, &tm);
-    // zsh formats into 40 bytes.
-    str t = ztrftime(timefmt, tm, nsecs);
-    out += t.size() < 40 ? t : str{};
+    // zsh formats into 40 bytes, keeping what it wrote of a time that
+    // doesn't fit.
+    out += ztrftime(timefmt, tm, nsecs, 40).text;
     if (flags & STF_RAW) out += ")";
   }
   return out;

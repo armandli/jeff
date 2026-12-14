@@ -56,11 +56,13 @@ namespace jfsh {
 
 namespace {
 
-// zsh's fclist: an entry's start time through ztrftime.
+// zsh's fclist: an entry's start time through ztrftime, into 256 bytes;
+// with its two blanks, or nothing when it doesn't fit.
 str format_time(s::time_t t, strv fmt) {
   struct tm tm{};
   ::localtime_r(&t, &tm);
-  return ztrftime(fmt, tm);
+  TimeText text = ztrftime(fmt, tm, 0, 256);
+  return text.fits ? text.text + "  " : str{};
 }
 
 // Applies `old=new` substitutions (the first occurrence of each); `done`
@@ -352,7 +354,7 @@ int fc_common(vec<str>& args, ExecContext& ctx, bool list_mode) {
                  : o.has('E') ? "%f.%-m.%Y %H:%M"
                  : o.has('f') ? "%-m/%f/%Y %H:%M"
                               : "%H:%M";
-        line += format_time(e.timestamp, fmt) + "  ";
+        line += format_time(e.timestamp, fmt);
       }
       if (o.has('D')) {
         char d[32];

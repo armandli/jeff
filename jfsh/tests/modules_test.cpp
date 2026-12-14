@@ -225,6 +225,20 @@ TEST(Modules, StrftimeBadOption) {
   EXPECT_NE(r.err.find("bad option"), std::string::npos);
 }
 
+// zsh's ztrftime writes into a buffer of a size its caller picks: strftime
+// gives 8 bytes for each of the format's, doubled up to three times, and a
+// text that still doesn't fit is an error; %D{…} gives up to 32 and then
+// shows what was written; a conversion's text may pass 256 bytes.
+TEST(Modules, StrftimeTextMustFitZshsBuffer) {
+  Shell sh;
+  auto r = sh.run("zmodload zsh/datetime; strftime %400d 0; echo rc=$?; for w in 39 40 41 80; do "
+                  "strftime -s v %${w}d 0; print -r -- $w $? ${#v}; done; strftime -s v 'abc%300c'"
+                  " 0; print -r -- $? ${#v}; print -P '%D{%400d}x'; print -P '%D{%100d}' | wc -c | t"
+                  "r -d ' '");
+  EXPECT_EQ(r.out, "rc=1\n39 0 39\n40 0 40\n41 0 41\n80 0 80\n0 303\nx\n101\n");
+  EXPECT_EQ(r.err, "jfsh:strftime:1: bad/unsupported format: '%400d'\n");
+}
+
 TEST(Modules, EpochSecondsIsIntegerWithPositiveValue) {
   Shell sh;
   sh.run("zmodload zsh/datetime");
