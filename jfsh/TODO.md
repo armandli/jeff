@@ -11864,10 +11864,151 @@ after 20v (jfsh's whole suite 2355 tests, 10 new).  Tests
   ReadTimeoutIsArithmetic, GlobQualifierAfterProcessSubstitution,
   JobsInASubshell, ZSplitOfAnFdRedirection)
 
-**Left after 20w**
+**Phase 20x — done** (branch `jfsh-m20x-cmdstack-parse`): parser and lexer
+leftovers from the Left lists, the parser's cmdstack first.  zsh's Test/
+suite: 2055 of 2110 passing, 43 listed, 12 skipping themselves, as after
+20w (jfsh's whole suite 2366 tests, 11 new).  Tests `ParserLeftoversM20x.*`
+in `tests/parser_leftovers_m20x_test.cpp`.
+- PS2's `%_` and `%^` (20o's Left): the cmdstack while a command is read,
+  ported from zsh's cmdpush and cmdpop in lex.c and parse.c.  The CS_*
+  names moved to `core/cmdstate.h`; `ReadCmd` (lexer.h) pushes an entry
+  for as long as it lasts on `ReadCmdStack`, which is set only while
+  `incomplete_cmd_stack` reads (a plain global: thread_local cost 1-2% of
+  parsing, as each word reads it).  The parser pushes as zsh's does:
+  `&&`/`||` and `|`/`|&` one entry each (cmdand, cmdor, pipe, errpipe),
+  for, foreach, select, case, while, until, repeat, `(` (subsh), `{`
+  (cursh, becoming always after `} always {`), `function` and `name()`
+  and `()` (function, once the `)` is taken: `echo (` is none), `[[`
+  (cond), and par_if's if, then, elif,
+  elif-then and else; the lexer for quotes (quote for '…' and $'…',
+  dquote, bquote), `$(`, `<(`, `>(`, `=(` (cmdsubst), `$((` read as
+  arithmetic and `$[` (mathsubst), `((` (math), `${` (braceparam, a `{`
+  in it brace), `name=(` (array) and here-document bodies (heredoc,
+  heredocd for `<<-`).  `incomplete_cmd_stack` parses the line (and a
+  newline, where zsh's lexer asks for more) from a source that keeps the
+  stack as it is when the input first runs out; the interactive loop sets
+  ExecContext::cmdstack to it while PS2 is shown (CmdStackScope), so ZLE
+  and `zsh -i < file` both show `if>`, `then for dquote mathsubst>`,
+  `pipe while heredoc>`, `cmdsubst if>`, `braceparam braceparam dquote
+  cmdsubst>` as zsh does.  PS4's `%_` while code runs (20o) is unchanged.
+  The interactive loop's one parse of the buffered lines gives both
+  answers (`incomplete_cmd_stack` replaced is_incomplete there: nothing
+  when complete; read with the line's newline, and a line that then
+  doesn't parse read again without it as is_incomplete reads it, so
+  `echo a (` still goes on: round 2's review), through
+  StringInputSource::on_end; a 4000-line
+  here-document read by `-f -i` costs 0.76 s user as on main (round 1's
+  review: two parses, 1.6 s).
+- A process substitution whose commands don't parse at all (20m's Left,
+  done in 20o for one run; this is the one the lexer meets): `echo a
+  <(echo a; fi) b`, `cat < <(fi)`, `echo >(fi) x`, `echo =(fi) x` take
+  the rest of the input as `$(…)` does, with its two errors (`parse error
+  near `fi'`, then the word cut at 20 bytes); main gave only the second,
+  uncut (or `expected target after `<'`).  par_redir's
+  `procsubst_error` takes the lexer's noted error.
+- A nested `$((` that is commands (20o's Left, from 20n's review): read
+  ahead inside another `$((`, its end was found by counting from the
+  text read, where a `;#` comment (shell_state took `#` as one only
+  after a blank) or a here-document could hold the `)`; text with one
+  (shell_state's `hidden`, count_on's may_hide_paren for what is counted
+  on) is now
+  parsed as zsh's skipcomm parses it, the rest still counted (parsing
+  every level would be exponential in the nesting: 20n's 400- to
+  3000-level probes), so `echo $(( $(echo $((echo 3;#)⏎) | tail -1) ))`
+  and the here-document form are zsh's parse error (main ran them).
+- `}`, `{name}` or one digit right before `<(…)` or `>(…)` starts a word
+  (20w's Left): `echo }<(echo y)` is `}/dev/fd/N` (main: parse error),
+  `echo {a}<(echo b)`, `{a}>(cat)`, `2<(echo)` words (main: `redirection
+  … is not supported yet`), (z) of `{ a }<(b)` three words, `{ echo a
+  }<(echo y)` an error near `}<(echo y)`; `{a}< file`, `2< file` stay
+  redirections.
+- An array's separators are checked as the assignment is parsed (20s's
+  Left): `f() { a=(x;;y) }` is `parse error near `;;'` (`&`, `|`, `<`,
+  `>` too), as zsh's par_nl_wordlist; main defined the function.  Only a
+  value with one of `;&|<>` is lexed again; the error names the bad
+  token's own line (`a=(x;;⏎y⏎z)` is `:1:`, round 1's review) by zsh's
+  name for it (`&!` as `&|`, `2>` as `>`).
+- A list ends at a token no command starts with (`|`, `|&`, `&&`, `||`;
+  not `&`, par_simple's error), as zsh's par_list, and so does a sublist
+  after `&&` or `||` (zsh's par_sublist2, round 1's review); what encloses
+  it decides, so `if true⏎then⏎ |⏎fi` is zsh's `parse error near `fi'` on
+  line 4 (par_if reads past the `|`; 20m's Left) and `if true; then a &&
+  || b; fi` near `b`, other constructs still naming the `|` or `||`.
+- A redirection without its target is zsh's `parse error near` what came
+  instead (`echo > ;` near `;`), at the end of the input the operator
+  without its fd (`echo 2>` near `>`) by zsh's token for the spelling
+  (`>&!` near `&>|`, `&>>` near `>>&`, `&>>!` near `>>&|`); main said
+  `expected target after `2>'`.  `[[ -n <(fi) ]]` gives the commands'
+  error first, as other process substitutions do (error_near takes
+  procsubst_error's path).
+- A short `name()` (or `()`) body that no command starts (`f() ! true`,
+  `f() fi`, `f() |`, `f() nocorrect`): zsh's par_simple has its lineno
+  counting from the `()`, so the error has no line on the body's first
+  line (`(eval): parse error near `!'`), else the line within the body
+  (20m's Left); a `{ … }` function body around it adds its own line
+  (`lineno += oldlineno` before its YYERROR), as `f() {⏎cat x()⏎}` is
+  `:2:` (Parser::body_error, mBodyLine).  So do `f() ;` (the end of the
+  input) and the body's own first redirection when it fails (`f() >`,
+  `f() nocorrect >`; not `f() >x >` nor one inside a command of the
+  body: mLeadRedirPending, mLeadRedirFailed), round 1's and 2's reviews;
+  an array error in its first command counts so too (`f() x=(a;;b)`).
+  Definitions nested in each other follow zsh's lineno arithmetic (rounds
+  3 and 4 of the review): each body whose par_cmd returns (its command a
+  compound, or after redirections, or a short body defined in it that
+  returned), each `{ … }` body and each `function` body adds its line
+  less its parent's, so `f() ( g() ! )`, `f() >x g() !` and `f() g() >x
+  h() !` are `:1:`; a `name()` or `()` whose `{ … }` body fails makes the
+  short body it is the command of count from its own `()` (`f() g() {
+  > }` and `g() f() () { fi }` have no line, `h() f() {⏎fi⏎}` is `:1:`),
+  but not a `function` one nor one inside a command (`f() g() function
+  h { fi }` is `:1:`).  Each body's state is a BodyFrame of its own
+  (Parser::mBody while it is read: its first command's par_simple takes
+  `lead_pending` and notes a failed first redirection or redirections
+  first), and a definition's failure reaches that command only through
+  the BodyOutcome par_function_body is given (its own `{ … }` failure,
+  or a par_cmd that returned); only mBodyLine, the error's own state,
+  lives on.  par_simple's array check is kept out of line, so the `$(…)`
+  nesting depth that parses is main's.
+- `in` is a command word (`in`, `f() in`), as zsh reserves it only where
+  par_for and par_case look for it (found doing the above; main: parse
+  error).
+- Probes: 100 PS2 cases (p20x/ps2, `zsh -f -i`, and through ZLE on a
+  pty) match zsh's prompts; the process substitution, lexing, array, `if`
+  and short body probes (p20x/ps, p20x/tc, p20x/m3, about 120 lines)
+  match but for the new Left items.  Corpora against main (p20h to p20w
+  and their review sets, tests/compat: 3965 runs): 28 fixed, no
+  regression, 90 changed only by temporary names, timing and job order
+  (rounds before the final one had `$((echo` nesting probes time out,
+  parsing every level, and a `$(…)` nesting depth 15% lower from
+  par_simple's frame: both fixed).  20v's directory corpus (344 lines):
+  the startup item only, as after 20w.  zsh's 1275 Completion and
+  Functions files parse (`-n`) as on main.
+- Timing (best CPU of 9, `env -i PATH=/usr/bin:/bin`): 100000 one-line
+  function definitions 0.323 s (main 0.322), 120000 lines of if, for,
+  pipes, case and `$((…))` 0.737 (0.734), a 200000-pass loop of
+  if/elif/&&/||/case/{ } 0.852 (0.853), 20n's zq_perf2 0.177 (0.177).
+  20o's 25% for `$((`-dense scripts (pre-20n 0.12 s, now 0.16-0.18) is
+  the parsing of a `$((cmd) | …)`'s commands, as zsh's skipcomm does,
+  which pre-20n counted: `$( (echo a) | cat)` costs the same (0.10 s for
+  30000 definitions), so nothing is left to take out without counting.
+- (CmdStackWhereTheInputEnds, CmdStackSaysWhetherTheInputIsComplete,
+  RedirectionWithoutATarget, Ps2ShowsTheCmdStack,
+  ProcessSubstitutionThatDoesntParse,
+  NestedMathCommandsWithACommentOrHereDocument,
+  ProcessSubstitutionAfterABraceOrDigit, ArraySeparatorsCheckedWhenParsed,
+  IfReadsPastATokenThatEndsTheList, ShortFunctionBodyErrorLine,
+  InIsACommandWord)
+
+**Left after 20x**
 - The skip list has no `M20:` entry left.  V01zmodload (`harness:`), the
   platform and self-skipping entries stay, and D03's `zsh-fails:` one.
-- 20o's Left list, above, as it stands.
+- 20m's Left list, above, but for the error line of a short `name()` body
+  and `if true⏎then⏎ |⏎fi` (done in 20x); its `$(…)` whose `case` comes
+  from an alias stays (see Found in 20x).
+- 20o's Left list, above, but for the parser's cmdstack (PS2's `%_`) and
+  `;#` or a here-document holding `)` in a nested `$((` that is commands
+  (done in 20x); the 25% cost of parsing `$((`-dense scripts is explained
+  under 20x's timings.
 - 20p's Left list, as it stands (its items from 20o's review, the
   `local` of a tied hash, the GDBM build untested).
 - From 20p's review: once a dbopen-tied file is deleted, stores fail
@@ -11898,10 +12039,7 @@ after 20v (jfsh's whole suite 2355 tests, 10 new).  Tests
     shell on stdin its (q) no longer escapes `!` while (qqqq) still does;
     jfsh escapes it in both (a quirk, not copied).
 - Found in 20s (xtrace of `case` after an error and a case pattern
-  `\<tab>`: done in 20w):
-  - From 20s's round 2 review, as on main: `a=(x;;y)` in a function's
-    body is a parse error in zsh; jfsh takes the function (the assignment
-    fails when run) and writes it `a=(x y)`.
+  `\<tab>`: done in 20w; `a=(x;;y)` in a function's body: done in 20x):
   - A group arm of `case` is expanded whole before it is tried, which
     costs about 3-4% in a loop of group arms; a lazy path (no `$`, `` ` ``,
     `~` or `=` in the group, not tracing) could stop at the first match,
@@ -12041,25 +12179,93 @@ after 20v (jfsh's whole suite 2355 tests, 10 new).  Tests
     on main).  After a line error (no EXIT trap either in zsh) jfsh skips
     the EXIT trap and zshexit, but still reads the logout files and saves
     the history.
-  - From round 1's review, as on main:
+  - From round 1's review, as on main (`echo {a}<(echo b)`: done in 20x):
     - `time { sleep 0.1 & jobs; wait } & wait` numbers the job `[3]`,
       zsh `[2]` (the timed job's slot in the child).
-    - `echo {a}<(echo b)` is `redirection {a}<(echo b) is not supported
-      yet` in jfsh; zsh takes it as a word (`{a}/dev/fd/11`).
     - `echo hi | read -t x` (or `-t 0`, `-tr`, `-t 0-1`): zsh finds the
       line there, jfsh's poll, made before the first stage writes, finds
       nothing (status 1); a timing difference, not the parsing.
     - `read -k 0` reads nothing with status 1 in zsh, 0 in jfsh; `-k` past
       what an int holds runs zsh out of memory (jfsh reads nothing).
-  - From round 2's review, none a regression:
+  - From round 2's review, none a regression (`echo }<(echo y)` and (z)
+    of `{ a }<(b)`: done in 20x):
     - With `disable cd`, AUTO_CD through $cdpath leaves zsh's doprintdir
       set, so the next `cd ~` prints its directory; a zsh leak, not copied.
     - `read -t 9223372036854775808` and `-t 1e400`: zsh's timeout
       overflows and it reads nothing, status 1; jfsh reads, status 0.
     - An interactive `. ./s` whose s runs `echo ${y?b}`: zsh exits 126;
       jfsh goes on (as main).
-    - `echo }<(echo y)` is a parse error in jfsh; zsh gives `}/dev/fd/N`.
-    - (z) of `{ a }<(b)`: one word in zsh, two in jfsh.
+- Found in 20x, as on main:
+  - A `$(…)` whose `case` comes from an alias (20m's Left) is still cut
+    at the case pattern's `)` when expanded.  jfsh keeps a word as its
+    text and the expansion finds each `$(…)`'s end again (find_close,
+    cmdsubst_close, array_elements) without aliases; zsh's word keeps the
+    lexer's Outpar token.  Recording the ends as the lexer reads the word
+    needs data beside the wordcode's strings, carried through function
+    text, subscripts and array elements (a redesign); parsing with the
+    aliases in force at expansion would scan each `$(…)` run for alias
+    names and still be wrong after an `unalias`.
+  - Each line read interactively parses the whole command buffered so
+    far again (as main's is_incomplete did): quadratic in a long command,
+    a 4000-line here-document 0.76 s where zsh's lexer, reading on, takes
+    0.02 s.  Parsing only the new line would need the lexer's and
+    parser's state kept between lines.
+  - An interactive line is parsed without its newline, so an error at
+    its end names the last token where zsh's names `\n` (`echo >`,
+    `{a}>`, `while false; do echo >` near `>`), and `case a in⏎a|⏎` asks
+    for more (PS2, `%_` `case`) where zsh's lexer gives `parse error near
+    `\n'` at once; `echo a (⏎` reads on in both but gives `parse error
+    near `\n'` where zsh's is `bad pattern: (⏎…`.  Parsing (and running)
+    the line with its newline touches the history text, $LINENO and every
+    caller of the loop's parse.
+  - A `$(…)` or `<(…)` whose commands don't parse: in a script zsh names
+    the failing token's line for the first error and the line it stopped
+    reading at for the word's; jfsh names the last line read for both
+    (`:3:` twice where zsh gives `:1:` and `:3:`).  In a function's body
+    zsh counts the first from the body (none on its first line) and the
+    word's from the file (`f() { echo <(fi) ; }`: `parse error near fi'`
+    without a line, then `:1:`; `f() {⏎echo <(fi) ; }`: `:1:` and `:2:`);
+    jfsh's one error has one line, the body's count for both.  A short
+    `f() ((` at the end of a script: zsh's error names the line within
+    the body (1), jfsh the file's (3).
+  - `[[ x == <(fi) ]]`: zsh's second message is `condition expected: x`;
+    jfsh's pattern operand reads the word, so it is run (`process
+    substitution <(fi) cannot be used here`).  `echo {a}<>(echo y)`: zsh's
+    `missing end of string`, jfsh's `parse error near `('` (main's
+    `expected target after `{a}<>'`).
+  - Error lines of definitions nested in short bodies that are left
+    (round 3's review; `h() >x ( :; )⏎f() () fi`: done in round 4):
+    `f() [[ a == > ]]` is zsh's `condition expected: a` and parses in
+    jfsh (as main); `a=(x () y)` ends the array word at the `()`'s `)`
+    (`near (`, zsh's `near ()`), as main.
+  - From round 5's review, as main: an alias that expands to `{` after
+    `()` (`alias B={⏎f() g() B⏎fi⏎}` in a script) is read as a short
+    body holding a `{ … }` command, so the error counts from the file
+    (`:3:`, zsh's `:1:`); zsh's lexer expands the alias before par_simple
+    tests for a brace body.
+  - `nocorrect () { echo hi }` and `f() nocorrect () echo x` are a parse
+    error near `()` in jfsh; zsh runs them (as main).
+  - Contrived error lines with no main baseline: `d0() { :; }⏎d1() {
+    :; }⏎function s : ok⏎{⏎p()⏎}; }` is zsh's `:4:`, jfsh's `:5:`
+    (main's `:6:`).  (`() () () x=(a;;b)`, `>x f() () x=(a;;b)`, `f() ()
+    g() { > }` and `m()⏎() h() { case a in a)⏎>x }; ;; esac;⏎}`, which
+    round 4's review found, match zsh after its BodyFrame rework.)
+  - `f ( )` (a blank in the parentheses) at the end of a -c string: zsh
+    reads `( )` as a glob word and runs `f` (`unknown file attribute`);
+    jfsh takes a function definition without a body, as on main, its
+    error now without a line (as zsh's `f()`).
+  - `y=$(( $(echo 2 # c ) ) + 1 ))` with lines after it: zsh's messages
+    name `z=$(( $()` and the `y=` word; jfsh one, naming `( $(echo 2 # c
+    ) ) +...`.
+  - `a=(x (y;z))`: zsh's `parse error near `)'`; jfsh reads `(y;z)` as a
+    glob group word (`unknown file attribute: y`).
+  - A script whose later line doesn't parse exits with the status before
+    it when that isn't 0 in zsh (127 after a command not found); jfsh's
+    is 1.
+  - 20n's zq_h1.zsh (five nested `$((` that are commands, the first with
+    a here-document holding `)`): zsh parses the first and names the
+    second's word, then fails the first when run; jfsh names the first's
+    word (main ran it: `bad pattern`).
 
 ### R. System 1 router and LLM agent (jfsh-specific track)
 

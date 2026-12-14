@@ -31,10 +31,13 @@ struct StringInputSource : InputSource {
   // Calls `fn` with each line (and its newline) as reading first reaches
   // it, as zsh's inputline echoes input under VERBOSE.
   void on_line(func<void(strv)> fn) { mOnLine = s::move(fn); }
+  // Calls `fn` each time reading reaches the end of the text.
+  void on_end(func<void()> fn) { mOnEnd = s::move(fn); }
 
 private:
   str               mSrc;
   func<void(strv)>  mOnLine;
+  func<void()>      mOnEnd;
   s::size_t         mPos;
   s::size_t         mSeen = 0;   // where the lines passed to mOnLine end
   int               mLine;

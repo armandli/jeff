@@ -9,7 +9,10 @@
 namespace jfsh {
 
 int StringInputSource::next_char() {
-  if (mPos >= mSrc.size()) return -1;
+  if (mPos >= mSrc.size()) {
+    if (mOnEnd) mOnEnd();
+    return -1;
+  }
   if (mOnLine and mPos >= mSeen) {
     s::size_t nl = mSrc.find('\n', mPos);
     mSeen = nl == str::npos ? mSrc.size() : nl + 1;
