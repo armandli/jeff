@@ -572,8 +572,10 @@ TEST(CompoundM14Review, FunctionRedirectionsBelongToTheDefinitionOnly) {
   // An anonymous function's redirections are the call's, among its
   // arguments too.
   EXPECT_EQ(out(sh, "() { echo $1 } > /dev/null b; () { echo $1 } > /dev/stdout c"), "c\n");
-  EXPECT_EQ(out(sh, "g() { () { echo $1 } > /dev/stdout b }; functions g; g"),
-            "g () {\n\t() {\n\t\techo $1\n\t} b > /dev/stdout\n}\nb\n");
+  // (>>: on Linux, opening /dev/stdout opens the file the output goes to
+  // again, and `>` would empty it.)
+  EXPECT_EQ(out(sh, "g() { () { echo $1 } >> /dev/stdout b }; functions g; g"),
+            "g () {\n\t() {\n\t\techo $1\n\t} b >> /dev/stdout\n}\nb\n");
 }
 
 TEST(CompoundM14Review, ProcessSubstitutionTargets) {

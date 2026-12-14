@@ -101,7 +101,8 @@ TEST(EmulateM12Review, DashLListsTheEmulationOptions) {
   // when off, in name order; -L adds the three local ones.
   EXPECT_EQ(out(sh, "emulate -l sh | head -6"),
             "aliases\naliasfuncdef\nnoallexport\nappendcreate\nnoautocd\nnobadpattern\n");
-  EXPECT_EQ(out(sh, "emulate -l sh | wc -l; emulate -lR sh | wc -l"), "      81\n     177\n");
+  EXPECT_EQ(out(sh, "emulate -l sh | wc -l | tr -d ' '; emulate -lR sh | wc -l | tr -d ' '"),
+            "81\n177\n");
   EXPECT_EQ(out(sh, "emulate -lL ksh | grep '^local'"),
             "localoptions\nlocalpatterns\nlocaltraps\n");
   EXPECT_EQ(out(sh, "emulate -l"), "zsh\n");

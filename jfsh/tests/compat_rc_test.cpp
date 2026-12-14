@@ -176,8 +176,8 @@ zstyle -a ':completion:*' matcher-list m; print -r -- $#m ${(qq)m[2]}
 bindkey '^[[A'; bindkey '^r'; bindkey '\el'; bindkey '^X^E'
 print -r -- ${(V)fg[red]} ${(V)reset_color}
 print -r -- $(git_current_branch)
-print -rP -- "$(git_prompt_info)" | od -c | head -3
-(exit 1); print -rP -- $PROMPT | od -c | head -4
+print -rP -- "$(git_prompt_info)" | od -An -tx1 | tr -d ' \n'; print
+(exit 1); print -rP -- $PROMPT | od -An -tx1 | tr -d ' \n'; print
 )zsh",
     R"zsh(/h/.oh-my-zsh robbyrussell git z sudo myhost missing:git missing:z missing:sudo
 .zcompdump-myhost-5
@@ -202,14 +202,10 @@ select
 "^X^E" edit-command-line
 ^[[31m ^[[00m
 main
-0000000  033   [   0   1   ;   3   4   m   g   i   t   :   ( 033   [   3
-0000020    1   m   m   a   i   n 033   [   0   0   m      \n)zsh" "            \n"
-    R"zsh(0000035
-0000000  033   [   0   1   ;   3   1   m 342 236 234         033   [   3
-0000020    6   m   / 033   [   0   0   m     033   [   0   1   ;   3   4
-0000040    m   g   i   t   :   ( 033   [   3   1   m   m   a   i   n 033
-0000060    [   0   0   m      \n)zsh" "                                        \n"
-    R"zsh()zsh"};
+1b5b30313b33346d6769743a281b5b33316d6d61696e1b5b30306d200a
+1b5b30313b33316de29e9c20201b5b33366d2f1b5b30306d201b5b30313b33346d6769743a281b5b33316d6d)zsh"
+    R"zsh(61696e1b5b30306d200a
+)zsh"};
 
 // prezto: ~/.zpreztorc, init.zsh's pmodload, and its environment,
 // history, directory, completion and editor modules.

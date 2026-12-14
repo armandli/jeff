@@ -960,8 +960,9 @@ TEST(StartupM8Review, SpecialParametersAsZsh) {
      {}, 3},
     {{"-f", "-c", "trap 'echo err $LINENO' ZERR\n\nfalse\necho $LINENO"}, {}, "", "err 3\n4\n",
      "", {}, 0},
-    // $SHLVL is one less once the shell becomes another program.
-    {{"-f", "-c", "exec /bin/sh -c 'echo $SHLVL'"}, {}, "", "2\n", "", {}, 0},
+    // $SHLVL is one less once the shell becomes another program.  (printenv:
+    // whether sh counts itself in $SHLVL varies.)
+    {{"-f", "-c", "exec printenv SHLVL"}, {}, "", "1\n", "", {}, 0},
   });
 }
 

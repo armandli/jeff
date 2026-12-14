@@ -689,9 +689,9 @@ TEST(ModulesM10Review, CoreBuiltinsBecomeZsh) {
     {"bye 3",
      "",
      "", 3},
-    {"where echo; where -p echo",
-     "echo: shell built-in command\n/bin/echo\n/bin/echo\n/bin/echo\n"
-     "/bin/echo\n",
+    // (A PATH of its own: which directories have an echo varies.)
+    {"PATH=/bin; where echo; where -p echo",
+     "echo: shell built-in command\n/bin/echo\n/bin/echo\n",
      "", 0},
     {"ttyctl -f; echo $?; ttyctl -u; echo $?; ttyctl x; echo $?",
      "0\n0\n1\n",
@@ -926,9 +926,8 @@ TEST(ModulesM10Review, BuiltinsModulesAndLookup) {
      "sched: none\n1\n",
      "", 0},
     {"f(){ :; }; disable -f f; whence -w f; type f; which f; disable echo; "
-     "whence -w echo; whence -a echo",
-     "f: none\nf not found\nf not found\necho: command\n/bin/echo\n"
-     "/bin/echo\n",
+     "whence -w echo; PATH=/bin; whence -a echo",
+     "f: none\nf not found\nf not found\necho: command\n/bin/echo\n",
      "", 0},
     {"zmodload zsh/zutil; disable zstyle; zmodload -u zsh/zutil; zmodload "
      "zsh/zutil; whence -w zstyle",
@@ -991,19 +990,19 @@ TEST(ModulesM10Review, ParameterTablesAssignable) {
      "dd); alias -s; alias | grep -c .",
      "H=2\nd=dd\n3\n",
      "", 0},
-    {"commands=(foo /bin/echo); hash | wc -l; foo hi",
-     "       1\nhi\n",
+    {"commands=(foo /bin/echo); hash | wc -l | tr -d ' '; foo hi",
+     "1\nhi\n",
      "", 0},
     {"hash foo=/bin/ls; commands=(bar /bin/echo); hash | grep -c .; echo "
      "${commands[foo]}x",
      "2\n/bin/lsx\n",
      "", 0},
-    {"alias a=b; aliases=(); alias | wc -l; set -A aliases; alias | wc -l",
-     "       3\n       3\n",
+    {"alias a=b; aliases=(); alias | wc -l | tr -d ' '; set -A aliases; alias | wc -l | tr -d ' '",
+     "3\n3\n",
      "", 0},
-    {"alias -g a=b; galiases=(); alias -g | wc -l; alias -s a=b; "
-     "saliases=(); alias -s | wc -l",
-     "       1\n       1\n",
+    {"alias -g a=b; galiases=(); alias -g | wc -l | tr -d ' '; alias -s a=b; "
+     "saliases=(); alias -s | wc -l | tr -d ' '",
+     "1\n1\n",
      "", 0},
     {"zmodload zsh/parameter; dirstack=x; echo ${(t)dirstack} $dirstack; "
      "dirstack+=y; echo $dirstack",
@@ -1364,13 +1363,15 @@ TEST(ModulesM10Review, StatAsBinStat) {
     {"(d=$(mktemp -d) && cd $d && trap \"cd / && rm -rf $d\" EXIT && "
      "zmodload zsh/stat; : > f; chmod 644 f; zstat +mode f; zstat -s +mode "
      "f; zstat -o +mode f; zstat -rs +mode f; ln -s f l; zstat +link l; "
-     "zstat -L -s +mode l)",
-     "33188\n-rw-r--r--\n0100644\n33188 (-rw-r--r--)\nf\nlrwxr-xr-x\n",
+     "zstat -L -s +mode l | cut -c1)",
+     // (A link's permissions vary: 0777 on Linux, the umask's on macOS.)
+     "33188\n-rw-r--r--\n0100644\n33188 (-rw-r--r--)\nf\nl\n",
      "", 0},
     {"(d=$(mktemp -d) && cd $d && trap \"cd / && rm -rf $d\" EXIT && "
-     "zmodload zsh/stat; : > f; touch -t 202001020304.05 f; TZ=UTC zstat -g "
-     "+mtime f; TZ=UTC zstat -F '%Y-%m-%d' -gr +mtime f)",
-     "Thu Jan  2  8:04:05 UTC 2020\n1577952245 (2020-01-02)\n",
+     "zmodload zsh/stat; : > f; TZ=UTC touch -t 202001020304.05 f; zstat -F '%a %b %e %k:%M:%"
+     "S %Y' -g +mtime f; zstat -F '%Y-%m-%d' -gr +mtime f)",
+     // (Made in UTC; no %Z: gmtime's zone is GMT to glibc, UTC to macOS.)
+     "Thu Jan  2  3:04:05 2020\n1577934245 (2020-01-02)\n",
      "", 0},
     {"zmodload zsh/stat; zstat -l; zstat +nope /; zstat; zstat -A a -H h /; "
      "zstat /no/such; zstat -x /",

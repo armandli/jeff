@@ -10,6 +10,8 @@
 #include <sys/stat.h>
 
 #include <clocale>
+#include <cstdio>
+#include <cstring>
 
 #include <fstream>
 #include <string>
@@ -321,6 +323,17 @@ struct CollateUtf8 {
   str saved;
 };
 
+// What `cmd` writes, run by sh.
+str command_output(const char* cmd) {
+  str out;
+  if (FILE* p = ::popen(cmd, "r")) {
+    char buf[4096];
+    for (s::size_t n; (n = s::fread(buf, 1, sizeof buf, p)) > 0;) out.append(buf, n);
+    ::pclose(p);
+  }
+  return out;
+}
+
 // _pick_variant assigns through ${(P)opts[-r]::=…}; that broke rm, find,
 // env, make and the rest.
 TEST(CompsysM15Review, PickVariantCommands) {
@@ -329,10 +342,21 @@ TEST(CompsysM15Review, PickVariantCommands) {
   CRig t{"COLUMNS=80"};
   t.complete("rm -");
   EXPECT_EQ(t.screen.row(0), "> rm -");
-  EXPECT_EQ(t.screen.row(1), "-d      -- remove directories as well");
-  EXPECT_EQ(t.screen.row(2), "-f      -- ignore nonexistent files, never prompt");
-  EXPECT_EQ(t.screen.row(5), "-R  -r  -- remove directories and their contents recursively");
-  EXPECT_EQ(t.screen.row(6), "-v      -- explain what is being done");
+  // _rm's variant is the system's rm: GNU's (`gnu` in its --help, as
+  // _pick_variant looks) has long options, BSD's (macOS's) none.
+  if (command_output("rm --help 2>&1").find("gnu") != str::npos) {
+    EXPECT_EQ(t.screen.row(1), "--dir               -d      -- remove directories as well");
+    EXPECT_EQ(t.screen.row(2),
+              "--force             -f      -- ignore nonexistent files, never prompt");
+    EXPECT_EQ(t.screen.row(10),
+              "--recursive         -R  -r  -- remove directories and their contents recursive");
+    EXPECT_EQ(t.screen.row(11), "--verbose           -v      -- explain what is being done");
+  } else {
+    EXPECT_EQ(t.screen.row(1), "-d      -- remove directories as well");
+    EXPECT_EQ(t.screen.row(2), "-f      -- ignore nonexistent files, never prompt");
+    EXPECT_EQ(t.screen.row(5), "-R  -r  -- remove directories and their contents recursively");
+    EXPECT_EQ(t.screen.row(6), "-v      -- explain what is being done");
+  }
 }
 
 // _command_names' `local -A +h commands` keeps $commands special.
@@ -374,7 +398,8 @@ TEST(CompsysM15Review, ListingsQuoteMatches) {
   t.send("\x03");
   t.finish();
   t.complete("chmod ");
-  EXPECT_EQ(t.screen.row(5), "-   +   \\=");
+  // (In the C library's collation: macOS's puts - first, glibc's +.)
+  EXPECT_EQ(t.screen.row(5), s::strcoll("-", "+") < 0 ? "-   +   \\=" : "+   -   \\=");
 }
 
 // A ( in a word is the word's: glob qualifiers are completed.

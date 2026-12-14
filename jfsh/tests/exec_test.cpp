@@ -786,9 +786,10 @@ s::pair<str, int> run_jfsh(strv src) {
 // `<&-` closes stdin, `>&-` stdout, and `N>&-` fd N.
 TEST(Exec, CloseOperatorsCloseTheirOwnFd) {
   Shell sh;
-  auto r = sh.run("cat <&-; echo rc=$?");
+  // (A builtin: whether cat complains of a closed stdin varies.)
+  auto r = sh.run("print -u0 hi <&-; echo rc=$?");
   EXPECT_EQ(r.out, "rc=1\n");
-  EXPECT_NE(r.err.find("stdin"), str::npos) << r.err;
+  EXPECT_EQ(r.err, "jfsh:print:1: bad file number: 0\n");
   EXPECT_EQ(out(sh, "(exec <&-; echo still-here $?)"), "still-here 0\n");
   r = sh.run("(exec 3>&1; echo to3 >&3; exec 3>&-; echo x >&3; echo rc=$?)");
   EXPECT_EQ(r.out, "to3\nrc=1\n");
@@ -874,9 +875,10 @@ TEST(Exec, NoClobberAndItsOverrides) {
   EXPECT_EQ(r.out, "rc=1\nrc=0\nrc=1\ne\nf\ng\nh\ni\nj\nk\nl\nm\n");
   EXPECT_EQ(r.err, "jfsh:1: file exists: in\njfsh:1: no such file or directory: missing\n");
   // Also for each target of a MULTIOS group.
-  r = sh.run("(cd " + d + " && setopt noclobber; echo n >in >b2; echo rc=$?; cat in; ls b2)");
-  EXPECT_EQ(r.out, "rc=1\nj\n");
-  EXPECT_EQ(r.err, "jfsh:1: file exists: in\nls: b2: No such file or directory\n");
+  r = sh.run("(cd " + d + " && setopt noclobber; echo n >in >b2; echo rc=$?; cat in; "
+             "[[ -e b2 ]] || echo no b2)");
+  EXPECT_EQ(r.out, "rc=1\nj\nno b2\n");
+  EXPECT_EQ(r.err, "jfsh:1: file exists: in\n");
 }
 
 // The last stage of a pipeline runs in the shell, as in zsh.
@@ -917,10 +919,10 @@ TEST(Exec, RedirectionsApplyInOrder) {
   EXPECT_EQ(out(sh, "(cd " + d + " && { echo out; echo err >&2 } >a 2>&1 >b; "
                     "sort a; echo --; cat b)"),
             "err\nout\n--\nout\n");
-  auto r = sh.run("(cd " + d + " && echo r >g >/nonexist/x >h; echo rc=$?; cat g; ls h)");
-  EXPECT_EQ(r.out, "rc=1\n");
-  EXPECT_EQ(r.err, "jfsh:1: no such file or directory: /nonexist/x\n"
-                   "ls: h: No such file or directory\n");
+  auto r = sh.run("(cd " + d + " && echo r >g >/nonexist/x >h; echo rc=$?; cat g; "
+                  "[[ -e h ]] || echo no h)");
+  EXPECT_EQ(r.out, "rc=1\nno h\n");
+  EXPECT_EQ(r.err, "jfsh:1: no such file or directory: /nonexist/x\n");
   EXPECT_EQ(out(sh, "(cd " + d + " && echo rw 1<>rwf; cat rwf; { echo g; echo h >&2 } &>both; "
                     "{ echo i } &>>both; cat both)"),
             "rw\ng\nh\ni\n");

@@ -146,13 +146,21 @@ TEST(ArithExecutionM20n, ShebangInterpreterAlongThePath) {
   t.file("zq_t6", "#!  echo\tfoo\n", exe);
   t.file("zq_t7", "#!zq_dir\n", exe);
   str p = t.path.string();
+  // A #! line with no newline is the kernel's to judge, and zsh says what
+  // execve did: macOS's runs nothing (ENOEXEC), Linux's looks for the
+  // interpreter (ENOENT).
+#if defined(__APPLE__)
+  str nonl_rc = "126", nonl_err = "exec format error";
+#else
+  str nonl_rc = "127", nonl_err = "no such file or directory";
+#endif
   expect("P=" + p + "\nPATH=$P:/bin zq_t1 a b; echo $?\nPATH=/bin:$P zq_t2 a; echo $?\n"
          "PATH=$P:/bin zq_t3; echo $?\nPATH=$P zq_t5; echo $?\nPATH=$P:/bin zq_t6 q; echo $?\n"
          "PATH=$P zq_t7; echo $?\n(PATH=$P:/bin; exec zq_t2 e); echo $?\n",
-         "slashless a b\n0\nfoo  bar " + p + "/zq_t2 a\n0\n127\n126\n127\n127\nfoo  bar " + p
-             + "/zq_t2 e\n0\n",
+         "slashless a b\n0\nfoo  bar " + p + "/zq_t2 a\n0\n127\n" + nonl_rc + "\n127\n127\nfoo"
+             "  bar " + p + "/zq_t2 e\n0\n",
          "jfsh:4: " + p + "/zq_t3: bad interpreter: zq_nonesuch: no such file or directory\n"
-         "jfsh:5: " + p + "/zq_t5: bad interpreter: zq_nonl: exec format error\n"
+         "jfsh:5: " + p + "/zq_t5: bad interpreter: zq_nonl: " + nonl_err + "\n"
          "jfsh:6: " + p + "/zq_t6: bad interpreter: echo\\tfoo: no such file or directory\n"
          "jfsh:7: " + p + "/zq_t7: bad interpreter: zq_dir: no such file or directory\n");
   // An interpreter the system can't run (a script itself: ENOEXEC) is run

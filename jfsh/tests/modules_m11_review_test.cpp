@@ -2,8 +2,16 @@
 // modules and their core support, each expected value taken from zsh 5.9.
 // Uses the in-process Shell fixture; a `cd` runs in a subshell.
 
+#include <cctype>
+#include <cerrno>
+#include <clocale>
 #include <cstdio>
+#include <cstring>
+#include <langinfo.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <xlocale.h>
+#endif
 
 #include <filesystem>
 #include <fstream>
@@ -86,14 +94,31 @@ TEST(ModulesM11Review, LanginfoKeysAreReadOnlyTheWholeIsNot) {
   EXPECT_EQ(u.err, "jfsh:1: read-only variable: CODESET\n");
 }
 
+namespace {
+
+// nl_langinfo's `item` in `locale` (LC_ALL_MASK), nullopt when the system
+// hasn't the locale.
+opt<str> langinfo_in(const char* locale, nl_item item) {
+  locale_t l = ::newlocale(LC_ALL_MASK, locale, nullptr);
+  if (not l) return s::nullopt;
+  str v = ::nl_langinfo_l(item, l);
+  ::freelocale(l);
+  return v;
+}
+
+}  // namespace
+
 TEST(ModulesM11Review, LanginfoFollowsLangAndLcAll) {
+  if (not langinfo_in("en_US.UTF-8", CODESET)) GTEST_SKIP() << "no en_US.UTF-8 locale";
+  // (The C locale's codeset is the C library's name for ASCII.)
+  str ascii = *langinfo_in("C", CODESET);
   Shell sh;
   auto r = sh.run("zmodload zsh/langinfo; LANG=C; print -r -- $langinfo[CODESET]\n"
                   "LC_CTYPE=en_US.UTF-8; print -r -- $langinfo[CODESET]\n"
                   "LC_ALL=C; print -r -- $langinfo[CODESET]\n"
                   "LC_ALL=; print -r -- $langinfo[CODESET]\n"
                   "LANG=en_US.UTF-8; unset LC_CTYPE LC_ALL");
-  EXPECT_EQ(r.out, "US-ASCII\nUTF-8\nUS-ASCII\nUTF-8\n");
+  EXPECT_EQ(r.out, ascii + "\nUTF-8\n" + ascii + "\nUTF-8\n");
 }
 
 TEST(ModulesM11Review, ZleparameterTypes) {
@@ -205,7 +230,14 @@ TEST(ModulesM11Review, AttrMessagesAndArguments) {
                   "zmodload zsh/attr; touch f; zgetattr f user.nope; print $?\n"
                   "zgetattr nofile user.x; print $?; zgetattr; zsetattr f; zlistattr a b c");
   EXPECT_EQ(r.out, "1\n1\n");
-  EXPECT_EQ(r.err, "jfsh:zgetattr:1: f: attribute not found\n"
+  // (A missing attribute is ENOATTR on macOS, ENODATA on Linux.)
+#if defined(ENOATTR)
+  str missing = s::strerror(ENOATTR);
+#else
+  str missing = s::strerror(ENODATA);
+#endif
+  missing[0] = static_cast<char>(s::tolower(static_cast<unsigned char>(missing[0])));
+  EXPECT_EQ(r.err, "jfsh:zgetattr:1: f: " + missing + "\n"
                    "jfsh:zgetattr:2: nofile: no such file or directory\n"
                    "jfsh:zgetattr:2: not enough arguments\n"
                    "jfsh:zsetattr:2: not enough arguments\n"
@@ -250,8 +282,8 @@ TEST(ModulesM11Review, WatchParameters) {
 TEST(ModulesM11Review, WatchFormatEscapes) {
   Shell sh;
   // A pattern no login matches lists nothing; `all` lists each login.
-  auto r = sh.run("zmodload zsh/watch; watch=(nosuchuser%nosuchline); log | wc -l");
-  EXPECT_EQ(r.out, "       0\n");
+  auto r = sh.run("zmodload zsh/watch; watch=(nosuchuser%nosuchline); log | wc -l | tr -d ' '");
+  EXPECT_EQ(r.out, "0\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -328,6 +360,14 @@ TEST(ModulesM11Review, ZtcpMessages) {
                   "ztcp -l; ztcp -l abc; ztcp -c 0; ztcp -d x -l 1; ztcp -a 5\n"
                   "ztcp 127.0.0.1 notaport; print $?");
   EXPECT_EQ(r.out, "1\n");
+  // (Port 0 of 127.0.0.1: the kernel's errno, EADDRNOTAVAIL on macOS,
+  // ECONNREFUSED on Linux.)
+#if defined(__APPLE__)
+  str refused = s::strerror(EADDRNOTAVAIL);
+#else
+  str refused = s::strerror(ECONNREFUSED);
+#endif
+  refused[0] = static_cast<char>(s::tolower(static_cast<unsigned char>(refused[0])));
   EXPECT_EQ(r.err, "jfsh:ztcp:1: host resolution failure: nosuchhost.invalid\n"
                    "jfsh:ztcp:1: fd 99 not found in tcp table\n"
                    "jfsh:ztcp:1: -a requires an argument\n"
@@ -336,7 +376,7 @@ TEST(ModulesM11Review, ZtcpMessages) {
                    "jfsh:ztcp:2: 0 is an invalid argument to -c\n"
                    "jfsh:ztcp:2: x is an invalid argument to -d\n"
                    "jfsh:ztcp:2: fd 5 is not registered as a tcp connection\n"
-                   "jfsh:ztcp:3: connection failed: can't assign requested address\n");
+                   "jfsh:ztcp:3: connection failed: " + refused + "\n");
 }
 
 TEST(ModulesM11Review, ZtcpListenAcceptVerbose) {
@@ -344,8 +384,8 @@ TEST(ModulesM11Review, ZtcpListenAcceptVerbose) {
   auto r = sh.run("zmodload zsh/net/tcp; ztcp -l 0 2>/dev/null; print $?\n"
                   "for p in {47600..47700}; do ztcp -v -l $p 2>/dev/null && break; done "
                   "| sed -E 's/^[0-9]+ /P /; s/fd [0-9]+$/fd F/'\n"
-                  "ztcp -L | wc -l; ztcp -c; ztcp -L | wc -l");
-  EXPECT_EQ(r.out, "1\nP listener is on fd F\n       0\n       0\n");
+                  "ztcp -L | wc -l | tr -d ' '; ztcp -c; ztcp -L | wc -l | tr -d ' '");
+  EXPECT_EQ(r.out, "1\nP listener is on fd F\n0\n0\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -401,13 +441,19 @@ TEST(ModulesM11Review, CallerPrivateRefusesOtherWriters) {
 }
 
 TEST(ModulesM11Review, LanginfoNumericItemsFollowLcNumeric) {
+  auto fr_radix = langinfo_in("fr_FR.UTF-8", RADIXCHAR);
+  auto fr_sep   = langinfo_in("fr_FR.UTF-8", THOUSEP);
+  auto de_radix = langinfo_in("de_DE.UTF-8", RADIXCHAR);
+  auto de_sep   = langinfo_in("de_DE.UTF-8", THOUSEP);
+  if (not fr_radix or not de_radix) GTEST_SKIP() << "no fr_FR.UTF-8 or de_DE.UTF-8 locale";
   Shell sh;
   auto r = sh.run("zmodload zsh/langinfo; LC_NUMERIC=fr_FR.UTF-8\n"
                   "print -r -- $langinfo[RADIXCHAR]x$langinfo[THOUSEP]y; print $(( 1.5 ))\n"
                   "LC_ALL=de_DE.UTF-8; print -r -- $langinfo[RADIXCHAR]x$langinfo[THOUSEP]y\n"
                   "unset LC_ALL LC_NUMERIC");
-  // (fr_FR's separator is U+202F, a narrow no-break space.)
-  EXPECT_EQ(r.out, ",x\xE2\x80\xAFy\n1.5\n,x.y\n");
+  // (The locales' items are the C library's: fr_FR's separator is U+202F,
+  // a narrow no-break space, on macOS.)
+  EXPECT_EQ(r.out, *fr_radix + "x" + *fr_sep + "y\n1.5\n" + *de_radix + "x" + *de_sep + "y\n");
 }
 
 TEST(ModulesM11Review, TypesetElementChecksForAppend) {

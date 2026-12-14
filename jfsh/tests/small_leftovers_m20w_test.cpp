@@ -176,14 +176,17 @@ TEST(SmallLeftoversM20w, AutoCd) {
             "jfsh:1: command not found: d\nT\n[st=0]\n");
   // The builtin runs, not a function named cd; what it was found through
   // reaches only that cd, and $_ is the word typed.  With cd disabled the
-  // command `cd` is looked for.
+  // command `cd` is looked for (one of the test's own: macOS has a
+  // /usr/bin/cd, Linux none).
   EXPECT_EQ(run_binary("mkdir -p d e; cdpath=(~/d); mkdir d/x; setopt autocd\n"
                        "cd() { print fn \"$@\" }\n"
                        "d; print -r -- $PWD; x; print -r -- $PWD $_; unfunction cd\n"
                        "cd ~; cd e; print -r -- $PWD\n"
-                       "cd ~; mkdir g; disable cd; g; print -r -- $? $PWD; enable cd\n",
+                       "cd ~; mkdir g bin; print '#!/bin/sh\\necho ext cd \"$@\"' > bin/cd\n"
+                       "chmod +x bin/cd; path=(~/bin $path); disable cd; g; print -r -- $? $PWD\n"
+                       "enable cd\n",
                        true),
-            "T/d\nT/d/x x\nT/e\n0 T\n[st=0]\n");
+            "T/d\nT/d/x x\nT/e\next cd -- g\n0 T\n[st=0]\n");
 }
 
 // An error that ends the line in an interactive shell: zsh's execlist

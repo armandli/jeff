@@ -45,8 +45,9 @@ str jfsh(const vec<str>& args) {
     vec<char*> argv;
     for (auto& a : all) argv.push_back(a.data());
     argv.push_back(nullptr);
+    // (A LOGNAME, so oliver's prompt doesn't depend on the account.)
     vec<str> envs{"PATH=/usr/bin:/bin", "LC_ALL=C", "TERM=dumb", "COLUMNS=80", "HOME=/h",
-                  "PS1=%# "};
+                  "PS1=%# ", "LOGNAME=tester"};
     vec<char*> envp;
     for (auto& e : envs) envp.push_back(e.data());
     envp.push_back(nullptr);
@@ -87,8 +88,9 @@ print -r -- "== bart blue red $PS1"
 prompt nosuchtheme | head -1
 )zsh";
 
-// zsh 5.9's output (`zsh -f`, LC_ALL=C, COLUMNS=80, PS1='%# '), @F the
-// script and @M clint's $MACHTYPE/$OSTYPE/$(uname -r).
+// zsh 5.9's output (`zsh -f`, LC_ALL=C, COLUMNS=80, PS1='%# ', LOGNAME=tester),
+// @F the script, @M clint's $MACHTYPE/$OSTYPE/$(uname -r), and @- and @= adam2's
+// padding of - or \304 (as wide as user@host leaves).
 const char* const EXPECTED =
     "Currently available prompt themes:\n"
     "adam1 adam2 bart bigfade clint default elite2 elite fade fire off oliver pws redhat rest"
@@ -97,8 +99,8 @@ const char* const EXPECTED =
     "%K{blue}%n@%m%k %B%F{cyan}%(4~|...|)%3~%F{white} %# %b%f%k||%K{blue}%n@%m%k %B%F{cyan}%("
     "4~|...|)%3~%F{white} %_> %b%f%k\n"
     "== adam2 0 \n"
-    "%B%F{cyan}.%b%F{cyan}-%B%F{black}(%B%F{green}%~%B%F{black})%b%F{cyan}-------------------"
-    "-----------------------------------------%B%F{black}(%b%F{cyan}%n%B%F{cyan}@%b%F{cyan}%m"
+    "%B%F{cyan}.%b%F{cyan}-%B%F{black}(%B%F{green}%~%B%F{black})%b%F{cyan}@-%B%F{black}(%b%F{"
+    "cyan}%n%B%F{cyan}@%b%F{cyan}%m"
     "%B%F{black})%b%F{cyan}-\n"
     "%{\015%}%B%F{cyan}\\`-%b%F{cyan}-%B%F{white}%B%F{white}%(!.#.>) %b%f%k||%B%F{cyan}\\`-%b"
     "%F{cyan}-%B%F{white}%{\033[A\015%}%B%F{cyan}|%b%F{cyan}-%{\033[B%}%B%F{white}%_> %b%f%k"
@@ -150,7 +152,7 @@ const char* const EXPECTED =
     "== off 0 \n"
     "%# ||> \n"
     "== oliver 0 \n"
-    "%B%F{default}%m:%~%$((COLUMNS-12))(l.\n"
+    "%B%F{default}%n %m:%~%$((COLUMNS-12))(l.\n"
     "%{\015%}. )[%h%1(j.%%%j.)%0(?..:%?)]%# %b%f%k||\n"
     "== pws 0 \n"
     "%K{white}%F{red}%(?..(%?%))%K{black}%F{white}%B%(2L.+.)%(1j.[%j].)%F{yellow}%(t.Ding!.%D"
@@ -167,9 +169,7 @@ const char* const EXPECTED =
     "[%(2L.%L/.)5.9]%(?..%B{%v}%b)%n%(2v.%B@%b.@)%m:%B%~%b%(!.#.>) ||%(4_:... :)%3_> \n"
     "== restored |%# |||\n"
     "== adam2 8bit %B%F{cyan}\332%b%F{cyan}\304%B%F{black}(%B%F{green}%~%B%F{black})%b%F{cyan"
-    "}\304\304\304\304\304\304\304\304\304\304\304\304\304\304\304\304\304\304\304\304\304"
-    "\304\304\304\304\304\304\304\304\304\304\304\304\304\304\304\304\304\304\304\304\304\304"
-    "\304\304\304\304\304\304\304\304\304\304\304\304\304\304\304\304\304%B%F{black}(%b%F{cya"
+    "}@=%B%F{black}(%b%F{cya"
     "n}%n%B%F{cyan}@%b%F{cyan}%m%B%F{black})%b%F{cyan}\304\n"
     "%{\015%}%B%F{cyan}\300\304%b%F{cyan}\304%B%F{white}%B%F{white}%(!.#.>) %b%f%k\n"
     "prompt_bart_precmd:18: no such file or directory: \n"
@@ -186,7 +186,12 @@ TEST(PromptThemes, EveryThemeSetsZshsPrompts) {
   TempDir dir;
   auto script = dir.file("themes.zsh", SCRIPT, sf::perms::owner_read | sf::perms::owner_write);
   str machine = jfsh({"-c", "print -rn -- $MACHTYPE/$OSTYPE/$(uname -r)"});
+  // adam2 pads its first line to COLUMNS, with %n@%m on it.
+  int pad = 72 - static_cast<int>(jfsh({"-c", "print -rn -- ${(%):-%n@%m}"}).size());
+  if (pad <= 0) GTEST_SKIP() << "user@host too long for adam2's padding";
   str expected = replace_all(replace_all(EXPECTED, "@F", script.string()), "@M", machine);
+  expected = replace_all(replace_all(expected, "@-", str(static_cast<s::size_t>(pad), '-')), "@=",
+                         str(static_cast<s::size_t>(pad), '\304'));
   EXPECT_EQ(jfsh({script.string()}), expected);
 }
 
