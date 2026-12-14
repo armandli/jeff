@@ -1518,6 +1518,7 @@ struct Scan {
   // for (D).
   vec<Field> subst_marks;
   Field split_src;   // (see keep_split_marks())
+  bool  split_src_value = false;   // ... its words_from_value
   s::uint8_t mods_applied = 0;    // apply_modifiers(): MOD_* of those run
   // Unquoted parameter values are pattern text, as in a subscript flag's
   // pattern: ${a[(r)$p]}.
@@ -2143,8 +2144,10 @@ struct Scan {
       ex.held_index_error() = s::make_unique<ShellError>(s::move(e));
       return 0;
     };
+    // (An error expanding it, `${a[$((1+))]=y}`, is held too: zsh's
+    // paramsubst goes on to the assignment, which tells it again.)
     auto text = expand_scalar(expr, Mode::Arith);
-    if (not text) return s::unexpected(text.error());
+    if (not text) return failed(s::move(text.error()));
     // An index is an expression (zsh's mathevalarg): none is an error.
     if (text->empty()) return failed(subst_error("bad math expression: empty string"));
     if (s::all_of(text->begin(), text->end(), [](char c) { return c == ' ' or c == '\t'; }))
@@ -2267,9 +2270,13 @@ struct Scan {
 
   // A :s result about to be split: its marks, so that the pieces glob as
   // the whole word would (zsh's tokens survive the split).
-  [[gnu::noinline]] void keep_split_marks(const Value& v) {
+  [[gnu::noinline]] void keep_split_marks(const Value& v, bool z) {
     split_src = {};
-    if (not v.array and v.words_from_value and v.words.size() == 1 and v.words_current())
+    split_src_value = v.words_from_value;
+    // (An operand's word too: `${(s: :)${u:-a*}}` globs, but (z)
+    // untokenizes it.)
+    if (not v.array and v.words.size() == 1 and v.words_current()
+        and (v.words_from_value or not z))
       split_src = v.words[0];
   }
   [[gnu::noinline]] void split_marks_to_words(Value& v) {
@@ -2284,7 +2291,7 @@ struct Scan {
     }
     split_src = {};
     v.words = s::move(words);
-    v.words_from_value = true;
+    v.words_from_value = split_src_value;
   }
 
   // A scalar assignment's array joined (zsh's ssub); out of line, as the
@@ -2454,6 +2461,13 @@ struct Scan {
       str sep = ifs_first();
       text.clear();
       for (s::size_t k = 0; k < v.arr.size(); ++k) text += (k ? sep : str{}) + v.arr[k];
+    }
+    // A split of nothing is one empty scalar (zsh's sepsplit of ""), but
+    // for an empty array with $IFS empty (zsh's nojoin).
+    if (text.empty() and (not v.array or not v.arr.empty() or not ifs().empty())) {
+      v.make_scalar({});
+      v.no_word = false;
+      return v;
     }
     v.make_array(ifs_split(text, ifs(), opts().get(OPT_MULTIBYTE)));
     return v;
@@ -2815,7 +2829,12 @@ struct Scan {
       bool none = f.dropped
                or (f.text.empty() and (f.empty_at or (f.array_landed and not f.quoted)));
       if (not none) v.no_word = false;
-      if (f.dropped or (f.text.empty() and not f.quoted)) continue;
+      if (f.dropped or (f.text.empty() and not f.quoted)) {
+        // (An empty one an array landed in stays among `words_out`: it
+        // splits into nothing, but makes the operand a list.)
+        if (words_out and not f.dropped and f.array_landed) words.push_back(s::move(f));
+        continue;
+      }
       out.push_back(f.text);
       words.push_back(s::move(f));
     }
@@ -2989,8 +3008,9 @@ struct Scan {
     }
     if (name == "@") res.keep_separate = true;
     if (j == ref.size()) ksh_hash_value(name, v);
-    // KSH_ARRAYS: an array named without a subscript is its first element.
-    if (j == ref.size() and opts().get(OPT_KSH_ARRAYS) and v.array
+    // KSH_ARRAYS: an array named without a subscript is its first element,
+    // also with other text after the name (`a*`, `a:`).
+    if ((j == ref.size() or ref[j] != '[') and opts().get(OPT_KSH_ARRAYS) and v.array
         and name != "@" and name != "*") {
       str first = v.arr.empty() ? str{} : v.arr[0];
       v.make_scalar(s::move(first));
@@ -3557,15 +3577,23 @@ struct Scan {
       v.make_array(s::move(ws));
     }
 
+    // (Their errors are held as an index's: zsh's getarg goes on, 0.)
+    auto flag_math = [&](const str& e) -> Result<s::int64_t> {
+      if (zero_math and ex.held_index_error()) return 0;
+      auto n = arith(e);
+      if (n or not zero_math) return n;
+      ex.held_index_error() = s::make_unique<ShellError>(s::move(n.error()));
+      return 0;
+    };
     s::int64_t nth = 1;
     if (not nth_expr.empty()) {
-      auto n = arith(nth_expr);
+      auto n = flag_math(nth_expr);
       if (not n) return s::unexpected(n.error());
       nth = *n;
     }
     opt<s::int64_t> begin;
     if (not begin_expr.empty()) {
-      auto b = arith(begin_expr);
+      auto b = flag_math(begin_expr);
       if (not b) return s::unexpected(b.error());
       begin = *b;
     }
@@ -4382,9 +4410,43 @@ struct Scan {
   bool assigns_after(strv op) const noexcept {
     return op.starts_with("::=") and invalid_sub;
   }
-  // Whether `op` is one of the assignments (zero_math).
+  // ${+name…}: with an operator the value is the name's, as without the
+  // `+` (`${+b=y}` assigns and is `y`); else the 1 or 0 (zsh's chkset),
+  // which a `:` that starts no operator (a modifier, an offset) works on.
+  // Whether that is the result (`after`, what follows the name, is empty).
+  [[gnu::noinline]] static bool plus_value(strv after, Value& v) {
+    bool word_op = not after.empty()
+               and (strv("-+=?#%/").find(after[0]) != strv::npos
+                    or (after[0] == ':' and after.size() > 1
+                        and strv("-+=?:#/|*^").find(after[1]) != strv::npos));
+    if (word_op) return false;
+    bool set = v.set;
+    v = Value{};
+    v.set = true;
+    v.make_scalar(set ? "1" : "0");
+    return after.empty();
+  }
+  // A word as written, as a value; `first`: up to the first blank (IFS
+  // whitespace) after its start's.
+  Value written_value(strv word, bool first) {
+    if (first) {
+      str seps;
+      for (char c : ifs())
+        if (c == ' ' or c == '\t' or c == '\n') seps += c;
+      s::size_t b = word.find_first_not_of(seps);
+      if (b != strv::npos) word = word.substr(0, word.find_first_of(seps, b));
+    }
+    Value v;
+    v.set = true;
+    v.make_scalar(str(word));
+    return v;
+  }
+  // Whether `op` is one of the assignments, or `?`, which zsh's
+  // paramsubst also goes on to after an error fetching the value
+  // (zero_math).
   static bool assign_op(strv op) noexcept {
-    return op.starts_with('=') or op.starts_with(":=") or op.starts_with("::=");
+    return op.starts_with('=') or op.starts_with(":=") or op.starts_with("::=")
+        or op.starts_with('?') or op.starts_with(":?");
   }
   // An assignment through `[sub]` as written: its flags kept, the rest
   // expanded, as in `name[sub]=word` (zsh's assignsparam).
@@ -4399,8 +4461,7 @@ struct Scan {
   }
 
   // Whether `name` is one an assignment can take after a fetch error:
-  // not a special parameter or a positional one, nor a number, whose
-  // subscripts zsh's assignment reads otherwise; under (A) not a scalar
+  // not a special parameter or a positional one; under (A) not a scalar
   // (zero_math).
   bool assignable(strv name, bool array_assign) {
     if (name.empty() or is_special_param(name[0])
@@ -4409,7 +4470,7 @@ struct Scan {
     auto p = ctx().params.lookup(name);
     if (not p or not p->get().is_set()) return true;
     if (array_assign) return p->get().is_array();
-    return not (p->get().is_integer() or p->get().is_float());
+    return true;
   }
   // zero_math ends: whether an index's error was held, which is told.
   bool take_math_error() {
@@ -5023,6 +5084,19 @@ struct Scan {
       return {};
     }
     bool lit = not glob;
+    // A split of nothing (an empty scalar, or an array joined to one) is
+    // one empty scalar, as zsh's sepsplit of "" clears isarr: an (A)
+    // operand's empty word (`${=x}`, `$f` under SH_WORD_SPLIT).
+    // (With $IFS empty an empty array isn't joined: zsh's nojoin.)
+    if (split
+        and (v.array ? (v.arr.size() == 1 and v.arr[0].empty())
+                           or (v.arr.empty() and not ifs().empty())
+                     : v.scalar.empty())
+        and not v.words_current()) {
+      split = false;
+      v.make_scalar({});
+      v.no_word = false;
+    }
     // An array or a split value marks the fields it lands in, and so does
     // an operand's value that was no word (`${s:-$e}`).
     Landed landed{*this, v.array or split or v.no_word};
@@ -5398,10 +5472,11 @@ struct Scan {
     bool nested = false;
     bool subscripted = false;   // the first subscript is applied already
     bool fetch_told = false;    // an error fetching it, told (assigns_after)
-    // Whether an assignment operator follows the subscripts that start at
-    // t[k]: where they end is found once, and only with an `=` in `t`.
+    // Whether an assignment operator (or `?`) follows the subscripts that
+    // start at t[k]: where they end is found once, and only with an `=`
+    // or `?` in `t`.
     s::size_t ops_at = strv::npos;
-    bool maybe_assign = t.find('=') != strv::npos;
+    bool maybe_assign = t.find('=') != strv::npos or t.find('?') != strv::npos;
     auto assigns_next = [&](s::size_t k) {
       if (not maybe_assign) return false;
       if (ops_at == strv::npos) ops_at = subscripts_end(t, k);
@@ -5510,7 +5585,7 @@ struct Scan {
       invalid_sub = false;
       ZeroMathScope zero_scope{*this};
       zero_math = i < t.size() and t[i] == '[' and rebuilt.empty() and not fl.indirect
-                  and not fl.type and not plus and not length and assigns_next(i)
+                  and not fl.type and assigns_next(i)
                   and assignable(name, fl.array_assign);
       if (fl.indirect) {
         ParamFlags as_name;
@@ -5604,7 +5679,7 @@ struct Scan {
       // (`${a[2][1+]:=y}` goes on to the assignment, whose name then has
       // two), but not on an array for `=`: zsh's [0] there is set.
       bool assigned = not fl.indirect and not fl.type and not nested and not unnamed
-                      and not plus and not length and assigns_next(i)
+                      and assigns_next(i)
                       and assignable(name, fl.array_assign);
       ZeroMathScope zero_scope{*this};
       zero_math = assigned and not (i != subscripts and v.array and t[ops_at] == '=');
@@ -5641,7 +5716,7 @@ struct Scan {
       invalid_sub = false;
       ZeroMathScope zero_scope{*this};
       // (indirect() turns it off for a name no assignment takes.)
-      zero_math = not plus and not length and assign_op(t.substr(i));
+      zero_math = assign_op(t.substr(i));
       auto r = indirect(ref, fl, name, res);
       if (r and take_math_error()) fetch_told = true;
       if (not r and (name.empty() or not assigns_after(t.substr(i))))
@@ -5657,11 +5732,8 @@ struct Scan {
     }
     if (fl.at) res.keep_separate = true;
 
-    if (plus) {
-      Value out;
-      out.set = true;
-      out.make_scalar(v.set ? "1" : "0");
-      res.v = s::move(out);
+    if (plus and plus_value(t.substr(i), v)) {
+      res.v = s::move(v);
       return res;
     }
 
@@ -5716,6 +5788,10 @@ struct Scan {
       bool empty_test = colon ? null : not v.set;
       // Any other operation rebuilds the text (a nested value's tokens go).
       if (o != '-' and o != '+') v.drop_tokens();
+      // A pattern's removal or substitution leaves none active at all: an
+      // operand's words (`${${u:-a*}#x}`) are its text (zsh's are
+      // untokenized).
+      if (o == '#' or o == '%' or o == '/') v.words.clear();
       if (o == '-' or o == '=' or o == '?' or o == '+') {
         auto with_word = [&]() __attribute__((noinline)) -> Result<void> {
             strv word = rest.substr(1);
@@ -5794,11 +5870,27 @@ struct Scan {
                     // quotes the operand as written, dq_split_operand).
                     bool split_words = eq_split and fl.array_assign;
                     vec<Field> quoted;
-                    auto w = operand(word, dq, split_words, true,
-                                     will_split and not fl.array_assign,
-                                     split_words and not dq ? &quoted : nullptr);
+                    // After an error fetching the value it is the word as
+                    // written: zsh's multsub does nothing under errflag
+                    // (to be split, its first piece, cut off at the first
+                    // blank as multsub left it).
+                    auto w = fetch_told ? Result<Value>(written_value(word, split_words))
+                                        : operand(word, dq, split_words, true,
+                                                  will_split and not fl.array_assign,
+                                                  split_words and not dq ? &quoted : nullptr);
                     if (not w) return s::unexpected(w.error());
-                    if (split_words and not dq) w->make_array(unquoted_split(quoted, ifs()));
+                    if (split_words and not dq and not fetch_told) {
+                      w->make_array(unquoted_split(quoted, ifs()));
+                      // No words from one field that no array or split
+                      // landed in is one empty word (zsh's multsub: one
+                      // node, no LF_ARRAY): `${(A)=d::=}`, `${(A)=d::=$s}`.
+                      if (w->arr.empty() and quoted.size() <= 1 and not w->no_word
+                          and s::none_of(quoted.begin(), quoted.end(),
+                                         [](const Field& f) { return f.array_landed; })) {
+                        w->make_scalar({});
+                        w->no_word = false;
+                      }
+                    }
                     // (Those words are the result: zsh's spbreak = 0.)
                     if (split_words) eq_split = false;
                     // Under NO_EXEC nothing is assigned (zsh's assignsparam).
@@ -5900,6 +5992,9 @@ struct Scan {
                   // quote removal (`${x:?'boom'}` says `x: 'boom'`).
                   str msg = word.empty() ? str("parameter not set") : nice_text(word);
                   ctx().hard_error = true;
+                  // (After an error fetching the value, unsaid: zsh's
+                  // errflag silences its zerr, not the exit.)
+                  if (fetch_told) msg.clear();
                   // A shell that isn't interactive exits at once, as zsh's
                   // does: `always` blocks don't run.
                   if (not opts().interactive()) {
@@ -5909,8 +6004,10 @@ struct Scan {
                     // EXIT trap doesn't run.
                     if (ctx().func_depth > 0) ex.exec().drop_exit_trap();
                   }
+                  if (fetch_told) return s::unexpected(ShellError{ErrorKind::ExecError, {}});
                   return s::unexpected(subst_error(label + ": " + msg));
                 }
+                if (fetch_told) return s::unexpected(ShellError{ErrorKind::ExecError, {}});
             }
             join_dq();
           return {};
@@ -6422,7 +6519,7 @@ struct Scan {
                            or (fl.reeval and not (subject_nested and v.array)));
     if (fl.split_words
         or ((fl.split or dq_eq_split or early_eq_split) and not single and not tok_nosplit)) {
-      keep_split_marks(v);
+      keep_split_marks(v, fl.split_words);
       // An array is joined first, for ${=x} even with (@) (zsh splits the
       // words joined with $IFS's first character); (s) with (@) splits
       // each element.
@@ -6523,6 +6620,7 @@ struct Scan {
           b = e + fl.split_sep.size();
         }
       }
+      s::size_t made = out.size();   // the pieces, empty ones too
       // (With a `[key]=value` pair in an array value the top level's stay:
       // zsh's prefork removes them, but not then.)
       if (not dq and not early_eq_split and not (ex.keep_empty() and (top or reeval_top))) {
@@ -6536,12 +6634,23 @@ struct Scan {
       }
       // So does (q) of an early split that made no words (zsh quotes the
       // empty value it split; with $IFS empty nothing was joined).
-      if ((dq or (early_eq_split and fl.quote and not nojoin)) and out.empty()) out.emplace_back();
+      // A split of nothing (one piece or none: an empty scalar, or an
+      // array joined to one) that left no word, or a (z) that made none,
+      // is one empty scalar (zsh's sepsplit of "", bufferwords of no
+      // words): one empty word for an (A) operand, `x${^${(s:,:)e}}` is
+      // `x`.
+      bool none_made = out.empty() and (made <= 1 or fl.split_words) and not early_eq_split
+                   and not nojoin;
+      if ((dq or (early_eq_split and fl.quote and not nojoin)) and out.empty() and not none_made)
+        out.emplace_back();
       if (early_eq_split and out.empty() and not fl.quote and not (of_array and nojoin)) {
         // Nothing to sort or pad: the empty value (an array joined) stays,
         // to split as late as before (nested, an outer ${…} still sees
         // its empty word).
         v.make_scalar({});
+      } else if (none_made) {
+        v.make_scalar({});
+        eq_split = false;
       } else {
         split_made = fl.split or fl.split_words ? 's' : '=';
         split_count = out.size();
@@ -6966,6 +7075,9 @@ struct Scan {
     }
     // (e), (V), (Q) and (%) rebuild it too.
     if (fl.reeval or fl.visible or fl.unquote or fl.prompt) v.drop_tokens();
+    // (e), (Q), (%), (g) and (z) untokenize an operand's words too:
+    // `${(Q)u:-a*}` and `${(e)u:-a*}` are `a*`.
+    if (fl.untokenizes() and not v.words_from_value) v.words.clear();
     // With $IFS set and empty, (@) still joins an array that is to be
     // split (it is only nojoin's ${=x} that keeps the elements apart).
     if (eq_split and fl.at and not dq and not rc_expand and v.array and ifs().empty())
@@ -8211,19 +8323,112 @@ static Result<vec<Field>> scan_word(Expander& ex, const str& written, bool assig
 
 // Whether word `w` may glob or do `~` or `=`: a pattern character
 // outside quotes and substitutions (a `$a[1]`'s or a `${…}`'s brackets
-// are none), `${~…}`, or with GLOB_SUBST any substitution.
-static bool may_glob(const str& w, bool glob_subst) noexcept {
-  if (w.find_first_of(glob_subst ? "*?[<(~=#^$`" : "*?[<(~=#^") == str::npos) return false;
-  // Past the bracket or parenthesis that opens at w[k], to its pair.
-  auto skip = [&](s::size_t k) {
-    char open = w[k], close = open == '{' ? '}' : open == '(' ? ')' : ']';
-    for (int depth = 0; k < w.size(); ++k) {
-      if (w[k] == '\\') ++k;
-      else if (w[k] == open) ++depth;
-      else if (w[k] == close and --depth == 0) return k + 1;
+// are none, but for KSH_ARRAYS' `$a[1]`), a `${…}` that may
+// (brace_may_glob), or with GLOB_SUBST any substitution.  When unsure it
+// says yes: words_into then only takes its slower way.
+static bool may_glob(strv w, bool glob_subst, bool ksh_arrays) noexcept;
+
+// The pair of the bracket, brace or parenthesis that opens at w[k]:
+// escapes and quotes skipped (a subscript's quotes are characters), npos
+// when it is never closed.  (find_close's reading, cheaper: no `$(…)`
+// parsed.)
+static s::size_t skip_close(strv w, s::size_t k) noexcept {
+  char open = w[k], close = open == '{' ? '}' : open == '(' ? ')' : ']';
+  for (int depth = 0; k < w.size(); ++k) {
+    char c = w[k];
+    if (c == '\\') {
+      ++k;
+    } else if (c == '"' and open != '[') {
+      k = dquote_end(w, k);
+      if (k == strv::npos) return k;
+    } else if (c == '\'' and open != '[') {
+      k = w.find('\'', k + 1);
+      if (k == strv::npos) return k;
+    } else if (c == open) {
+      ++depth;
+    } else if (c == close and --depth == 0) {
+      return k;
     }
-    return k;
-  };
+  }
+  return strv::npos;
+}
+
+// What brace_may_glob read of a `${…}`: the index of its `}` (npos when
+// it is never closed), and whether it may glob.
+struct BraceGlob {
+  s::size_t close = strv::npos;
+  bool      glob  = false;
+};
+
+// Reads the `${…}` whose text starts at w[k], just past its `${`.  It may
+// glob with a `~` before its name (`${~p}`, `${^~p}`, `${(j: :)~p}`), an
+// operand of `-`, `+`, `=` or `?` that may (`${u:-a*}`), modifiers whose
+// text may (a `:s` replacement's, `${x:s/1/a*/}`), or a nested one that
+// may (`${${u:-a*}}`).  A name and its subscripts are read once.
+static BraceGlob brace_may_glob(strv w, s::size_t k, bool ksh_arrays) noexcept {
+  BraceGlob r;
+  s::size_t open = k - 1, n = w.size();
+  if (k < n and w[k] == '(') {
+    k = skip_close(w, k);
+    if (k == strv::npos) return r;
+    ++k;
+  }
+  for (; k < n and strv("^=~#+").find(w[k]) != strv::npos; ++k)
+    if (w[k] == '~') r.glob = true;
+  if (k + 1 < n and w[k] == '$' and w[k + 1] == '{') {
+    BraceGlob inner = brace_may_glob(w, k + 2, ksh_arrays);
+    if (inner.close == strv::npos) return r;
+    r.glob = r.glob or inner.glob;
+    k = inner.close + 1;
+  } else if (k + 1 < n and w[k] == '$' and w[k + 1] == '(') {
+    k = skip_close(w, k + 1);
+    if (k == strv::npos) return r;
+    ++k;
+  } else if (k < n and (s::isalnum(static_cast<unsigned char>(w[k])) or w[k] == '_')) {
+    while (k < n and (s::isalnum(static_cast<unsigned char>(w[k])) or w[k] == '_')) ++k;
+  } else if (k < n and w[k] != '}') {
+    ++k;   // a special parameter's character
+  }
+  while (k < n and w[k] == '[') {
+    k = skip_close(w, k);
+    if (k == strv::npos) return r;
+    ++k;
+  }
+  if (k < n and w[k] == '}') {
+    r.close = k;
+    return r;
+  }
+  // An operator or modifiers: they run to the `}` (the braces read again).
+  s::size_t e = skip_close(w, open);
+  if (e == strv::npos) return r;
+  r.close = e;
+  bool colon = k < e and w[k] == ':';
+  if (colon) ++k;
+  if (colon and k < e and (s::isalpha(static_cast<unsigned char>(w[k])) or w[k] == '&')) {
+    if (may_glob(w.substr(k, e - k), false, ksh_arrays)) r.glob = true;
+    return r;
+  }
+  if (k < e and w[k] == ':') ++k;   // `::=`
+  if (k < e and strv("-+=?").find(w[k]) != strv::npos
+      and may_glob(w.substr(k + 1, e - k - 1), false, ksh_arrays))
+    r.glob = true;
+  return r;
+}
+
+static bool may_glob(strv w, bool glob_subst, bool ksh_arrays) noexcept {
+  // (A table, not find_first_of: words_into asks this of most words.)
+  static constexpr auto active = [] {
+    s::array<bool, 256> t{};
+    for (char c : strv("*?[<(~=#^")) t[static_cast<unsigned char>(c)] = true;
+    return t;
+  }();
+  bool any = false;
+  for (char c : w)
+    if (active[static_cast<unsigned char>(c)] or (glob_subst and (c == '$' or c == '`'))) {
+      any = true;
+      break;
+    }
+  if (not any) return false;
   for (s::size_t k = 0; k < w.size();) {
     char c = w[k];
     switch (c) {
@@ -8231,27 +8436,62 @@ static bool may_glob(const str& w, bool glob_subst) noexcept {
         k += 2;
         continue;
 
-      break; case '\'': case '"':
-        if (c == '"' and glob_subst) return true;
+      break; case '\'':
         k = w.find(c, k + 1);
-        if (k == str::npos) return false;
+        if (k == strv::npos) return false;
+        ++k;
+        continue;
+
+      break; case '"':
+        if (glob_subst) return true;
+        k = dquote_end(w, k);
+        if (k == strv::npos) return false;
         ++k;
         continue;
 
       break; case '$': {
         if (glob_subst) return true;
         char n = k + 1 < w.size() ? w[k + 1] : '\0';
-        if (n == '{' and k + 2 < w.size() and w[k + 2] == '~') return true;
-        if (n == '{' or n == '(' or n == '[') {
-          k = skip(k + 1);
+        if (n == '\'') {   // $'…', where `\'` doesn't end it
+          for (k += 2; k < w.size() and w[k] != '\''; ++k)
+            if (w[k] == '\\') ++k;
+          ++k;
+          continue;
+        }
+        if (n == '{') {
+          BraceGlob b = brace_may_glob(w, k + 2, ksh_arrays);
+          if (b.close == strv::npos or b.glob) return true;
+          k = b.close + 1;
+          continue;
+        }
+        if (n == '(' or n == '[') {
+          s::size_t e = skip_close(w, k + 1);
+          if (e == strv::npos) return true;
+          k = e + 1;
           continue;
         }
         ++k;
         while (k < w.size() and (s::isalnum(static_cast<unsigned char>(w[k])) or w[k] == '_'))
           ++k;
-        if (k < w.size() and w[k] == '[') k = skip(k);
+        if (k < w.size() and w[k] == '[' and not ksh_arrays) {
+          // (A subscript's quotes are characters to its end: its brackets
+          // counted, escapes skipped.)
+          for (int depth = 0; k < w.size(); ++k) {
+            if (w[k] == '\\') ++k;
+            else if (w[k] == '[') ++depth;
+            else if (w[k] == ']' and --depth == 0) break;
+          }
+          if (k >= w.size()) return true;
+          ++k;
+        }
         continue;
       }
+
+      break; case '`':
+        for (++k; k < w.size() and w[k] != '`'; ++k)
+          if (w[k] == '\\') ++k;
+        ++k;
+        continue;
 
       break; case '*': case '?': case '[': case '<': case '(': case '=': case '#': case '^':
       case '~':
@@ -8266,13 +8506,21 @@ static bool may_glob(const str& w, bool glob_subst) noexcept {
 }
 
 // Whether words_into must substitute every word before the others' `~`,
-// `=` and globbing: a word before the last one that substitutes may glob
-// or do `~` or `=`.
-static bool scan_ahead(s::span<const str> words, bool glob_subst) noexcept {
+// `=` and globbing: a word before the last one that substitutes, or that
+// may do `~` or `=` (whose errors come before any globbing), may glob or
+// do `~` or `=`.
+// (`anywhere`: an assignment's or MAGIC_EQUAL_SUBST's, whose `~` and `=`
+// need not start the word.)
+static bool scan_ahead(s::span<const str> words, bool glob_subst, bool ksh_arrays,
+                       bool anywhere) noexcept {
+  auto files = [&](const str& w) {
+    return w.find_first_of("$`(") != str::npos or w.starts_with('~') or w.starts_with('=')
+        or (anywhere and w.find_first_of("~=") != str::npos);
+  };
   s::size_t last = words.size();
-  while (last > 0 and words[last - 1].find_first_of("$`(") == str::npos) --last;
+  while (last > 0 and not files(words[last - 1])) --last;
   for (s::size_t k = 0; k + 1 < last; ++k)
-    if (may_glob(words[k], glob_subst)) return true;
+    if (may_glob(words[k], glob_subst, ksh_arrays)) return true;
   return false;
 }
 
@@ -8300,82 +8548,93 @@ Result<void> Expander::words_into(s::span<const str> words, vec<str>& out, bool 
   // come first (zsh's prefork does them all before globlist); their own
   // globs are not tried then.
   uptr<ShellError> glob_error;
-  // One word's fields: its braces, `~`, `=` and globbing.
-  auto finish = [&](vec<Field>& word_fields) -> Result<void> {
+  // One word's fields after its braces.
+  auto braces = [&](vec<Field>& word_fields) {
     vec<Field> fields;
     for (auto& f : word_fields) {
       if (f.dropped) continue;
       if (opts.get(OPT_IGNOREBRACES)) fields.push_back(s::move(f));
       else brace_expand(s::move(f), opts.get(OPT_BRACECCL), opts.multibyte(), fields);
     }
-    bool kept_token = false;
-    for (auto& f : fields) {
-      if (f.text.empty()) {
-        if ((f.quoted and not f.empty_at) or mKeepEmpty) out.emplace_back();
-        continue;
+    word_fields = s::move(fields);
+  };
+  // A field's `~` and `=`, in place (an `=cmd`'s path is all literal, so
+  // not globbed).
+  auto files = [&](Field& f) -> Result<void> {
+    // After a failed autoload the word is left as it is: zsh's prefork
+    // does no ~, = or glob expansion under errflag.
+    if (f.text.empty() or mCtx.lookup_failing()) return {};
+    bool magic = mTypesetWords.value_or(opts.get(OPT_MAGICEQUALSUBST));
+    if (sh_file) {
+      // done before the parameters
+    } else if (assign or magic) {
+      // An array assignment's elements (never MAGIC_EQUAL_SUBST's): zsh's
+      // filesub with PREFORK_ASSIGN, `~` and `=cmd` also after each `:`;
+      // a command word under MAGIC_EQUAL_SUBST: PREFORK_TYPESET, after
+      // its first `=` instead (and its start ends at a `:`).
+      auto r = file_expand(f, true, *this, mCtx, not assign);
+      if (not r) return s::unexpected(r.error());
+      f = s::move(*r);
+    } else if (f.text[0] == '~') {
+      if (auto r = tilde_expand(f, mCtx); not r) return s::unexpected(r.error());
+    } else if (f.text[0] == '=') {
+      auto eq = equals_expand(f, *this, mCtx);
+      if (not eq) return s::unexpected(eq.error());
+      if (*eq) {
+        f = s::move(**eq);
+        f.lit.assign(f.text.size(), true);
       }
-      // After a failed autoload the word is left as it is: zsh's prefork
-      // does no ~, = or glob expansion under errflag.
-      if (mCtx.lookup_failing()) {
-        out.push_back(s::move(f.text));
-        continue;
-      }
-      bool magic = mTypesetWords.value_or(opts.get(OPT_MAGICEQUALSUBST));
-      if (sh_file) {
-        // done before the parameters
-      } else if (assign or magic) {
-        // An array assignment's elements (never MAGIC_EQUAL_SUBST's): zsh's
-        // filesub with PREFORK_ASSIGN, `~` and `=cmd` also after each `:`;
-        // a command word under MAGIC_EQUAL_SUBST: PREFORK_TYPESET, after
-        // its first `=` instead (and its start ends at a `:`).
-        auto r = file_expand(f, true, *this, mCtx, not assign);
-        if (not r) return s::unexpected(r.error());
-        f = s::move(*r);
-      } else if (f.text[0] == '~') {
-        if (auto r = tilde_expand(f, mCtx); not r) return s::unexpected(r.error());
-      } else if (f.text[0] == '=') {
-        auto eq = equals_expand(f, *this, mCtx);
-        if (not eq) return s::unexpected(eq.error());
-        if (*eq) {
-          out.push_back(s::move((*eq)->text));
-          continue;
-        }
-      }
-      if (tokens and not kept_token) {
-        for (s::size_t k = 0; k < f.text.size() and not kept_token; ++k)
-          kept_token = f.text[k] == '-' and f.unlit(k);
-        kept_token = kept_token or f.has_unlit_glob();
-      }
-      if (glob_error) continue;
-      // For `rm` every glob waits for rm_star_ask (zsh globs after the
-      // query); a `*` or `dir/*` is asked about.
-      if (mRmStar and f.has_unlit_glob()) {
-        bool star = f.text.ends_with('*') and f.unlit(f.text.size() - 1)
-                and (f.text.size() == 1 or f.text[f.text.size() - 2] == '/');
-        str dir = f.text.size() == 2 ? str("/")
-                : f.text.size() > 2 ? f.text.substr(0, f.text.size() - 2) : str{};
-        mRmStars.push_back({out.size(), f.as_pattern(), f.text, s::move(dir), star});
-        continue;
-      }
-      // (Under NO_EXEC nothing is globbed: zsh's globlist.)
-      if (opts.get(OPT_GLOB) and opts.get(OPT_EXEC) and f.has_unlit_glob()) {
-        auto gp = GlobPattern::compile(f.as_pattern());
-        gp.text = f.text;
-        auto matches = glob_expand(gp, opts, &glob_hooks());
-        if (not matches) {
-          glob_error = s::make_unique<ShellError>(s::move(matches.error()));
-          continue;
-        }
-        if (matches->empty()) mGlobRemoved = true;
-        for (auto& m : *matches) out.push_back(s::move(m));
-        continue;
-      }
-      out.push_back(s::move(f.text));
     }
-    if (tokens) tokens->resize(out.size(), kept_token);
+    // (A `~` with no $HOME is still a word, empty.)
+    if (f.text.empty()) f.quoted = true;
     return {};
   };
-  if (scan_ahead(words, opts.get(OPT_GLOBSUBST))) {
+  // Then its globbing, into `out`; `kept_token` for the word's `tokens`.
+  auto emit = [&](Field& f, bool& kept_token) {
+    if (f.text.empty()) {
+      if ((f.quoted and not f.empty_at) or mKeepEmpty) out.emplace_back();
+      return;
+    }
+    if (mCtx.lookup_failing()) {
+      out.push_back(s::move(f.text));
+      return;
+    }
+    if (tokens and not kept_token) {
+      for (s::size_t k = 0; k < f.text.size() and not kept_token; ++k)
+        kept_token = f.text[k] == '-' and f.unlit(k);
+      kept_token = kept_token or f.has_unlit_glob();
+    }
+    if (glob_error) return;
+    // For `rm` every glob waits for rm_star_ask (zsh globs after the
+    // query); a `*` or `dir/*` is asked about.
+    if (mRmStar and f.has_unlit_glob()) {
+      bool star = f.text.ends_with('*') and f.unlit(f.text.size() - 1)
+              and (f.text.size() == 1 or f.text[f.text.size() - 2] == '/');
+      str dir = f.text.size() == 2 ? str("/")
+              : f.text.size() > 2 ? f.text.substr(0, f.text.size() - 2) : str{};
+      mRmStars.push_back({out.size(), f.as_pattern(), f.text, s::move(dir), star});
+      return;
+    }
+    // (Under NO_EXEC nothing is globbed: zsh's globlist.)
+    if (opts.get(OPT_GLOB) and opts.get(OPT_EXEC) and f.has_unlit_glob()) {
+      auto gp = GlobPattern::compile(f.as_pattern());
+      gp.text = f.text;
+      auto matches = glob_expand(gp, opts, &glob_hooks());
+      if (not matches) {
+        glob_error = s::make_unique<ShellError>(s::move(matches.error()));
+        return;
+      }
+      if (matches->empty()) mGlobRemoved = true;
+      for (auto& m : *matches) out.push_back(s::move(m));
+      return;
+    }
+    out.push_back(s::move(f.text));
+  };
+  if (scan_ahead(words, opts.get(OPT_GLOBSUBST), opts.get(OPT_KSH_ARRAYS),
+                 assign or magic_words)) {
+    // Every word's substitutions, then every word's braces, `~` and `=` (a
+    // glob qualifier's command doesn't run when a later one fails), then
+    // the globbing.
     vec<vec<Field>> scanned;
     scanned.reserve(words.size());
     for (const auto& written : words) {
@@ -8383,8 +8642,16 @@ Result<void> Expander::words_into(s::span<const str> words, vec<str>& out, bool 
       if (not r) return s::unexpected(r.error());
       scanned.push_back(s::move(*r));
     }
-    for (auto& word_fields : scanned)
-      if (auto r = finish(word_fields); not r) return r;
+    for (auto& word_fields : scanned) {
+      braces(word_fields);
+      for (auto& f : word_fields)
+        if (auto r = files(f); not r) return r;
+    }
+    for (auto& word_fields : scanned) {
+      bool kept_token = false;
+      for (auto& f : word_fields) emit(f, kept_token);
+      if (tokens) tokens->resize(out.size(), kept_token);
+    }
   } else {
     for (const auto& written : words) {
       str w = written;
@@ -8398,7 +8665,13 @@ Result<void> Expander::words_into(s::span<const str> words, vec<str>& out, bool 
       scan.in_assign = assign;
       scan.ksh_assign = not assign and opts.get(OPT_KSH_TYPESET) and magic_words;
       if (auto r = scan.scan(w); not r) return s::unexpected(r.error());
-      if (auto r = finish(scan.fields); not r) return r;
+      braces(scan.fields);
+      bool kept_token = false;
+      for (auto& f : scan.fields) {
+        if (auto r = files(f); not r) return r;
+        emit(f, kept_token);
+      }
+      if (tokens) tokens->resize(out.size(), kept_token);
     }
   }
   if (glob_error) {
