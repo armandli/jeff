@@ -250,6 +250,17 @@ vec<s::pair<int, TrapAction>> SignalTable::pop_frame(bool in_trap, opt<Trap>& ex
   return changed;
 }
 
+void SignalTable::drop_exit_traps() noexcept {
+  mTraps[static_cast<s::size_t>(SIGEXIT)] = Trap{};
+  mExitPosix = false;
+  for (auto& frame : mFrames)
+    for (auto& saved : frame.saved)
+      if (saved.sig == SIGEXIT) {
+        saved.trap  = Trap{};
+        saved.posix = false;
+      }
+}
+
 void SignalTable::reset_for_child(ChildKind kind, bool keep_ignored) {
   for (int sig = 0; sig < TRAP_TABLE_SIZE; ++sig) {
     auto& t = mTraps[static_cast<s::size_t>(sig)];

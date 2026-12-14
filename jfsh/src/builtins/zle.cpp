@@ -363,12 +363,14 @@ void install_zle_hooks(Executor& ex) {
     bool nullglob = ctx.opts.get(OPT_NULLGLOB);
     ctx.opts.set(OPT_NULLGLOB);
     bool hard = s::exchange(ctx.hard_error, false);
+    bool hard_only = s::exchange(ctx.hard_only, false);
     Expander expander{ex, ctx};
     auto r = expander.words(vec<str>{word});
     ctx.opts.assign(OPT_NULLGLOB, nullglob);
     bool failed = not r or ctx.aborting;
     ctx.aborting = ctx.abort_line = false;
     ctx.hard_error = hard;
+    ctx.hard_only  = hard_only;
     set_warn_silent(silent);
     if (failed) return s::nullopt;
     return s::move(*r);
@@ -498,6 +500,7 @@ void install_zle_hooks(Executor& ex) {
     ctx.abort_line = false;
     // A ${x?} from before (at the prompt) isn't this function's.
     bool hard_before = s::exchange(ctx.hard_error, false);
+    bool hard_only_before = s::exchange(ctx.hard_only, false);
     ++*depth;
     int rc = call_shell_function(ctx, fn, {});
     if (Editor* ed = ctx.zle->active) ed->resume_raw_mode();
@@ -513,7 +516,10 @@ void install_zle_hooks(Executor& ex) {
       ctx.aborting = ctx.abort_line = false;
       ctx.end_trap_abort();
     }
-    if (not ctx.hard_error) ctx.hard_error = hard_before;
+    if (not ctx.hard_error) {
+      ctx.hard_error = hard_before;
+      ctx.hard_only  = hard_only_before;
+    }
     unbind_completion_params(ctx);
     ctx.params.pop_scope();
     return rc;

@@ -317,24 +317,62 @@ int main(int argc, char* argv[]) {
   // its logout files, then the EXIT trap and the zshexit hook run (neither
   // the logout files nor the hook after a trap's `exit` at the prompt).  $? in
   // the logout files is still the last command's; an `exit` there sets the
-  // shell's status.
-  auto finish = [&](int rc, bool ran_off = false, bool error_fails = false) {
+  // shell's status.  Leaving by zsh's realexit (ERR_EXIT, -t, a failed
+  // `exec`) none of them runs but the EXIT trap, which ran already.
+  // (zexit inside a function runs this part there, before the function's
+  // EXIT trap.)
+  bool prelude_ran = false;
+  auto prelude = [&] {
+    if (s::exchange(prelude_ran, true)) return;
     ctx.loop.shell_exiting = true;
+    bool real = ctx.loop.real_exit;
+    if (not real) write_history();
+    save_history = false;
+    if (not ctx.loop.exit_in_editor and not real) {
+      if (ctx.loop.logout_status >= 0) ctx.last_exit = ctx.loop.logout_status;
+      jfsh::run_logout_files(executor, startup);
+    }
+  };
+  ctx.loop.zexit_prelude = prelude;
+  auto finish = [&](int rc, bool ran_off = false, bool error_fails = false) {
     if (ctx.exiting) rc = ctx.exit_val;
-    write_history();
-    save_history  = false;
-    ctx.exit_val  = rc;
-    if (not ctx.loop.exit_in_editor) jfsh::run_logout_files(executor, startup);
+    ctx.exit_val = rc;
+    prelude();
     rc = ctx.exit_val;
     ctx.last_exit = rc;
     int status = rc;
+    bool fn_trap = jfsh::Signals.traps().get(jfsh::SIGEXIT).action == jfsh::TrapAction::Function;
+    // (zsh's shell_exiting is still 0 then: a subshell the trap forks
+    // leaves by zexit, with zshexit.)
+    if (ran_off) ctx.loop.shell_exiting = false;
     rc = executor.run_exit_trap(rc, ran_off, error_fails);
+    ctx.loop.shell_exiting = true;
+    // A -c string that ran off its end runs its EXIT trap before zexit
+    // (zsh's execstring): an `exit`, a top-level `return` or `${x?}` there
+    // is zsh's zexit for real, and zshexit sees its status; one in a
+    // TRAPEXIT function waits for it (exit_pending) and leaves by realexit.
+    if (ran_off and ctx.hard_error) {
+      status = 1;
+      ctx.hard_error = false;
+    } else if (ran_off and ctx.signal_exit) {
+      status = ctx.exit_val;   // a hangup there: zexit, zshexit sees 1
+    } else if (ran_off and ctx.exiting) {
+      if (fn_trap) ctx.loop.zshexit_off = true;
+      else         status = ctx.exit_val;
+    }
     ctx.exiting = false;
+    // An error in the trap doesn't stop zshexit, which sees $? 1 (zsh's
+    // dotrapargs); `${x?}` there does (ERRFLAG_HARD outlives dotrap).
+    if (executor.exit_trap_erred()) status = 1;
+    if (ctx.aborting and not ctx.hard_error) {
+      ctx.aborting = false;
+      ctx.end_trap_abort();
+    }
     // zshexit sees the exit status, not the EXIT trap's (dotrap puts
-    // lastval back); after -t ended a script, zsh leaves without it
-    // (realexit).
-    if (not ctx.loop.skip_zshexit and not ctx.loop.exit_in_editor) {
-      ctx.last_exit = status;
+    // lastval back); leaving by realexit (or ERR_EXIT in the trap), zsh
+    // runs none.
+    if (not ctx.loop.real_exit and not ctx.loop.exit_in_editor and not ctx.loop.zshexit_off) {
+      ctx.last_exit = ctx.loop.zshexit_status >= 0 ? ctx.loop.zshexit_status : status;
       jfsh::run_hook(executor, "zshexit");
       if (ctx.exiting) rc = ctx.exit_val;   // an `exit` in it (zsh's exit_val)
     }
@@ -433,7 +471,7 @@ int main(int argc, char* argv[]) {
         ed.forget_display();
         printed = true;
         ctx.aborting = ctx.abort_line = ctx.interrupt = ctx.intr_echoed = ctx.lookup_error = false;
-        ctx.hard_error = false;
+        ctx.hard_error = ctx.hard_only = false;
         ctx.end_trap_abort();
       }
       if (opts.monitor() and opts.get(jfsh::OPT_NOTIFY) and ctx.jobs.has_changes()) {
@@ -444,7 +482,9 @@ int main(int argc, char* argv[]) {
       printed = printed or reported;
       s::fflush(nullptr);
       quit = ctx.exiting;
-      if (quit) ctx.loop.exit_in_editor = true;
+      // (A hangup or $TMOUT is zsh's zexit(…, ZEXIT_SIGNAL): the logout files
+      // and zshexit run.)
+      if (quit and not ctx.signal_exit) ctx.loop.exit_in_editor = true;
       return printed;
     };
     editor.set_wake([] { return jfsh::Signals.wake_fd_now(); },
@@ -477,7 +517,7 @@ int main(int argc, char* argv[]) {
       // (Under vared a command is running, and zsh's exit is the usual one.)
       if (ctx.exiting) {
         if (&ed == &editor) {
-          ctx.loop.exit_in_editor = true;
+          if (not ctx.signal_exit) ctx.loop.exit_in_editor = true;
           ed.quit();
         }
         return true;
@@ -486,7 +526,7 @@ int main(int argc, char* argv[]) {
       if (not (ctx.aborting or returned)) return false;
       ctx.zle->trap_break = ctx.last_exit;
       ctx.aborting = ctx.abort_line = ctx.interrupt = ctx.intr_echoed = ctx.lookup_error = false;
-      ctx.hard_error = false;
+      ctx.hard_error = ctx.hard_only = false;
       ctx.end_trap_abort();
       return true;
     };
@@ -521,7 +561,7 @@ int main(int argc, char* argv[]) {
       if (not ctx.exiting) editor.prompt_sp();
       if (opts.monitor()) executor.report_jobs();
       // (Every error, `${x?}`'s too: zsh's loop resets errflag.)
-      ctx.aborting = ctx.line_suspended = ctx.hard_error = false;
+      ctx.aborting = ctx.line_suspended = ctx.hard_error = ctx.hard_only = false;
       ctx.end_trap_abort();
       (void)executor.end_prompt_trap();
       if (ctx.exiting) {   // SIGHUP, or an EXIT-ing trap
@@ -591,7 +631,7 @@ int main(int argc, char* argv[]) {
       // unsaved, $? as it was (zsh's hend clears only ERRFLAG_ERROR).
       auto hook_dropped = [&] {
         if (not ctx.hard_error) return false;
-        ctx.hard_error = ctx.aborting = false;
+        ctx.hard_error = ctx.hard_only = ctx.aborting = false;
         end_hist_hook();
         return true;
       };
@@ -729,7 +769,8 @@ int main(int argc, char* argv[]) {
         // ZERR come from the executor.
         if (not prog) {
           executor.report_parse_error(prog.error());
-          ctx.last_exit = 1;
+          // (zsh's loop: a status that isn't 0 stays.)
+          if (ctx.last_exit == 0) ctx.last_exit = 1;
         } else {
           // $1 is the line as read and history-expanded, as the history
           // has it (HIST_REDUCE_BLANKS): zsh keeps it in the ring while it
@@ -774,7 +815,7 @@ int main(int argc, char* argv[]) {
 
     // HUP: jobs left running get SIGHUP (stopped ones too, with SIGCONT,
     // after a hangup).
-    if (jfsh::Signals.job_control())
+    if (jfsh::Signals.job_control() and not ctx.loop.real_exit)
       if (int n = jfsh::hangup_jobs(ctx); n > 0)
         jfsh::zwarnf("warning: %d jobs SIGHUPed", n);
   } else {
