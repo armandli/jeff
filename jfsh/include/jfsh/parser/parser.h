@@ -101,7 +101,22 @@ protected:
   // `opened`: the `{` was taken already (split_open_brace).
   bool par_cursh(bool opened = false);
   bool par_funcdef();
-  bool par_anon_function(bool keyword, WordCode traced = 0);
+  // What a function body that failed tells the command it is (zsh's
+  // par_simple and par_cmd, which count lineno back or don't).
+  struct BodyOutcome {
+    bool brace_failed = false;   // a `{ … }` body: par_simple's YYERROR
+    bool returned     = false;   // a short body whose par_cmd returned
+  };
+  // A function body being read: the state of a short body's first command
+  // (its par_simple takes `lead_pending`), and the outcome of a definition
+  // that is that command.
+  struct BodyFrame {
+    BodyOutcome child;
+    bool        lead_pending      = false;
+    bool        lead_redir_failed = false;   // its first redirection failed
+    bool        redirs_first      = false;   // redirections came first
+  };
+  bool par_anon_function(bool keyword, WordCode traced = 0, BodyOutcome* outcome = nullptr);
   bool split_open_brace();
   bool eat_open_brace();
   void split_array_span(strv text, s::size_t open);
@@ -117,14 +132,19 @@ protected:
   LeadRedirs take_lead_redirs(s::size_t from);
   void       put_lead_redirs(const LeadRedirs& lead);
   bool par_funcdef_body(vec<str> names, bool keyword = false, const LeadRedirs* lead = nullptr,
-                        WordCode traced = 0);
+                        WordCode traced = 0, BodyOutcome* outcome = nullptr);
   // `{ list }`, or any single command (`f() echo hi`); after `function`
   // (`keyword`) a list of one sublist or none.  `anon`: the redirections
   // after `}` are the call's; for a named function they become part of
   // the body (`*wrapped` says so), after those in `lead`.
+  // `outcome`: where a failure is told to the command the definition is
+  // (a short body's first command; none elsewhere).
   bool par_function_body(bool keyword, bool anon, bool* wrapped = nullptr,
-                         const LeadRedirs* lead = nullptr);
-  bool par_function_body_inner(bool keyword, bool anon, const LeadRedirs* lead);
+                         const LeadRedirs* lead = nullptr, BodyOutcome* outcome = nullptr);
+  // `parent_line`: the line the body around this one starts on (0 outside
+  // any), from which its lineno counts.
+  bool par_function_body_inner(bool keyword, bool anon, const LeadRedirs* lead,
+                               int parent_line, BodyOutcome* outcome);
   bool wrap_body_redirs(s::size_t start, const LeadRedirs* lead);
   bool par_cond();
   bool par_cond_expr();
@@ -196,6 +216,10 @@ protected:
   }
   bool   at(TokType t) const noexcept { return mLex.peek().type == t; }
   bool   at_list_terminator() const noexcept;
+  // That, or a token no command starts with (`|`, `&&` …), where
+  // zsh's par_list ends the list and what encloses it decides: `if a; then
+  // |; fi` is an error near `fi` (par_if reads past the `|`).
+  bool   at_list_stop() const noexcept;
   bool   at_command_end() const noexcept;
   // A word, or a reserved word used as one (`for x in do done`).
   bool   at_word() const noexcept;
@@ -212,6 +236,12 @@ protected:
     mError = ShellError{ErrorKind::ParseError, s::move(msg), mLex.line()};
   }
   bool   error_near(const LexToken& tok);       // always returns false
+  // The error of a short `name()` body that no command starts: zsh's
+  // par_simple counts the lines from the `()` there (lineno 0), so it
+  // names the line in the body, none on the first (always false).
+  bool   body_error(const LexToken& tok);
+  // A `<(`, `>(` or `=(` token the lexer couldn't close (always false).
+  bool   procsubst_error(const LexToken& tok);
   bool   unsupported(strv what) {
     error(str(what) + " is not supported yet");
     return false;
@@ -220,31 +250,18 @@ protected:
 private:
   Lexer&           mLex;
   ParseFlags       mFlags;
-  ShellError       mError;
   bool             mIncomplete = false;
-  CompiledProgram* mProg = nullptr;
-  const AliasTable* mAliases = nullptr;
   bool             mLineMode = false;   // parse_line: stop at a newline
   bool             mTooLarge = false;   // a skip too long for the wordcode
   // The command just parsed was null: a `nocorrect` with no command after
   // it, which zsh's par_simple returns as nothing (no code, no error), for
   // the pipeline, sublist and list around it to decide.
   bool             mNull = false;
-  // zsh's cmplx: what was parsed since the enclosing sublist began has a
-  // command word, a redirection, a subshell, select, `|`, `!` or `&`.
-  bool             mCmplx = false;
-  // Inside a `time`'s pipeline another `time` is a word (zsh's
-  // inpartime): `time time` runs the time command.
-  bool             mInTime = false;
-  bool             mBodyRedirs = false;   // a function body took redirections
-  // The next command is the body of `() …`, not a `{ … }` (zsh's par_cmd
-  // with zsh_construct).
-  bool             mAnonBody = false;
-  // The compound command just parsed ended out of command position: zsh's
-  // parser sets incmdpos to 0 before reading past a loop's `done`, `}` or
-  // `end`, an `if`'s `fi` or else branch, and the `)` or `}` of the body of
-  // `() …`.  (Read and cleared as soon as the compound is parsed.)
-  bool             mEndsArgPos = false;
+  ShellError       mError;
+  CompiledProgram* mProg = nullptr;
+  const AliasTable* mAliases = nullptr;
+  // The function body being read (par_function_body_inner's own).
+  BodyFrame*       mBody = nullptr;
   // par_simple's leading redirections for `>f function g { … }`, taken by
   // par_funcdef (put back for an anonymous function).
   LeadRedirs       mLeadRedirs;
@@ -254,6 +271,24 @@ private:
     s::size_t start, mid, end;
   };
   vec<RedirMove> mRedirMoves;
+  // zsh's cmplx: what was parsed since the enclosing sublist began has a
+  // command word, a redirection, a subshell, select, `|`, `!` or `&`.
+  bool             mCmplx = false;
+  // Inside a `time`'s pipeline another `time` is a word (zsh's
+  // inpartime): `time time` runs the time command.
+  bool             mInTime = false;
+  bool             mBodyRedirs = false;   // a function body took redirections
+  // The error's line counts from a short `name()` body's (zsh's lineno 0
+  // there): the bodies around it add theirs as zsh's restore lineno.
+  bool             mBodyLine = false;
+  // The next command is the body of `() …`, not a `{ … }` (zsh's par_cmd
+  // with zsh_construct).
+  bool             mAnonBody = false;
+  // The compound command just parsed ended out of command position: zsh's
+  // parser sets incmdpos to 0 before reading past a loop's `done`, `}` or
+  // `end`, an `if`'s `fi` or else branch, and the `)` or `}` of the body of
+  // `() …`.  (Read and cleared as soon as the compound is parsed.)
+  bool             mEndsArgPos = false;
 };
 
 // True when `src` is the start of a program cut off too early: an open
@@ -263,6 +298,13 @@ private:
 // as zsh's lexer reads it (`alias \{=echo` makes `{ x` complete).
 bool is_incomplete(strv src, bool comments = true, const AliasTable* aliases = nullptr,
                    const OptionState* opts = nullptr);
+
+// is_incomplete's answer with zsh's cmdstack where its lexer asks for
+// more (CmdState bytes, innermost last), which PS2's %_ shows: nothing
+// when `src` is complete.  (Read with the newline that ends the line.)
+opt<str> incomplete_cmd_stack(strv src, bool comments = true,
+                              const AliasTable* aliases = nullptr,
+                              const OptionState* opts = nullptr);
 
 // In `text`, a `$(…)`'s commands with what follows them: the index of the
 // `)` that ends them, as the lexer found it (they are parsed: a case

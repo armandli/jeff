@@ -633,11 +633,16 @@ int main(int argc, char* argv[]) {
       };
       str raw = line;
       line = expand(line, {});
-      while (not hist_failed
-             and jfsh::is_incomplete(line, comments,
-                                     opts.get(jfsh::OPT_ALIASES) ? &ctx.aliases : nullptr,
-                                     &opts)) {
+      // Unfinished, with PS2's %_: what the lexer and parser are inside
+      // where the line ends (zsh's cmdstack as its lexer asks for more).
+      auto unfinished = [&] {
+        return jfsh::incomplete_cmd_stack(
+            line, comments, opts.get(jfsh::OPT_ALIASES) ? &ctx.aliases : nullptr, &opts);
+      };
+      for (opt<str> stack; not hist_failed and (stack = unfinished());) {
         editor.set_prebuffer(line + "\n");
+        jfsh::CmdStackScope reading{ctx.cmdstack};
+        ctx.cmdstack = s::move(*stack);
         auto more = editor.read_line(/*continuation=*/true);
         if (not more) {
           // $TMOUT ran out, or a hangup: the shell exits, the command

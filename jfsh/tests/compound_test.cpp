@@ -558,7 +558,8 @@ TEST(CompoundM14Review, FunctionKeywordWords) {
   // `-T` (trace it) is taken, not a name.
   EXPECT_EQ(out(sh, "function -T h { echo h }; h; functions -- -T; echo $?"), "h\n1\n");
   EXPECT_EQ(out(sh, "function -- g { echo g }; g; function -- -T { echo T }; -T"), "g\nT\n");
-  EXPECT_EQ(rc_out_err(sh, "f()"), "1||jfsh:1: parse error near `()'\n");
+  // (No line: zsh counts it within the body, from the `()`.)
+  EXPECT_EQ(rc_out_err(sh, "f()"), "1||jfsh: parse error near `()'\n");
 }
 
 TEST(CompoundM14Review, FunctionRedirectionsBelongToTheDefinitionOnly) {

@@ -13,12 +13,52 @@
 #include <vector>
 
 #include <jfsh/core/aliases.h>
+#include <jfsh/core/cmdstate.h>
 #include <jfsh/core/options.h>
 #include <jfsh/core/types.h>
 
 namespace jfsh {
 
 struct AliasTable;
+
+// zsh's cmdstack as the text is read, for PS2's %_: the constructs the
+// lexer and the parser are inside (CmdState bytes, innermost last), kept
+// only while this is set (incomplete_cmd_stack), as they push to zsh's.
+// (Not thread_local, which costs 1-2% of parsing as each word reads it:
+// jfsh parses on one thread.)
+inline str* ReadCmdStack = nullptr;
+
+// Entries pushed on ReadCmdStack while this lasts: it goes back to its
+// size before when this goes (zsh's cmdpop), whatever was pushed since.
+// (Only that size is kept, small in the lexer's and parser's recursion;
+// NONE when the stack isn't kept.)
+struct ReadCmd {
+  ReadCmd() noexcept
+    : mSize{ReadCmdStack ? static_cast<s::uint32_t>(ReadCmdStack->size()) : NONE} {}
+  explicit ReadCmd(CmdState cs) : ReadCmd() { push(cs); }
+  ~ReadCmd() {
+    if (mSize != NONE) ReadCmdStack->resize(mSize);
+  }
+  ReadCmd(const ReadCmd&) = delete;
+  ReadCmd& operator=(const ReadCmd&) = delete;
+
+  void push(CmdState cs) {
+    if (mSize != NONE) ReadCmdStack->push_back(static_cast<char>(cs));
+  }
+  // The last entry pushed here goes.
+  void pop() noexcept {
+    if (mSize != NONE and ReadCmdStack->size() > mSize) ReadCmdStack->pop_back();
+  }
+  // The last entry pushed here becomes `cs` (zsh's cmdpop and cmdpush).
+  void set(CmdState cs) noexcept {
+    if (mSize != NONE and ReadCmdStack->size() > mSize)
+      ReadCmdStack->back() = static_cast<char>(cs);
+  }
+
+private:
+  static constexpr s::uint32_t NONE = ~s::uint32_t{0};
+  s::uint32_t mSize;
+};
 
 enum class TokType : s::uint16_t {
   TK_NULL = 0,

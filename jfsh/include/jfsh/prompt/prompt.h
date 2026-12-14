@@ -13,6 +13,7 @@
 #include <string_view>
 
 #include <jfsh/core/aliases.h>
+#include <jfsh/core/cmdstate.h>
 #include <jfsh/core/options.h>
 #include <jfsh/core/param.h>
 #include <jfsh/core/types.h>
@@ -28,16 +29,6 @@ inline constexpr char PROMPT_ZW_END   = '\x02';
 // %G (zsh's Nularg): one column of width with nothing written, for an
 // escape sequence in %{…%} that moves the cursor.
 inline constexpr char PROMPT_GLITCH   = '\x03';
-
-// zsh's cmdstack entries (CS_* in zsh.h, in its order), which %_ and %^
-// name: the constructs the code being run (or read) is inside.
-enum CmdState : unsigned char {
-  CS_FOR, CS_WHILE, CS_REPEAT, CS_SELECT, CS_UNTIL, CS_IF, CS_IFTHEN, CS_ELSE,
-  CS_ELIF, CS_MATH, CS_COND, CS_CMDOR, CS_CMDAND, CS_PIPE, CS_ERRPIPE, CS_FOREACH,
-  CS_CASE, CS_FUNCDEF, CS_SUBSH, CS_CURSH, CS_ARRAY, CS_QUOTE, CS_DQUOTE, CS_BQUOTE,
-  CS_CMDSUBST, CS_MATHSUBST, CS_ELIFTHEN, CS_HEREDOC, CS_HEREDOCD, CS_BRACE, CS_BRACEPAR,
-  CS_ALWAYS, CS_COUNT,
-};
 
 // One CmdState on a stack of them (one byte each, innermost last) while it
 // lasts: the stack goes back to its size before, as zsh's cmdpop and
