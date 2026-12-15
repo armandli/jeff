@@ -119,8 +119,9 @@ struct Expander {
   Result<str> heredoc(strv body);
   // The subscript of `name[sub]=…` (or a typeset argument's) expanded as
   // zsh's getarg reads it: quotes are ordinary characters, a backslash
-  // quotes only `$ \ ` [ ] ( ) { }`.
-  Result<str> subscript(strv text);
+  // quotes only `$ \ ` [ ] ( ) { }`.  `math`: an index, not a key, where
+  // one before a bracket stays (`a[\(]=y` reads `\(`: zsh's parsestr).
+  Result<str> subscript(strv text, bool math = false);
   // `${name[sub]}`'s value with `sub` as written (its flags, quotes and
   // expansions read as a subscript is, zsh's getindex), as [[ -v ]] reads
   // it: none when it is not set, else its words (a scalar's one).

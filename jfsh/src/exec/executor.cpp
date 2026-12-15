@@ -487,13 +487,21 @@ static bool bad_subscript(strv name) {
 
 // Splits `name[sub]` in a.name into the name and its expanded subscript
 // (one bad_subscript doesn't take: the callers ask first).
-static Result<void> expand_subscript(Expander& ex, Assignment& a) {
+// `index`: a plain assignment's, whose subscript zsh's getarg reads as
+// double-quoted text (see Expander::subscript).
+static Result<void> expand_subscript(Expander& ex, Assignment& a, bool index = false) {
   if (auto lb = a.name.find('['); lb != str::npos and a.name.back() == ']') {
     strv raw = strv(a.name).substr(lb + 1, a.name.size() - lb - 2);
     // Flags as written stay as written (no quote removal in a separator,
     // `(pws:\t:)`); the rest is expanded, its quotes kept (zsh's getarg).
     s::size_t flags_len = note_written_subscript(a, raw);
-    auto sub = ex.subscript(raw.substr(flags_len));
+    // (An index's backslash before a bracket stays, a key's quotes it.)
+    bool math = false;
+    if (index and raw.find('\\') != strv::npos) {
+      auto p = ex.ctx().params.lookup(strv(a.name).substr(0, lb));
+      math = not (p and p->get().is_hash());
+    }
+    auto sub = ex.subscript(raw.substr(flags_len), math);
     if (not sub) return s::unexpected(sub.error());
     a.subscript = str(raw.substr(0, flags_len)) + s::move(*sub);
     a.name.resize(lb);
@@ -503,11 +511,15 @@ static Result<void> expand_subscript(Expander& ex, Assignment& a) {
 
 // Expands an assignment's value in place: a scalar without splitting, an
 // array like command arguments.
-static Result<void> expand_assignment(Expander& ex, Assignment& a, bool glob_assign = false) {
-  // A name that is no identifier (`a[]`, `a[(]`) is refused once the
-  // value is expanded (zsh's addvars: `a[]=$(cmd)` runs cmd).
+// `typeset`: a typeset argument's, whose name is expanded first.
+static Result<void> expand_assignment(Expander& ex, Assignment& a, bool glob_assign = false,
+                                      bool typeset = false) {
+  // The value is expanded first, then the subscript (zsh's addvars
+  // preforks the value, assignsparam's getarg reads the subscript):
+  // `a[$((1+))]=$(cmd)` runs cmd.  A name that is no identifier (`a[]`,
+  // `a[(]`) is refused then.
   bool bad = bad_subscript(a.name);
-  if (not bad)
+  if (typeset and not bad)
     if (auto sub = expand_subscript(ex, a); not sub) return sub;
   if (a.array) {
     a.keyed.clear();
@@ -527,7 +539,8 @@ static Result<void> expand_assignment(Expander& ex, Assignment& a, bool glob_ass
     }
   }
   if (bad) return s::unexpected(ShellError{ErrorKind::ExecError, "not an identifier: " + a.name});
-  return {};
+  if (typeset) return {};
+  return expand_subscript(ex, a, true);
 }
 
 static str trace_quote(strv w);
@@ -876,7 +889,7 @@ int Executor::exec_simple_command(vec<str>&         args,
       // readonly and local checks).
       bool no_sub = a.name.ends_with("[]");
       if (no_sub) a.name.resize(a.name.size() - 2);
-      auto r = expand_assignment(ex, a);
+      auto r = expand_assignment(ex, a, false, true);
       if (no_sub) a.name += "[]";
       if (not r) {
         zwarn(r.error());
@@ -5917,11 +5930,54 @@ static Result<void> assign_element(ExecContext& ctx, const Assignment& a) {
     if (k == strv::npos) return s::pair<strv, opt<strv>>{text, s::nullopt};
     return s::pair<strv, opt<strv>>{text.substr(0, k), text.substr(k + 1)};
   };
-  // A range's second bound may have flags of its own (`a[2,(i)z]`).
+  // [begin, end) of each word (on `sep`, or on $IFS).
+  auto word_spans = [&](const str& text, const str& sep) {
+    vec<s::pair<s::size_t, s::size_t>> spans;
+    if (sep.empty()) {
+      str ifs = ctx.params.lookup("IFS") ? ctx.params.lookup("IFS")->get().scalar() : " \t\n";
+      for (s::size_t i = 0; i < text.size();) {
+        while (i < text.size() and ifs.find(text[i]) != str::npos) ++i;
+        if (i >= text.size()) break;
+        s::size_t b = i;
+        while (i < text.size() and ifs.find(text[i]) == str::npos) ++i;
+        spans.emplace_back(b, i);
+      }
+    } else if (not text.empty()) {
+      // As zsh's findword: empty fields don't count, but for the last.
+      for (s::size_t b = 0;;) {
+        auto e = text.find(sep, b);
+        s::size_t end = e == str::npos ? text.size() : e;
+        if (end > b or e == str::npos) spans.emplace_back(b, end);
+        if (e == str::npos) break;
+        b = e + sep.size();
+      }
+    }
+    return spans;
+  };
+  // As zsh's getarg on words: the nth (KSH_ARRAYS counting from 0),
+  // kept in range.
+  auto word_at = [&](const vec<s::pair<s::size_t, s::size_t>>& spans, s::int64_t n) {
+    auto count = static_cast<s::int64_t>(spans.size());
+    if (ksh and n >= 0) ++n;
+    return spans[static_cast<s::size_t>(s::clamp<s::int64_t>(n < 0 ? n + count + 1 : n, 1,
+                                                             count) - 1)];
+  };
+  auto chars = [&](strv text, s::size_t n) {
+    return static_cast<s::int64_t>(ctx.opts.multibyte() ? char_count(text.substr(0, n)) : n);
+  };
+  // A range's second bound may have flags of its own (`a[2,(i)z]`); a
+  // scalar's (w) ends it at that word's end.
   auto high_bound = [&](strv text) -> Result<s::int64_t> {
     if (not a.subscript_hi_flags or not text.starts_with('(')) return math(text);
     WrittenFlags g = written_flags(text);
     if (g.literal) return math(text);
+    if (scalar and g.words and not g.kind) {
+      auto n = math(g.rest);
+      if (not n) return n;
+      str value = p->get().scalar();
+      auto spans = word_spans(value, g.sep);
+      return spans.empty() ? 0 : chars(value, word_at(spans, *n).second) - (ksh ? 1 : 0);
+    }
     return g.kind ? search_index(g, g.rest) : math(g.rest);
   };
   if (not f.literal and f.kind) {
@@ -5962,39 +6018,26 @@ static Result<void> assign_element(ExecContext& ctx, const Assignment& a) {
     }
   } else if (not f.literal and f.words and scalar) {
     // s[(w)2]=x: the second word of the scalar is replaced.
-    s::int64_t nth = told_zero(math(split_comma(idx).first));
+    auto [lo_text, hi_text] = split_comma(idx);
+    s::int64_t nth = told_zero(math(lo_text));
     str text = p->get().scalar();
-    vec<s::pair<s::size_t, s::size_t>> spans;   // [begin, end) of each word
-    if (f.sep.empty()) {
-      str ifs = ctx.params.lookup("IFS") ? ctx.params.lookup("IFS")->get().scalar() : " \t\n";
-      for (s::size_t i = 0; i < text.size();) {
-        while (i < text.size() and ifs.find(text[i]) != str::npos) ++i;
-        if (i >= text.size()) break;
-        s::size_t b = i;
-        while (i < text.size() and ifs.find(text[i]) == str::npos) ++i;
-        spans.emplace_back(b, i);
-      }
-    } else if (not text.empty()) {
-      // As zsh's findword: empty fields don't count, but for the last.
-      for (s::size_t b = 0;;) {
-        auto e = text.find(f.sep, b);
-        s::size_t end = e == str::npos ? text.size() : e;
-        if (end > b or e == str::npos) spans.emplace_back(b, end);
-        if (e == str::npos) break;
-        b = e + f.sep.size();
-      }
-    }
-    // As zsh's getindex on words: the first bound only, kept in range.
-    auto count = static_cast<s::int64_t>(spans.size());
-    if (count == 0)
+    auto spans = word_spans(text, f.sep);
+    if (spans.empty() and not hi_text)
       return s::unexpected(ShellError{ErrorKind::ExecError,
           a.name + ": assignment to invalid subscript range"});
-    s::int64_t w = s::clamp<s::int64_t>(nth < 0 ? nth + count + 1 : nth, 1, count);
-    auto [wb, we] = spans[static_cast<s::size_t>(w - 1)];
-    str v = a.append ? text.substr(wb, we - wb) + a.value : a.value;
-    auto r = ctx.params.set_scalar(a.name, text.substr(0, wb) + v + text.substr(we));
-    if (r and told) return s::unexpected(ShellError{ErrorKind::ExecError, {}});
-    return r;
+    if (not hi_text) {
+      auto [wb, we] = word_at(spans, nth);
+      str v = a.append ? text.substr(wb, we - wb) + a.value : a.value;
+      auto r = ctx.params.set_scalar(a.name, text.substr(0, wb) + v + text.substr(we));
+      if (r and told) return s::unexpected(ShellError{ErrorKind::ExecError, {}});
+      return r;
+    }
+    // A range starts at the word, as a character index, and ends at the
+    // second bound's character (zsh's getindex): `s[(w)1,2]=z` of
+    // `a b c` is `zb c`.  Its own (w) flags end it at that word's end.
+    // (One of no words starts at 0.)
+    first = spans.empty() ? 0 : chars(text, word_at(spans, nth).first) + (ksh ? 0 : 1);
+    last  = told ? 0 : told_zero(high_bound(*hi_text));
   } else {
     s::size_t comma = top_comma(idx);
     // As zsh's getindex, an index from an expansion stops at its first

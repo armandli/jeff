@@ -654,10 +654,18 @@ int builtin_getopts(vec<str>& args, ExecContext& ctx) {
   str opt = (*word)[0] == '+' ? str{'+', ch} : str(1, ch);
   // A failed assignment (a caller's private name) is zsh's zerr: the line ends.
   bool set_failed = false;
+  bool plain = is_identifier(var, ctx.opts.wide_idents());
+  // (zsh's setsparam: `name` may have a subscript, and must be an
+  // identifier.)
   auto set = [&](str v) {
-    ctx.params.check_warn(var, "scalar");   // (zsh's setsparam)
-    if (auto r = ctx.params.set_scalar(var, s::move(v)); not r) {
-      ctx.assign_failed(r.error(), true);
+    if (plain) {
+      ctx.params.check_warn(var, "scalar");
+      if (auto r = ctx.params.set_scalar(var, s::move(v)); not r) {
+        ctx.assign_failed(r.error(), true);
+        set_failed = true;
+      }
+    } else if (not ctx.executor->assign_var(var, s::move(v), true)) {
+      ctx.abort_line = true;
       set_failed = true;
     }
   };
