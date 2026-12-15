@@ -64,6 +64,7 @@ add_executable(jfsh_tests
   small_leftovers_m20w_test.cpp
   parser_leftovers_m20x_test.cpp
   expansion_leftovers_m20y_test.cpp
+  exit_paths_m20z_test.cpp
   signals_test.cpp
   startup_test.cpp
   subst_m13_test.cpp

@@ -461,7 +461,8 @@ void print_shell_times(const ParamTable& params) {
 }
 
 bool exit_refused(ExecContext& ctx) {
-  if (ctx.hangup or ctx.loop.shell_exiting or ctx.loop.stop_msg > 0 or not ctx.opts.monitor())
+  if (ctx.hangup or ctx.loop.shell_exiting or ctx.loop.real_exit or ctx.loop.stop_msg > 0
+      or not ctx.opts.monitor())
     return false;
   // What NO_NOTIFY left is reported first (zsh's zexit runs scanjobs).
   if (ctx.executor) ctx.executor->scan_jobs();

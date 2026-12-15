@@ -330,6 +330,7 @@ int builtin_eval(vec<str>& args, ExecContext& ctx) {
   }
   ++ctx.code_runs;
   bool hard = s::exchange(ctx.hard_error, false);
+  bool hard_only = s::exchange(ctx.hard_only, false);
   int rc = frame ? ctx.executor->exec_string(text) : ctx.executor->exec_string_same_line(text);
   // As zsh's eval, an error ends just the evaluated text; an interrupt,
   // an exit and `${x?}` go on.  A TRAPxxx's failure is an error too, but
@@ -347,6 +348,7 @@ int builtin_eval(vec<str>& args, ExecContext& ctx) {
     ctx.end_trap_abort();
     if (rc == 0) rc = 1;
   }
+  if (not ctx.hard_error) ctx.hard_only = hard_only;
   ctx.hard_error = ctx.hard_error or hard;
   return rc;
 }
@@ -405,8 +407,9 @@ int builtin_return(vec<str>& args, ExecContext& ctx) {
     ctx.exit_val = *n & 0xff;
     return *n;
   }
-  ctx.returning  = true;
-  ctx.return_val = *n;
+  ctx.returning    = true;
+  ctx.return_val   = *n;
+  ctx.return_depth = ctx.func_depth;
   ctx.return_forced = args.size() > 1 or not ctx.opts.get(OPT_POSIXTRAPS);
   return ctx.return_val;
 }

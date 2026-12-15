@@ -119,6 +119,10 @@ struct SignalTable {
   // action it had in the function, so dispositions and TRAPxxx functions
   // can be redone.
   vec<s::pair<int, TrapAction>> pop_frame(bool in_trap, opt<Trap>& exit_trap);
+  // The shell is leaving from inside what it runs (zsh's zexit or
+  // realexit): no EXIT trap is left to run, neither the one in force nor
+  // any a frame saved.
+  void drop_exit_traps() noexcept;
   s::size_t depth() const noexcept { return mFrames.size(); }
 
   // In a forked child of `kind` (see ChildKind), as zsh's entersubsh.

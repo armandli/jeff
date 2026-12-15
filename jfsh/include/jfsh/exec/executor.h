@@ -80,10 +80,27 @@ struct LoopState {
   s::time_t       last_mailcheck = 0; // when the mail files were last checked
   // Saves the interactive shell's history, before `exec` replaces it.
   func<void()>    save_history{};
-  // -t ended the script or standard input (only the EXIT trap runs), or
-  // a fatal POSIX_BUILTINS error did (zsh's exit(1): neither runs): no
-  // zshexit hook.
-  bool            skip_zshexit = false;
+  // What zsh's zexit does before the EXIT trap (the history saved, a login
+  // shell's logout files), once: for zexit inside a function (a hangup),
+  // whose EXIT trap runs there.
+  func<void()>    zexit_prelude{};
+  // What zshexit sees in $? when it isn't the exit status: the status the
+  // shell was leaving with when zexit ran a function's EXIT trap, which may
+  // have called `exit` (zsh's dotrap puts lastval back); -1 otherwise.
+  int             zshexit_status = -1;
+  // $? for the logout files when a signal made the shell leave: the status
+  // when it came (zsh's zexit from the handler); -1 otherwise.
+  int             logout_status = -1;
+  // The shell leaves through zsh's realexit, not zexit: -t ended the
+  // script or standard input, or ERR_EXIT (or ERR_RETURN at the top) did
+  // (only the EXIT trap of the scope running then runs), an `exec` failed
+  // or a fatal POSIX_BUILTINS error came (zsh's _exit and exit(1): neither
+  // runs).  No zshexit hook, no logout files and no history saved (an
+  // `exec` saved it first).
+  bool            real_exit = false;
+  // zshexit doesn't run: the EXIT trap zexit ran inside a function did
+  // `return` (zsh's retflag stays set) or `${x?}`.
+  bool            zshexit_off = false;
   // A trap's `exit` came while the line editor was reading (zsh's zexit
   // from the signal handler): the history is saved and the EXIT trap
   // runs, but no logout files and no zshexit hook.
@@ -93,7 +110,9 @@ struct LoopState {
   // REPL takes one off as each line starts).
   s::uint8_t      stop_msg = 0;
   // The shell is leaving (zsh's shell_exiting -1): the logout files, the
-  // EXIT trap and zshexit run, and an `exit` there isn't checked.
+  // EXIT trap and zshexit run, and an `exit` there isn't checked.  finish
+  // clears it around the EXIT trap of a -c string that ran off its end
+  // (zsh runs that one before zexit).
   bool            shell_exiting = false;
 };
 
@@ -231,6 +250,10 @@ struct ExecContext {
   // Set by `${x?}`, zsh's ERRFLAG_HARD: unlike other errors it ends more
   // than an `eval` (builtin_eval clears it before running and reads it).
   bool hard_error  = false;
+  // Only ERRFLAG_HARD is left of that error: a sourced file ended in it
+  // (zsh's source() clears ERRFLAG_ERROR).  It still ends the command line,
+  // but not past an `always` block (zsh's exectry keeps only the error).
+  bool hard_only   = false;
   // Set with `aborting` by an interrupt (Ctrl-C, a signal trap that
   // failed), as opposed to an error.  Cleared by its two readers before
   // they run their code: `source`, which ends the file on an error but goes
@@ -260,6 +283,10 @@ struct ExecContext {
   // N while that abort is in effect (else -1): what dotrapargs leaves in
   // lastval, which the commands around then keep.
   int  trap_status = -1;
+  // The function depth the last `return` builtin ran at (zsh's
+  // trap_return tells a trap's forced return from ERR_RETURN's): an EXIT
+  // trap's `return` is that, not ERR_RETURN.  -1 when none has.
+  int  return_depth = -1;
   // With `returning`: a return that at the top of a script ends just the
   // current line (the trap's return an `eval` keeps, zsh's retflag).
   bool return_line = false;
@@ -625,6 +652,13 @@ struct ProgramName {
   str  argv0(const str& cmd) const { return value ? *value : dash ? "-" + cmd : cmd; }
 };
 
+// What Executor::scope_exit_trap's EXIT trap left.
+struct ScopeExit {
+  int  status  = 0;       // the status to leave with
+  bool exited  = false;   // the trap called `exit`
+  bool stopped = false;   // a `return` or `${x?}` in the trap
+};
+
 struct Executor {
   explicit Executor(ExecContext& ctx);
   ~Executor();
@@ -834,8 +868,16 @@ struct Executor {
   // (traps, reaping, continuing stopped pipeline stages) as between
   // commands.
   void wait_for_input();
-  // The shell's EXIT trap won't run (`${x?}` in a function, as zsh's zexit).
-  void drop_exit_trap() noexcept { mExitTrapRan = true; }
+  // zsh's zexit from inside what the shell runs (`${x?}` in a shell that
+  // isn't interactive, a hangup): the shell leaves at once with `status`.
+  // In a function the EXIT trap in force there runs as the function ends
+  // (once the error is told), with $? `status`; no other EXIT trap runs.
+  // A subshell runs none for `${x?}` (zsh's _exit), but does for a
+  // `signal` (zexit).  Once the shell is leaving, none runs.
+  void exit_at_once(int status, bool signal = false);
+  // zsh's realexit: the shell leaves at once with `status`, without an
+  // EXIT trap, zshexit, logout files or saving the history.
+  void real_exit(int status);
   // A trap's `return` at the prompt (outside any function): it ends there,
   // and $? is its status, as zsh's.  False when there was none.
   bool end_prompt_trap() noexcept;
@@ -847,6 +889,9 @@ struct Executor {
   // subshell leaves; a script, stdin or an interactive shell leaves
   // through zexit, with its status from before the trap).
   int  run_exit_trap(int status, bool ran_off = false, bool error_fails = false);
+  // The last run_exit_trap ran the trap and an error (not `${x?}`)
+  // stopped it: zshexit then sees $? 1.
+  bool exit_trap_erred() const noexcept { return mExitTrapErred; }
   // Sets $COLUMNS and $LINES from the terminal.
   void update_window_size();
   // What prompt expansion needs from this shell: PROMPT_SUBST's
@@ -1222,6 +1267,14 @@ protected:
   int end_string(int rc);
   // A trap's command string, run as exec_string would run it.
   int run_trap_command(const Trap& trap);
+  // zsh's dotrap(SIGEXIT) where zexit or ERR_EXIT leaves from inside what
+  // the shell runs: the EXIT trap in force in the scope running (a
+  // function's own, else POSIX_TRAPS's or the shell's) runs now, with $?
+  // `status`, and no EXIT trap is left to run after it.  Returns the
+  // status to leave with (ScopeExit).
+  ScopeExit scope_exit_trap(int status);
+  // ERR_EXIT for a failure with status `rc` (on_command_error).
+  void err_exit(int rc);
 
 public:
   ExecContext& context() noexcept { return mCtx; }
@@ -1298,6 +1351,12 @@ private:
   // while one runs; -1 otherwise.
   int            mBareEvalDepth = -1;
   bool           mExitTrapRan = false;
+  // exit_at_once in a function: the EXIT trap in force runs as the
+  // function ends (scope_exit_trap).
+  bool           mScopeExitTrap = false;
+  bool           mExitTrapReturned = false;   // run_exit_trap: the trap did `return`
+  bool           mExitTrapErred = false;      // see exit_trap_erred
+  bool           mRealExitBeforeTrap = false; // loop.real_exit as the EXIT trap began
   bool           mInExitTrap  = false;
   bool           mExitTrapRanOff = false;   // run_exit_trap's ran_off
   // An `always` block ended with the error still set, and nothing came

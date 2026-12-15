@@ -6105,18 +6105,15 @@ struct Scan {
                   // quote removal (`${x:?'boom'}` says `x: 'boom'`).
                   str msg = word.empty() ? str("parameter not set") : nice_text(word);
                   ctx().hard_error = true;
+                  ctx().hard_only  = false;
                   // (After an error fetching the value, unsaid: zsh's
                   // errflag silences its zerr, not the exit.)
                   if (fetch_told) msg.clear();
                   // A shell that isn't interactive exits at once, as zsh's
                   // does: `always` blocks don't run.
-                  if (not opts().interactive()) {
-                    ctx().exiting  = ctx().exit_now = true;
-                    ctx().exit_val = 1;
-                    // From a function zsh exits at once (zexit): the shell's
-                    // EXIT trap doesn't run.
-                    if (ctx().func_depth > 0) ex.exec().drop_exit_trap();
-                  }
+                  // (zsh's zexit: in a function its EXIT trap runs, the
+                  // shell's doesn't.)
+                  if (not opts().interactive()) ex.exec().exit_at_once(1);
                   if (fetch_told) return s::unexpected(ShellError{ErrorKind::ExecError, {}});
                   return s::unexpected(subst_error(label + ": " + msg));
                 }
