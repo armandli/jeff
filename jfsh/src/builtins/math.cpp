@@ -533,10 +533,12 @@ bool Arith::resolve(Entry& e, bool write) {
   if (name.size() == e.lval.size()) { e.slot = Slot::Whole; return true; }
   strv sub = lval_sub(e.lval);
   if (sub == "@" or sub == "*") { e.slot = Slot::All; return true; }
-  // An empty subscript is none: `(( a[]=5 ))` names no parameter (zsh's
-  // isident in setnparam).
-  if (write and sub.empty()) {
-    fail("not an identifier: " + str(e.lval));
+  // An empty subscript, or one whose parentheses don't pair, is none zsh's
+  // parse_subscript reads: assigned, `(( a[]=5 ))` names no parameter
+  // (isident in setnparam); read, a set one's is an invalid subscript
+  // (getindex; an unset one reads 0 without coming here).
+  if (sub.empty() or not parens_pair(sub)) {
+    fail(write ? "not an identifier: " + str(e.lval) : str("invalid subscript"));
     return false;
   }
   // Flags with no search (no r R i I k K) leave an ordinary subscript, as

@@ -251,20 +251,6 @@ static int array_slice_set(Executor& exec, ExecContext& ctx, strv name, strv sub
   return status(end != 0 and n >= (end < 0 ? -end : end));
 }
 
-// Whether a subscript's parentheses pair, as zsh's parse_subscript reads
-// it (dquote_parse for `]`): a `)` with none open, or one left open, is
-// an invalid subscript (`a[(i)(]`, `a[)]`); a backslash escapes the next
-// character.
-static bool parens_balanced(strv sub) {
-  int depth = 0;
-  for (s::size_t i = 0; i < sub.size(); ++i) {
-    if (sub[i] == '\\') ++i;
-    else if (sub[i] == '(') ++depth;
-    else if (sub[i] == ')' and --depth < 0) return false;
-  }
-  return depth == 0;
-}
-
 // `who` is "test: " or "[: " for those builtins (zsh's zwarnnam), empty
 // for `[[ ]]` (zwarn).
 static void complain(strv who, strv msg) {
@@ -320,7 +306,7 @@ int cond_unary(strv op, const str& arg, ExecContext& ctx,
         if (not special and (not p or not p->get().is_set())) return 1;
         s::size_t close = find_close(arg, open);
         if (close == strv::npos or close == open + 1
-            or not parens_balanced(strv(arg).substr(open + 1, close - open - 1))) {
+            or not parens_pair(strv(arg).substr(open + 1, close - open - 1))) {
           // zsh's zerr there: the line ends, the status 0 (1 for $@, whose
           // getvalue fails before).
           zwarn("invalid subscript");
@@ -391,6 +377,13 @@ int cond_unary(strv op, const str& arg, ExecContext& ctx,
       // The specials are set; zsh's issetvar finds no $@ alone.
       if (arg.size() == 1 and strv("#?0$-!*").find(arg[0]) != strv::npos) return 0;
       auto p = ctx.params.lookup(arg);
+      // (KSH_ARRAYS: an empty array's first element is unset; an association
+      // named alone is never set, zsh's issetvar taking it for a slice.)
+      if (ctx.opts.get(OPT_KSH_ARRAYS) and p) {
+        const Param& a = p->get();
+        if (a.is_array() and (a.handlers ? a.array().empty() : a.array_ref().empty())) return 1;
+        if (a.is_hash()) return 1;
+      }
       return status(p and p->get().is_set());
     }
     case 't': {

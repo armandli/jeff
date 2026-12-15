@@ -146,6 +146,19 @@ str format_math(const MathNum& n, const MathOutput& out, bool cbases, bool octal
 // any other `(` starts an arithmetic index (`a[(1+1)]`).
 bool is_subscript_flags(strv sub) noexcept;
 
+// Whether a subscript's parentheses pair up, quoted or not (a backslash
+// quotes the next character), as zsh's parse_subscript needs.
+inline bool parens_pair(strv sub) noexcept {
+  if (sub.find_first_of("()") == strv::npos) return true;
+  int depth = 0;
+  for (s::size_t k = 0; k < sub.size() and depth >= 0; ++k) {
+    if (sub[k] == '\\') ++k;
+    else if (sub[k] == '(') ++depth;
+    else if (sub[k] == ')') --depth;
+  }
+  return depth == 0;
+}
+
 // zsh's zstrtol: from `pos`, blanks and a sign, then digits in `base` (0
 // picks 8, 16 or 2 from a 0, 0x or 0b prefix, else 10), with `_` between
 // them when `underscore`.  A number too long for 64 bits keeps the digits
