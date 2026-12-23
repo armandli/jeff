@@ -3323,7 +3323,8 @@ TEST(ExpansionM13Review, Round22EvalOverCutSubstRunsNothing) {
   Shell sh;
   auto r = sh.run(R"zsh(x=abc; print -rl -- "${(e):-${=x:s/b/\$(print -u2 F3)/}}" )zsh"
                   R"zsh("${(e):-x${=x:s/b/\$(print -u2 F3)/}}")zsh");
-  EXPECT_EQ(r.out, "a$(print -u2 F3)c\nxa$(print -u2 F3)c\n");
+  // (The operand's words stay apart in double quotes.)
+  EXPECT_EQ(r.out, "a$(print\n-u2\nF3)c\nxa$(print\n-u2\nF3)c\n");
   EXPECT_EQ(r.err, "");
   EXPECT_EQ(r.rc, 0);
 }
@@ -3461,12 +3462,13 @@ TEST(ExpansionM13Review, Round25UnquotedZLexesEachElement) {
 }
 
 // An (e) over an unquoted (z) of a split :s result: zsh lexes each piece,
-// so the cut substitution stays broken; jfsh runs nothing (no stderr).
+// so the cut substitution stays broken and ends the words; nothing runs (no
+// stderr).
 TEST(ExpansionM13Review, Round25EvalOverZOfCutPiecesRunsNothing) {
   Utf8Ctype loc;
   Shell sh;
   auto r = sh.run(R"zsh(x="a b c"; print -rl -- ${(e)${(z)${=x:gs/b/\$(print -u2 F3)/}}})zsh");
-  EXPECT_EQ(r.out, "a\n$(print\n-u2\nF3\n)\nc\n");
+  EXPECT_EQ(r.out, "a\n");
   EXPECT_EQ(r.err, "");
   EXPECT_EQ(r.rc, 0);
 }

@@ -544,6 +544,8 @@ struct Assignment {
   // `name[sub]=value`: the subscript, expanded, once `name` has been split
   // off it.
   opt<str> subscript;
+  // ... and as it was written, only under XTRACE: what the trace shows.
+  s::shared_ptr<const str> traced;
   // An argument of typeset: how many of its other words come before it.
   s::size_t position = 0;
   // The subscript as written has a top-level comma (`a[2,3]=x`), as

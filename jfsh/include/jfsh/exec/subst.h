@@ -121,7 +121,9 @@ struct Expander {
   // zsh's getarg reads it: quotes are ordinary characters, a backslash
   // quotes only `$ \ ` [ ] ( ) { }`.  `math`: an index, not a key, where
   // one before a bracket stays (`a[\(]=y` reads `\(`: zsh's parsestr).
-  Result<str> subscript(strv text, bool math = false);
+  // `word`: of the name in an argument of the reserved word typeset, which
+  // is expanded as any one word, its quotes removed.
+  Result<str> subscript(strv text, bool math = false, bool word = false);
   // `${name[sub]}`'s value with `sub` as written (its flags, quotes and
   // expansions read as a subscript is, zsh's getindex), as [[ -v ]] reads
   // it: none when it is not set, else its words (a scalar's one).

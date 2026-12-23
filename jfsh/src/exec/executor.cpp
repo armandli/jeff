@@ -489,19 +489,32 @@ static bool bad_subscript(strv name) {
 // (one bad_subscript doesn't take: the callers ask first).
 // `index`: a plain assignment's, whose subscript zsh's getarg reads as
 // double-quoted text (see Expander::subscript).
-static Result<void> expand_subscript(Expander& ex, Assignment& a, bool index = false) {
+// `word`: a typeset argument's.
+static Result<void> expand_subscript(Expander& ex, Assignment& a, bool index = false,
+                                     bool word = false) {
   if (auto lb = a.name.find('['); lb != str::npos and a.name.back() == ']') {
     strv raw = strv(a.name).substr(lb + 1, a.name.size() - lb - 2);
     // Flags as written stay as written (no quote removal in a separator,
     // `(pws:\t:)`); the rest is expanded, its quotes kept (zsh's getarg).
     s::size_t flags_len = note_written_subscript(a, raw);
+    if (index) {
+      // zsh's assignsparam looks at the parameter before its subscript (not
+      // for an array's value: assignaparam): a read-only one's isn't
+      // expanded.
+      bool runs = not a.array and raw.find_first_of("$`") != strv::npos;
+      auto p = runs ? ex.ctx().params.lookup_raw(strv(a.name).substr(0, lb)) : s::nullopt;
+      if (p and p->get().is_readonly())
+        return s::unexpected(ShellError{ErrorKind::ExecError,
+                                        "read-only variable: " + p->get().name});
+      if (ex.ctx().opts.get(OPT_XTRACE)) a.traced = s::make_shared<const str>(raw);
+    }
     // (An index's backslash before a bracket stays, a key's quotes it.)
     bool math = false;
     if (index and raw.find('\\') != strv::npos) {
       auto p = ex.ctx().params.lookup(strv(a.name).substr(0, lb));
       math = not (p and p->get().is_hash());
     }
-    auto sub = ex.subscript(raw.substr(flags_len), math);
+    auto sub = ex.subscript(raw.substr(flags_len), math, word);
     if (not sub) return s::unexpected(sub.error());
     a.subscript = str(raw.substr(0, flags_len)) + s::move(*sub);
     a.name.resize(lb);
@@ -520,7 +533,7 @@ static Result<void> expand_assignment(Expander& ex, Assignment& a, bool glob_ass
   // `a[(]`) is refused then.
   bool bad = bad_subscript(a.name);
   if (typeset and not bad)
-    if (auto sub = expand_subscript(ex, a); not sub) return sub;
+    if (auto sub = expand_subscript(ex, a, false, true); not sub) return sub;
   if (a.array) {
     a.keyed.clear();
     auto el = ex.array_elements(a.value, &a.keyed);
@@ -6525,7 +6538,10 @@ static str trace_assigns(const vec<Assignment>& assigns) {
       for (const auto& e : a.elements) value += ' ' + trace_quote(e);
       value += " )";
     }
-    str name = a.subscript ? a.name + "[" + *a.subscript + "]" : a.name;
+    // (typeset's name, expanded, is a word of its own: quoted as one.)
+    str name = not a.subscript    ? a.name
+             : a.traced           ? a.name + "[" + *a.traced + "]"
+                                  : trace_quote(a.name + "[" + *a.subscript + "]");
     line += name + (a.append ? "+=" : "=") + value + " ";
   }
   return line;
