@@ -52,8 +52,7 @@
 #include <jfsh/core/aliases.h>
 #include <jfsh/core/sort.h>
 #include <jfsh/core/warn.h>
-
-#include <glob/pattern_syntax.h>
+#include <jfsh/glob/pattern_syntax.h>
 
 namespace jfsh {
 
@@ -728,7 +727,10 @@ bool Glob::parse_complist(strv s, PatternFlags& flags, vec<Seg>& out) {
   // `.` and `..` (zsh's patcompile and P_PURESTR).
   bool plain_flags = not flags.nocase and not flags.lower and flags.approx == 0;
   str lit = glob_unescape(text);
-  if (not has_glob_chars(text, extended) and (plain_flags or lit == "." or lit == "..")) {
+  // (A `~` that starts it excludes: `*/~b`.)
+  bool excludes = extended and text.size() > 1 and text[0] == '~';
+  if (not excludes and not has_glob_chars(text, extended)
+      and (plain_flags or lit == "." or lit == "..")) {
     seg.pure = s::move(lit);
   } else {
     PatternFlags in = flags;
@@ -1291,26 +1293,40 @@ Result<vec<str>> glob_expand(
   if (deferred and unclosed(raw)) return bad_pattern();
   // Under EXTENDED_GLOB, `a~b` excludes paths matching `b`: the exclusion
   // applies to the whole path (zsh's P_EXCLUDP), so it is split off here.
-  if (extended) {
+  // (Not one that starts a component, `d/~b`: that is the empty pattern but
+  // for `b`, which no file matches.)
+  // Only at a `~` outside groups and brackets that something follows but
+  // another `~`, `|` or `)` (zsh's patcompswitch).
+  auto next_exclusion = [&](s::size_t i) {
     int depth = 0;
-    for (s::size_t i = 0; i < raw.size(); ++i) {
+    for (; i < raw.size(); ++i) {
       char c = raw[i];
       if (c == '\\') { ++i; continue; }
-      if (c == '(' or c == '[') ++depth;
-      else if ((c == ')' or c == ']') and depth > 0) --depth;
-      else if (c == '~' and depth == 0 and i > 0 and i + 1 < raw.size()) {
-        for (s::size_t s = i + 1, e; s <= raw.size(); s = e + 1) {
-          e = raw.find('~', s);
-          if (e == str::npos) e = raw.size();
-          g.excludes.push_back(CompiledPattern::compile(
-              strv(raw).substr(s, e - s),
-              not opts.get(OPT_CASEGLOB), true, opts.multibyte()));
-          if (g.excludes.back().bad()) return bad_pattern();
-        }
-        raw.resize(i);
-        break;
+      if (c == '[') {
+        s::size_t e = pattern::bracket_end(raw, i);
+        if (e != str::npos) i = e - 1;
+        continue;
       }
+      if (c == '(') ++depth;
+      else if (c == ')' and depth > 0) --depth;
+      else if (c == '~' and depth == 0 and i + 1 < raw.size()
+               and strv("~|)").find(raw[i + 1]) == strv::npos)
+        break;
     }
+    return s::min(i, raw.size());
+  };
+  if (extended) {
+    s::size_t first = next_exclusion(0);
+    while (first < raw.size() and (first == 0 or raw[first - 1] == '/'))
+      first = next_exclusion(first + 1);
+    for (s::size_t s = first + 1, e; s <= raw.size(); s = e + 1) {
+      e = next_exclusion(s);
+      g.excludes.push_back(CompiledPattern::compile(strv(raw).substr(s, e - s),
+                                                    not opts.get(OPT_CASEGLOB), true,
+                                                    opts.multibyte()));
+      if (g.excludes.back().bad()) return bad_pattern();
+    }
+    raw.resize(first);
   }
 
   // zsh's parsepat: globbing flags at the very start (patcompstart's

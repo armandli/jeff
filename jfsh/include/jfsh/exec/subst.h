@@ -79,7 +79,9 @@ struct Expander {
   void typeset_words(opt<bool> on) noexcept { mTypesetWords = on; }
   // words() called for each word of one list: CSH_NULL_GLOB's "no match"
   // is for the whole list, reported by csh_list_end.
-  void csh_list_begin() noexcept { mCshList = 0; }
+  // (Gives what the list's globs found so far, 1 for one with no match and
+  // 2 for one with some; the new list starts from `found`.)
+  int csh_list_begin(int found = 0) noexcept { return s::exchange(mCshList, found).value_or(0); }
   // The words to come are `rm`'s in an interactive shell without
   // RM_STAR_SILENT: the glob words are kept unglobbed for rm_star_ask.
   void rm_star(bool on) noexcept { mRmStar = on; }
@@ -90,6 +92,9 @@ struct Expander {
   // A no is an error with no message.
   Result<void> rm_star_ask(vec<str>& out, bool ask);
   Result<void> csh_list_end();
+  // After a glob of the words in `out` failed: the last word, not globbed
+  // (what zsh's execcmd_exec sets $_ to before it globs).
+  str last_word(const vec<str>& out) const;
 
   // Text that isn't a word of the script ($mailpath messages): no process
   // substitution.
@@ -113,6 +118,10 @@ struct Expander {
   // matches, when the value had wildcards (the parameter is then made
   // anew, an array unless one matched).
   const opt<vec<str>>& glob_assign() const noexcept { return mGlobAssign; }
+  // After scalar() of a command line's assignment: the words, when an
+  // operand's end cut the quoted value into several (zsh's addvars then
+  // assigns an array: `v="${=u:-a }"` is `(a '')`).
+  const opt<vec<str>>& assign_words() const noexcept { return mAssignWords; }
 
   // A here-document body: substitutions and backslash before $ ` \ and
   // newline only; quotes are ordinary characters.
@@ -181,6 +190,13 @@ private:
     bool      ask;
   };
 
+  // A glob word that gave none, or one after a glob that failed: where in
+  // the output it would be, and its text.
+  struct LastGlob {
+    s::size_t at = 0;
+    str       text;
+  };
+
   // What glob qualifiers run through the shell, made on first use.
   const GlobHooks& glob_hooks();
 
@@ -188,6 +204,7 @@ private:
   ExecContext& mCtx;
   GlobHooks    mGlobHooks;
   vec<RmStar>  mRmStars;   // see rm_star
+  LastGlob     mLastGlob;   // see last_word
   opt<int>     mSubstStatus;
   bool         mProcSubst = true;
   bool         mProcSubstNoJob = false;
@@ -202,6 +219,7 @@ private:
   opt<bool>    mTypesetWords;   // see typeset_words
   opt<int>     mCshList;   // see csh_list_begin
   opt<vec<str>> mGlobAssign;   // see glob_assign
+  opt<vec<str>> mAssignWords;  // see assign_words
   uptr<ShellError> mHeldIndexError;   // see held_index_error (rare: not inline)
 };
 
@@ -274,14 +292,18 @@ struct IfsWhite {
 
 // A subscript search (zsh's getarg with r R i I k K): what to look for.
 struct SubscriptSearch {
-  char            kind  = 'r';
-  bool            exact = false;   // (e): the text, not a pattern
   s::int64_t      nth   = 1;       // (n:N:); a negative one searches the
                                    // other way (zsh's getarg)
   opt<s::int64_t> begin;           // (b:N:): N-1 from the start, or from
                                    // the end when negative; going forward
                                    // one past the end gives the count + 1,
                                    // any other out of range 0
+  char            kind  = 'r';
+  bool            exact = false;   // (e): the text, not a pattern
+  bool            none  = false;   // the pattern doesn't compile in zsh: nothing
+                                   // matches (SearchPattern::none)
+  bool            whole = false;   // a scalar's pattern matches the whole rest,
+                                   // else a start of it (SearchPattern::whole)
 
   // Whether the search goes from the end: R I K, flipped by a negative n.
   bool backward() const noexcept {
@@ -292,12 +314,36 @@ struct SubscriptSearch {
 
 // What the search finds among the elements of `arr`, or with no array
 // among the characters of `scalar` (where the pattern must match the start
-// of the rest), as zsh's getarg: the 1-based position of a hit, else 0 or,
-// searching forward, the count + 1 (see SubscriptSearch::begin for a start
-// out of range).  `text` is the subscript, `pat` it compiled; (k)/(K) are
-// (r)/(R) here.  Shared by ${a[(i)…]} and assignments to a[(r)…].
+// of the rest, or all of it: SubscriptSearch::whole), as zsh's getarg: the
+// 1-based position of a hit, else 0 or, searching forward, the count + 1
+// (see SubscriptSearch::begin for a start out of range).  `text` is the
+// subscript, `pat` its search_pattern() compiled; (k)/(K) are (r)/(R) here.
+// Shared by ${a[(i)…]} and assignments to a[(r)…].
 s::int64_t subscript_search(const SubscriptSearch& q, const vec<str>* arr, strv scalar,
                             strv text, const CompiledPattern& pat, bool multibyte);
+
+// The second bound of a scalar's range when it is a search (zsh's getarg
+// with a2): how many characters the shortest (R I K: the longest) start of
+// `scalar` has that `*text` matches ((e): that ends in the text), else 0 or,
+// searching forward, the count + 1.  Shared by ${s[1,(i)…]} and assignments
+// to s[1,(i)…].
+s::int64_t subscript_search_end(const SubscriptSearch& q, strv scalar, strv text,
+                                const OptionState& opts, bool extended);
+
+// A search's pattern text as zsh's getarg and patcompile have it.
+struct SearchPattern {
+  str  text;            // to compile
+  bool none  = false;   // a `)` closes nothing: patcompile fails, nothing matches
+  bool whole = false;   // a scalar's text with `*` after it, matching the whole rest
+};
+// The pattern text of a search, not (e)'s: under SH_GLOB (`sh_glob`) an
+// active `(` or `<` is a character, but a KSH_GLOB group's, and so is a `)`
+// but where an alternative starts (patcompile has no groups or numeric
+// ranges then).  A `)` that closes nothing makes it `none`.  Of a `scalar`'s
+// characters getarg puts a `*` after it, unless it ends in one, so `foo|x` is
+// `foo|x*`; only where that differs from a match of the start, with an
+// alternative (or exclusion) at the top level, is it so here: `whole`.
+SearchPattern search_pattern(strv text, bool scalar, bool sh_glob, bool ksh_glob);
 
 }  // namespace jfsh
 

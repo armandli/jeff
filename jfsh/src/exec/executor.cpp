@@ -192,7 +192,10 @@ int Executor::exec(const CompiledProgram& prog, bool exiting) {
   ExecState es;
   es.prog = &prog;
   es.pc   = 0;
-  return exec_list(es, exiting ? EF_EXITING : EF_NONE);
+  bool outer = s::exchange(mCtx.prog_sh_glob, prog.sh_glob);
+  int rc = exec_list(es, exiting ? EF_EXITING : EF_NONE);
+  mCtx.prog_sh_glob = outer;
+  return rc;
 }
 
 // Comments are always recognized in scripts, sourced files, eval and -c
@@ -369,6 +372,7 @@ struct TrapErrorScope {
 static ProgRef extract_body(const CompiledProgram& prog, s::size_t begin,
                             s::size_t end) {
   auto body = s::make_shared<CompiledProgram>();
+  body->sh_glob = prog.sh_glob;
   for (s::size_t pc = begin; pc < end; ++pc) {
     WordCode w = prog.prog[pc];
     if (wc_code(w) == WC_STRING) {
@@ -549,6 +553,9 @@ static Result<void> expand_assignment(Expander& ex, Assignment& a, bool glob_ass
         a.array    = true;
         a.elements = *m;
       }
+    } else if (auto& w = ex.assign_words()) {
+      a.array    = true;
+      a.elements = *w;
     }
   }
   if (bad) return s::unexpected(ShellError{ErrorKind::ExecError, "not an identifier: " + a.name});
@@ -4993,10 +5000,6 @@ bool Executor::expand_command(vec<str>& args,
   // An error expanding a word (not globbing it) leaves the status as it
   // is unless it is 0 (zsh's execcmd_exec; see mWordsFailed).
   mWordsFailed = false;
-  auto fail_words = [&](const ShellError& e) {
-    mWordsFailed = not ex.glob_failed();
-    return fail(e);
-  };
   // The arguments are expanded first, then the redirection targets; the
   // assignments come last, as they are made (apply_assigns).  Once the
   // words so far name the command (past the precommand modifiers), the
@@ -5011,6 +5014,19 @@ bool Executor::expand_command(vec<str>& args,
   vec<bool>        tokens;    // each word of `all`: kept a token
   vec<s::size_t>   empties;   // where a word gave no words
   all.reserve(args.size());
+  // zsh globs the words of an external command in the child it forks: an
+  // error there fails just that command.  (Not the glob that names it.)
+  auto fail_glob = [&](const ShellError& e) {
+    forked = named and may_fork and not mCtx.aborting
+         and fork_kind(all, redirs, noglob) == ForkKind::Forks;
+    fail(e);
+    if (forked) mCtx.underscore = ex.last_word(all);
+    return false;
+  };
+  auto fail_words = [&](const ShellError& e) {
+    mWordsFailed = not ex.glob_failed();
+    return mWordsFailed ? fail(e) : fail_glob(e);
+  };
   // (The reserved word typeset's, each on its own, as zsh's; and never as
   // MAGIC_EQUAL_SUBST's.)
   if (not counts) ex.csh_list_begin();
@@ -5022,14 +5038,21 @@ bool Executor::expand_command(vec<str>& args,
   // exec's option words and -a's value aren't globbed (zsh's
   // execcmd_getargs): the word is -a's value, or may be an option.
   bool value = false, option = false;
-  for (; i < args.size() and (counts or not named); ++i) {
+  // (Under CSH_NULL_GLOB up to the command itself: zsh globs each word before
+  // it on its own, and one that matches nothing goes when others follow.)
+  auto csh_goes_on = [&] {
+    return mCtx.opts.get(OPT_CSHNULLGLOB) and parse_precommands(all, noglob).first >= all.size();
+  };
+  for (; i < args.size() and (counts or not named or csh_goes_on()); ++i) {
     s::size_t before = all.size();
     bool unglobbed = value or (option and args[i].size() > 1 and args[i][0] == '-');
     bool globbing = unglobbed and mCtx.opts.get(OPT_GLOB);
     if (globbing) mCtx.opts.unset(OPT_GLOB);
+    int csh_before = counts ? 0 : ex.csh_list_begin();
     auto r = ex.words_into(s::span<const str>(&args[i], 1), all, false, named ? nullptr : &tokens);
     if (globbing) mCtx.opts.set(OPT_GLOB);
     if (not r) return fail_words(r.error());
+    if (not counts and all.size() == before) ex.csh_list_begin(csh_before | ex.csh_list_begin());
     if (counts) counts->push_back(all.size() - before);
     if (named) continue;
     if (all.size() == before) empties.push_back(before);
@@ -5066,10 +5089,14 @@ bool Executor::expand_command(vec<str>& args,
     // (Not `builtin rm`, no such builtin.)
     bool ask = pc.first < all.size() and all[pc.first] == "rm"
            and pc.only != Precommands::Only::Builtin;
-    if (auto r = ex.rm_star_ask(all, ask); not r) return fail(r.error());
+    // (A no, the error without a message, ends the line.)
+    if (auto r = ex.rm_star_ask(all, ask); not r)
+      return r.error().message.empty() ? fail(r.error()) : fail_glob(r.error());
   }
   ex.typeset_words(s::nullopt);
-  if (auto r = ex.csh_list_end(); not r) return fail(r.error());
+  // (No word at all, but redirections: zsh runs $NULLCMD with them.)
+  if (auto r = ex.csh_list_end(); not r and not (all.empty() and not redirs.empty()))
+    return fail_glob(r.error());
   args = s::move(all);
 
   // (Without redirections nothing here depends on it: exec_simple reports
@@ -5834,7 +5861,11 @@ static Result<void> assign_element(ExecContext& ctx, const Assignment& a) {
       // going back) to -1 is the whole value.
       s::size_t k = top_comma(f.rest);
       strv pattern = f.rest.substr(0, k), hi_text = f.rest.substr(k + 1);
-      SubscriptSearch q{f.kind, f.exact, 1, s::nullopt};
+      SearchPattern search = f.exact ? SearchPattern{str(pattern)}
+                                     : search_pattern(pattern, true, ctx.opts.get(OPT_SHGLOB),
+                                                      ctx.opts.get(OPT_KSH_GLOB));
+      SubscriptSearch q{.kind = f.kind, .exact = f.exact, .none = search.none,
+                        .whole = search.whole};
       // Its (n:N:) and (b:N:), read with the flags (zsh's getarg).
       if (not f.nth_expr.empty()) {
         auto nth = eval(f.nth_expr);
@@ -5847,7 +5878,7 @@ static Result<void> assign_element(ExecContext& ctx, const Assignment& a) {
         q.begin = beg->as_int();
       }
       bool mb = ctx.opts.multibyte();
-      auto pat = CompiledPattern::compile(pattern, false, ctx.opts.extended_glob(), mb);
+      auto pat = CompiledPattern::compile(search.text, false, ctx.opts.extended_glob(), mb);
       s::int64_t found = subscript_search(q, nullptr, p->get().scalar(), pattern, pat, mb);
       opt<s::int64_t> hi;
       if (written_flags_length(hi_text) == 0) {
@@ -5921,12 +5952,13 @@ static Result<void> assign_element(ExecContext& ctx, const Assignment& a) {
   bool scalar = p and p->get().is_declared() and not p->get().is_array();
   // One search: the index it gives, as the user counts (KSH_ARRAYS from
   // 0): the first match, one past the end for r i, none (0) for R I.
-  auto search_index = [&](const WrittenFlags& g, strv pattern) -> Result<s::int64_t> {
-    SubscriptSearch q{g.kind, g.exact, 1, s::nullopt};
+  // `end`: as a range's second bound; its none sets `ends_at_none`, which
+  // KSH_ARRAYS would count as the first (`s[0,(R)z]=X` puts X in front).
+  bool ends_at_none = false;
+  auto search_index = [&](const WrittenFlags& g, strv pattern, bool end) -> Result<s::int64_t> {
+    SubscriptSearch q{.kind = g.kind, .exact = g.exact};
     if (not g.nth_expr.empty()) q.nth = told ? 0 : told_zero(math(g.nth_expr));
     if (not g.begin_expr.empty()) q.begin = told ? 0 : told_zero(math(g.begin_expr));
-    bool mb = ctx.opts.multibyte();
-    auto pat = CompiledPattern::compile(pattern, false, ctx.opts.extended_glob(), mb);
     static const vec<str> NONE;
     bool array = p and p->get().is_declared() and p->get().is_array();
     const vec<str>& arr = array ? p->get().array_ref() : NONE;
@@ -5934,7 +5966,21 @@ static Result<void> assign_element(ExecContext& ctx, const Assignment& a) {
     const str* held = scalar ? s::get_if<str>(&p->get().value) : nullptr;
     str made = scalar and not held ? p->get().scalar() : str{};
     strv text = held ? strv(*held) : strv(made);
-    s::int64_t found = subscript_search(q, scalar ? nullptr : &arr, text, pattern, pat, mb);
+    s::int64_t found;
+    if (scalar and end) {
+      found = subscript_search_end(q, text, pattern, ctx.opts, ctx.opts.extended_glob());
+    } else {
+      SearchPattern search = g.exact ? SearchPattern{str(pattern)}
+                                     : search_pattern(pattern, scalar and not g.words,
+                                                      ctx.opts.get(OPT_SHGLOB),
+                                                      ctx.opts.get(OPT_KSH_GLOB));
+      q.none  = search.none;
+      q.whole = search.whole;
+      bool mb = ctx.opts.multibyte();
+      auto pat = CompiledPattern::compile(search.text, false, ctx.opts.extended_glob(), mb);
+      found = subscript_search(q, scalar ? nullptr : &arr, text, pattern, pat, mb);
+    }
+    ends_at_none = end and found == 0;
     return ksh and found >= 1 ? found - 1 : found;
   };
   // A top-level comma written in the subscript ends the first bound.
@@ -5991,7 +6037,7 @@ static Result<void> assign_element(ExecContext& ctx, const Assignment& a) {
       auto spans = word_spans(value, g.sep);
       return spans.empty() ? 0 : chars(value, word_at(spans, *n).second) - (ksh ? 1 : 0);
     }
-    return g.kind ? search_index(g, g.rest) : math(g.rest);
+    return g.kind ? search_index(g, g.rest, true) : math(g.rest);
   };
   if (not f.literal and f.kind) {
     auto [lo_text, hi_text] = split_comma(f.rest);
@@ -6006,7 +6052,7 @@ static Result<void> assign_element(ExecContext& ctx, const Assignment& a) {
       if (auto r = assign_element(ctx, single); not r) return r;
       return s::unexpected(ShellError{ErrorKind::ExecError, "invalid subscript"});
     }
-    auto lo = search_index(f, lo_text);
+    auto lo = search_index(f, lo_text, false);
     if (not lo) return s::unexpected(lo.error());
     first = last = *lo;
     if (hi_text) {
@@ -6070,7 +6116,7 @@ static Result<void> assign_element(ExecContext& ctx, const Assignment& a) {
       return i >= 0 ? static_cast<s::int64_t>(static_cast<s::uint64_t>(i) + 1) : i;
     };
     first = up(first);
-    last  = up(last);
+    if (not ends_at_none) last = up(last);
   } else if (first == 0 and last == 0 and ctx.opts.get(OPT_KSH_ZERO_SUBSCRIPT)) {
     first = last = 1;
   }
@@ -6100,10 +6146,15 @@ static Result<void> assign_element(ExecContext& ctx, const Assignment& a) {
 }
 
 bool refuses_array(ExecContext& ctx, strv name) {
+  auto p = ctx.params.lookup_raw(name);
+  // The scalar side of the user's tie refuses one (zsh's assignaparam),
+  // after it is found read-only.
+  if (p and (p->get().flags & (PM_TIED | PM_SPECIAL)) == PM_TIED and p->get().is_scalar()
+      and not p->get().is_readonly())
+    return true;
   strv type = zsh_special_type(name);
   if (type != "scalar" and type != "integer") return false;
   // (A special jfsh has refuses it itself: ParamTable::set_array.)
-  auto p = ctx.params.lookup_raw(name);
   if (p and (p->get().flags & PM_SPECIAL)) return false;
   return zsh_special_param(p ? &p->get() : nullptr, name);
 }
@@ -7394,6 +7445,8 @@ int Executor::source_file(const str& path, const vec<str>& args, const str& name
                           bool startup) {
   // What zcompile made of it, when that is as new (zsh's try_source_file).
   ProgRef compiled = try_source_file(path);
+  // (A .zwc doesn't say what SH_GLOB was when it was compiled.)
+  if (compiled) compiled->sh_glob = mCtx.opts.get(OPT_SHGLOB);
   opt<str> text;
   // zsh's source() reads the file from an fd it keeps open meanwhile (the
   // one it read, so a fifo is opened once).
@@ -7549,8 +7602,10 @@ opt<FpathFunction> Executor::find_fpath_function(const str& name, bool aliases, 
     // A compiled file first, when it is at least as new as the source
     // (zsh's try_dump_file); zsh's own and broken ones are passed over.
     if (dumps)
-      if (auto z = try_dump_file(dir, name, path))
+      if (auto z = try_dump_file(dir, name, path)) {
+        z->prog->sh_glob = mCtx.opts.get(OPT_SHGLOB);   // (see source())
         return FpathFunction{s::move(z->prog), path, z->ksh};
+      }
     struct stat st{};
     if (stat(path.c_str(), &st) != 0 or not S_ISREG(st.st_mode)) continue;
     // (Only whether there is one: zsh's getfpfunc with test_only.)

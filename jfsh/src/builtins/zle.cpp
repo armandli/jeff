@@ -365,7 +365,9 @@ void install_zle_hooks(Executor& ex) {
     bool hard = s::exchange(ctx.hard_error, false);
     bool hard_only = s::exchange(ctx.hard_only, false);
     Expander expander{ex, ctx};
+    bool sh_glob = s::exchange(ctx.prog_sh_glob, ctx.opts.get(OPT_SHGLOB));   // (lexed now)
     auto r = expander.words(vec<str>{word});
+    ctx.prog_sh_glob = sh_glob;
     ctx.opts.assign(OPT_NULLGLOB, nullglob);
     bool failed = not r or ctx.aborting;
     ctx.aborting = ctx.abort_line = false;

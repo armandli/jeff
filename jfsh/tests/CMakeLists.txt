@@ -66,6 +66,7 @@ add_executable(jfsh_tests
   expansion_leftovers_m20y_test.cpp
   expansion_leftovers_m20aa_test.cpp
   expansion_leftovers_m20bb_test.cpp
+  expansion_regressions_m20cc_test.cpp
   exit_paths_m20z_test.cpp
   signals_test.cpp
   startup_test.cpp
