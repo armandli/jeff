@@ -38,6 +38,13 @@ namespace jfsh {
 // never closed.  `dq`: inside a ${…} in double quotes.
 s::size_t find_close(strv w, s::size_t open, bool dq = false);
 
+// zsh's dquote_parse for arithmetic, as the lexer's read_math: in `w`
+// from `i`, the index of the `endchar` (`)` or `]`) that ends the text, at
+// no depth of parentheses, brackets, `${…}` or backquotes; npos where a
+// `)` or `]` closes none (no arithmetic) or the text ends first.  A quote
+// is a character (but a `"` in `${…}`).
+s::size_t math_text_end(strv w, s::size_t i, char endchar);
+
 struct Executor;
 struct ExecContext;
 
@@ -140,6 +147,9 @@ struct Expander {
   // An index's arithmetic error held while the subscript before an
   // assignment is read (the scanner's zero_math), to be told after it.
   uptr<ShellError>& held_index_error() noexcept { return mHeldIndexError; }
+  // An (i) or (I) search counts from 1 under KSH_ARRAYS too: an index
+  // arithmetic assigns to, 0 being a search that failed.
+  bool& index_from_one() noexcept { return mIndexFromOne; }
 
   // A pattern for `case`, `[[ = ]]` and ${x#pat}: expansions done, and
   // characters that were quoted come back backslash-escaped.  For the
@@ -218,6 +228,7 @@ private:
   bool         mRmStar = false;   // see rm_star
   opt<bool>    mTypesetWords;   // see typeset_words
   opt<int>     mCshList;   // see csh_list_begin
+  bool         mIndexFromOne = false;   // see index_from_one
   opt<vec<str>> mGlobAssign;   // see glob_assign
   opt<vec<str>> mAssignWords;  // see assign_words
   uptr<ShellError> mHeldIndexError;   // see held_index_error (rare: not inline)
@@ -330,20 +341,64 @@ s::int64_t subscript_search(const SubscriptSearch& q, const vec<str>* arr, strv 
 s::int64_t subscript_search_end(const SubscriptSearch& q, strv scalar, strv text,
                                 const OptionState& opts, bool extended);
 
+// Whether `sub` has a backslash and a bracket at `k`, which zsh's getarg
+// counts as no bracket (and a comma escaped so as one: `$a[2\,3]`).
+bool escaped_bracket(strv sub, s::size_t k) noexcept;
+// Where the first top-level comma of an expanded subscript is, or npos.
+s::size_t subscript_comma_at(strv sub) noexcept;
+
+// The pattern a search's expanded text is, as zsh's getarg tokenizes it
+// (zshtokenize): a backslash quotes a pattern character after it, and is
+// itself one otherwise (`\*` is `*`, `\b` a backslash and `b`).
+str tokenized_search(strv text);
+
+// One bound of a subscript, its arithmetic and expansions done.
+struct SubscriptBound {
+  str             text;            // the search's: a pattern, or (e)'s text
+  opt<str>        sep;             // (s:sep:)'s or (f)'s
+  SubscriptSearch search;
+  s::int64_t      index = 0;       // without a search: as written
+  bool            find  = false;   // a search
+  bool            words = false;   // of a scalar's words: (w) or (f)
+};
+// Where a subscript of an array (in elements) or a scalar (in bytes) starts
+// and ends, as zsh's getindex leaves it in a Value: from 0, a negative one
+// from the end.
+struct SubscriptRange {
+  s::int64_t start = 0, end = 0;
+  bool       empty = false;   // zsh's VALFLAG_EMPTY: unset, not to be assigned
+  bool       index = false;   // an (i) or (I) search's, one too high, and a
+                              // scalar's in characters (VALFLAG_INV)
+};
+// zsh's getindex on the elements of `arr`, or without one on `scalar`;
+// `hi`: the second bound of a range.  Shared by ${a[…]} and assignments.
+SubscriptRange subscript_range(const vec<str>* arr, strv scalar, const SubscriptBound& lo,
+                               const SubscriptBound* hi, const OptionState& opts, bool extended,
+                               strv ifs);
+// `scalar` with `value` put in place of the range, or with `append` after it
+// (zsh's assignsparam and assignstrvalue).
+str assign_scalar_range(strv scalar, SubscriptRange range, strv value, bool append,
+                        const OptionState& opts);
+
 // A search's pattern text as zsh's getarg and patcompile have it.
 struct SearchPattern {
   str  text;            // to compile
-  bool none  = false;   // a `)` closes nothing: patcompile fails, nothing matches
+  bool none  = false;   // unbalanced parentheses: patcompile fails, nothing matches
   bool whole = false;   // a scalar's text with `*` after it, matching the whole rest
 };
-// The pattern text of a search, not (e)'s: under SH_GLOB (`sh_glob`) an
-// active `(` or `<` is a character, but a KSH_GLOB group's, and so is a `)`
-// but where an alternative starts (patcompile has no groups or numeric
-// ranges then).  A `)` that closes nothing makes it `none`.  Of a `scalar`'s
-// characters getarg puts a `*` after it, unless it ends in one, so `foo|x` is
-// `foo|x*`; only where that differs from a match of the start, with an
-// alternative (or exclusion) at the top level, is it so here: `whole`.
-SearchPattern search_pattern(strv text, bool scalar, bool sh_glob, bool ksh_glob);
+// The pattern text of a search, not (e)'s: under SH_GLOB an active `(` or
+// `<` is a character, but a KSH_GLOB group's, and so is a `)` but where a
+// piece of the pattern starts (patcompile has no groups or numeric
+// ranges then).  A `)` that closes nothing, or a `(` never closed, makes it
+// `none`.  Of a `scalar`'s characters getarg puts a `*` after it, unless it
+// ends in one, so `foo|x` is `foo|x*`; only where that differs from a match
+// of the start, with an alternative (or exclusion) at the top level, is it so
+// here: `whole`.
+SearchPattern search_pattern(strv text, bool scalar, const OptionState& opts, bool extended);
+
+// Whether the pattern text has a `(` that is never closed, outside bracket
+// expressions: a bad pattern to zsh's patcompile, but under SH_GLOB.
+bool unclosed_group(strv text);
 
 }  // namespace jfsh
 

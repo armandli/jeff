@@ -324,6 +324,7 @@ TEST(EmulateM12Review, ShGlobParenthesesAreNoPatterns) {
   EXPECT_NE(r.err.find("parse error near `('"), str::npos);
   Shell sh2;
   TempDir dir;
+  InDir in{dir.path};
   dir.file("ab", "", sf::perms::owner_all);
   dir.file("a1b", "", sf::perms::owner_all);
   r = sh2.run_script("builtin cd " + dir.path.string()

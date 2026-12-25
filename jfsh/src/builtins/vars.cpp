@@ -1777,7 +1777,7 @@ int builtin_unset(vec<str>& args, ExecContext& ctx) {
       continue;
     }
     // name[subscript]: one element of an array or associative array.
-    if (auto lb = name.find('['); lb != str::npos and name.back() == ']') {
+    if (auto lb = name.find('['); lb != str::npos and lb > 0 and name.back() == ']') {
       str base = name.substr(0, lb);
       str key  = name.substr(lb + 1, name.size() - lb - 2);
       auto raw = ctx.params.lookup_raw(base);
@@ -1806,60 +1806,48 @@ int builtin_unset(vec<str>& args, ExecContext& ctx) {
       auto p = ctx.params.lookup(base);
       if (not p or not p->get().is_set()) continue;
       Param& prm = p->get();
-      // A read-only association's key goes all the same (zsh's bin_unset
-      // unsets it in the association's own table); an array's or a
-      // scalar's assignment fails, and zsh takes the error back: the line
-      // goes on.
-      if (prm.is_readonly() and not prm.is_hash()) {
-        zwarnf("read-only variable: %s", prm.name.c_str());
-        rc = 1;
-        continue;
-      }
+      // (A read-only association's key goes all the same: zsh's bin_unset
+      // unsets it in the association's own table.  An array's or a scalar's
+      // assignment fails, and zsh takes the error back: the line goes on.)
       if (prm.is_hash()) {
         auto h = prm.hash();
         h.erase(key);
         prm.set(s::move(h));
       } else if (prm.is_array() or prm.is_scalar()) {
+        // zsh's parse_subscript: the `]` that ends it needn't be the last.
+        auto end = math_text_end(name, lb + 1, ']');
+        if (end == str::npos or end == lb + 1) {
+          zwarn("invalid subscript");
+          rc = 1;
+          abort.fatal = false;
+          continue;
+        }
         // An array's element (or range) becomes one empty element, when
         // it starts inside the array; a scalar's characters go (zsh's
-        // bin_unset assigns "" to them).
-        if (prm.is_array()) {
-          s::size_t comma = 0;
-          for (int depth = 0; comma < key.size(); ++comma) {
-            char c = key[comma];
-            if (c == '(' or c == '[') ++depth;
-            else if ((c == ')' or c == ']') and depth > 0) --depth;
-            else if (c == ',' and depth == 0) break;
-          }
-          auto v = math_eval(strv(key).substr(0, comma), ctx.params, math_options(ctx),
-                             &ctx.modules.math_funcs());
-          if (not v) {
-            zwarnnamf("unset", "%s", v.error().message.c_str());
-            rc = 1;
-            continue;
-          }
-          auto size = static_cast<s::int64_t>(prm.array_ref().size());
-          s::int64_t n = v->as_int();
-          if (n == 0 and not ctx.opts.get(OPT_KSH_ARRAYS)) {
-            zwarnf("%s: assignment to invalid subscript range", prm.name.c_str());
-            rc = 1;
-            continue;
-          }
-          // KSH_ARRAYS counts from 0.
-          if (n >= 0 and ctx.opts.get(OPT_KSH_ARRAYS)) ++n;
-          if (n < 0) n += size + 1;
-          if (n < 1 or n > size) continue;
-        }
+        // bin_unset assigns "" to them, through a subscript that getindex
+        // reads as an assignment's).
         Assignment a;
-        a.name      = base;
-        a.subscript = key;
-        (void)note_written_subscript(a, key);
-        a.array     = prm.is_array();
+        a.name  = name.substr(0, end + 1);
+        a.unset = true;
+        a.array = prm.is_array();
         if (a.array) a.elements = {str{}};
-        if (auto r = ctx.executor->assign_expanded(a); not r) {
-          zwarn(r.error());
-          rc = 1;
+        Expander ex(*ctx.executor, ctx);
+        auto r = expand_subscript(ex, a, true);
+        if (r) r = ctx.executor->assign_expanded(a);
+        // (zsh takes back the error of a name before it as well.)
+        rc = r ? 0 : 1;
+        abort.fatal = false;
+        if (not r) {
+          // (A read-only one says so rather than that the range is empty.)
+          if (prm.is_readonly() and r.error().message.ends_with("invalid subscript range"))
+            zwarnf("read-only variable: %s", prm.name.c_str());
+          else
+            zwarn(r.error());
         }
+      } else {
+        if (not abort.fatal) zwarnnamf("unset", "%s: invalid element for unset", base.c_str());
+        rc = 1;
+        abort.fatal = true;
       }
       continue;
     }

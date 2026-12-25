@@ -269,7 +269,10 @@ TEST(FdallocM19a, TheParameter) {
   };
   EXPECT_EQ(typed("unset a; exec {a}>/dev/null"), "typeset -i a\n");
   EXPECT_EQ(typed("unset a; a=x; exec {a}>/dev/null"), "typeset a\n");
-  EXPECT_EQ(typed("unset a; typeset -F a=1.5; exec {a}>/dev/null"), "typeset -F a\n");
+  // (In a subshell: a float is no fd for `{a}>&-` to close.)
+  EXPECT_EQ(out(sh, "(unset a; typeset -F a=1.5; exec {a}>/dev/null; "
+                    "typeset -p a | sed 's/=.*//')"),
+            "typeset -F a\n");
   EXPECT_EQ(typed("unset a; typeset -A a; exec {a}>/dev/null"), "typeset -i a\n");
   EXPECT_EQ(typed("unset a; a=(1 2); exec {a}>/dev/null"), "typeset -i a\n");
   EXPECT_EQ(out(sh, "unset a; f() { local a; exec {a}>/dev/null; typeset -p a | sed 's/=.*//'; "
@@ -316,7 +319,8 @@ TEST(FdallocM19a, BlanksAndLaterRedirections) {
   EXPECT_EQ(out(sh, "echo hi {a}>f2 >&$a; cat f2; exec {a}>&-"), "hi\n");
   EXPECT_EQ(out(sh, "cat {a}<<<x <&$a; exec {a}<&-"), "x\n");
   EXPECT_EQ(out(sh, "exec {fd}>f3 2>&$fd; echo err >&2; exec {fd}>&-; cat f3"), "err\n");
-  auto r = sh.run("echo hi {a}>f5 >gg*; echo after");
+  // (In a subshell: the fd stays open.)
+  auto r = sh.run("(echo hi {a}>f5 >gg*; echo after)");
   EXPECT_EQ(r.err, "jfsh:1: no matches found: gg*\n");
   EXPECT_EQ(r.out, "");
 }

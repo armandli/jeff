@@ -426,7 +426,9 @@ static s::size_t written_comma(strv sub, s::size_t from) {
   int depth = 0;
   for (s::size_t i = from; i < sub.size(); ++i) {
     char c = sub[i];
-    if (c == '(' or c == '[' or c == '{') {
+    if (escaped_bracket(sub, i)) {
+      ++i;
+    } else if (c == '(' or c == '[' or c == '{') {
       ++depth;
     } else if ((c == ')' or c == ']' or c == '}') and depth > 0) {
       --depth;
@@ -437,6 +439,12 @@ static s::size_t written_comma(strv sub, s::size_t from) {
   return strv::npos;
 }
 
+// Whether zsh's getarg parses a bound written so (its needtok): one with a
+// special character (SPECCHARS).
+static bool parsed_bound(strv text) noexcept {
+  return text.find_first_of("#$^*()=|{}[]`<>?~;&\n\t \\'\"") != strv::npos;
+}
+
 s::size_t note_written_subscript(Assignment& a, strv written) {
   s::size_t flags_len = written.starts_with('(') ? written_flags_length(written) : 0;
   // Flags only as written: `h[($k)x]` has none, whatever $k holds.
@@ -444,8 +452,14 @@ s::size_t note_written_subscript(Assignment& a, strv written) {
   a.subscript_whole = written == "@" or written == "*";
   auto comma = written_comma(written, flags_len);
   a.subscript_comma = comma != strv::npos;
+  a.subscript_commas = a.subscript_comma and written_comma(written, comma + 1) != strv::npos;
   // A second bound with written flags of its own (`a[2,(i)z]`).
-  a.subscript_hi_flags = a.subscript_comma and written_flags_length(written.substr(comma + 1)) > 0;
+  strv hi = a.subscript_comma ? written.substr(comma + 1) : strv{};
+  if (a.subscript_commas) hi = hi.substr(0, written_comma(hi, 0));
+  s::size_t hi_flags = hi.starts_with('(') ? written_flags_length(hi) : 0;
+  a.subscript_hi_flags = hi_flags > 0;
+  a.subscript_special = parsed_bound(written.substr(flags_len, comma - flags_len));
+  a.subscript_hi_special = parsed_bound(hi.substr(hi_flags));
   return flags_len;
 }
 
@@ -453,7 +467,7 @@ s::size_t note_written_subscript(Assignment& a, strv written) {
 // parse_subscript takes neither an empty subscript (`a[]=y`) nor one with
 // unbalanced parentheses (escaped ones don't count; `$(…)` and `${…}` are
 // skipped; quoted parentheses count, as zsh's).
-static bool bad_subscript(strv name) {
+bool bad_subscript(strv name) {
   auto lb = name.find('[');
   if (lb == strv::npos or name.back() != ']') return false;
   strv raw = name.substr(lb + 1, name.size() - lb - 2);
@@ -487,43 +501,6 @@ static bool bad_subscript(strv name) {
     }
   }
   return parens != 0;
-}
-
-// Splits `name[sub]` in a.name into the name and its expanded subscript
-// (one bad_subscript doesn't take: the callers ask first).
-// `index`: a plain assignment's, whose subscript zsh's getarg reads as
-// double-quoted text (see Expander::subscript).
-// `word`: a typeset argument's.
-static Result<void> expand_subscript(Expander& ex, Assignment& a, bool index = false,
-                                     bool word = false) {
-  if (auto lb = a.name.find('['); lb != str::npos and a.name.back() == ']') {
-    strv raw = strv(a.name).substr(lb + 1, a.name.size() - lb - 2);
-    // Flags as written stay as written (no quote removal in a separator,
-    // `(pws:\t:)`); the rest is expanded, its quotes kept (zsh's getarg).
-    s::size_t flags_len = note_written_subscript(a, raw);
-    if (index) {
-      // zsh's assignsparam looks at the parameter before its subscript (not
-      // for an array's value: assignaparam): a read-only one's isn't
-      // expanded.
-      bool runs = not a.array and raw.find_first_of("$`") != strv::npos;
-      auto p = runs ? ex.ctx().params.lookup_raw(strv(a.name).substr(0, lb)) : s::nullopt;
-      if (p and p->get().is_readonly())
-        return s::unexpected(ShellError{ErrorKind::ExecError,
-                                        "read-only variable: " + p->get().name});
-      if (ex.ctx().opts.get(OPT_XTRACE)) a.traced = s::make_shared<const str>(raw);
-    }
-    // (An index's backslash before a bracket stays, a key's quotes it.)
-    bool math = false;
-    if (index and raw.find('\\') != strv::npos) {
-      auto p = ex.ctx().params.lookup(strv(a.name).substr(0, lb));
-      math = not (p and p->get().is_hash());
-    }
-    auto sub = ex.subscript(raw.substr(flags_len), math, word);
-    if (not sub) return s::unexpected(sub.error());
-    a.subscript = str(raw.substr(0, flags_len)) + s::move(*sub);
-    a.name.resize(lb);
-  }
-  return {};
 }
 
 // Expands an assignment's value in place: a scalar without splitting, an
@@ -5619,6 +5596,57 @@ static WrittenFlags written_flags(strv key) {
   f.rest = i < key.size() ? key.substr(i + 1) : strv{};
   return f;
 }
+Result<void> expand_subscript(Expander& ex, Assignment& a, bool index, bool word) {
+  if (auto lb = a.name.find('['); lb != str::npos and a.name.back() == ']') {
+    strv raw = strv(a.name).substr(lb + 1, a.name.size() - lb - 2);
+    // Flags as written stay as written (no quote removal in a separator,
+    // `(pws:\t:)`); the rest is expanded, its quotes kept (zsh's getarg).
+    s::size_t flags_len = note_written_subscript(a, raw);
+    if (index) {
+      // zsh's assignsparam looks at the parameter before its subscript (not
+      // for an array's value: assignaparam): a read-only one's isn't
+      // expanded.
+      bool runs = not a.array and not a.unset and raw.find_first_of("$`") != strv::npos;
+      auto p = runs ? ex.ctx().params.lookup_raw(strv(a.name).substr(0, lb)) : s::nullopt;
+      if (p and p->get().is_readonly())
+        return s::unexpected(ShellError{ErrorKind::ExecError,
+                                        "read-only variable: " + p->get().name});
+      if (ex.ctx().opts.get(OPT_XTRACE)) a.traced = s::make_shared<const str>(raw);
+    }
+    // (An index's backslash before a bracket stays, a key's quotes it.)
+    bool math = false;
+    if (index and raw.find('\\') != strv::npos) {
+      auto p = ex.ctx().params.lookup(strv(a.name).substr(0, lb));
+      math = not (p and p->get().is_hash());
+    }
+    // A range's bounds are expanded apart: a comma or a parenthesis from
+    // the first one's expansion is part of it.
+    s::size_t comma = index and a.subscript_comma ? written_comma(raw, flags_len) : strv::npos;
+    auto sub = ex.subscript(raw.substr(flags_len, comma == strv::npos ? comma : comma - flags_len),
+                            math, word);
+    if (not sub) return s::unexpected(sub.error());
+    a.subscript = str(raw.substr(0, flags_len)) + s::move(*sub);
+    if (comma != strv::npos) {
+      strv second = raw.substr(comma + 1), hi_flags;
+      if (a.unset) {
+        // (The second bound's flags stay as written too; what is after
+        // another comma, or an (i) or (I) search, isn't read.)
+        hi_flags = second.substr(0, a.subscript_hi_flags ? written_flags_length(second) : 0);
+        if (a.subscript_commas) second = second.substr(0, written_comma(second, hi_flags.size()));
+        second.remove_prefix(hi_flags.size());
+        WrittenFlags f = flags_len ? written_flags(raw) : WrittenFlags{};
+        if (not f.literal and (f.kind == 'i' or f.kind == 'I')) second = {};
+      }
+      auto hi = ex.subscript(second, math, word);
+      if (not hi) return s::unexpected(hi.error());
+      a.subscript_at = a.subscript->size();
+      *a.subscript += "," + str(hi_flags) + *hi;
+    }
+    a.name.resize(lb);
+  }
+  return {};
+}
+
 
 // How much of `key` its written flags take: none when it has none, or when
 // one is malformed (the whole is then the key).
@@ -5705,23 +5733,14 @@ static Result<vec<str>> keyed_elements(ExecContext& ctx, const Assignment& a, ve
   return out;
 }
 
-// The first top-level comma of the (expanded) subscript text.
-static s::size_t top_comma(strv text) {
-  for (s::size_t k = 0, depth = 0; k < text.size(); ++k) {
-    if (text[k] == '(' or text[k] == '[') ++depth;
-    else if ((text[k] == ')' or text[k] == ']') and depth > 0) --depth;
-    else if (text[k] == ',' and depth == 0) return k;
-  }
-  return strv::npos;
-}
-
 // `name[sub]=value` (or `+=`, or `=(…)` for an array slice): one element
 // of an associative array — through the handlers of a special one such as
 // $mapfile — or of an ordinary array, which grows to fit.  On a scalar the
 // subscript picks a character.
 static Result<void> assign_element(ExecContext& ctx, const Assignment& a) {
   // An index's value, or, when its arithmetic failed, 0 once the error is
-  // told: the assignment goes on, the line ending after it (`told`).
+  // told: the assignment goes on, the line ending after it (`told`), unless
+  // a bound after it is one zsh parses (parsed_bound), which forgets it.
   bool told = false;
   auto told_zero = [&]<typename T>(Result<T> r) -> T {
     if (r) return *r;
@@ -5770,7 +5789,8 @@ static Result<void> assign_element(ExecContext& ctx, const Assignment& a) {
     if (not stripped) return s::unexpected(stripped.error());
     return assign_hash_element(p, a, *stripped);
   }
-  if (auto p = ctx.params.lookup(a.name); p and p->get().is_readonly()) {
+  // (unset reads the subscript first: set_scalar and set_slice refuse it.)
+  if (auto p = ctx.params.lookup(a.name); p and p->get().is_readonly() and not a.unset) {
     return s::unexpected(ShellError{ErrorKind::ExecError,
         "read-only variable: " + a.name});
   } else if (a.subscript_whole) {
@@ -5785,6 +5805,7 @@ static Result<void> assign_element(ExecContext& ctx, const Assignment& a) {
       return set_numeric(ctx, p->get(), whole);
     if (set and not p->get().is_array())
       return ctx.params.set_scalar(a.name, a.value, a.append);
+    if (a.unset and p->get().array_ref().empty()) return {};
     return ctx.params.set_array(a.name, a.array ? a.elements : vec<str>{a.value}, a.append);
   } else if (p and p->get().is_declared() and (p->get().is_integer() or p->get().is_float())) {
     // As in zsh, a number has no elements: the whole value is assigned,
@@ -5824,11 +5845,11 @@ static Result<void> assign_element(ExecContext& ctx, const Assignment& a) {
     // value, as zsh's getindex leaves it (start 0, end -1): `j[1,-1]`,
     // `j[0,-1]` (KSH_ARRAYS: `j[0,-1]`).
     bool whole_range = false;
-    s::size_t comma = plain and a.subscript_comma ? top_comma(key) : str::npos;
+    s::size_t comma = plain and a.subscript_comma ? subscript_comma_at(key) : str::npos;
     // An (i)/(I) search can't start a range (zsh's getindex; the number
     // is left as it is here).
     if (not plain and (f.kind == 'i' or f.kind == 'I') and a.subscript_comma
-        and top_comma(f.rest) != str::npos)
+        and subscript_comma_at(f.rest) != str::npos)
       return s::unexpected(ShellError{ErrorKind::ExecError, "invalid subscript"});
     if (comma != str::npos and a.subscript_hi_flags
         and written_flags_length(strv(key).substr(comma + 1)) > 0) {
@@ -5855,15 +5876,15 @@ static Result<void> assign_element(ExecContext& ctx, const Assignment& a) {
         return s::unexpected(ShellError{ErrorKind::ExecError,
             a.name + ": assignment to invalid subscript range"});
     } else if (not plain and (f.kind == 'r' or f.kind == 'R') and a.subscript_comma
-               and top_comma(f.rest) != strv::npos) {
+               and subscript_comma_at(f.rest) != strv::npos) {
       // `j[(r)5,-1]`: the search finds a character of the number's text
       // (zsh's getarg, KSH_ARRAYS or not), and from the first (0 for none
       // going back) to -1 is the whole value.
-      s::size_t k = top_comma(f.rest);
+      s::size_t k = subscript_comma_at(f.rest);
       strv pattern = f.rest.substr(0, k), hi_text = f.rest.substr(k + 1);
       SearchPattern search = f.exact ? SearchPattern{str(pattern)}
-                                     : search_pattern(pattern, true, ctx.opts.get(OPT_SHGLOB),
-                                                      ctx.opts.get(OPT_KSH_GLOB));
+                                     : search_pattern(pattern, true, ctx.opts,
+                                                      ctx.opts.extended_glob());
       SubscriptSearch q{.kind = f.kind, .exact = f.exact, .none = search.none,
                         .whole = search.whole};
       // Its (n:N:) and (b:N:), read with the flags (zsh's getarg).
@@ -5890,7 +5911,7 @@ static Result<void> assign_element(ExecContext& ctx, const Assignment& a) {
       whole_range = hi == -1 and found <= 1;
     } else if (not plain and f.words and not f.kind) {
       // (w): the index is read for its errors (`j[(w)1+]=7` sets 0).
-      eval_told(f.rest.substr(0, top_comma(f.rest)));
+      eval_told(f.rest.substr(0, subscript_comma_at(f.rest)));
       if (told) return zeroed(true);
     } else if (plain or not (f.kind or f.words)) {
       strv text = plain ? strv(key) : f.rest;
@@ -5950,185 +5971,174 @@ static Result<void> assign_element(ExecContext& ctx, const Assignment& a) {
   bool ksh = ctx.opts.get(OPT_KSH_ARRAYS);
   auto p = ctx.params.lookup(a.name);
   bool scalar = p and p->get().is_declared() and not p->get().is_array();
-  // One search: the index it gives, as the user counts (KSH_ARRAYS from
-  // 0): the first match, one past the end for r i, none (0) for R I.
-  // `end`: as a range's second bound; its none sets `ends_at_none`, which
-  // KSH_ARRAYS would count as the first (`s[0,(R)z]=X` puts X in front).
-  bool ends_at_none = false;
-  auto search_index = [&](const WrittenFlags& g, strv pattern, bool end) -> Result<s::int64_t> {
-    SubscriptSearch q{.kind = g.kind, .exact = g.exact};
-    if (not g.nth_expr.empty()) q.nth = told ? 0 : told_zero(math(g.nth_expr));
-    if (not g.begin_expr.empty()) q.begin = told ? 0 : told_zero(math(g.begin_expr));
-    static const vec<str> NONE;
-    bool array = p and p->get().is_declared() and p->get().is_array();
-    const vec<str>& arr = array ? p->get().array_ref() : NONE;
-    // The scalar's own text when it holds one (no copy), else its value.
-    const str* held = scalar ? s::get_if<str>(&p->get().value) : nullptr;
-    str made = scalar and not held ? p->get().scalar() : str{};
-    strv text = held ? strv(*held) : strv(made);
-    s::int64_t found;
-    if (scalar and end) {
-      found = subscript_search_end(q, text, pattern, ctx.opts, ctx.opts.extended_glob());
+  bool array = p and p->get().is_declared() and p->get().is_array();
+  static const vec<str> NONE;
+  // An unset name is made an empty array before its subscript is read (zsh's
+  // assignsparam): what an index that can't be assigned leaves.
+  auto made_first = [&]() -> Result<void> {
+    if (a.unset or (p and p->get().is_declared())) return {};
+    return ctx.params.set_array(a.name, {}, false);
+  };
+  // A bound of a subscript with a search or a word's number in it: `text`
+  // after its flags `g`, `special` when it is a parsed_bound().  (While an
+  // error stands zsh's patterns match nothing: a search of a scalar's
+  // characters, whose text always has a `*` added.)
+  auto read_bound = [&](const WrittenFlags* g, strv text, bool special) {
+    SubscriptBound b;
+    b.find  = g and g->kind;
+    b.words = g and g->words and scalar;
+    if (g and g->sep_given) b.sep = g->sep;
+    if (b.find) {
+      b.search.kind  = g->kind;
+      b.search.exact = g->exact;
+      if (not g->nth_expr.empty()) b.search.nth = told ? 0 : told_zero(math(g->nth_expr));
+      if (not g->begin_expr.empty()) b.search.begin = told ? 0 : told_zero(math(g->begin_expr));
+      b.text = g->exact ? str(text) : tokenized_search(text);
+      if (special) told = false;
+      b.search.none = told and scalar and not b.words;
     } else {
-      SearchPattern search = g.exact ? SearchPattern{str(pattern)}
-                                     : search_pattern(pattern, scalar and not g.words,
-                                                      ctx.opts.get(OPT_SHGLOB),
-                                                      ctx.opts.get(OPT_KSH_GLOB));
-      q.none  = search.none;
-      q.whole = search.whole;
-      bool mb = ctx.opts.multibyte();
-      auto pat = CompiledPattern::compile(search.text, false, ctx.opts.extended_glob(), mb);
-      found = subscript_search(q, scalar ? nullptr : &arr, text, pattern, pat, mb);
+      if (special) told = false;
+      b.index = told ? 0 : told_zero(math(text));
     }
-    ends_at_none = end and found == 0;
-    return ksh and found >= 1 ? found - 1 : found;
+    return b;
   };
   // A top-level comma written in the subscript ends the first bound.
   auto split_comma = [&](strv text) {
-    auto k = a.subscript_comma ? top_comma(text) : strv::npos;
+    auto k = not a.subscript_comma ? strv::npos
+           : a.subscript_at ? a.subscript_at - static_cast<s::size_t>(text.data() - key.data())
+           : subscript_comma_at(text);
     if (k == strv::npos) return s::pair<strv, opt<strv>>{text, s::nullopt};
     return s::pair<strv, opt<strv>>{text.substr(0, k), text.substr(k + 1)};
   };
-  // [begin, end) of each word (on `sep`, or on $IFS).
-  auto word_spans = [&](const str& text, const str& sep) {
-    vec<s::pair<s::size_t, s::size_t>> spans;
-    if (sep.empty()) {
-      str ifs = ctx.params.lookup("IFS") ? ctx.params.lookup("IFS")->get().scalar() : " \t\n";
-      for (s::size_t i = 0; i < text.size();) {
-        while (i < text.size() and ifs.find(text[i]) != str::npos) ++i;
-        if (i >= text.size()) break;
-        s::size_t b = i;
-        while (i < text.size() and ifs.find(text[i]) == str::npos) ++i;
-        spans.emplace_back(b, i);
-      }
-    } else if (not text.empty()) {
-      // As zsh's findword: empty fields don't count, but for the last.
-      for (s::size_t b = 0;;) {
-        auto e = text.find(sep, b);
-        s::size_t end = e == str::npos ? text.size() : e;
-        if (end > b or e == str::npos) spans.emplace_back(b, end);
-        if (e == str::npos) break;
-        b = e + sep.size();
-      }
-    }
-    return spans;
+  auto [lo_text, hi_text] = split_comma(idx);
+  // A range's second bound may have flags of its own (`a[2,(i)z]`).
+  WrittenFlags g;
+  if (hi_text and a.subscript_hi_flags and hi_text->starts_with('(')) {
+    g = written_flags(*hi_text);
+    if (not g.literal) hi_text = g.rest;
+  }
+  auto counts = [&](const WrittenFlags& b) {
+    return not b.literal and (b.kind or (b.words and scalar));
   };
-  // As zsh's getarg on words: the nth (KSH_ARRAYS counting from 0),
-  // kept in range.
-  auto word_at = [&](const vec<s::pair<s::size_t, s::size_t>>& spans, s::int64_t n) {
-    auto count = static_cast<s::int64_t>(spans.size());
-    if (ksh and n >= 0) ++n;
-    return spans[static_cast<s::size_t>(s::clamp<s::int64_t>(n < 0 ? n + count + 1 : n, 1,
-                                                             count) - 1)];
-  };
-  auto chars = [&](strv text, s::size_t n) {
-    return static_cast<s::int64_t>(ctx.opts.multibyte() ? char_count(text.substr(0, n)) : n);
-  };
-  // A range's second bound may have flags of its own (`a[2,(i)z]`); a
-  // scalar's (w) ends it at that word's end.
-  auto high_bound = [&](strv text) -> Result<s::int64_t> {
-    if (not a.subscript_hi_flags or not text.starts_with('(')) return math(text);
-    WrittenFlags g = written_flags(text);
-    if (g.literal) return math(text);
-    if (scalar and g.words and not g.kind) {
-      auto n = math(g.rest);
-      if (not n) return n;
-      str value = p->get().scalar();
-      auto spans = word_spans(value, g.sep);
-      return spans.empty() ? 0 : chars(value, word_at(spans, *n).second) - (ksh ? 1 : 0);
-    }
-    return g.kind ? search_index(g, g.rest, true) : math(g.rest);
-  };
-  if (not f.literal and f.kind) {
-    auto [lo_text, hi_text] = split_comma(f.rest);
+  // (Its positions are no longer as written, KSH_ARRAYS from 0.)
+  bool ranged = counts(f) or counts(g), by_index = false;
+  if (ranged) {
     // An (i)/(I) search gives an index, which can't start a range: zsh's
     // getindex says so, but leaves the value at the index found, which
     // the assignment still goes through (`a[(i)c,(i)d]+=x` in an eval
     // is `a[(i)c]+=x`, `3x`), before the error ends the line.
-    if (hi_text and (f.kind == 'i' or f.kind == 'I')) {
+    bool index = counts(f) and (f.kind == 'i' or f.kind == 'I');
+    if (hi_text and index and not a.unset) {
       Assignment single = a;
       single.subscript = key.substr(0, key.size() - f.rest.size()) + str(lo_text);
-      single.subscript_comma = single.subscript_hi_flags = false;
+      single.subscript_comma = single.subscript_commas = single.subscript_hi_flags = false;
+      single.subscript_at = 0;
       if (auto r = assign_element(ctx, single); not r) return r;
-      return s::unexpected(ShellError{ErrorKind::ExecError, "invalid subscript"});
     }
-    auto lo = search_index(f, lo_text, false);
-    if (not lo) return s::unexpected(lo.error());
-    first = last = *lo;
-    if (hi_text) {
-      // `a[(r)b,]=X`: a bound left out is bad arithmetic, as in zsh.
-      if (hi_text->find_first_not_of(" \t\n") == strv::npos)
-        return s::unexpected(ShellError{ErrorKind::ExecError,
-                                        "bad math expression: empty string"});
-      auto hi = high_bound(*hi_text);
-      if (not hi) return s::unexpected(hi.error());
-      last = *hi;
-    } else if (*lo == 0 and (f.kind == 'i' or f.kind == 'I') and not ksh) {
-      first = 1;   // an index search that gives 0 (nothing found going
-      last  = 0;   // back, or a start before the first): a[1,0]
+    if (hi_text and index) {
+      if (a.unset) read_bound(&f, lo_text, a.subscript_special);   // (its flags' errors)
+      return s::unexpected(ShellError{ErrorKind::ExecError, told ? str{} : "invalid subscript"});
     }
-    // zsh's quirk: a[(i)pat]+=v appends to the index the search gave, not
-    // to the element (`x 2Q z`, `0Q x y z`).
-    if (a.append and not a.array and not hi_text and (f.kind == 'i' or f.kind == 'I')
-        and not scalar) {
-      return ctx.params.set_slice(a.name, ksh ? first + 1 : first, ksh ? last + 1 : last,
-                                  {s::to_string(*lo) + a.value}, false, false,
-                                  ctx.opts.multibyte());
+    SubscriptBound lo = read_bound(&f, lo_text, a.subscript_special), hi;
+    if (hi_text and a.subscript_commas)
+      hi_text = hi_text->substr(0, subscript_comma_at(*hi_text));
+    if (hi_text) hi = read_bound(&g, *hi_text, a.subscript_hi_special);
+    if (ctx.lookup_failing()) return {};
+    // The scalar's own text when it holds one (no copy), else its value.
+    const str* held = scalar ? s::get_if<str>(&p->get().value) : nullptr;
+    str made = scalar and not held ? p->get().scalar() : str{};
+    strv text = held ? strv(*held) : strv(made);
+    auto ifs = ctx.params.lookup("IFS");
+    auto range = subscript_range(scalar ? nullptr : array ? &p->get().array_ref() : &NONE, text,
+                                 lo, hi_text ? &hi : nullptr, ctx.opts, ctx.opts.extended_glob(),
+                                 ifs ? strv(ifs->get().scalar()) : strv(" \t\n"));
+    // (After another comma zsh's getindex takes no subscript.)
+    if (a.subscript_commas) { range.start = 0; range.end = -1; }
+    if (range.empty) {
+      if (auto r = made_first(); not r) return r;
+      return s::unexpected(ShellError{ErrorKind::ExecError, told ? str{}
+          : a.name + ": assignment to invalid subscript range"});
     }
-  } else if (not f.literal and f.words and scalar) {
-    // s[(w)2]=x: the second word of the scalar is replaced.
-    auto [lo_text, hi_text] = split_comma(idx);
-    s::int64_t nth = told_zero(math(lo_text));
-    str text = p->get().scalar();
-    auto spans = word_spans(text, f.sep);
-    if (spans.empty() and not hi_text)
-      return s::unexpected(ShellError{ErrorKind::ExecError,
-          a.name + ": assignment to invalid subscript range"});
-    if (not hi_text) {
-      auto [wb, we] = word_at(spans, nth);
-      str v = a.append ? text.substr(wb, we - wb) + a.value : a.value;
-      auto r = ctx.params.set_scalar(a.name, text.substr(0, wb) + v + text.substr(we));
-      if (r and told) return s::unexpected(ShellError{ErrorKind::ExecError, {}});
+    if (scalar) {
+      // (A part assigned gives typeset -L/-R/-Z no width, as set_slice.)
+      int width = p->get().width;
+      auto r = ctx.params.set_scalar(a.name, assign_scalar_range(text, range, a.value, a.append,
+                                                                 ctx.opts));
+      if (auto q = ctx.params.lookup(a.name)) q->get().width = width;
+      if (told and (r or a.unset)) return s::unexpected(ShellError{ErrorKind::ExecError, {}});
       return r;
     }
-    // A range starts at the word, as a character index, and ends at the
-    // second bound's character (zsh's getindex): `s[(w)1,2]=z` of
-    // `a b c` is `zb c`.  Its own (w) flags end it at that word's end.
-    // (One of no words starts at 0.)
-    first = spans.empty() ? 0 : chars(text, word_at(spans, nth).first) + (ksh ? 0 : 1);
-    last  = told ? 0 : told_zero(high_bound(*hi_text));
+    first = range.start < 0 ? range.start : range.start + 1;
+    last  = range.end;
+    by_index = range.index;
+    if (by_index) {
+      if (not ksh) {
+        if (range.start > 0) --first;
+        --last;
+      }
+      // zsh's quirk: a[(i)pat]+=v appends to the index the search gave, not
+      // to the element (`x 2Q z`, `0Q x y z`).
+      if (a.append and not a.array) {
+        auto r = ctx.params.set_slice(a.name, first, last, {s::to_string(range.start) + a.value},
+                                      false, false, ctx.opts.multibyte());
+        if (r and told) return s::unexpected(ShellError{ErrorKind::ExecError, {}});
+        return r;
+      }
+    }
   } else {
-    s::size_t comma = top_comma(idx);
     // As zsh's getindex, an index from an expansion stops at its first
     // top-level comma (`i=2,3; a[$i]=x` sets a[2]); only a comma written
     // in the subscript makes a range (`a[2,3]=x`).
-    bool range = comma != str::npos and a.subscript_comma;
     // A bound left out (`a[2,]=x`, `a[$e,2]=x`) is mathevalarg's empty
     // string.
-    first = last = told_zero(math(idx.substr(0, comma)));
-    if (range) last = told ? 0 : told_zero(high_bound(idx.substr(comma + 1)));
+    first = last = told_zero(math(lo_text.substr(0, subscript_comma_at(lo_text))));
+    if (hi_text) {
+      if (a.subscript_hi_special) told = false;
+      // (After another comma zsh's getindex takes no subscript.)
+      bool whole = a.unset and a.subscript_commas;
+      // (One of an expansion ends the number: zsh's mathevalarg.)
+      auto more = a.subscript_commas ? strv::npos : subscript_comma_at(*hi_text);
+      if (more != 0) hi_text = hi_text->substr(0, more);
+      last = told ? 0 : told_zero(math(*hi_text));
+      if (whole and (first != 0 or last != 0 or ksh or ctx.opts.get(OPT_KSH_ZERO_SUBSCRIPT))) {
+        first = ksh ? 0 : 1;
+        last = -1;
+      }
+    }
   }
   // KSH_ARRAYS subscripts start at 0; KSH_ZERO_SUBSCRIPT takes a[0] for a[1].
-  if (ctx.opts.get(OPT_KSH_ARRAYS)) {
+  if (ranged) {
+    // (Counted already.)
+  } else if (ksh) {
     // Wrapping as zsh's does (INT64_MAX + 1 ends up an invalid 0), without
     // signed overflow.
     auto up = [](s::int64_t i) {
       return i >= 0 ? static_cast<s::int64_t>(static_cast<s::uint64_t>(i) + 1) : i;
     };
     first = up(first);
-    if (not ends_at_none) last = up(last);
+    last  = up(last);
   } else if (first == 0 and last == 0 and ctx.opts.get(OPT_KSH_ZERO_SUBSCRIPT)) {
     first = last = 1;
   }
   // A setter in the subscript that failed ($UID's) ended the line already.
   if (ctx.lookup_failing()) return {};
-  // (After a failed index, [0] assigns nothing, its error unsaid; an
-  // unset name is made an empty array first, as zsh's assignaparam.)
+  // (After a failed index, [0] assigns nothing, its error unsaid.)
   ShellError silent{ErrorKind::ExecError, {}};
-  if (told and first == 0 and last == 0) {
-    if (not p or not p->get().is_declared())
-      if (auto r = ctx.params.set_array(a.name, {}, false); not r) return r;
-    return s::unexpected(silent);
+  if (first == 0 and last == 0) {
+    if (auto r = made_first(); not r) return r;
+    if (told) return s::unexpected(silent);
+  }
+  // unset leaves an array alone from past its end (zsh's bin_unset, which
+  // takes an (i) or (I) index for one from 1 under KSH_ARRAYS too), and from
+  // an element counted from the end but the last: its arrlen_gt takes the
+  // start as unsigned.
+  if (a.unset and array and not (first == 0 and last == 0)) {
+    auto size = static_cast<s::int64_t>(p->get().array_ref().size());
+    if (first < -1 or first > size + (ksh and by_index)
+        or (first == 0 and size == 0 and not by_index)) {
+      if (told) return s::unexpected(silent);
+      return {};
+    }
   }
   // A word added through a range that is the whole array (zsh's start 0,
   // end -1: `a[1,-1]+=x`) is a new last element, as `a+=x`; under
@@ -6141,7 +6151,7 @@ static Result<void> assign_element(ExecContext& ctx, const Assignment& a) {
   auto r = ctx.params.set_slice(a.name, first, last,
                                 a.array ? a.elements : vec<str>{a.value}, a.append, a.array,
                                 ctx.opts.multibyte());
-  if (r and told) return s::unexpected(silent);
+  if (told and (r or a.unset)) return s::unexpected(silent);
   return r;
 }
 
@@ -7445,8 +7455,6 @@ int Executor::source_file(const str& path, const vec<str>& args, const str& name
                           bool startup) {
   // What zcompile made of it, when that is as new (zsh's try_source_file).
   ProgRef compiled = try_source_file(path);
-  // (A .zwc doesn't say what SH_GLOB was when it was compiled.)
-  if (compiled) compiled->sh_glob = mCtx.opts.get(OPT_SHGLOB);
   opt<str> text;
   // zsh's source() reads the file from an fd it keeps open meanwhile (the
   // one it read, so a fifo is opened once).
@@ -7602,10 +7610,8 @@ opt<FpathFunction> Executor::find_fpath_function(const str& name, bool aliases, 
     // A compiled file first, when it is at least as new as the source
     // (zsh's try_dump_file); zsh's own and broken ones are passed over.
     if (dumps)
-      if (auto z = try_dump_file(dir, name, path)) {
-        z->prog->sh_glob = mCtx.opts.get(OPT_SHGLOB);   // (see source())
+      if (auto z = try_dump_file(dir, name, path))
         return FpathFunction{s::move(z->prog), path, z->ksh};
-      }
     struct stat st{};
     if (stat(path.c_str(), &st) != 0 or not S_ISREG(st.st_mode)) continue;
     // (Only whether there is one: zsh's getfpfunc with test_only.)

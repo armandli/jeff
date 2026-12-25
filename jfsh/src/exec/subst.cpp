@@ -79,6 +79,8 @@ constexpr strv PATTERN_CHARS = "*?[]()|<>^#~\\";
 // Those a quoted character of a pattern is escaped from: also `-` and `!`,
 // which are special inside `[…]`.
 constexpr strv QUOTED_PATTERN_CHARS = "*?[]()|<>^#~\\-!";
+// Those a backslash quotes in a search's text (zshtokenize).
+constexpr strv TOKENIZED_CHARS = "\\<()|>^#~[]*?=-!";
 // An operand's unquoted characters that stay zsh's tokens once its
 // substitutions are done: no quoting or separator sees them as text.
 // (Not `<` and `>`, but for a numeric glob's: is_token().)
@@ -251,8 +253,9 @@ static s::size_t colon_subscript_end(strv s) {
 }
 
 // Whether the text of a `$(…)` could hold a `)` that doesn't end it: a
-// `case` word, a `#` starting one (a comment; not `$#` or `${#x}`), or a
-// here-document.
+// `case` word, a `#` starting one (a comment; not `$#` or `${#x}`), a
+// here-document, or a word's `(` that a `;`, `&`, `<` or `>` leaves open
+// (`$(echo a(; echo b)`; quotes aren't looked at).
 static bool may_hide_close(strv t) noexcept {
   auto word_char = [&](s::size_t k) {
     return k < t.size() and (s::isalnum(static_cast<unsigned char>(t[k])) or t[k] == '_');
@@ -260,7 +263,18 @@ static bool may_hide_close(strv t) noexcept {
   auto starts_word = [&](s::size_t k) {
     return k == 0 or strv(" \t\n;&|(").find(t[k - 1]) != strv::npos;
   };
-  for (s::size_t k = t.find_first_of("#c<"); k != strv::npos; k = t.find_first_of("#c<", k + 1)) {
+  constexpr strv LOOK = "#c<>;&()";
+  int group = 0;   // the parentheses open from a word's `(` on
+  for (s::size_t k = t.find_first_of(LOOK); k != strv::npos; k = t.find_first_of(LOOK, k + 1)) {
+    char c = t[k];
+    if (c == '(') {
+      if (group > 0 or (not starts_word(k) and strv("$<>=").find(t[k - 1]) == strv::npos)) ++group;
+    } else if (c == ')') {
+      if (group > 0) --group;
+    } else if (group > 0 and c != '#' and c != 'c') {
+      return true;
+    }
+    if (c != '#' and c != 'c' and c != '<') continue;
     if (t[k] == '#' ? starts_word(k)
         : t[k] == '<' ? k + 1 < t.size() and t[k + 1] == '<'
         : t.substr(k, 4) == "case" and starts_word(k) and not word_char(k + 4))
@@ -269,12 +283,7 @@ static bool may_hide_close(strv t) noexcept {
   return false;
 }
 
-// zsh's dquote_parse for arithmetic, as the lexer's read_math: in `w`
-// from `i`, the index of the `endchar` (`)` or `]`) that ends the text, at
-// no depth of parentheses, brackets, `${…}` or backquotes; npos where a
-// `)` or `]` closes none (no arithmetic) or the text ends first.  A quote
-// is a character (but a `"` in `${…}`).
-static s::size_t math_text_end(strv w, s::size_t i, char endchar) {
+s::size_t math_text_end(strv w, s::size_t i, char endchar) {
   if (stack_low()) { CloseTooDeep = true; return strv::npos; }
   int pct = 0, brct = 0, bct = 0;
   bool tick = false;
@@ -464,8 +473,8 @@ static s::size_t count_close(strv w, s::size_t open, bool dq) {
   if (not closed and CloseTooDeep) return strv::npos;
   // A `$(…)` (or `<(…)`, `>(…)`, a word's `=(…)`) is parsed, as the lexer
   // read it, where its text could hold a `)` that doesn't end it (a case
-  // pattern's, a comment's, a here-document's); one that doesn't parse is
-  // read as it nests.
+  // pattern's, a comment's, a here-document's) or a `(` left open; one that
+  // doesn't parse is read as it nests.
   if (o == '(' and open > 0 and open + 1 < w.size()
       and (w[open - 1] == '$' or (w[open + 1] != '('
                                   and (w[open - 1] == '<' or w[open - 1] == '>'
@@ -475,7 +484,7 @@ static s::size_t count_close(strv w, s::size_t open, bool dq) {
     MathCloses* known = MathClosesKnown;
     if (known and (known->data != w.data() or known->size != w.size())) known = nullptr;
     if (known and known->hides < 0) known->hides = may_hide_close(w);
-    if ((not known or known->hides) and may_hide_close(inner)) {
+    if (i >= w.size() or ((not known or known->hides) and may_hide_close(inner))) {
       if (s::size_t e = cmdsubst_close(w.substr(open + 1)); e != strv::npos)
         return open + 1 + e;
     }
@@ -1168,9 +1177,13 @@ str keep_escapes(const str& s) {
 }
 
 // Which characters of an operand's word split it: its unquoted ones in
-// $IFS, whole characters under MULTIBYTE.
+// $IFS, whole characters under MULTIBYTE, but none that is a token to zsh's
+// lexer in a `${…}` (`text`: those there that its options leave as text).
 struct FieldSeps {
-  FieldSeps(const Field& word, strv seps, bool mb) : f{word}, ifs{seps} {
+  FieldSeps(const Field& word, strv seps, bool mb, strv text) : f{word} {
+    ifs.reserve(seps.size());
+    for (char c : seps)
+      if (OPERAND_TOKENS.find(c) == strv::npos or text.find(c) != strv::npos) ifs += c;
     auto high = [](char c) { return static_cast<unsigned char>(c) >= 0x80; };
     if (s::none_of(ifs.begin(), ifs.end(), high)) return;
     mask.resize(f.text.size());
@@ -1185,8 +1198,10 @@ struct FieldSeps {
     return mask.empty() ? not f.lit[k] and ifs.find(f.text[k]) != strv::npos : bool(mask[k]);
   }
 
+  static constexpr strv OPERAND_TOKENS = "*?[]()|^#~={}";
+
   const Field& f;
-  strv         ifs;
+  str          ifs;
   vec<bool>    mask;   // only with a multibyte separator
 };
 
@@ -1313,11 +1328,13 @@ struct Value {
     nul_elems.clear();
     nul_scalar = false;
   }
-  // The elements joined: one alone that is an empty word stays one.
+  // The elements joined: empty words that give no text stay one (Nulargs
+  // with an empty `sep` between them).
   void join(strv sep) {
-    bool nul = arr.size() == 1 and nul_at(0);
+    bool nul = nul_elems.size() == arr.size()
+           and s::find(nul_elems.begin(), nul_elems.end(), true) != nul_elems.end();
     make_scalar(join_words(arr, sep));
-    nul_scalar = nul;
+    nul_scalar = nul and scalar.empty();
   }
   // A scalar as an array of one.
   void one_element() {
@@ -1786,6 +1803,16 @@ struct Chars {
                        // every character is one byte
 };
 
+// The end of a scalar's range (bytes) given from the end of `text`: after
+// the character there, or below 0.
+s::int64_t scalar_range_end(strv text, s::int64_t end, bool mb) {
+  end += static_cast<s::int64_t>(text.size());
+  if (end < 0 or end >= static_cast<s::int64_t>(text.size())) return end;
+  s::size_t len = 1;
+  if (mb) utf8_decode(text, static_cast<s::size_t>(end), len);
+  return end + static_cast<s::int64_t>(len);
+}
+
 // subscript_search over a scalar whose characters are `cs`, as zsh's
 // getarg: a hit's 1-based position, else 0 or, searching forward, the
 // count + 1.  (b:N:) starts at N (from the end when negative; KSH_ARRAYS
@@ -1828,6 +1855,67 @@ s::int64_t search_in(const SubscriptSearch& q, const vec<str>* arr, const Chars&
   for (s::int64_t k = beg + 1; backward ? k >= 1 : k <= n; k += backward ? -1 : 1)
     if (hit_at(k) and --left == 0) return k;
   return miss;
+}
+
+// zsh's findword(): the [start, end) of each word of `s`, split on
+// `sep` (empty words skipped, an empty `sep` making each character one)
+// or on $IFS.
+vec<s::pair<s::size_t, s::size_t>> find_words(strv s, const str* sep, strv is, bool mb,
+                                               s::size_t limit = strv::npos) {
+  vec<s::pair<s::size_t, s::size_t>> out;
+  s::size_t k = 0;
+  while (k < s.size() and out.size() < limit) {
+    if (sep and sep->empty()) {
+      s::size_t len = 1;
+      if (mb) utf8_decode(s, k, len);
+      out.emplace_back(k, k + s::max<s::size_t>(len, 1));
+      k += s::max<s::size_t>(len, 1);
+      continue;
+    }
+    if (sep) {
+      while (k < s.size() and s.substr(k).starts_with(*sep)) k += sep->size();
+      if (k >= s.size()) break;
+      s::size_t e = s.find(*sep, k);
+      if (e == strv::npos) e = s.size();
+      out.emplace_back(k, e);
+      k = e;
+    } else {
+      auto len_at = [&](s::size_t x) { return char_len_at(s, x, mb); };
+      while (k < s.size() and ifs_char(s, k, len_at(k), is, mb)) k += len_at(k);
+      if (k >= s.size()) break;
+      s::size_t e = k;
+      while (e < s.size() and not ifs_char(s, e, len_at(e), is, mb)) e += len_at(e);
+      out.emplace_back(k, e);
+      k = e;
+    }
+  }
+  return out;
+}
+
+// The fields a (w) search looks at (zsh's sepsplit, empty ones kept): split
+// on `sep`, or on $IFS.  `starts`: where each starts (bytes).
+vec<str> word_fields(strv s, const str* sep, strv is, bool mb, vec<s::size_t>* starts = nullptr) {
+  vec<str> out;
+  if (not sep) {
+    for (auto& p : ifs_pieces(s, is, mb)) {
+      if (not p.keep) continue;
+      if (starts) starts->push_back(p.at);
+      out.push_back(s::move(p.text));
+    }
+  } else if (sep->empty()) {
+    // (s::): each character a word (none: one empty).
+    for (auto [b, e] : find_words(s, sep, is, mb)) out.emplace_back(s.substr(b, e - b));
+    if (s.empty()) out.emplace_back();
+  } else {
+    for (s::size_t b = 0;;) {
+      auto e = s.find(*sep, b);
+      if (starts) starts->push_back(b);
+      out.emplace_back(s.substr(b, e == strv::npos ? strv::npos : e - b));
+      if (e == strv::npos) break;
+      b = e + sep->size();
+    }
+  }
+  return out;
 }
 
 // Pads (or truncates) `s` to `w` characters: on the left for (l), keeping
@@ -2076,6 +2164,13 @@ struct Scan {
     if (fields.size() > 1) fields.resize(1);
   }
   bool glob_subst() { return not no_globsubst and opts().get(OPT_GLOBSUBST); }
+  // What is text though FieldSeps::OPERAND_TOKENS has it: ( ) | where SH_GLOB
+  // was on as the program was parsed, { } under IGNORE_BRACES.
+  strv operand_text() {
+    constexpr strv ALL = "{}()|";
+    bool sh = ctx().prog_sh_glob, braces = opts().get(OPT_IGNOREBRACES);
+    return ALL.substr(braces ? 0 : 2, (braces ? 2 : 0) + (sh ? 3 : 0));
+  }
   // Whether a literal `c` of words GLOB_SUBST or ${~…} makes active stays
   // so, as Field::put leaves it in a value: braces and commas, and under
   // SH_GLOB ( ) | and <, but in a search's text (glob_values), which zsh's
@@ -2250,7 +2345,10 @@ struct Scan {
           // (In a subscript a backslash it gives is one for a search's
           // pattern to read again, as zsh's getarg reads the text twice.)
           char e = w[i + 1];
-          if (e != '\n') put(e, not sub or strv("[](){}").find(e) != strv::npos);
+          bool bracket = sub and strv("[](){}").find(e) != strv::npos;
+          // (A search's stays before a bracket: (e) looks for it too.)
+          if (bracket and glob_values) put('\\', false);
+          if (e != '\n') put(e, not sub or (bracket and not glob_values));
           i += 2;
           continue;
         }
@@ -2528,10 +2626,39 @@ struct Scan {
       if (k == j and find_close(w, j) == strv::npos)
         return s::unexpected(subst_error("invalid subscript"));
     }
-    str expr{w.substr(n, j - n)};
+    s::size_t end = n + untaken_subscript(w.substr(n, j - n));
+    str expr{w.substr(n, end - n)};
     part_of_word = n != 1 or j != w.size();
     i = j;
-    return param(expr, dq);
+    if (end < j) {   // (The bounds are read, and their errors told.)
+      s::size_t at = expr.find_first_not_of("=~^#+");
+      s::size_t close = find_close(w, end);
+      auto r = subscripted(strv(expr).substr(at == str::npos ? 0 : at),
+                           w.substr(end + 1, close - end - 1));
+      if (not r and r.error().message != "bad substitution") return s::unexpected(r.error());
+    }
+    if (auto r = param(expr, dq); not r or end == j) return r;
+    put(remove_quotes(w.substr(end, j - end)), true);
+    return {};
+  }
+
+  // Where a subscript with a comma after its second bound starts in the
+  // unbraced reference `ref` (`s[1,2,3]`), or its length: zsh's getindex
+  // takes none, and the word goes on with it as text.  (After an (i) or (I)
+  // first bound it is an error, and an association's key has any comma.)
+  s::size_t untaken_subscript(strv ref) {
+    auto lb = ref.find('[');
+    auto close = lb == strv::npos ? lb : find_close(ref, lb);
+    if (close == strv::npos) return ref.size();
+    strv sub = ref.substr(lb + 1, close - lb - 1);
+    auto comma = subscript_comma_at(sub);
+    if (comma == strv::npos or subscript_comma_at(sub.substr(comma + 1)) == strv::npos)
+      return ref.size();
+    s::size_t e = 0;
+    if (auto f = bound_flags(sub, e); f and (f->kind == 'i' or f->kind == 'I')) return ref.size();
+    auto name = ref.substr(0, lb);
+    auto p = ctx().params.lookup(name.substr(s::min(name.find_first_not_of("=~^#+"), lb)));
+    return p and p->get().is_hash() ? ref.size() : lb;
   }
 
   // `prog`: `src` parsed already (a backquote's).  Otherwise it is parsed
@@ -2752,8 +2879,21 @@ struct Scan {
     }
     MathOptions mo = math_options(ctx());
     mo.output = out;
-    mo.flagged_element = [this](const str& name, const str& sub) -> Result<str> {
-      return expand_scalar("${" + name + "[" + sub + "]}", Mode::Scalar);
+    // (Arithmetic takes a typeset -L, -R or -Z value as it is held, not
+    // padded: `$((s[(R)?]))` is 2 of a -Z5 42.)
+    mo.flagged_element = [this](const str& name, const str& sub, bool from_one) -> Result<str> {
+      s::uint32_t padded = 0;
+      auto p = ctx().params.lookup(name);
+      if (p) {
+        padded = p->get().flags & PM_PADDED;
+        p->get().flags &= ~padded;
+      }
+      bool outer = s::exchange(ex.index_from_one(), from_one);
+      auto text = expand_scalar("${" + name + "[" + sub + "]}", Mode::Scalar);
+      ex.index_from_one() = outer;
+      if (padded)
+        if (auto q = ctx().params.lookup(name)) q->get().flags |= padded;
+      return text;
     };
     return math_eval(expr, ctx().params, mo, &ctx().modules.math_funcs());
   }
@@ -3130,7 +3270,7 @@ struct Scan {
       return s::find(f.qmarks.begin(), f.qmarks.end(), q) != f.qmarks.end();
     };
     auto any_sep = [&](const Field& f) {
-      FieldSeps is_sep{f, sep, mb};
+      FieldSeps is_sep{f, sep, mb, operand_text()};
       for (s::size_t k = 0; k < f.text.size(); ++k)
         if (is_sep(k)) return true;
       return false;
@@ -3139,7 +3279,7 @@ struct Scan {
     if (s::none_of(v.words.begin(), v.words.end(), any_sep)) return;
     vec<Field> words;
     for (const auto& wd : v.words) {
-      FieldSeps is_sep{wd, sep, mb};
+      FieldSeps is_sep{wd, sep, mb, operand_text()};
       auto quoted_in = [&](s::size_t b, s::size_t e) {
         return wd.quoted and s::any_of(wd.qmarks.begin(), wd.qmarks.end(),
                                        [&](s::size_t q) { return q >= b and q <= e; });
@@ -3862,21 +4002,7 @@ struct Scan {
     };
     // An unclosed `(` is a bad pattern, as in a file glob (zsh's
     // patcompile; under SH_GLOB a `(` is text).
-    if (not opts().get(OPT_SHGLOB)) {
-      int open = 0;
-      for (s::size_t k = 0; k < pat.size(); ++k) {
-        if (pat[k] == '\\') { ++k; continue; }
-        if (pat[k] == '[') {
-          s::size_t close = pat.find(']', k + 2);
-          if (close != str::npos) k = close;
-        } else if (pat[k] == '(') {
-          ++open;
-        } else if (pat[k] == ')' and open > 0) {
-          --open;
-        }
-      }
-      if (open > 0) return bad();
-    }
+    if (not opts().get(OPT_SHGLOB) and unclosed_group(pat)) return bad();
     auto cp = CompiledPattern::compile(pat, false, opts().extended_glob() or eglob,
                                        opts().multibyte());
     if (cp.bad()) return bad();
@@ -4056,41 +4182,9 @@ struct Scan {
 
   // `keys`: (k), so an association's subscript gives the key; `values`
   // (v) with it, the key and the value.
-  // zsh's findword(): the [start, end) of each word of `s`, split on
-  // `sep` (empty words skipped, an empty `sep` making each character one)
-  // or on $IFS.
   vec<s::pair<s::size_t, s::size_t>> find_words(strv s, const str* sep,
                                                  s::size_t limit = strv::npos) {
-    vec<s::pair<s::size_t, s::size_t>> out;
-    str is = ifs();
-    s::size_t k = 0;
-    while (k < s.size() and out.size() < limit) {
-      if (sep and sep->empty()) {
-        s::size_t len = 1;
-        if (opts().multibyte()) utf8_decode(s, k, len);
-        out.emplace_back(k, k + s::max<s::size_t>(len, 1));
-        k += s::max<s::size_t>(len, 1);
-        continue;
-      }
-      if (sep) {
-        while (k < s.size() and s.substr(k).starts_with(*sep)) k += sep->size();
-        if (k >= s.size()) break;
-        s::size_t e = s.find(*sep, k);
-        if (e == strv::npos) e = s.size();
-        out.emplace_back(k, e);
-        k = e;
-      } else {
-        bool mb = opts().get(OPT_MULTIBYTE);
-        auto len_at = [&](s::size_t x) { return char_len_at(s, x, mb); };
-        while (k < s.size() and ifs_char(s, k, len_at(k), is, mb)) k += len_at(k);
-        if (k >= s.size()) break;
-        s::size_t e = k;
-        while (e < s.size() and not ifs_char(s, e, len_at(e), is, mb)) e += len_at(e);
-        out.emplace_back(k, e);
-        k = e;
-      }
-    }
-    return out;
+    return jfsh::find_words(s, sep, ifs(), opts().multibyte(), limit);
   }
 
   // A subscript's flags, `(…)` without the parentheses, as zsh's getarg
@@ -4132,88 +4226,147 @@ struct Scan {
     bool     bad_sep = false;
   };
 
-  // Where word `n` (an index as written) of `text` is, as zsh's getarg
-  // finds it for (w): `sep` is (s:sep:)'s or (f)'s.  One past the last is
-  // the last; none when there are no words.
-  Result<opt<s::pair<s::size_t, s::size_t>>> word_span(strv text, strv expr, const str* sep) {
-    auto r = index(expr);
-    if (not r) return s::unexpected(r.error());
-    s::int64_t n = *r;
-    if (opts().get(OPT_KSH_ARRAYS) and n >= 0) ++n;
-    auto words = find_words(text, sep);
-    s::int64_t i = wordcount(text, sep, false, ifs(), opts().get(OPT_MULTIBYTE));
-    if (n < 0) n += i + 1;
-    if (n < 1) n = 1;
-    if (n > i) n = i;
-    if (text.empty() or n < 1 or static_cast<s::size_t>(n) > words.size())
-      return opt<s::pair<s::size_t, s::size_t>>{};
-    return opt{words[static_cast<s::size_t>(n - 1)]};
+  // (n:…:)'s or (b:…:)'s number.  (Their errors are held as an index's:
+  // zsh's getarg goes on, 0.)
+  Result<s::int64_t> flag_number(const str& e) {
+    if (zero_math and ex.held_index_error()) return 0;
+    auto n = arith(e);
+    if (n or not zero_math) return n;
+    ex.held_index_error() = s::make_unique<ShellError>(s::move(n.error()));
+    return 0;
   }
 
-  // The second bound of a scalar's range, as a 1-based position: the end of
-  // a word for (w) or (f), of a match for a search (search_end()),
-  // else an index.
-  Result<s::int64_t> scalar_end(const Value& v, strv text) {
-    bool mb = opts().multibyte();
-    auto plain = [&](strv expr) -> Result<s::int64_t> {
+  // A bound's text after its flags `f`, null for none.
+  Result<SubscriptBound> read_bound(strv expr, const SubscriptFlags* f) {
+    SubscriptBound b;
+    if (f) {
+      if (f->bad_sep) return s::unexpected(subst_error("character not in range"));
+      b.sep   = f->sep;
+      b.words = f->words;
+      b.find  = f->kind != 0;
+    }
+    if (not b.find) {
       auto n = index(expr);
       if (not n) return s::unexpected(n.error());
-      // (KSH_ZERO_SUBSCRIPT counts an end of 0 only where the start is 0 too.)
-      if (*n == 0 and not opts().get(OPT_KSH_ARRAYS)) return 0;
-      auto at = norm_index(*n, static_cast<s::int64_t>(Chars{v.scalar, mb}.size()));
-      // (One before the first character isn't the 0 that makes `[0,0]` unset.)
-      return *n < 0 and at == 0 ? -1 : at;
-    };
-    if (text.empty() or text[0] != '(') return plain(text);
+      b.index = *n;
+      return b;
+    }
+    b.search.kind  = f->kind;
+    b.search.exact = f->exact;
+    if (not f->nth.empty()) {
+      auto n = flag_number(f->nth);
+      if (not n) return s::unexpected(n.error());
+      b.search.nth = *n;
+    }
+    if (not f->begin.empty()) {
+      auto n = flag_number(f->begin);
+      if (not n) return s::unexpected(n.error());
+      b.search.begin = *n;
+    }
+    auto sp = subscript_pattern(expr);
+    if (not sp) return s::unexpected(sp.error());
+    b.text = s::move(f->exact ? sp->first : sp->second);
+    return b;
+  }
+
+  // The flags at the start of a range's second bound, if it has any.
+  static opt<SubscriptFlags> bound_flags(strv text, s::size_t& flags_end) {
+    if (not text.starts_with('(')) return s::nullopt;
     auto e = find_close(text, 0);
-    if (e == strv::npos) return s::unexpected(subst_error("bad subscript"));
+    if (e == strv::npos) return s::nullopt;
     SubscriptFlags f{text.substr(1, e - 1)};
-    strv expr = text.substr(e + 1);
-    if (not f.valid) return plain(text);
-    if (f.bad_sep) return s::unexpected(subst_error("character not in range"));
-    if (f.kind) return search_end(v, f, expr);
-    if (not f.words) return plain(expr);
-    auto at = word_span(v.scalar, expr, f.separator());
-    if (not at) return s::unexpected(at.error());
-    return *at ? static_cast<s::int64_t>(Chars{v.scalar, mb}.index((*at)->second)) : 0;
+    if (not f.valid) return s::nullopt;
+    flags_end = e + 1;
+    return f;
   }
 
-  // ${x[(w)n]} on a scalar: the nth word; ${x[(w)n,m]}, the characters from
-  // the nth word's start to the second bound (scalar_end()).  `sep` is
-  // (s:sep:)'s or (f)'s.
-  Result<void> word_subscript(Value& v, strv expr, const str* sep) {
-    s::size_t comma = strv::npos;
-    int depth = 0;
-    for (s::size_t k = 0; k < expr.size(); ++k) {
-      if (expr[k] == '(' or expr[k] == '[') ++depth;
-      else if ((expr[k] == ')' or expr[k] == ']') and depth > 0) --depth;
-      else if (expr[k] == ',' and depth == 0) { comma = k; break; }
+  // The elements of `v` as a search sees them: an empty word a quoted list
+  // has is one character (zsh's Nularg), in a copy made in `marked`.
+  static const vec<str>& with_nuls(const Value& v, vec<str>& marked) {
+    if (not v.has_nul()) return v.arr;
+    marked = v.arr;
+    for (s::size_t k = 0; k < marked.size(); ++k)
+      if (v.nul_at(k)) marked[k] = NUL_WORD;
+    return marked;
+  }
+
+  // A subscript with a search or a word's number for a bound of a range, or
+  // for a scalar's place (`${s[(w)2]}`, `${s[(i)x]}`), as zsh's getindex:
+  // `lo_flags` are the first bound's, `sub` what follows them.
+  Result<void> bound_subscript(Value& v, strv sub, const SubscriptFlags* lo_flags, strv name) {
+    s::size_t comma = subscript_comma_at(sub);
+    // (An array has no words to count: a flag without a search changes nothing.)
+    auto lo = read_bound(sub.substr(0, comma), lo_flags);
+    if (not lo) return s::unexpected(lo.error());
+    opt<SubscriptBound> hi;
+    if (comma != strv::npos) {
+      strv text = sub.substr(comma + 1);
+      s::size_t e = 0;
+      auto flags = bound_flags(text, e);
+      text.remove_prefix(e);
+      // (After another comma zsh's getindex takes no subscript.)
+      s::size_t end = subscript_comma_at(text);
+      auto h = read_bound(text.substr(0, end), flags ? &*flags : nullptr);
+      if (not h) return s::unexpected(h.error());
+      if (end != strv::npos) return s::unexpected(subst_error("bad substitution"));
+      hi = s::move(*h);
     }
-    auto at = word_span(v.scalar, expr.substr(0, comma), sep);
-    if (not at) return s::unexpected(at.error());
-    if (not *at) {
-      v.set = false;
-      v.make_scalar("");
+    if (not v.set) return {};
+    vec<str> marked;
+    opt<OptionState> from_one;
+    if (ex.index_from_one() and opts().get(OPT_KSH_ARRAYS))
+      from_one.emplace(opts()).unset(OPT_KSH_ARRAYS);
+    bool nul = not v.array and v.has_nul();   // (a Nularg is a character)
+    // typeset -u, -l, -L, -R and -Z change what a parameter's value reads
+    // as, not what a search goes through (zsh's getarg).
+    strv text = v.scalar;
+    if (not name.empty() and not v.array)
+      if (auto p = ctx().params.lookup(name);
+          p and (p->get().flags & (PM_UPPER | PM_LOWER | PM_PADDED)))
+        if (auto* held = s::get_if<str>(&p->get().value)) text = *held;
+    auto range = subscript_range(v.array ? &with_nuls(v, marked) : nullptr,
+                                 nul ? strv(&NUL_WORD, 1) : text, *lo,
+                                 hi ? &*hi : nullptr, from_one ? *from_one : opts(),
+                                 opts().extended_glob() or eglob,
+                                 ifs());
+    if (range.index) {
+      v.make_scalar(s::to_string(range.start));
       return {};
     }
-    auto [wb, we] = **at;
-    if (comma == strv::npos) {
-      v.take_text(wb, we);
+    // (Of a value, not a parameter's, an empty one is set.)
+    if (range.empty) {
+      if (v.array) v.make_array({});
+      else         v.make_scalar("");
+      if (not name.empty()) v.set = false;
       return {};
     }
-    auto h = scalar_end(v, expr.substr(comma + 1));
-    if (not h) return s::unexpected(h.error());
-    Chars cs{v.scalar, opts().multibyte()};
-    s::size_t e = *h > 0 ? cs.pos(static_cast<s::size_t>(*h)) : 0;
-    v.take_text(wb, s::max(wb, e));
+    auto n = static_cast<s::int64_t>(v.array ? v.arr.size() : v.scalar.size());
+    s::int64_t b = range.start, e = range.end;
+    if (v.array) {   // (zsh's getarrvalue)
+      if (b < 0) b += n;
+      if (e < 0) e += n + 1;
+      if (e <= b) {
+        v.make_array({});
+      } else if (b < 0 or b >= n) {
+        if (b < 0 or e - b > 1) v.make_array({str{}});
+        else                    v.make_array({});
+      } else {
+        v.take_elements(static_cast<s::size_t>(b), static_cast<s::size_t>(s::min(e, n)), false);
+      }
+      return {};
+    }
+    if (nul) {
+      if (b < 0) ++b;
+      if (e < 0) e += 2;
+      if (b >= 1 or e <= b) v.take_text(0, 0);
+      return {};
+    }
+    if (b < 0) b = s::max<s::int64_t>(b + n, 0);
+    if (e < 0) e = scalar_range_end(v.scalar, e, opts().multibyte());
+    b = s::min(b, n);
+    e = s::clamp(e, b, n);
+    v.take_text(static_cast<s::size_t>(b), static_cast<s::size_t>(e));
     return {};
-  }
-
-  // A backslash before a bracket at sub[k]: zsh's getarg counts no
-  // bracket quoted so, and an escaped comma as one (`$a[2\,3]`).
-  static bool escaped_bracket(strv sub, s::size_t k) noexcept {
-    return sub[k] == '\\' and k + 1 < sub.size()
-           and strv("()[]{}").find(sub[k + 1]) != strv::npos;
   }
 
   Result<void> apply_subscript(Value& v, strv sub, strv name,
@@ -4229,21 +4382,12 @@ struct Scan {
       return {};   // (a scalar stays one: `${#x[@]}` counts characters)
     }
     // A top-level comma makes a range, whose bounds may be searches.
-    auto top_comma = [&] {
-      int depth = 0;
-      for (s::size_t k = 0; k < sub.size(); ++k) {
-        if (escaped_bracket(sub, k)) { ++k; continue; }
-        if (sub[k] == '(' or sub[k] == '[') ++depth;
-        else if ((sub[k] == ')' or sub[k] == ']') and depth > 0) --depth;
-        else if (sub[k] == ',' and depth == 0) return true;
-      }
-      return false;
-    };
+    s::size_t comma = subscript_comma_at(sub);
     if (not no_flags and not sub.empty() and sub[0] == '(') {
       auto e = find_close(sub, 0);
       if (e == strv::npos) return s::unexpected(subst_error("bad subscript"));
       SubscriptFlags f{sub.substr(1, e - 1)};
-      if (not top_comma() or not f.valid or (f.words and not f.kind))
+      if (comma == strv::npos or not f.valid or (f.words and not f.kind))
         return subscript_flags(v, f, sub.substr(e + 1), name, keys, values, sub);
     }
     // Associative arrays are indexed by key.
@@ -4268,42 +4412,49 @@ struct Scan {
       else               v.make_scalar(keys ? it->first : it->second);
       return {};
     }
-    s::size_t comma = strv::npos;
-    int depth = 0;
-    for (s::size_t k = 0; k < sub.size(); ++k) {
-      if (escaped_bracket(sub, k)) { ++k; continue; }
-      if (sub[k] == '(' or sub[k] == '[') ++depth;
-      else if (sub[k] == ')' or sub[k] == ']') --depth;
-      else if (sub[k] == ',' and depth == 0) { comma = k; break; }
-    }
-    // A bound may be a search: a[1,(i)--] ends at the first `--`.
-    auto bound = [&](strv text) -> Result<s::int64_t> {
-      bool first = text.data() == sub.data();
-      if ((no_flags and first) or text.empty() or text[0] != '(') return index(text);
-      auto e = find_close(text, 0);
-      if (e == strv::npos) return s::unexpected(subst_error("bad subscript"));
-      SubscriptFlags f{text.substr(1, e - 1)};
-      if (not f.valid) return index(text);
+    // One with a bound that is a search (`a[1,(i)--]` ends at the first
+    // `--`), or a scalar's that is a word.
+    if (comma != strv::npos) {
+      s::size_t lo_len = 0, hi_len = 0;
+      auto lo_flags = no_flags ? s::nullopt : bound_flags(sub, lo_len);
+      auto hi_flags = bound_flags(sub.substr(comma + 1), hi_len);
       // An (i)/(I) search, an index already, can't start a range.
-      if (comma != strv::npos and first and (f.kind == 'i' or f.kind == 'I')) {
+      if (lo_flags and (lo_flags->kind == 'i' or lo_flags->kind == 'I')) {
         invalid_sub = true;
         return s::unexpected(subst_error("invalid subscript"));
       }
-      // (Without a search the flags change nothing: a scalar's (w) was told.)
-      if (not f.kind) return index(text.substr(e + 1));
-      f.kind = f.kind == 'r' ? 'i' : f.kind == 'R' ? 'I' : f.kind;
-      Value copy = v;
-      if (auto r = subscript_flags(copy, f, text.substr(e + 1), name); not r)
-        return s::unexpected(r.error());
-      return static_cast<s::int64_t>(s::strtoll(copy.scalar.c_str(), nullptr, 10));
+      // Nor can (k) of an array, which gives an index too: its second
+      // bound is never read.
+      if (v.array and keys and not values and not name.empty()) {
+        if (not (lo_flags and lo_flags->kind))
+          if (auto r = index(sub.substr(lo_len, comma - lo_len)); not r)
+            return s::unexpected(r.error());
+        return s::unexpected(subst_error("invalid subscript"));
+      }
+      auto counts = [&](const opt<SubscriptFlags>& f) {
+        return f and (f->kind or (f->words and not v.array));
+      };
+      if (counts(lo_flags) or counts(hi_flags))
+        return bound_subscript(v, sub.substr(lo_len), lo_flags ? &*lo_flags : nullptr, name);
+    }
+    // (Other flags change nothing.)
+    auto bound = [&](strv text) -> Result<s::int64_t> {
+      s::size_t flags_len = 0;
+      if (not no_flags or text.data() != sub.data()) (void)bound_flags(text, flags_len);
+      return index(text.substr(flags_len));
     };
     auto lo = bound(sub.substr(0, comma));
     if (not lo) return s::unexpected(lo.error());
     opt<s::int64_t> hi;
     if (comma != strv::npos) {
-      // (A scalar's is where a word or a match ends.)
-      auto h = v.array ? bound(sub.substr(comma + 1)) : scalar_end(v, sub.substr(comma + 1));
+      strv text = sub.substr(comma + 1);
+      auto extra = subscript_comma_at(text);
+      auto h = bound(text.substr(0, extra));
       if (not h) return s::unexpected(h.error());
+      // (After another comma zsh's getindex takes no subscript, which goes
+      // unsaid after an index's error: zero_math.)
+      if (extra != strv::npos and not ex.held_index_error())
+        return s::unexpected(subst_error("bad substitution"));
       hi = *h;
     }
     bool ksh  = opts().get(OPT_KSH_ARRAYS);
@@ -4323,10 +4474,8 @@ struct Scan {
     }
     if (v.array) {
       s::int64_t n = static_cast<s::int64_t>(v.arr.size());
-      // (k) alone on an array parameter: the index, which a range can't
-      // be (zsh's getindex).
+      // (k) alone on an array parameter: the index (zsh's getindex).
       if (keys and not values and not name.empty()) {
-        if (hi) return s::unexpected(subst_error("invalid subscript"));
         v.set = true;
         v.make_scalar(s::to_string(key_index(*lo, n)));
         return {};
@@ -4361,7 +4510,8 @@ struct Scan {
     // (A Nularg is a character.)
     if (v.has_nul()) n = 1;
     s::int64_t a = norm(*lo, n);
-    s::int64_t b = hi ? *hi : a;
+    // (KSH_ZERO_SUBSCRIPT counts an end of 0 only where the start is 0 too.)
+    s::int64_t b = not hi ? a : *hi == 0 and not ksh ? 0 : norm(*hi, n);
     a = s::max<s::int64_t>(a, 1);
     b = s::min(b, n);
     if (a > b) {
@@ -4398,12 +4548,14 @@ struct Scan {
   // it are pattern characters unless quoted, unlike in ${x#$p}.  As zsh's
   // getarg tokenizes the text (zshtokenize), a backslash left in it quotes
   // a pattern character after it and is itself one otherwise: `\*` is
-  // `*`, `\"` a backslash and `"`.
-  Result<s::pair<str, str>> subscript_pattern(strv expr) {
+  // `*`, `\"` a backslash and `"`.  The text of (e) has the backslashes.
+  // `keys`: of an association's (k) and (K), which match the text without
+  // one before a bracket.
+  Result<s::pair<str, str>> subscript_pattern(strv expr, bool keys = false) {
     Scan sub{ex, Mode::Subscript};
-    sub.glob_values = sub.in_pattern = true;
+    sub.glob_values = not keys;
+    sub.in_pattern = true;
     if (auto r = sub.scan(expr); not r) return s::unexpected(r.error());
-    static constexpr strv TOKENIZED = "\\<()|>^#~[]*?=-!";
     str text, pat_text;
     for (s::size_t k = 0; k < sub.fields.size(); ++k) {
       if (k) { text += ' '; pat_text += ' '; }
@@ -4415,7 +4567,7 @@ struct Scan {
           if (ch == '\\' or QUOTED_PATTERN_CHARS.find(ch) != strv::npos) pat_text += '\\';
         } else if (ch == '\\') {
           bool quotes = c + 1 < f.text.size() and not f.lit[c + 1]
-                        and TOKENIZED.find(f.text[c + 1]) != strv::npos;
+                        and TOKENIZED_CHARS.find(f.text[c + 1]) != strv::npos;
           pat_text += '\\';
           if (quotes) ch = f.text[++c];
         }
@@ -4423,26 +4575,6 @@ struct Scan {
       }
     }
     return s::pair{s::move(text), s::move(pat_text)};
-  }
-
-  // The second bound of a scalar's range when it is a search: see
-  // subscript_search_end().
-  Result<s::int64_t> search_end(const Value& v, const SubscriptFlags& f, strv expr) {
-    SubscriptSearch q{.kind = f.kind, .exact = f.exact};
-    if (not f.nth.empty()) {
-      auto n = arith(f.nth);
-      if (not n) return s::unexpected(n.error());
-      q.nth = *n;
-    }
-    if (not f.begin.empty()) {
-      auto n = arith(f.begin);
-      if (not n) return s::unexpected(n.error());
-      q.begin = *n;
-    }
-    auto sp = subscript_pattern(expr);
-    if (not sp) return s::unexpected(sp.error());
-    return subscript_search_end(q, v.scalar, f.exact ? sp->first : sp->second, opts(),
-                                opts().extended_glob() or eglob);
   }
 
   // ${a[(flags)expr]}: `whole` is the subscript with its flags.
@@ -4453,98 +4585,38 @@ struct Scan {
     if (not f.valid) return apply_subscript(v, whole, name, all, want_keys, want_values, true);
     if (f.bad_sep) return s::unexpected(subst_error("character not in range"));
     char kind = f.kind;
-    bool exact = f.exact, words = f.words;
-    const auto& sep = f.sep;
+    bool exact = f.exact;
     // Without a search the flags (but w, s and f on a scalar) change
     // nothing: an ordinary subscript.
     if (not kind) {
-      if (words and not v.array) return word_subscript(v, expr, f.separator());
+      if (f.words and not v.array) return bound_subscript(v, expr, &f, name);
       return apply_subscript(v, expr, name, all, want_keys, want_values, true);
     }
     // A parameter that isn't set finds nothing, not even an index (zsh's
     // getvalue gives no value to search).
     if (not v.set) return {};
-    // A search of a scalar's words that finds none gives 0, either way
-    // (zsh's getarg).
-    bool word_search = words and not v.array;
-    str word_text;   // the scalar the words are of
-    vec<s::size_t> field_at;   // where each of its fields starts (bytes)
-    // Where each non-empty word starts, in characters + 1: (i) and (I)
-    // give it for the nth word found, (r) and (R) the text there (0 and
-    // nothing past them, as zsh's getarg).
-    vec<s::int64_t> word_at;
-    // Filled up to the word a hit is when needed: zsh's findword, which
-    // finds it again, passes empty words by.
-    bool word_mb = false;   // the scalar has characters past ASCII
-    auto find_word_starts = [&](s::size_t upto) {
-      strv text = word_text;
-      word_mb = opts().multibyte() and s::any_of(text.begin(), text.end(), [](char c) {
-        return static_cast<unsigned char>(c) >= 0x80;
-      });
-      for (auto [b, e] : find_words(text, sep ? &*sep : nullptr, upto)) {
-        s::size_t at = word_mb ? Chars{text.substr(0, b), true}.size() : b;
-        word_at.push_back(static_cast<s::int64_t>(at) + 1);
-      }
-    };
-    if (words and not v.array) {
-      // The words of the scalar, then an ordinary numeric subscript.
-      const str& s = v.scalar;
-      vec<str> ws;
-      // Where the fields start, which only (i) and (I) need.
-      bool starts = kind == 'i' or kind == 'I';
-      if (not sep) {
-        for (auto& p : ifs_pieces(s, ifs(), opts().get(OPT_MULTIBYTE))) {
-          if (not p.keep) continue;
-          if (starts) field_at.push_back(p.at);
-          ws.push_back(s::move(p.text));
-        }
-      } else if (sep->empty()) {
-        // (s::): each character a word (zsh's sepsplit; none: one empty).
-        for (auto [b, e] : find_words(s, &*sep)) ws.emplace_back(s.substr(b, e - b));
-        if (s.empty()) ws.emplace_back();
-      } else {
-        for (s::size_t b = 0;;) {
-          auto e = s.find(*sep, b);
-          if (starts) field_at.push_back(b);
-          ws.push_back(s.substr(b, e == str::npos ? str::npos : e - b));
-          if (e == str::npos) break;
-          b = e + sep->size();
-        }
-      }
-      word_text = s::move(v.scalar);
-      v.make_array(s::move(ws));
-    }
-
-    // (Their errors are held as an index's: zsh's getarg goes on, 0.)
-    auto flag_math = [&](const str& e) -> Result<s::int64_t> {
-      if (zero_math and ex.held_index_error()) return 0;
-      auto n = arith(e);
-      if (n or not zero_math) return n;
-      ex.held_index_error() = s::make_unique<ShellError>(s::move(n.error()));
-      return 0;
-    };
     s::int64_t nth = 1;
     if (not f.nth.empty()) {
-      auto n = flag_math(f.nth);
+      auto n = flag_number(f.nth);
       if (not n) return s::unexpected(n.error());
       nth = *n;
     }
     opt<s::int64_t> begin;
     if (not f.begin.empty()) {
-      auto b = flag_math(f.begin);
+      auto b = flag_number(f.begin);
       if (not b) return s::unexpected(b.error());
       begin = *b;
     }
-    auto sp = subscript_pattern(expr);
+    auto hash = name.empty() ? s::nullopt : ctx().params.lookup(name);
+    bool is_hash = hash and hash->get().is_hash();
+    if (not is_hash and not v.array) return bound_subscript(v, expr, &f, name);
+    bool keys_match = is_hash and (kind == 'k' or kind == 'K');
+    auto sp = subscript_pattern(expr, keys_match);
     if (not sp) return s::unexpected(sp.error());
     auto& [text, pat_text] = *sp;
     bool extended = opts().extended_glob() or eglob;
-    auto hash = name.empty() ? s::nullopt : ctx().params.lookup(name);
-    bool is_hash = hash and hash->get().is_hash();
-    // (A scalar's characters: the rest of the text from each.)
     SearchPattern search = exact ? SearchPattern{pat_text}
-                                 : search_pattern(pat_text, not is_hash and not v.array,
-                                                  opts().get(OPT_SHGLOB), opts().get(OPT_KSH_GLOB));
+                                 : search_pattern(pat_text, false, opts(), extended);
     auto pat = CompiledPattern::compile(search.text, false, extended, opts().multibyte());
     auto test = [&](const str& s) { return exact ? s == text : pat.matches(s); };
 
@@ -4557,9 +4629,9 @@ struct Scan {
       vec<str> out;
       for (const str* key : keys) {
         const str& val = h.at(*key);
-        bool hit = kind == 'k' or kind == 'K'
-            ? (exact ? *key == text
-                     : CompiledPattern::compile(*key, false, extended, opts().multibyte()).matches(text))
+        // (Each key a pattern, (e) or not.)
+        bool hit = keys_match
+            ? CompiledPattern::compile(*key, false, extended, opts().multibyte()).matches(text)
             : test(kind == 'i' or kind == 'I' ? *key : val);
         if (not hit) continue;
         // (i) and (I) give the key, unless (v) asks for the value too or
@@ -4587,92 +4659,30 @@ struct Scan {
       return {};
     }
 
-    // Arrays, and scalars by character position.
-    bool ksh = opts().get(OPT_KSH_ARRAYS);
-    Chars cs{v.scalar, opts().multibyte()};
-    s::int64_t n = static_cast<s::int64_t>(v.array ? v.arr.size() : cs.size());
-    // (k) without (v) on an array: (r) and (R) give the index, as (i)
-    // and (I) do (zsh's getarg with SCANPM_WANTKEYS).
-    if (v.array and not word_search and want_keys and not want_values
-        and (kind == 'r' or kind == 'R'))
+    // An array's elements.
+    bool ksh = opts().get(OPT_KSH_ARRAYS) and not ex.index_from_one();
+    s::int64_t n = static_cast<s::int64_t>(v.arr.size());
+    // (k) without (v): (r) and (R) give the index, as (i) and (I) do
+    // (zsh's getarg with SCANPM_WANTKEYS).
+    if (want_keys and not want_values and (kind == 'r' or kind == 'R'))
       kind = kind == 'r' ? 'i' : 'I';
     SubscriptSearch q{.nth = nth, .begin = begin, .kind = kind, .exact = exact,
-                      .none = search.none, .whole = search.whole};
-    s::int64_t found = search_in(q, v.array ? &v.arr : nullptr, cs, text, pat, word_search);
-    bool hit = found >= 1 and found <= n;
+                      .none = search.none};
+    vec<str> marked;
+    s::int64_t found = search_in(q, &with_nuls(v, marked), Chars{{}, false}, text, pat, false);
     if (kind == 'i' or kind == 'I') {
-      s::int64_t idx = found;
-      // A word found is the character it starts at: with no empty field
-      // before it where its field starts, else as findword finds it.
-      auto k = static_cast<s::size_t>(found - 1);
-      if (word_search and hit and k < field_at.size()
-          and s::none_of(v.arr.begin(), v.arr.begin() + static_cast<s::ptrdiff_t>(k + 1),
-                         [](const str& w) { return w.empty(); })) {
-        s::size_t at = field_at[k];
-        if (opts().multibyte()
-            and s::any_of(word_text.begin(), word_text.begin() + static_cast<s::ptrdiff_t>(at),
-                          [](char c) { return static_cast<unsigned char>(c) >= 0x80; }))
-          at = Chars{strv(word_text).substr(0, at), true}.size();
-        idx = static_cast<s::int64_t>(at) + 1;
-      } else if (word_search and hit) {
-        find_word_starts(static_cast<s::size_t>(found));
-        idx = k < word_at.size() ? word_at[k] : 0;
-      }
-      // Past the words the count + 1 is a byte offset (see below).
-      else if (word_search and found > n and opts().multibyte())
-        idx = static_cast<s::int64_t>(
-                  Chars{word_text, true}.index(static_cast<s::size_t>(found - 1))) + 1;
-      if (ksh and idx >= 1) --idx;
+      if (ksh and found >= 1) --found;
       v.set = true;
-      v.make_scalar(s::to_string(idx));
-      return {};
-    }
-    // A word found is, as zsh's getarg finds it again with findword, the
-    // nth non-empty word from where it starts, as long as the nth field
-    // (none past the non-empty ones).
-    if (word_search and hit) {
-      auto k = static_cast<s::size_t>(found - 1);
-      // With no empty field before it the nth field is the nth word.
-      if (s::none_of(v.arr.begin(), v.arr.begin() + static_cast<s::ptrdiff_t>(k + 1),
-                     [](const str& w) { return w.empty(); })) {
-        v.make_scalar(v.arr[k]);
-        return {};
-      }
-      find_word_starts(k + 1);
-      if (k < word_at.size()) {
-        auto at = static_cast<s::size_t>(word_at[k] - 1);
-        if (not word_mb) {
-          v.make_scalar(word_text.substr(at, v.arr[k].size()));
-        } else {
-          Chars text_chars{word_text, true};
-          v.make_scalar(text_chars.sub(at, Chars{v.arr[k], true}.size()));
-        }
-        return {};
-      }
-      found = 0;
-    }
-    // Past the words zsh's getarg gives the count + 1, which getindex then
-    // reads as a byte offset in the scalar.
-    if (word_search and found > n) {
-      Chars text_chars{word_text, opts().multibyte()};
-      s::size_t at = text_chars.index(static_cast<s::size_t>(found - 1));
-      bool in = static_cast<s::size_t>(found) <= word_text.size();
-      v.set = in;
-      v.make_scalar(in ? text_chars.sub(at, 1) : str{});
+      v.make_scalar(s::to_string(found));
       return {};
     }
     // 0, which KSH_ZERO_SUBSCRIPT reads as the first element (zsh's
     // getindex).
     if (found == 0 and n > 0 and opts().get(OPT_KSH_ZERO_SUBSCRIPT) and not ksh) found = 1;
-    hit = found >= 1 and found <= n;
-    // A scalar's index past its end is set and empty, as zsh's (r) that
-    // finds nothing (n+1); 0, an (R)'s, is none.
-    v.set = hit or (not v.array and found > n);
-    if (not hit)      v.make_scalar("");
-    else if (v.array) v.take_elements(static_cast<s::size_t>(found - 1),
-                                      static_cast<s::size_t>(found), true);
-    else              v.take_text(cs.pos(static_cast<s::size_t>(found - 1)),
-                                  cs.pos(static_cast<s::size_t>(found)));
+    v.set = found >= 1 and found <= n;
+    if (v.set) v.take_elements(static_cast<s::size_t>(found - 1), static_cast<s::size_t>(found),
+                               true);
+    else       v.make_scalar("");
     return {};
   }
 
@@ -6385,7 +6395,7 @@ struct Scan {
     bool mb = opts().get(OPT_MULTIBYTE);
     for (auto& wd : v.words) {
       s::size_t n = wd.text.size(), k = 0;
-      FieldSeps is_sep{wd, sep, mb};
+      FieldSeps is_sep{wd, sep, mb, operand_text()};
       auto emit = [&](s::size_t from, s::size_t to, bool quoted) {
         if (not first) new_field(quoted);
         if (quoted) mark_quoted();
@@ -7018,6 +7028,12 @@ struct Scan {
     if (v.lone_element and not v.has_nul()
         and (v.array ? v.arr.size() == 1 and v.arr[0].empty() : v.scalar.empty()))
       v.make_array({});
+    // Any other list's empty elements there are words of their own to what
+    // works on them (each a Nularg: `"${(A)${a[@]}}"` of one is a word).
+    else if (dq and v.array and r.keep_separate and not v.has_nul()) {
+      v.nul_elems.clear();
+      for (const auto& w : v.arr) v.nul_elems.push_back(w.empty());
+    }
     // (One empty word alone is taken off: zsh's multsub.)
     v.nul_scalar = v.dq_pieces = v.lone_element = false;
     // Unquoted, the inner result's empty elements go, as when it is
@@ -8376,6 +8392,7 @@ struct Scan {
     bool reorders = fl.sort_asc or fl.sort_desc or fl.sort_nocase or fl.sort_numeric
                  or fl.sort_signed or fl.sort_index or fl.unique;
     bool middle_empties = false;   // dq (s): drop the empty middle words last
+    bool late_empties = false;     // unquoted (s): drop the empty words last
     vec<bool> null_pieces;   // ${=x}'s: which words IFS whitespace left
     s::size_t split_count = 0;   // the words the split made, before (u)
     vec<bool> kept_empties;  // (s)'s: empty words an empty element made
@@ -8610,7 +8627,11 @@ struct Scan {
       // (`x='a,'; ${(s:,:)x}y`), and an empty word goes later.
       bool keep_empties = (ex.keep_empty() or (fl.split and mode == Mode::Word and not in_nested))
                       and (top or reeval_top);
-      if (not dq and not early_eq_split and not keep_empties) {
+      // Those a (q) quotes or padding fills are words like any other: the
+      // ones still empty go after that.
+      late_empties = not dq and not early_eq_split and not keep_empties and fl.split
+                 and made > 1 and (fl.quote or fl.pad_l.on or fl.pad_r.on);
+      if (not dq and not early_eq_split and not keep_empties and not late_empties) {
         if (starts.size() == out.size()) {
           s::size_t to = 0;
           for (s::size_t k = 0; k < out.size(); ++k)
@@ -9078,7 +9099,7 @@ struct Scan {
     // (Under ${^…} and RC_EXPAND_PARAM too.)
     bool nested_drop = nested_split and split_made == 's' and not fl.at
                    and v.array and v.arr.size() > 1;
-    if (nested_drop)
+    if (nested_drop or (late_empties and v.array))
       drop_words(false);
     else if (middle_empties and v.array and v.arr.size() > 2)
       drop_words(true);
@@ -9545,7 +9566,8 @@ struct Scan {
   // The elements of the `name=(…)` whose text starts at s[i], and its `)`,
   // for (z), as zsh's lexer gives them: words split at blanks, at newlines
   // (`;`) and at the `;` `|` `&` `<` `>` operators, outside quotes,
-  // substitutions and parentheses.  A `#` is a plain character, a
+  // substitutions and parentheses (but `;`, `&`, `<` and `>` in those too,
+  // which they leave open).  A `#` is a plain character, a
   // backslash-newline is dropped, and an unclosed quote or substitution
   // runs to the end, as does an element from a `$(…)` that doesn't parse
   // on (`a=(1 $(|||) 2) b` gives `a=(`, `1` and `$(|||) 2) b`).  Returns
@@ -9594,17 +9616,21 @@ struct Scan {
         i = e;
         continue;
       }
+      if (c == '<' or c == '>') {
+        s::size_t to = c == '<' ? numeric_range_end(s, i) : strv::npos;
+        if (n == '(') to = find_close(s, i + 1);
+        if (to != strv::npos) {
+          cur += s.substr(i, to - i + 1);
+          i = to;
+          continue;
+        }
+      }
+      if (c == ';' or c == '&' or c == '<' or c == '>') depth = 0;
       if (depth == 0) {
         if (c == ')') { flush(); out.push_back(")"); return i + 1; }
         if (c == ' ' or c == '\t' or c == '\n') {
           flush();
           if (c == '\n') { out.push_back(";"); command = true; }
-          continue;
-        }
-        if (c == '<' and numeric_range_end(s, i) != strv::npos) {
-          e = numeric_range_end(s, i);
-          cur += s.substr(i, e - i + 1);
-          i = e;
           continue;
         }
         if (strv(";|&<>").find(c) != strv::npos) {
@@ -10028,16 +10054,18 @@ struct BracketEnds {
 };
 
 // search_pattern() under SH_GLOB: its active `(` and `<` characters, but a
-// KSH_GLOB group's, and a `)` that closes no group but where an alternative
-// starts, where zsh's patcompile fails (unclosed_paren finds it).
-str sh_glob_pattern(strv text, bool ksh_glob) {
+// KSH_GLOB group's, and a `)` that closes no group but where a piece starts
+// (an alternative, or what follows a bracket expression, `*`, `?`, a group,
+// and with `extended` a `#` or `^`), where zsh's patcomppiece ends the
+// pattern and patcompile fails (unopened_paren finds it).
+str sh_glob_pattern(strv text, bool ksh_glob, bool extended) {
   str out;
   BracketEnds bracket_end{text};
   int groups = 0;            // KSH_GLOB groups open
-  bool branch_start = true;  // at the start of an alternative
+  bool piece_start = true;   // a piece of the pattern ended, or none was read
   for (s::size_t k = 0; k < text.size(); ++k) {
     char c = text[k];
-    bool at_start = s::exchange(branch_start, false);
+    bool at_start = s::exchange(piece_start, false);
     if (c == '\\' and k + 1 < text.size()) {
       out += c;
       out += text[++k];
@@ -10047,13 +10075,15 @@ str sh_glob_pattern(strv text, bool ksh_glob) {
       if (s::size_t e = bracket_end(k); e != strv::npos) {
         out.append(text.substr(k, e - k));
         k = e - 1;
+        piece_start = true;
         continue;
       }
     }
     bool group = c == '(' and ksh_glob and k > 0 and strv("*?+!@").find(text[k - 1]) != strv::npos;
     if (group) ++groups;
-    if (c == '|') branch_start = true;
     bool text_close = c == ')' and groups == 0 and not at_start;
+    piece_start = group or c == '|' or c == '*' or c == '?' or (c == ')' and groups > 0)
+               or (extended and (c == '#' or c == '^'));
     if (c == ')' and groups > 0) --groups;
     if ((c == '(' and not group) or c == '<' or text_close) out += '\\';
     out += c;
@@ -10062,7 +10092,7 @@ str sh_glob_pattern(strv text, bool ksh_glob) {
 }
 
 // Whether the pattern text has a `)` that closes nothing: `x|)x`.
-bool unclosed_paren(strv text) {
+bool unopened_paren(strv text) {
   BracketEnds bracket_end{text};
   int depth = 0;
   for (s::size_t k = 0; k < text.size(); ++k) {
@@ -10077,8 +10107,8 @@ bool unclosed_paren(strv text) {
   return false;
 }
 
-// Whether the pattern text has an alternative or an exclusion at its top
-// level, outside parentheses.
+// Whether the pattern text has an alternative, an exclusion or a `^` at its
+// top level, outside parentheses.
 bool top_level_alternative(strv text) {
   BracketEnds bracket_end{text};
   int depth = 0;
@@ -10090,16 +10120,32 @@ bool top_level_alternative(strv text) {
     }
     else if (c == '(') ++depth;
     else if (c == ')') --depth;
-    else if ((c == '|' or c == '~') and depth == 0) return true;
+    else if ((c == '|' or c == '~' or c == '^') and depth == 0) return true;
   }
   return false;
 }
 
 }  // namespace
 
-SearchPattern search_pattern(strv text, bool scalar, bool sh_glob, bool ksh_glob) {
-  SearchPattern sp{sh_glob ? sh_glob_pattern(text, ksh_glob) : str(text)};
-  sp.none = unclosed_paren(sp.text);
+bool unclosed_group(strv text) {
+  BracketEnds bracket_end{text};
+  int depth = 0;
+  for (s::size_t k = 0; k < text.size(); ++k) {
+    char c = text[k];
+    if (c == '\\') ++k;
+    else if (c == '[') {
+      if (s::size_t e = bracket_end(k); e != strv::npos) k = e - 1;
+    }
+    else if (c == '(') ++depth;
+    else if (c == ')' and depth > 0) --depth;
+  }
+  return depth > 0;
+}
+
+SearchPattern search_pattern(strv text, bool scalar, const OptionState& opts, bool extended) {
+  SearchPattern sp{opts.get(OPT_SHGLOB)
+                       ? sh_glob_pattern(text, opts.get(OPT_KSH_GLOB), extended) : str(text)};
+  sp.none = unopened_paren(sp.text) or unclosed_group(sp.text);
   sp.whole = scalar and top_level_alternative(sp.text);
   s::size_t l = sp.text.size();
   bool star = l > 0 and sp.text[l - 1] == '*' and not (l > 1 and sp.text[l - 2] == '\\');
@@ -10125,14 +10171,14 @@ s::int64_t subscript_search_end(const SubscriptSearch& q, strv scalar, strv text
   if (backward and not q.begin) beg = n;
   // (The `*` comes first: under KSH_GLOB `(a|b)` is then `*(a|b)`.)
   str starred = text.starts_with('*') ? str(text) : "*" + str(text);
-  SearchPattern search = search_pattern(starred, false, opts.get(OPT_SHGLOB),
-                                        opts.get(OPT_KSH_GLOB));
+  SearchPattern search = search_pattern(starred, false, opts, extended);
   if (not q.exact and (search.none or text.starts_with(')'))) return miss;
   auto pat = CompiledPattern::compile(search.text, false, extended, opts.multibyte());
   // Each start is a string of its own, for (#e) and [[:INCOMPLETE:]] too;
-  // without them the ends of all that match are found in one run.
+  // (INVALID, which a character cut short there isn't); without them the
+  // ends of all that match are found in one run.
   bool at_once = not q.exact and pat.ordered_ends() and starred.find("(#e") == str::npos
-             and starred.find("[:INC") == str::npos;
+             and starred.find("[:IN") == str::npos;
   vec<s::size_t> ends = at_once ? pat.prefix_ends(scalar) : vec<s::size_t>{};
   auto hit_at = [&](s::size_t end) {
     if (at_once) return s::binary_search(ends.begin(), ends.end(), end);
@@ -10143,6 +10189,217 @@ s::int64_t subscript_search_end(const SubscriptSearch& q, strv scalar, strv text
   for (s::int64_t k = beg; backward ? k >= 0 : k <= n; k += backward ? -1 : 1)
     if (hit_at(cs.pos(static_cast<s::size_t>(k))) and --left == 0) return k;
   return miss;
+}
+
+namespace {
+
+// Where a bound is, as zsh's getarg returns it: of an array the element,
+// from 1; of a scalar the bytes up to the character's or word's end (the
+// first bound's: `prev` before it starts).
+struct BoundAt {
+  s::int64_t at = 0;
+  s::int64_t prev = 1, next = 1;   // the character's length, and the next one's
+  s::int64_t word_end = 0;         // where the word a first bound is ends
+};
+
+struct BoundReader {
+  BoundReader(const vec<str>* arr, strv scalar, const OptionState& opts, bool extended, strv ifs)
+      : arr{arr}, cs{arr ? strv{} : scalar, opts.multibyte()}, opts{opts}, extended{extended},
+        ifs{ifs} {}
+
+  BoundAt read(const SubscriptBound& b, bool second) const {
+    if (b.find) return b.words and not arr ? find_word(b, second) : find(b, second);
+    s::int64_t n = b.index;
+    if (opts.get(OPT_KSH_ARRAYS) and n >= 0 and n < s::numeric_limits<s::int64_t>::max()) ++n;
+    if (arr) return {.at = n};
+    return b.words ? word(b, n, second) : character(n);
+  }
+
+  // The first or second bound's search.
+  BoundAt find(const SubscriptBound& b, bool second) const {
+    strv scalar = cs.s;
+    // (A pattern that can match nothing: SubscriptSearch::none.)
+    if (b.search.none)
+      return {.at = b.search.backward() or scalar.empty() ? 0 : bytes() + 1};
+    if (second and not arr) {
+      s::int64_t end = subscript_search_end(b.search, scalar, b.text, opts, extended);
+      if (end > static_cast<s::int64_t>(cs.size())) return {.at = bytes() + 1};
+      return {.at = byte(end)};
+    }
+    s::int64_t k = search(b, arr);
+    if (arr) return {.at = k};
+    if (k < 1) return {};
+    if (k > static_cast<s::int64_t>(cs.size())) return {.at = bytes() + 1};
+    return {.at = byte(k), .prev = byte(k) - byte(k - 1), .next = next_length(k)};
+  }
+
+  s::int64_t search(const SubscriptBound& b, const vec<str>* in) const {
+    SearchPattern pattern = b.search.exact ? SearchPattern{b.text}
+                                           : search_pattern(b.text, not in, opts, extended);
+    SubscriptSearch q = b.search;
+    q.none  = pattern.none;
+    q.whole = pattern.whole;
+    auto pat = CompiledPattern::compile(pattern.text, false, extended, opts.multibyte());
+    return search_in(q, in, cs, b.text, pat, false);
+  }
+
+  // A search among the scalar's words.
+  BoundAt find_word(const SubscriptBound& b, bool second) const {
+    const str* sep = b.sep ? &*b.sep : nullptr;
+    auto fields = word_fields(cs.s, sep, ifs, opts.multibyte());
+    auto n = static_cast<s::int64_t>(fields.size());
+    s::int64_t beg = b.search.begin.value_or(0);
+    beg = beg < 0 ? beg + n : s::max<s::int64_t>(beg - 1, 0);
+    bool back = b.search.backward();
+    if (b.search.begin and back and beg < 0) return {};
+    if (not back and beg >= n) return {.at = n + 1};
+    s::int64_t k = 0;
+    // (A start past the last word going back, or before the first going
+    // forward, looks at no word, but isn't a miss.)
+    if ((back and not b.search.begin and n > 0) or (beg >= 0 and beg < n)) {
+      k = search(b, &fields);
+      if (k < 1 or k > n) return {};
+    }
+    // The word found again among those that aren't empty (findword), as
+    // long as the field; a second bound ends before the word after it.
+    if (second) ++k;
+    if (k < 1) return {.at = second ? -1 : 0};
+    auto spans = find_words(cs.s, sep, ifs, opts.multibyte(), static_cast<s::size_t>(k));
+    if (static_cast<s::size_t>(k) > spans.size()) return {.at = second ? -1 : 0};
+    auto start = static_cast<s::int64_t>(spans.back().first);
+    if (second) return {.at = start - 1};
+    auto len = static_cast<s::int64_t>(fields[static_cast<s::size_t>(k - 1)].size());
+    return {.at = start + 1, .word_end = start + len};
+  }
+
+  // The scalar's word `n`: one past the last is the last.
+  BoundAt word(const SubscriptBound& b, s::int64_t n, bool second) const {
+    const str* sep = b.sep ? &*b.sep : nullptr;
+    s::int64_t count = wordcount(cs.s, sep, false, ifs, opts.multibyte());
+    if (n < 0) n += count + 1;
+    n = s::min(s::max<s::int64_t>(n, 1), count);
+    if (cs.s.empty() or n < 1) return {};
+    auto spans = find_words(cs.s, sep, ifs, opts.multibyte(), static_cast<s::size_t>(n));
+    if (static_cast<s::size_t>(n) > spans.size()) {
+      if (not sep or sep->empty()) return {};
+      // (After the last separator findword finds an empty one.)
+      spans.emplace_back(cs.s.size(), cs.s.size());
+    }
+    auto [start, end] = spans.back();
+    if (second) return {.at = static_cast<s::int64_t>(end)};
+    return {.at = static_cast<s::int64_t>(start) + 1, .word_end = static_cast<s::int64_t>(end)};
+  }
+
+  // The scalar's character `n`.
+  BoundAt character(s::int64_t n) const {
+    auto count = static_cast<s::int64_t>(cs.size());
+    if (n > count) return {.at = bytes() + (n - count)};
+    if (n > 0) return {.at = byte(n), .prev = byte(n) - byte(n - 1), .next = next_length(n)};
+    if (n == 0) return {.prev = 0, .next = next_length(0)};
+    if (n + count < 0) return {.at = n - bytes()};
+    s::int64_t k = n + count;
+    return {.at = byte(k) - bytes(), .prev = k ? byte(k) - byte(k - 1) : 1,
+            .next = next_length(k)};
+  }
+
+  s::int64_t bytes() const { return static_cast<s::int64_t>(cs.s.size()); }
+  s::int64_t byte(s::int64_t k) const {
+    return static_cast<s::int64_t>(cs.pos(static_cast<s::size_t>(k)));
+  }
+  // The length of the character after `k` of them (1 at the end).
+  s::int64_t next_length(s::int64_t k) const {
+    return s::max<s::int64_t>(byte(k + 1) - byte(k), 1);
+  }
+
+  const vec<str>*    arr;
+  Chars              cs;
+  const OptionState& opts;
+  bool               extended;
+  strv               ifs;
+};
+
+}  // namespace
+
+str tokenized_search(strv text) {
+  str out;
+  for (s::size_t k = 0; k < text.size(); ++k) {
+    out += text[k];
+    if (text[k] != '\\') continue;
+    if (k + 1 < text.size() and TOKENIZED_CHARS.find(text[k + 1]) != strv::npos) out += text[++k];
+    else                                                                        out += '\\';
+  }
+  return out;
+}
+
+bool escaped_bracket(strv sub, s::size_t k) noexcept {
+  return sub[k] == '\\' and k + 1 < sub.size()
+     and strv("()[]{}").find(sub[k + 1]) != strv::npos;
+}
+
+s::size_t subscript_comma_at(strv sub) noexcept {
+  int depth = 0;
+  for (s::size_t k = 0; k < sub.size(); ++k) {
+    if (escaped_bracket(sub, k)) ++k;
+    else if (sub[k] == '(' or sub[k] == '[') ++depth;
+    else if ((sub[k] == ')' or sub[k] == ']') and depth > 0) --depth;
+    else if (sub[k] == ',' and depth == 0) return k;
+  }
+  return strv::npos;
+}
+
+SubscriptRange subscript_range(const vec<str>* arr, strv scalar, const SubscriptBound& lo,
+                               const SubscriptBound* hi, const OptionState& opts, bool extended,
+                               strv ifs) {
+  BoundReader reader{arr, scalar, opts, extended, ifs};
+  BoundAt first = reader.read(lo, false);
+  SubscriptRange range{.start = first.at};
+  // An (i) or (I) alone is an index; as a range's second bound it is an end
+  // like any other.
+  if (not hi and lo.find and (lo.search.kind == 'i' or lo.search.kind == 'I')) {
+    if (not arr and first.at > 0)
+      range.start = static_cast<s::int64_t>(
+          reader.cs.index(static_cast<s::size_t>(first.at - first.prev))) + 1;
+    if (range.start > 0 and opts.get(OPT_KSH_ARRAYS)) --range.start;
+    range.end = range.start + 1;
+    range.index = true;
+    return range;
+  }
+  range.end = hi ? reader.read(*hi, true).at : first.word_end ? first.word_end : first.at;
+  if (range.start > 0) {
+    range.start -= first.prev;
+  } else if (range.start == 0 and range.end == 0) {
+    if (opts.get(OPT_KSH_ZERO_SUBSCRIPT)) {
+      range.end = first.next;
+    } else {
+      range.start = -1;
+      range.empty = true;
+    }
+  }
+  return range;
+}
+
+str assign_scalar_range(strv scalar, SubscriptRange range, strv value, bool append,
+                        const OptionState& opts) {
+  // (An index counts characters.)
+  bool mb = opts.multibyte();
+  Chars cs{scalar, range.index and mb};
+  auto n = static_cast<s::int64_t>(cs.size());
+  s::int64_t start = range.start, end = range.end;
+  if (append) {
+    if (start == 0 and end == -1) start = n;
+    else start = end = end > 0 ? end : n + end + 1;
+  }
+  if (range.index and not opts.get(OPT_KSH_ARRAYS)) { --start; --end; }
+  if (start < 0) start += n;
+  if (end < 0) end = range.index ? end + n + (end + n >= 0) : scalar_range_end(scalar, end, mb);
+  s::size_t b = cs.pos(static_cast<s::size_t>(s::clamp<s::int64_t>(start, 0, n)));
+  s::size_t e = cs.pos(static_cast<s::size_t>(s::clamp<s::int64_t>(end, 0, n)));
+  // (A reversed range's end is before its start: what lies between is there
+  // twice, `x=abcd; x[3,1]=X` gives abXbcd.)
+  str out{scalar.substr(0, b)};
+  out += value;
+  out += scalar.substr(e);
+  return out;
 }
 
 // ---------------------------------------------------------------------------

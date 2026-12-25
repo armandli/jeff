@@ -17,6 +17,7 @@
 namespace jfsh {
 namespace {
 
+using test::InDir;
 using test::Shell;
 using test::TempDir;
 
@@ -471,7 +472,8 @@ TEST(SubscriptErrorsM20u, ModuleMathErrorsAreTold) {
 // error comes before an earlier word's glob error; a command substitution
 // runs before any word is globbed.
 TEST(SubscriptErrorsM20u, SubstitutionsBeforeGlobbing) {
-  TempDir t;
+  TempDir t, g;
+  InDir in{t.path};
   Shell sh;
   expect(sh,
          "cd " + t.path.string() + "\n"
@@ -491,7 +493,6 @@ TEST(SubscriptErrorsM20u, SubstitutionsBeforeGlobbing) {
          "jfsh:8: zq_nocmd not found\njfsh:9: no matches found: *.c\n");
   // A word that globs after a subscript, a braced name or quotes, or
   // through ${~p} or GLOB_SUBST, waits for the later `$(touch …)`.
-  TempDir g;
   expect(sh,
          "cd " + g.path.string() + "; touch a1 a2; a=(a); x=a; p='a*'\n"
          "print -r -- $a[1]* $(touch a3); rm a3\n"

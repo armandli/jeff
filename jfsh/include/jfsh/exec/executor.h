@@ -533,6 +533,20 @@ struct Assignment;
 // comma, flags on the second bound, `@`/`*`); returns the flags' length.
 s::size_t note_written_subscript(Assignment& a, strv written);
 
+struct Expander;
+
+// Splits `name[sub]` in a.name into the name and its expanded subscript
+// (one bad_subscript doesn't take: the callers ask first).
+// `index`: a plain assignment's, whose subscript zsh's getarg reads as
+// double-quoted text (see Expander::subscript).
+// `word`: a typeset argument's.
+Result<void> expand_subscript(Expander& ex, Assignment& a, bool index = false,
+                              bool word = false);
+
+// Whether `name[sub]` names no parameter: zsh's parse_subscript takes
+// neither an empty subscript nor one with unbalanced parentheses.
+bool bad_subscript(strv name);
+
 // A `name=value` (or `name+=value`, `name=(…)`) word in front of a simple
 // command.  For an array assignment `value` holds the source between the
 // parentheses until expansion fills `elements`.
@@ -549,9 +563,14 @@ struct Assignment {
   s::shared_ptr<const str> traced;
   // An argument of typeset: how many of its other words come before it.
   s::size_t position = 0;
+  // Where the comma is in `subscript`, once its bounds were expanded apart
+  // (a value in the first may have one); 0 when that isn't known.
+  s::size_t subscript_at = 0;
   // The subscript as written has a top-level comma (`a[2,3]=x`), as
   // opposed to one that came from an expansion (`i=2,3; a[$i]=x`).
   bool     subscript_comma = false;
+  // ... and another after it (`a[1,(r)x,2]=y`).
+  bool     subscript_commas = false;
   // The subscript as written is `@` or `*`, the whole parameter (`h[$k]=x`
   // with k=@ is the key `@`).
   bool     subscript_whole = false;
@@ -560,6 +579,13 @@ struct Assignment {
   // `h[($k)x]=x`); and its second bound does (`a[2,(i)z]=x`).
   bool     subscript_flags = false;
   bool     subscript_hi_flags = false;
+  // Its bounds as written, after their flags, have a character special to
+  // zsh's lexer (`a[$i,(r)b*]=x`): getarg parses such a one, which forgets
+  // an arithmetic error told before it.
+  bool     subscript_special = false;
+  bool     subscript_hi_special = false;
+  // `unset "name[sub]"`: a subscript that is an error assigns nothing.
+  bool     unset = false;
   bool     append = false;   // `name+=value`
   bool     array  = false;   // `name=(…)`
   // GLOB_ASSIGN globbed the value: the parameter is made anew.

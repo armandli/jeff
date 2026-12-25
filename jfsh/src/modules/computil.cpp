@@ -2958,6 +2958,7 @@ int builtin_compgroups(vec<str>& args, ExecContext& ctx) {
 
 void register_computil_module(ModuleManager& mm) {
   mm.register_builtin_module("zsh/computil", [](ModuleFeatures& out, ExecContext&) {
+    LastTagLevel = 0;  // (zsh's setup_)
     out.builtins.push_back(BuiltinDef{"comparguments", builtin_comparguments, BINF_NONE});
     out.builtins.push_back(BuiltinDef{"compdescribe", builtin_compdescribe, BINF_NONE});
     out.builtins.push_back(BuiltinDef{"compfiles",    builtin_compfiles,    BINF_NONE});

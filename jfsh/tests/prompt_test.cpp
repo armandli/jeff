@@ -188,6 +188,7 @@ TEST(PromptM9Review, AttributesAlwaysGoOut) {
 }
 
 TEST(PromptM9Review, ConditionalsAndTheirTests) {
+  test::InDir in;
   Shell sh;
   sh.run("cd /usr/share/man; psvar=(a b c)");
   EXPECT_EQ(P(sh, "%(u.T.F)"), "");        // not a test: neither branch

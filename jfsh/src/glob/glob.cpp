@@ -1228,8 +1228,10 @@ Result<vec<str>> glob_expand(
   // An unclosed `(` or `[` is a bad pattern, as in zsh (`echo a[b`,
   // `echo (b`); a `[` alone is the word `[`.  Under NO_BAD_PATTERN the
   // word stays as it is.  One in a qualifier list is the list's error
-  // (`*([)`), so with one the check waits for the list to go.
-  auto unclosed = [](strv r) {
+  // (`*([)`), so with one the check waits for the list to go.  Under SH_GLOB
+  // a `(` is text but in a KSH_GLOB group.
+  bool sh_glob = opts.get(OPT_SHGLOB), ksh_glob = opts.get(OPT_KSH_GLOB);
+  auto unclosed = [&](strv r) {
     if (r == "[") return false;
     int parens = 0;
     for (s::size_t i = 0; i < r.size(); ++i) {
@@ -1240,7 +1242,9 @@ Result<vec<str>> glob_expand(
         if (end == strv::npos) return true;
         i = end - 1;
       } else if (c == '(') {
-        ++parens;
+        if (not sh_glob or parens > 0
+            or (ksh_glob and i > 0 and strv("@*+?!").find(r[i - 1]) != strv::npos))
+          ++parens;
       } else if (c == ')' and parens > 0) {
         --parens;
       }

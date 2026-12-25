@@ -16,6 +16,7 @@
 namespace jfsh {
 namespace {
 
+using test::InDir;
 using test::Shell;
 using test::TempDir;
 
@@ -24,6 +25,7 @@ using test::TempDir;
 // for it in `out` and `err`.
 void expect_in_tree(strv script, strv out, strv err) {
   TempDir dir;
+  InDir in{dir.path};
   str t = test::sf::canonical(dir.path).string();
   Shell sh;
   sh.params.assign("T", t, PM_SCALAR);

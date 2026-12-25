@@ -48,6 +48,7 @@
 #include <jfsh/core/utf8.h>
 #include <jfsh/core/warn.h>
 #include <jfsh/exec/executor.h>
+#include <jfsh/exec/subst.h>
 #include <jfsh/modules/module.h>
 
 namespace jfsh {
@@ -123,6 +124,15 @@ str format_math(const MathNum& n, const MathOutput& out, bool cbases, bool octal
     k += frac;
   }
   return res + text.substr(k);
+}
+
+// Where the comma after a range's is in a subscript, or npos.  With one zsh's
+// getindex takes no subscript: `s[(r)a,2,3]` is the whole value.
+s::size_t second_comma(strv sub) {
+  s::size_t comma = subscript_comma_at(sub);
+  if (comma == strv::npos) return comma;
+  s::size_t more = subscript_comma_at(sub.substr(comma + 1));
+  return more == strv::npos ? more : comma + 1 + more;
 }
 
 bool is_subscript_flags(strv sub) noexcept {
@@ -544,6 +554,7 @@ bool Arith::resolve(Entry& e, bool write) {
   // Flags with no search (no r R i I k K) leave an ordinary subscript, as
   // zsh's getarg (`a[(e)2]` is a[2]); (w), (s:…:) and (f) count words
   // only when the expander reads them.
+  bool whole = false;   // see second_comma
   if (is_subscript_flags(sub) and (write or not opts.flagged_element)) {
     s::size_t close = 1;
     bool search = false;
@@ -561,7 +572,10 @@ bool Arith::resolve(Entry& e, bool write) {
         search = true;
       }
     }
-    if (not search and close < sub.size()) sub = sub.substr(close + 1);
+    if (not search and close < sub.size()) {
+      whole = second_comma(sub) != strv::npos;
+      sub = sub.substr(close + 1);
+    }
   }
   if (is_subscript_flags(sub) and opts.flagged_element) {
     if (not write) { e.slot = Slot::Flagged; return true; }
@@ -570,12 +584,34 @@ bool Arith::resolve(Entry& e, bool write) {
       e.slot = Slot::All;
       return true;
     }
+    s::size_t comma = subscript_comma_at(sub);
+    bool single = comma == strv::npos;
+    // (r) or (k) before two commas: the whole value.
+    if (s::size_t end = second_comma(sub);
+        end != strv::npos and sub.substr(0, sub.find(')')).find_first_of("iI") == strv::npos) {
+      if (auto r = opts.flagged_element(str(name), str(sub.substr(0, end)), false); not r) {
+        fail(r.error().message);
+        return false;
+      }
+      // (Of an empty scalar a flagged second bound selects nothing.)
+      auto p = params.lookup(name);
+      if (p and p->get().is_set() and not p->get().is_array() and sub[comma + 1] == '('
+          and p->get().scalar().empty()) {
+        fail(str(name) + ": assignment to invalid subscript range");
+        return false;
+      }
+      e.first = 1;
+      e.last = -1;
+      e.slot = Slot::Range;
+      return true;
+    }
     str flags(sub);
     char kind = 0;
     s::size_t k = 1;
     for (; k < flags.size() and flags[k] != ')'; ++k) {
-      if (strv("rRiI").find(flags[k]) != strv::npos) kind = flags[k];
-      flags[k] = flags[k] == 'r' ? 'i' : flags[k] == 'R' ? 'I' : flags[k];
+      if (strv("rRiIkK").find(flags[k]) != strv::npos) kind = flags[k];
+      flags[k] = flags[k] == 'r' or (single and flags[k] == 'k') ? 'i'
+               : flags[k] == 'R' or (single and flags[k] == 'K') ? 'I' : flags[k];
     }
     // An (i)/(I) search can't start a range: zsh's getindex says so, but
     // the value is left at the index found, which is still assigned.
@@ -592,12 +628,21 @@ bool Arith::resolve(Entry& e, bool write) {
         }
       }
     }
-    auto found = opts.flagged_element(str(name), flags);
+    auto found = opts.flagged_element(str(name), flags, true);
     if (not found) {
       fail(found.error().message);
       return false;
     }
+    // (A (k) range isn't assigned here, but to a number, which it all is.)
+    if (auto p = params.lookup(name); not single and (kind == 'k' or kind == 'K') and p
+        and not p->get().is_integer() and not p->get().is_float()) {
+      fail(str(name) + ": assignment to invalid subscript range");
+      return false;
+    }
+    // (0 is a search that failed, but the first element of an (i) or (I)
+    // under KSH_ARRAYS.)
     e.first = e.last = s::strtoll(found->c_str(), nullptr, 10);
+    if (e.first == 0 and opts.ksh_arrays and (kind == 'i' or kind == 'I')) e.first = e.last = 1;
     e.slot = Slot::Index;
     if (bad_range) fail("invalid subscript");
     return true;
@@ -620,6 +665,10 @@ bool Arith::resolve(Entry& e, bool write) {
   } else {
     e.first = from_ksh(eval_index(sub.substr(0, comma)), false);
     e.last  = from_ksh(eval_index(sub.substr(comma + 1)), false);
+    if (whole) {
+      e.first = 1;
+      e.last = -1;
+    }
     e.slot = Slot::Range;
   }
   return not failed();
@@ -645,6 +694,13 @@ opt<str> Arith::param_text(Entry& e) {
     return s::nullopt;
   }
   if (not resolve(e)) return str{};
+  bool whole = false;
+  if (e.slot == Slot::Flagged and not p->get().is_hash()) {
+    strv sub = lval_sub(e.lval);
+    // (Its bounds are still read; their error is told below.)
+    if (s::size_t end = second_comma(sub); end != strv::npos)
+      whole = opts.flagged_element(str(name), str(sub.substr(0, end)), false).has_value();
+  }
   // Evaluating the subscript may have changed the table.
   p = params.lookup(name);
   if (not p or not p->get().is_set()) return s::nullopt;
@@ -657,7 +713,7 @@ opt<str> Arith::param_text(Entry& e) {
     }
     return text;
   };
-  switch (e.slot) {
+  switch (whole ? Slot::All : e.slot) {
     case Slot::Whole: case Slot::All: {
       // Under KSH_ARRAYS the name alone is the first element ($x).
       bool first = e.slot == Slot::Whole and opts.ksh_arrays;
@@ -686,12 +742,16 @@ opt<str> Arith::param_text(Entry& e) {
     }
 
     case Slot::Flagged: {
-      auto r = opts.flagged_element(str(name), str(lval_sub(e.lval)));
-      if (not r) {
-        fail(r.error().message);
-        return str{};
-      }
-      return s::move(*r);
+      strv sub = lval_sub(e.lval);
+      auto r = opts.flagged_element(str(name), str(sub), false);
+      if (r) return s::move(*r);
+      fail(r.error().message);
+      // An (i) or (I) range is its index, which `++` still stores one from.
+      s::size_t comma = subscript_comma_at(sub);
+      if (comma != strv::npos and sub.substr(0, sub.find(')')).find_first_of("iI") != strv::npos)
+        if (auto at = opts.flagged_element(str(name), str(sub.substr(0, comma)), false))
+          return s::move(*at);
+      return str{};
     }
 
     case Slot::Index: case Slot::Range: {
@@ -760,7 +820,7 @@ MathNum Arith::getmathparam(Entry& e) {
     r = MathNum::of(p->get().floatv());
   } else {
     auto text = param_text(e);
-    if (failed()) return {};
+    if (failed()) return MathNum::of(s::int64_t{text ? s::strtoll(text->c_str(), nullptr, 10) : 0});
     if (not text) {
       if (opts.no_unset) fail(str(e.lval) + ": parameter not set");
       return zero();

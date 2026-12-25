@@ -970,6 +970,7 @@ TEST(SubstReview, BraceSequencesSaturate) {
 
 TEST(SubstReview, SplittingOperandWords) {
   TempDir d;
+  test::InDir in{d.path};
   for (auto n : {"a", "a1", "a2", "b"}) d.file(n, "", kFile);
   Shell sh;
   sh.params.assign("d", d.path.string(), PM_SCALAR);

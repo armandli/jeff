@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <pthread.h>
+#include <signal.h>
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -24,8 +25,10 @@
 #include <jfsh/core/options.h>
 #include <jfsh/core/param.h>
 #include <jfsh/core/signals.h>
+#include <jfsh/editor/highlight.h>
 #include <jfsh/exec/executor.h>
 #include <jfsh/modules/module.h>
+#include <jfsh/prompt/prompt.h>
 
 namespace jfsh::test {
 
@@ -79,9 +82,14 @@ struct Shell {
     ctx.source_name = ctx.script_name = "jfsh";
   }
   // Traps live in the process-wide Signals: don't let one test's traps
-  // reach the next.  Nor the locale an assignment to $LANG or $LC_* sets.
+  // reach the next.  Nor the locale an assignment to $LANG or $LC_* sets,
+  // nor zsh/nearcolor's hooks, which read this shell's $TERM, nor the
+  // SIGTERM handler curses' initscr sets.
   ~Shell() {
     Signals.reset_traps();
+    ::signal(SIGTERM, SIG_DFL);
+    truecolor_mapper = nullptr;
+    NearestColour    = nullptr;
     s::setlocale(LC_ALL, saved_locale.c_str());
     reset_numeric_locale();
   }

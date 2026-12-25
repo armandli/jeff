@@ -15,6 +15,7 @@
 namespace jfsh {
 namespace {
 
+using test::InDir;
 using test::Shell;
 using test::TempDir;
 
@@ -93,6 +94,7 @@ TEST(ExpansionLeftoversM20y, EmptySplitIsOneEmptyWord) {
 // KSH_ARRAYS' `$a[12]`: those words glob after the later `$(touch a3)`.
 TEST(ExpansionLeftoversM20y, GlobsWaitForLaterSubstitutions) {
   TempDir t;
+  InDir in{t.path};
   Shell sh;
   expect(sh,
          "cd " + t.path.string() + "; touch a1 a2\n"
@@ -132,6 +134,7 @@ TEST(ExpansionLeftoversM20y, GlobsWaitForLaterSubstitutions) {
 // nor one a pattern removal or substitution, (e), (Q) or (%) worked on.
 TEST(ExpansionLeftoversM20y, SplitOperandWordsGlob) {
   TempDir t;
+  InDir in{t.path};
   Shell sh;
   expect(sh,
          "cd " + t.path.string() + "; touch a1 a2\n"
@@ -463,6 +466,7 @@ TEST(ExpansionLeftoversM20y, OperandAsWrittenAfterAFetchError) {
 // runs no glob qualifier's command before it.
 TEST(ExpansionLeftoversM20y, GlobQualifiersWaitForTildeAndEquals) {
   TempDir t;
+  InDir in{t.path};
   Shell sh;
   expect(sh,
          "cd " + t.path.string() + "; touch a1 a2\n"
