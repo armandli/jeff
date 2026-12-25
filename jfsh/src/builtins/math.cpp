@@ -77,7 +77,7 @@ MathOptions math_options(const OptionState& opts) noexcept {
   return m;
 }
 
-MathOptions math_options(const ExecContext& ctx) noexcept {
+MathOptions math_options(ExecContext& ctx) noexcept {
   MathOptions m = math_options(ctx.opts);
   m.shell = &ctx;
   return m;
@@ -124,15 +124,6 @@ str format_math(const MathNum& n, const MathOutput& out, bool cbases, bool octal
     k += frac;
   }
   return res + text.substr(k);
-}
-
-// Where the comma after a range's is in a subscript, or npos.  With one zsh's
-// getindex takes no subscript: `s[(r)a,2,3]` is the whole value.
-s::size_t second_comma(strv sub) {
-  s::size_t comma = subscript_comma_at(sub);
-  if (comma == strv::npos) return comma;
-  s::size_t more = subscript_comma_at(sub.substr(comma + 1));
-  return more == strv::npos ? more : comma + 1 + more;
 }
 
 bool is_subscript_flags(strv sub) noexcept {
@@ -288,7 +279,7 @@ enum class Slot : s::uint8_t {
   Hash,      // an associative array's key, the subscript text
   Index,     // element `first` of an array or scalar
   Range,     // elements first … last
-  Flagged,   // name[(flags)…], read through MathOptions::flagged_element
+  Read,      // Arith::elements[first]: a subscript with flags or expansions
 };
 
 // An entry of the value stack: a number, and for an lvalue the text
@@ -301,6 +292,7 @@ struct Entry {
   s::int64_t last  = 0;
   Slot       slot  = Slot::None;
   bool       unset = false;   // val is still to be fetched from lval
+  bool       none  = false;   // a subscript that can't be assigned (`a[0]`)
 };
 
 // mathparse's pending work when it parses an operand at a new precedence:
@@ -361,6 +353,14 @@ struct Arith {
     fail(s::move(sub.err));
   }
 
+  // Tells the error and goes on without it, as zsh does where it parses text
+  // (a subscript, before it is read: parse_subscript resets errflag).
+  void forget() {
+    zwarn(err);
+    err.clear();
+    raw_tail = -1;
+  }
+
   char at(s::size_t k) const noexcept { return k < s.size() ? s[k] : '\0'; }
 
   MathNum zero() const noexcept {
@@ -377,7 +377,11 @@ struct Arith {
   MathNum eval_text(strv text, bool index = false);
 
   // The integer `text` gives as a subscript.
-  s::int64_t eval_index(strv text) { return eval_text(text, true).as_int(); }
+  // (After an error 0, and a bound left out is one: zsh's mathevalarg.)
+  s::int64_t eval_index(strv text) {
+    if (text.empty()) bad("empty string");
+    return failed() ? 0 : eval_text(text, true).as_int();
+  }
 
   // ---------------------------------------------------------------------
   // Parameters.
@@ -394,9 +398,19 @@ struct Arith {
     return i;
   }
 
-  // Works out what `e.lval` names.  `write`: a flagged subscript is found
-  // as an index to assign to (`a[(r)pat]` as `a[(i)pat]`).
+  // Works out what `e.lval` names, to read or to `write` it.
   bool resolve(Entry& e, bool write = false);
+
+  // Whether what `e` was found to name is no longer that: the arithmetic
+  // since may have unset the parameter, now `p`, or made it another.
+  bool stale(const Entry& e, const Param* p) const noexcept;
+
+  // The value of an association's key.
+  static str hash_value(const Param& param, const str& key);
+  // What a Slot::Read of `param` holds.
+  str read_text(const Param& param, const SubscriptElement& el) const;
+  // Stores `v` there.
+  Result<void> write_text(strv name, const SubscriptElement& el, str v);
 
   // $ARGC and $argv, which live in the shell rather than the table.
   opt<str> shell_param(strv name) const;
@@ -501,6 +515,7 @@ struct Arith {
   MathNum                              yyval;
   strv                                 yylval;
   Pooled<Entry>                        stack;
+  vec<SubscriptElement>                elements;   // see Slot::Read
   int                                  level;
   int                                  lastbase = -1;
   s::int32_t                           raw_tail = -1;   // see ShellError::raw_tail
@@ -513,6 +528,8 @@ struct Arith {
   bool                                 halted = false;
   // A subscript's index (MathOptions::arg).
   bool                                 arg    = false;
+  // check_warn has run for the array a subscript made.
+  bool                                 warned = false;
 };
 
 MathNum Arith::eval_text(strv text, bool index) {
@@ -538,113 +555,55 @@ strv Arith::lval_sub(strv lval) noexcept {
 }
 
 bool Arith::resolve(Entry& e, bool write) {
-  if (e.slot != Slot::None and not (write and e.slot == Slot::Flagged)) return true;
+  if (e.slot != Slot::None) return true;
   strv name = lval_name(e.lval);
   if (name.size() == e.lval.size()) { e.slot = Slot::Whole; return true; }
   strv sub = lval_sub(e.lval);
   if (sub == "@" or sub == "*") { e.slot = Slot::All; return true; }
-  // An empty subscript, or one whose parentheses don't pair, is none zsh's
+  // An empty subscript, or one that doesn't end, is none zsh's
   // parse_subscript reads: assigned, `(( a[]=5 ))` names no parameter
   // (isident in setnparam); read, a set one's is an invalid subscript
   // (getindex; an unset one reads 0 without coming here).
-  if (sub.empty() or not parens_pair(sub)) {
+  s::size_t end = e.lval.size() - 1;
+  bool special = false;
+  if (e.lval.back() != ']' or sub.find_first_of("$`\\()[") != strv::npos) {
+    special = sub.find_first_of("$`\\") != strv::npos;
+    end = math_text_end(e.lval, name.size() + 1, ']');
+  }
+  if (sub.empty() or end == strv::npos or (write and end + 1 != e.lval.size())) {
     fail(write ? "not an identifier: " + str(e.lval) : str("invalid subscript"));
     return false;
   }
-  // Flags with no search (no r R i I k K) leave an ordinary subscript, as
-  // zsh's getarg (`a[(e)2]` is a[2]); (w), (s:…:) and (f) count words
-  // only when the expander reads them.
-  bool whole = false;   // see second_comma
-  if (is_subscript_flags(sub) and (write or not opts.flagged_element)) {
-    s::size_t close = 1;
-    bool search = false;
-    for (; close < sub.size() and sub[close] != ')'; ++close) {
-      char c = sub[close];
-      if (c == 'n' or c == 'b' or c == 's') {
-        if (close + 1 >= sub.size()) break;
-        char open = sub[++close];
-        char delim = open == '(' ? ')' : open == '[' ? ']' : open == '{' ? '}'
-                   : open == '<' ? '>' : open;
-        auto end = sub.find(delim, close + 1);
-        if (end == strv::npos) break;
-        close = end;
-      } else if (strv("rRiIkK").find(c) != strv::npos) {
-        search = true;
-      }
-    }
-    if (not search and close < sub.size()) {
-      whole = second_comma(sub) != strv::npos;
-      sub = sub.substr(close + 1);
-    }
-  }
-  if (is_subscript_flags(sub) and opts.flagged_element) {
-    if (not write) { e.slot = Slot::Flagged; return true; }
-    // Through flags an associative array, like h[@], is left as it is.
-    if (auto p = params.lookup(name); p and p->get().is_hash()) {
-      e.slot = Slot::All;
-      return true;
-    }
+  if (failed() and not write) forget();
+  sub = e.lval.substr(name.size() + 1, end - name.size() - 1);
+  if (not special and sub.find('(') != strv::npos) {
     s::size_t comma = subscript_comma_at(sub);
-    bool single = comma == strv::npos;
-    // (r) or (k) before two commas: the whole value.
-    if (s::size_t end = second_comma(sub);
-        end != strv::npos and sub.substr(0, sub.find(')')).find_first_of("iI") == strv::npos) {
-      if (auto r = opts.flagged_element(str(name), str(sub.substr(0, end)), false); not r) {
-        fail(r.error().message);
-        return false;
-      }
-      // (Of an empty scalar a flagged second bound selects nothing.)
-      auto p = params.lookup(name);
-      if (p and p->get().is_set() and not p->get().is_array() and sub[comma + 1] == '('
-          and p->get().scalar().empty()) {
-        fail(str(name) + ": assignment to invalid subscript range");
-        return false;
-      }
-      e.first = 1;
-      e.last = -1;
-      e.slot = Slot::Range;
-      return true;
-    }
-    str flags(sub);
-    char kind = 0;
-    s::size_t k = 1;
-    for (; k < flags.size() and flags[k] != ')'; ++k) {
-      if (strv("rRiIkK").find(flags[k]) != strv::npos) kind = flags[k];
-      flags[k] = flags[k] == 'r' or (single and flags[k] == 'k') ? 'i'
-               : flags[k] == 'R' or (single and flags[k] == 'K') ? 'I' : flags[k];
-    }
-    // An (i)/(I) search can't start a range: zsh's getindex says so, but
-    // the value is left at the index found, which is still assigned.
-    bool bad_range = false;
-    if (kind == 'i' or kind == 'I') {
-      for (s::size_t depth = 0; ++k < flags.size();) {
-        char c = flags[k];
-        if (c == '(' or c == '[') ++depth;
-        else if ((c == ')' or c == ']') and depth > 0) --depth;
-        else if (c == ',' and depth == 0) {
-          flags.resize(k);
-          bad_range = true;
-          break;
+    special = is_subscript_flags(sub)
+           or (comma != strv::npos and is_subscript_flags(sub.substr(comma + 1)));
+  }
+  if (special and opts.shell) {
+    if (write) {
+      // (A new parameter is an array before its subscript is read.)
+      if (auto p = params.lookup(name); not p or not p->get().is_declared()) {
+        params.check_warn(name, "numeric");
+        warned = true;
+        if (auto r = params.set_array(name, {}); not r) {
+          fail(r.error().message);
+          return false;
         }
       }
     }
-    auto found = opts.flagged_element(str(name), flags, true);
-    if (not found) {
-      fail(found.error().message);
-      return false;
+    auto el = subscript_element(*opts.shell, name, sub, write);
+    if (el.error) {
+      bool first = err.empty();
+      fail(el.error->message);
+      if (first) raw_tail = el.error->raw_tail;
     }
-    // (A (k) range isn't assigned here, but to a number, which it all is.)
-    if (auto p = params.lookup(name); not single and (kind == 'k' or kind == 'K') and p
-        and not p->get().is_integer() and not p->get().is_float()) {
-      fail(str(name) + ": assignment to invalid subscript range");
-      return false;
-    }
-    // (0 is a search that failed, but the first element of an (i) or (I)
-    // under KSH_ARRAYS.)
-    e.first = e.last = s::strtoll(found->c_str(), nullptr, 10);
-    if (e.first == 0 and opts.ksh_arrays and (kind == 'i' or kind == 'I')) e.first = e.last = 1;
-    e.slot = Slot::Index;
-    if (bad_range) fail("invalid subscript");
+    if (opts.shell->lookup_failing()) halted = true;
+    e.first = static_cast<s::int64_t>(elements.size());
+    e.none = el.range.empty;
+    e.slot = Slot::Read;
+    elements.push_back(s::move(el));
     return true;
   }
   if (auto p = params.lookup(name); p and p->get().is_hash()) {
@@ -652,26 +611,97 @@ bool Arith::resolve(Entry& e, bool write) {
     return true;
   }
   // As zsh's getindex, a top-level comma makes a range.
-  s::size_t comma = strv::npos;
-  for (s::size_t k = 0, depth = 0; k < sub.size(); ++k) {
-    char c = sub[k];
-    if (c == '(' or c == '[') ++depth;
-    else if ((c == ')' or c == ']') and depth > 0) --depth;
-    else if (c == ',' and depth == 0) { comma = k; break; }
-  }
+  s::size_t comma = subscript_comma_at(sub);
   if (comma == strv::npos) {
     e.first = e.last = from_ksh(eval_index(sub), true);
+    e.none = e.first == 0;
     e.slot = Slot::Index;
   } else {
+    strv hi = sub.substr(comma + 1);
+    s::size_t more = subscript_comma_at(hi);
+    hi = hi.substr(0, more);
     e.first = from_ksh(eval_index(sub.substr(0, comma)), false);
-    e.last  = from_ksh(eval_index(sub.substr(comma + 1)), false);
-    if (whole) {
+    if (failed() and parsed_bound(hi)) forget();
+    e.last = from_ksh(eval_index(hi), false);
+    e.none = e.first == 0 and e.last == 0;
+    if (e.none and opts.ksh_zero_subscript) {
+      e.none = false;
+      e.first = e.last = 1;
+    }
+    // (After another comma zsh's getindex takes no subscript.)
+    if (more != strv::npos) {
       e.first = 1;
       e.last = -1;
     }
     e.slot = Slot::Range;
   }
-  return not failed();
+  // (An index's error is told once it is assigned to, as zsh's getindex
+  // goes on: `(( a[2,1+] = 7 ))` puts 7 in before a[2].)
+  return true;
+}
+
+bool Arith::stale(const Entry& e, const Param* p) const noexcept {
+  if (e.slot == Slot::None or e.slot == Slot::Whole or e.slot == Slot::All) return false;
+  if (not p or not p->is_declared()) return true;
+  bool hash = e.slot == Slot::Hash
+           or (e.slot == Slot::Read and elements[static_cast<s::size_t>(e.first)].kind
+                                            != SubscriptElement::Kind::Range);
+  return hash != p->is_hash();
+}
+
+str Arith::hash_value(const Param& param, const str& key) {
+  if (param.handlers and param.handlers->get_elem)
+    return param.handlers->get_elem(key).value_or("");
+  const auto& h = param.hash_ref();
+  auto it = h.find(key);
+  return it == h.end() ? str{} : it->second;
+}
+
+str Arith::read_text(const Param& param, const SubscriptElement& el) const {
+  if (el.kind == SubscriptElement::Kind::Found) return el.text;
+  if (el.kind == SubscriptElement::Kind::Key) return hash_value(param, el.text);
+  if (el.range.index) return s::to_string(el.range.start);
+  if (param.is_hash()) return {};
+  if (not param.is_array()) {
+    str text = param.scalar();
+    auto [b, e] = scalar_range_span(text, el.range, opts.multibyte);
+    return text.substr(b, e - b);
+  }
+  const auto& arr = param.array_ref();
+  auto n = static_cast<s::int64_t>(arr.size());
+  s::int64_t b = el.range.start, e = el.range.end;
+  if (b < 0) b += n;
+  if (e < 0) e += n + 1;
+  str text;
+  if (b < 0) return text;
+  for (s::int64_t k = b; k < s::min(e, n); ++k) {
+    if (k > b) text += ' ';
+    text += arr[static_cast<s::size_t>(k)];
+  }
+  return text;
+}
+
+Result<void> Arith::write_text(strv name, const SubscriptElement& el, str v) {
+  if (el.range.empty)
+    return s::unexpected(ShellError{ErrorKind::ExecError,
+        str(name) + ": assignment to invalid subscript range"});
+  auto p = params.lookup(name);
+  if (not p->get().is_array()) {
+    // (A part assigned gives typeset -L/-R/-Z no width.)
+    int width = p->get().width;
+    bool all = el.range.start == 0 and el.range.end == -1;
+    auto r = params.set_scalar(name, all ? s::move(v)
+        : assign_scalar_range(p->get().scalar(), el.range, v, false, opts.shell->opts));
+    if (auto q = params.lookup(name); q and not all) q->get().width = width;
+    return r;
+  }
+  s::int64_t first = el.range.start, last = el.range.end;
+  if (el.range.index and not opts.ksh_arrays) {
+    if (first > 0) --first;
+    --last;
+  }
+  return params.set_slice(name, first < 0 ? first : first + 1, last, {s::move(v)}, false, false,
+                          opts.multibyte);
 }
 
 opt<str> Arith::shell_param(strv name) const {
@@ -693,14 +723,7 @@ opt<str> Arith::param_text(Entry& e) {
     if (name.size() == e.lval.size()) return shell_param(name);
     return s::nullopt;
   }
-  if (not resolve(e)) return str{};
-  bool whole = false;
-  if (e.slot == Slot::Flagged and not p->get().is_hash()) {
-    strv sub = lval_sub(e.lval);
-    // (Its bounds are still read; their error is told below.)
-    if (s::size_t end = second_comma(sub); end != strv::npos)
-      whole = opts.flagged_element(str(name), str(sub.substr(0, end)), false).has_value();
-  }
+  if (not resolve(e) or failed()) return str{};
   // Evaluating the subscript may have changed the table.
   p = params.lookup(name);
   if (not p or not p->get().is_set()) return s::nullopt;
@@ -713,7 +736,7 @@ opt<str> Arith::param_text(Entry& e) {
     }
     return text;
   };
-  switch (whole ? Slot::All : e.slot) {
+  switch (e.slot) {
     case Slot::Whole: case Slot::All: {
       // Under KSH_ARRAYS the name alone is the first element ($x).
       bool first = e.slot == Slot::Whole and opts.ksh_arrays;
@@ -734,25 +757,11 @@ opt<str> Arith::param_text(Entry& e) {
     }
 
     case Slot::Hash: {
-      if (param.handlers and param.handlers->get_elem)
-        return param.handlers->get_elem(str(lval_sub(e.lval))).value_or("");
-      const auto& h = param.hash_ref();
-      auto it = h.find(str(lval_sub(e.lval)));
-      return it == h.end() ? str{} : it->second;
+      return hash_value(param, str(lval_sub(e.lval)));
     }
 
-    case Slot::Flagged: {
-      strv sub = lval_sub(e.lval);
-      auto r = opts.flagged_element(str(name), str(sub), false);
-      if (r) return s::move(*r);
-      fail(r.error().message);
-      // An (i) or (I) range is its index, which `++` still stores one from.
-      s::size_t comma = subscript_comma_at(sub);
-      if (comma != strv::npos and sub.substr(0, sub.find(')')).find_first_of("iI") != strv::npos)
-        if (auto at = opts.flagged_element(str(name), str(sub.substr(0, comma)), false))
-          return s::move(*at);
-      return str{};
-    }
+    case Slot::Read:
+      return read_text(param, elements[static_cast<s::size_t>(e.first)]);
 
     case Slot::Index: case Slot::Range: {
       // zsh keeps subscripts in an int, so larger ones wrap around.
@@ -814,13 +823,22 @@ MathNum Arith::getmathparam(Entry& e) {
     if (not resolve(e)) return {};
     p = params.lookup(name);
   }
-  if (p and p->get().is_set() and p->get().is_integer()) {
+  if (number and e.slot == Slot::Read and elements[static_cast<s::size_t>(e.first)].range.index) {
+    // (But a search gives its index: zsh's getnumvalue.)
+    r = MathNum::of(elements[static_cast<s::size_t>(e.first)].range.start);
+  } else if (p and p->get().is_set() and p->get().is_integer()) {
     r = MathNum::of(p->get().integer());
   } else if (p and p->get().is_set() and p->get().is_float()) {
     r = MathNum::of(p->get().floatv());
   } else {
     auto text = param_text(e);
-    if (failed()) return MathNum::of(s::int64_t{text ? s::strtoll(text->c_str(), nullptr, 10) : 0});
+    // (Nothing more is evaluated, but a search's index is a number already,
+    // which `++` still stores one from.)
+    if (failed()) {
+      bool index = e.slot == Slot::Read
+               and elements[static_cast<s::size_t>(e.first)].range.index;
+      return index ? MathNum::of(elements[static_cast<s::size_t>(e.first)].range.start) : zero();
+    }
     if (not text) {
       if (opts.no_unset) fail(str(e.lval) + ": parameter not set");
       return zero();
@@ -837,22 +855,27 @@ MathNum Arith::setmathvar(Entry& e, MathNum v, bool plain) {
     return MathNum::of(s::int64_t{0});
   }
   if (noeval) return v;
-  if (not resolve(e, true)) return v;
   strv name = lval_name(e.lval);
   auto p = params.lookup(name);
+  if (stale(e, p ? &p->get() : nullptr)) e.slot = Slot::None;
+  if (e.slot == Slot::None) {
+    if (not resolve(e, true)) return v;
+    p = params.lookup(name);
+  }
   if (p and p->get().is_readonly()) {
     fail("read-only variable: " + str(name));
     return v;
   }
-  params.check_warn(name, "numeric");   // (zsh's setnparam)
+  if (not s::exchange(warned, false)) params.check_warn(name, "numeric");   // (zsh's setnparam)
   auto check = [&](Result<void> r) {
     if (not r) fail(r.error().message);
   };
   // A number has no elements: as in zsh, `i[2] = 9` assigns all of i.
-  // `name[@]` on a scalar or a number is all of it too.
+  // `name[@]` on a scalar or a number is all of it too.  (One whose range is
+  // none is assigned, then told: zsh's setnumvalue.)
   Slot slot = e.slot;
   bool set = p and p->get().is_set();
-  if ((slot == Slot::Index or slot == Slot::Range) and set
+  if ((slot == Slot::Index or slot == Slot::Range or slot == Slot::Read) and set
       and (p->get().is_integer() or p->get().is_float()))
     slot = Slot::Whole;
   if (slot == Slot::All and set and not p->get().is_array() and not p->get().is_hash())
@@ -922,14 +945,21 @@ MathNum Arith::setmathvar(Entry& e, MathNum v, bool plain) {
       else   // a scalar, in the format `[#base]` asked for (zsh's setnumvalue)
         check(params.set_scalar(name, format_math(v, scratch.output, opts.c_bases,
                                                   opts.octal_zeroes)));
+      if ((integer or fl) and e.none)
+        fail(str(name) + ": assignment to invalid subscript range");
       if (integer) return MathNum::of(v.as_int());
       if (fl)      return MathNum::of(v.as_float());
       return v;
     }
 
-    case Slot::Hash: {
-      str key(lval_sub(e.lval));
-      if (not p) return v;
+    case Slot::Hash: case Slot::Read: {
+      const auto* el = slot == Slot::Read ? &elements[static_cast<s::size_t>(e.first)] : nullptr;
+      if (not p or (el and el->kind == SubscriptElement::Kind::Found)) return v;
+      if (el and el->kind == SubscriptElement::Kind::Range) {
+        check(write_text(name, *el, format_math(v)));
+        return v;
+      }
+      str key(el ? strv(el->text) : lval_sub(e.lval));
       Param& param = p->get();
       if (param.handlers and param.handlers->set_elem) {
         param.handlers->set_elem(key, format_math(v));
@@ -949,6 +979,10 @@ MathNum Arith::setmathvar(Entry& e, MathNum v, bool plain) {
       return v;
 
     default:
+      if (e.none) {
+        fail(str(name) + ": assignment to invalid subscript range");
+        return v;
+      }
       check(params.set_slice(name, e.first, e.last, {format_math(v)}, false, false,
                              opts.multibyte));
       return v;
@@ -1434,15 +1468,9 @@ void Arith::op(Tok what) {
     if (tp & (OP_E2 | OP_E2IO)) {
       Entry& lv = stack.v[static_cast<s::size_t>(sp + 1)];
       if (not halted) c = setmathvar(lv, c, what == T_EQ);
-      // The result is still the lvalue, which keeps what it resolved to.
-      Entry kept = lv;
-      push(c, kept.lval, false);
-      if (sp >= 0 and not failed()) {
-        Entry& e = stack.v[static_cast<s::size_t>(sp)];
-        e.first = kept.first;
-        e.last  = kept.last;
-        e.slot  = kept.slot;
-      }
+      // The result is still the lvalue, whose subscript is read again if it
+      // is assigned to.
+      push(c, strv(lv.lval), false);
     } else {
       push(c, {}, false);
     }
@@ -1569,6 +1597,8 @@ MathNum Arith::callmathfunc(strv text) {
 }
 
 MathNum Arith::getcvar(strv name) {
+  // (zsh's getsparam takes no subscript.)
+  if (name.find('[') != strv::npos) return MathNum::of(s::int64_t{0});
   Entry e{{}, name};
   auto text = param_text(e);
   if (not text or text->empty()) return MathNum::of(s::int64_t{0});
@@ -1599,7 +1629,7 @@ void Arith::mathparse(int top_pc) {
         // An empty expression (or one starting with an illegal
         // character, which the caller reports); a subscript's wants an
         // operand there (zsh's mathevalarg, MPREC_ARG).
-        if (frames.v.back().pc == top_prec() and mtok == T_EOI and not arg) {
+        if (frames.v.back().pc == top_prec() and mtok == T_EOI) {
           step = Step::Return;
           break;
         }
@@ -1720,7 +1750,7 @@ MathNum Arith::mathevall(int pc) {
 
 MathNum Arith::matheval() {
   if (s.empty()) return MathNum::of(s::int64_t{0});
-  MathNum v = mathevall(top_prec());
+  MathNum v = mathevall(arg ? arg_prec() : top_prec());
   if (pos < s.size() and not failed() and not arg)
     bad_char(s[pos]);
   return v;

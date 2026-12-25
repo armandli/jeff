@@ -80,25 +80,34 @@ int LexInput::next_char() {
     if (top.pos < top.text.size()) {
       mInAlias = top.alias or top.names;
       mFromRaw.push(false);
-      return static_cast<unsigned char>(top.text[top.pos++]);
+      char c = top.text[top.pos++];
+      if (c == '\n' and top.source()) --mUnreadLines;
+      if (mTakes) mTaken += c;
+      return static_cast<unsigned char>(c);
     }
     if (top.blank_end) mBlankDone = true;
     mPushed.pop_back();
   }
   mInAlias = false;
   mFromRaw.push(true);
-  return mRaw.next_char();
+  if (mTakes == 0) return mRaw.next_char();
+  int c = mRaw.next_char();
+  if (c != -1) mTaken += static_cast<char>(c);
+  return c;
 }
 
 void LexInput::unget(int c) {
   bool raw = mFromRaw.pop();
   if (c == -1) return;
+  if (mTakes and not mTaken.empty()) mTaken.pop_back();
   if (not raw and not mPushed.empty() and mPushed.back().pos > 0) {
     --mPushed.back().pos;
+    if (c == '\n' and mPushed.back().source()) ++mUnreadLines;
     return;
   }
   if (not raw) {   // its text was dropped already: push the character back
     mPushed.push_back({str(1, static_cast<char>(c)), 0, current_aliases()});
+    if (c == '\n' and mPushed.back().source()) ++mUnreadLines;
     return;
   }
   mRaw.unget(c);
@@ -109,7 +118,7 @@ s::size_t LexInput::pos() const noexcept {
   // the source.)
   s::size_t unread = 0;
   for (const auto& p : mPushed)
-    if (not p.alias and not p.names) unread += p.text.size() - p.pos;
+    if (p.source()) unread += p.text.size() - p.pos;
   s::size_t raw = mRaw.pos();
   return raw >= unread ? raw - unread : 0;
 }
@@ -120,7 +129,9 @@ void LexInput::push(str text, sptr<const vec<str>> names, bool alias, bool blank
 
 void LexInput::push_back_text(str text) {
   if (text.empty()) return;
+  if (mTakes) mTaken.resize(mTaken.size() - s::min(text.size(), mTaken.size()));
   sptr<const vec<str>> names = current_aliases();
+  if (not names) mUnreadLines += static_cast<int>(s::count(text.begin(), text.end(), '\n'));
   mPushed.push_back({s::move(text), 0, s::move(names), false});
 }
 
@@ -132,8 +143,9 @@ const sptr<const vec<str>>& LexInput::current_aliases() const noexcept {
 str LexInput::take_unread() {
   str text;
   for (auto it = mPushed.rbegin(); it != mPushed.rend(); ++it)
-    if (not it->alias and not it->names) text.append(it->text, it->pos);
+    if (it->source()) text.append(it->text, it->pos);
   mPushed.clear();
+  mUnreadLines = 0;
   return text;
 }
 
@@ -335,10 +347,15 @@ static bool read_dollar_paren(LexInput& src, str& text, bool comments);
 // quote is a character (but a `"` in `${…}`), and so is a `)` or `]` with
 // none open, which makes it no arithmetic: 1 then, -1 when the input ends
 // first, else 0.
-// `spans` gets where each `$(…)` and `$[…]` nested in it is in `text`.
+// `spans` gets where each `$(…)` and `$[…]` nested in it is in what was read
+// (its LexInput::Take's text).
 using TextSpans = vec<s::pair<s::size_t, s::size_t>>;
+struct SpansRead {
+  const LexInput::Take& take;
+  TextSpans             spans;
+};
 
-static int read_math(LexInput& src, str& text, char endchar, TextSpans* spans = nullptr) {
+static int read_math(LexInput& src, str& text, char endchar, SpansRead* spans = nullptr) {
   int pct = 0, brct = 0, bct = 0;
   bool tick = false;
   ReadCmd braces;   // each `${` open (zsh's CS_BRACEPAR)
@@ -370,11 +387,11 @@ static int read_math(LexInput& src, str& text, char endchar, TextSpans* spans = 
       case '$': {
         if (tick) break;
         int n = src.next_char();
-        s::size_t from = text.size() - 1;
+        s::size_t from = spans ? spans->take.text().size() - 2 : 0;
         if (n == '(') {
           text += '(';
           if (not read_dollar_paren(src, text, true)) return -1;
-          if (spans) spans->emplace_back(from, text.size());
+          if (spans) spans->spans.emplace_back(from, spans->take.text().size());
         } else if (n == '[') {
           text += '[';
           ReadCmd sub{CS_MATHSUBST};
@@ -384,7 +401,7 @@ static int read_math(LexInput& src, str& text, char endchar, TextSpans* spans = 
           } else if (int r = read_math(src, text, ']', spans); r != 0) {
             return r;
           }
-          if (spans) spans->emplace_back(from, text.size());
+          if (spans) spans->spans.emplace_back(from, spans->take.text().size());
         } else if (n == '{') {
           text += '{';
           ++bct;
@@ -588,10 +605,13 @@ static bool read_dollar_paren(LexInput& src, str& text, bool comments) {
     if (MathReadAhead) return slurp_nested_at(src, text, '(', ')', true, false, false);
     return read_cmdsubst(src, text, comments);
   }
+  // (What it read goes back, or into the commands, as it was: read_math's
+  // text has no backslash-newlines.)
+  LexInput::Take take{src};
   str ahead(1, static_cast<char>(src.next_char()));
   {
     int r;
-    TextSpans spans;
+    SpansRead spans{take, {}};
     {
       ReadCmd math{CS_MATHSUBST};   // (zsh's cmd_or_math)
       struct Ahead {
@@ -615,7 +635,8 @@ static bool read_dollar_paren(LexInput& src, str& text, bool comments) {
     }
     if (not MathReadAhead) {
       if (known) MathCommandsSeen->at.insert(at);
-    } else if (ShellState st = shell_state(ahead, spans); not st.hidden) {
+    } else if (ShellState st = shell_state(take.text(), spans.spans); not st.hidden) {
+      ahead = take.text();
       // Read ahead: it ends where the text read closes, read as commands
       // (quotes and all), else counted on from where it stands; its nested
       // substitutions are not read again.
@@ -632,7 +653,7 @@ static bool read_dollar_paren(LexInput& src, str& text, bool comments) {
       }
     }
   }
-  src.push_back_text(s::move(ahead));
+  take.push_back();
   return read_cmdsubst(src, text, comments);
 }
 
@@ -1472,36 +1493,24 @@ LexToken Lexer::read_token_raw() {
         if (group) return read_word(mSrc.next_char(), "(", 1);
         int n = mSrc.next_char();
         if (n == '(' and not (mFlags & LEX_COND)) {
-          // `((` is arithmetic when its `)` at depth 0 is followed by
-          // another `)`; otherwise, as zsh's cmd_or_math decides, it is
-          // two subshells: `((( a )) && b)`, `((a) | b)`.
-          str ahead;
+          // `((` is arithmetic when, read as its text, it ends at a `))`;
+          // otherwise, as zsh's cmd_or_math decides, it is two subshells:
+          // `((( a )) && b)`, `((a) | b)`, and one with a bracket that has no
+          // pair, for a backslash here quotes none (`(( a[\[]=1 ))`).
+          LexInput::Take take{mSrc};
           bool math = true;
-          ReadCmd cs{CS_MATH};   // (zsh's cmd_or_math)
-          for (int depth = 0, c2; (c2 = mSrc.next_char()) != -1;) {
-            ahead += static_cast<char>(c2);
-            // A `$(…)` in it is read as a command (`(( x = $(case …) ))`).
-            if (c2 == '$' and next_is(mSrc, '(')) {
-              ahead += static_cast<char>(mSrc.next_char());
-              if (next_is(mSrc, '(')) {
-                ++depth;
-              } else if (not read_cmdsubst(mSrc, ahead, true)) {
-                break;
-              }
-              continue;
-            }
-            if (c2 == '(') {
-              ++depth;
-            } else if (c2 == ')' and depth > 0) {
-              --depth;
-            } else if (c2 == ')') {
-              int c3 = mSrc.next_char();
-              if (c3 != -1) ahead += static_cast<char>(c3);
-              math = c3 == ')' or c3 == -1;
-              break;
+          {
+            ReadCmd cs{CS_MATH};   // (zsh's cmd_or_math)
+            str read;
+            int bad = read_math(mSrc, read, ')');
+            if (bad == 0) {
+              int c = mSrc.next_char();
+              math = c == ')';
+            } else {
+              math = bad < 0;
             }
           }
-          mSrc.push_back_text(s::move(ahead));
+          take.push_back();
           if (math) return {TokType::TK_DLPAREN, "((", mSrc.line()};
           mSrc.push_back_text("(");
           return {TokType::TK_LPAREN, "(", mSrc.line()};
@@ -1709,6 +1718,18 @@ LexToken Lexer::read_word(int first_char, str prefix, int parens) {
   auto unmatched  = [&](char q) {
     if (mFlags & LEX_ACTIVE) return LexToken{TokType::TK_WORD, text, ln};
     return LexToken{TokType::TK_LEXERR, str(1, q), ln};
+  };
+  // Whether the word starts as an assignment does.  (Its text only grows
+  // before the last character, so its first `=` is looked for once.)
+  s::size_t before_eq = 0;   // no `=` before here
+  bool eq_seen = false, assigns = false;
+  auto starts_assignment = [&] {
+    if (eq_seen) return assigns;
+    s::size_t eq = text.find('=', before_eq);
+    eq_seen = eq != str::npos;
+    if (eq_seen) assigns = is_assignment_prefix(strv(text).substr(0, eq + 1), wide_idents());
+    else before_eq = text.empty() ? 0 : text.size() - 1;
+    return assigns;
   };
   for (;;) {
     if (c == -1) break;
@@ -1925,8 +1946,7 @@ LexToken Lexer::read_word(int first_char, str prefix, int parens) {
               and ((n == -1 ? (mFlags & LEX_ACTIVE) != 0
                             : strv(" \t\n|)").find(static_cast<char>(n)) != strv::npos)
                    or numeric_range_follows(mSrc)
-                   or is_assignment_prefix(strv(text).substr(0, text.find('=') + 1),
-                                           wide_idents()));
+                   or starts_assignment());
           if (not in_group and (n == -1 or (is_word_break(n) and not group_follows(mSrc)
                                             and not procsubst_follows(mSrc)))) {
             mSrc.unget(c);

@@ -533,6 +533,10 @@ struct Assignment;
 // comma, flags on the second bound, `@`/`*`); returns the flags' length.
 s::size_t note_written_subscript(Assignment& a, strv written);
 
+// Whether zsh's getarg parses a bound written so (its needtok): one with a
+// special character (SPECCHARS).  That forgets an earlier bound's error.
+bool parsed_bound(strv text) noexcept;
+
 struct Expander;
 
 // Splits `name[sub]` in a.name into the name and its expanded subscript

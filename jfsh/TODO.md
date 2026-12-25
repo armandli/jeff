@@ -944,23 +944,8 @@ map in place. Tests: `MathM5Review6.*`, and write-path and `let` cases in
 - Under NO_MULTIBYTE a byte above 0x7f that is an illegal character shows as
   `\M-` and its low seven bits; zsh shows what its metafied form gives (`\M-i` for
   0xa9, `^)` for 0xe9).
-- Hash keys keep their quotes in zsh 5.9 (`h["@"]=5` stores the key `"@"`, `h['@']`
-  the key `'@'`, `h[\@]` the key `\@`); jfsh removes them (as main did).
 - `typeset -T TT tt; (( tt = 5 ))`: the values match, but `typeset -p TT` prints
   `typeset TT=5` where zsh prints `typeset -T TT tt=( 5 )` (typeset -p of a tie).
-- `typeset h[@]=5` on an association: zsh's message comes with status 0, jfsh's
-  with 1.
-- A bad subscript in an assignment (`k=@; a[$k]=x`) says "illegal character: @";
-  zsh evaluates it at its argument precedence and says "operand expected at `@'".
-- `(( h[(e)a] = 5 ))` on an association sets h[a] in zsh; jfsh has no `(e)` flag
-  (below) and leaves h as it is, as for other flags.
-- Subscript flags the expander lacks (M3): `e p f n b` on arrays and `(f)` on
-  scalars (`$(( a[(e)2] ))` is now "bad subscript flags", zsh 6; `x=$'1\n2\n3';
-  $(( x[(f)2] ))` zsh 2); `$(( a[(e)] ))` should be "empty string"; assignments
-  through `w`: `a[(s:,:w)2]=q` is an invalid subscript (zsh assigns the word) and
-  `x="a b c"; x[(wr)b]=Q` gives `aQb c` (zsh `a Q c`); `a=(3 4 5); a[(I)9]=1` is an
-  invalid subscript (zsh `1 3 4 5`, also through `(( ))`); `${a[(1+1)]}` and
-  `${a[(i+1)]}` say "unknown subscript flag" (`$(( a[(1+1)] ))` works).
 - Interactive `{ eval "echo \${x?boom}" } always { … }; echo after`: zsh runs `after`
   (its always block drops a hard error that came through eval); jfsh ends the line.
 
@@ -13461,7 +13446,74 @@ Tests `WordsPatternsM20dd.*` in
   words of 80,000 characters of unclosed groups and `[[:` lex and match in
   linear time (20 ms, main 2.7 s for `[[:`).
 
-**Left after 20dd**
+**Phase 20ee — done** (branch `jfsh-m20ee-math-subscripts`): subscripts in
+arithmetic, and the subscript items beside them, of 20bb's, 20cc's and 20dd's
+lists.  jfsh's whole suite is 2581 tests, 24 of them these; one
+fails, as on main: Modules.StrftimeTextMustFitZshsBuffer (and at times a
+timed one: Found in 20ee has two; InteractiveM19b.PipedSuperjobs, which fails
+2 of 60 copies run at once, on main too).
+Tests `MathSubscriptsM20ee.*` in `tests/math_subscripts_m20ee_test.cpp`,
+expected values from zsh (but where a function unsets the parameter in use,
+which can crash zsh: those are jfsh's own).
+- Arithmetic reads and writes a flagged or searched subscript through the
+  reckoning assignments and reads use (subscript_element, for the hook
+  `$(( ))` alone had), so an index's own searches work in every context:
+  `$a[a[(i)two]]`, `${a[1,a[(i)two]]}`, `a[a[(i)two]]=Q`, `unset
+  'a[a[(i)two]]'`, with KSH_ARRAYS too.
+  - An empty range before a second comma assigns nothing (`(( s[(R)z,0,1] =
+    7 ))` is `assignment to invalid subscript range`), and a pattern's comma
+    from an expansion is part of it (`$(( s[(w)1,(re)"$p"] ))`).
+  - (r), (R), (k) and (K) elements and ranges are assigned, with every
+    operator; an association's flags come off its key (`(( h[(e)$k]++ ))`).
+  - A backslash before a bracket in a key quotes it (`(( h[\[q\]]=3 ))`).
+  - The errors of an index are told and forgotten where zsh's getindex does
+    so: the value is 0 and the assignment goes on, or it stops.
+  - `((` whose text doesn't pair is two subshells, as zsh's lexer has it.
+- The `$` in a subscript of a text only arithmetic reads is expanded there
+  (`[[ 'a[$i]' -eq 5 ]]`, `let 'h[$k]=3'`, a variable's value, an integer's
+  assignment), each substitution run once, and none after an (i) or (I) or a
+  second comma, whose text zsh doesn't read either.  Compared with a command
+  that leaves a line in a file, over values of variables, `read` and
+  associations (4,085 cases under each of five option sets, 1,664 more, and
+  16,000 of the reviewer's): nothing runs more often than in zsh, but for the
+  cases main has too and the self-referring values under Found in 20ee.  So do
+  the texts that builtins and special parameters read as arithmetic (119
+  places, one by one).
+- The number of (n:…:) and (b:…:) is evaluated as written, once, nothing in it
+  run, and its error forgotten where zsh forgets it.
+- What is read ahead to see whether a `((` or `$((` is arithmetic goes back as
+  it was, its backslash-newlines kept and its lines numbered as they were; one
+  that a string ends right after (`eval '((echo a; echo "(") ; echo z)'`) is
+  commands.
+- A math function in a subscript that unsets the parameter in use, or makes
+  it another type, no longer leaves a freed one in unset, assignments and
+  arithmetic: it is looked up again (4,900 combinations, none crashing, under
+  libgmalloc too; zsh crashes on 389).
+- An assignment with a second comma is of the whole value (`a[2,3,1]=x`), as
+  arithmetic's and unset's; an escaped bracket no longer hides a range's comma
+  (`${a[s[(i)\]],3]}`); a comma an index expands to ends the arithmetic
+  itself, whose errors show the whole text; `-v` of a subscript with two
+  commas is false.
+- `${(t)h[k]}` under KSH_ARRAYS is a character of the type; `typeset
+  "h[$x]=1"` whose subscript ends early is `not an identifier`; `unset '*[1]'`
+  is an invalid parameter name.
+- Time: `unset "h[$k]"` erases in place (60,000 keys one by one 0.14 s, zsh
+  0.09 s, before 6 s), and `${(z)x}` of 160,000 `}` in an open group takes 5
+  ms (286 ms).  Loops of arithmetic, elements and expansions are within 4% of main (bench.sh's 16
+  within 3%), and an (i) search in arithmetic takes 10-20% less.  (z) of
+  a long text measured 2-17% slower from run to run, at the same cycles.
+- Compared three ways (zsh, main, this), on the final build: generated
+  arithmetic on subscripts (4 seeds, 78,400 lines), 2 lines worse than main;
+  the same in typeset, let, read and [[ ]] (2 seeds, 39,200), 36 by their
+  message (most the `h[(]` below) and up to 12 by the order of output;
+  `((` and `$((` of random text (7,500, each as a script, most in eval and in
+  a function too), one (a `((` whose end zsh doesn't find, below); the
+  reviewers' subscript idioms (6,000), none; 20dd's generators of unset, assignment, substitution
+  and ranges, nothing worse but the order of an association's keys and of
+  messages; 20dd's final.sh and its grid of 397,320 forms, nothing worse than
+  main.  Lines of nothing but `((` parse 10% slower (30,000 in 66 ms).
+
+**Left after 20ee**
 - The skip list has no `M20:` entry left.  V01zmodload (`harness:`), the
   platform and self-skipping entries stay, and D03's `zsh-fails:` one.
 - 20m's Left list, above, but for the error line of a short `name()` body
@@ -13708,14 +13760,12 @@ Tests `WordsPatternsM20dd.*` in
     (g) one alone.  Only the last one, or a count per scalar, could tell.
   - `h[${u:-"a b"}]=1` (a `"` and a blank or `$` in the key of a word that
     assigns) is zsh's `parse error`; jfsh stores `a b`.
-  - A subscript flag's argument isn't expanded in zsh: `${a[(n:$n:r)x]}` finds
-    nothing, jfsh the $n'th.
+  - A subscript flag's argument isn't expanded in zsh: `${a[(n:$n:r)x]}` is a
+    math error, jfsh finds the $n'th, and runs a `$(…)` written there.  (In
+    arithmetic and assignments jfsh is as zsh since 20ee.)
   - `x='\a*'; ${~x}`: a backslash before an ordinary character is one to
     match in zsh (no match), jfsh drops it and globs: `rm ${~x}` would remove
     what zsh doesn't.
-  - `typeset h[~]=1`, which zsh takes, is `not an identifier` in jfsh; a key
-    with a value's `]` in it (`x='p]q'; typeset h[$x]=1`) is the other way
-    round.
   - `${"$x"}` is zsh's `bad substitution` (only `${…}` and `$(…)` nest in
     the quotes); jfsh takes it.
   - `[[ x == ${(AA)V::=k $y} ]]`: zsh has one word there and says `bad set of
@@ -13743,8 +13793,6 @@ Tests `WordsPatternsM20dd.*` in
     the `$` isn't expanded (as on main): `h[${(~j:|:q)b:s/x/$p/}]=1`'s key is
     `\$pa|y`, zsh's `|y`; `a[${#${=n:s/x/$p/}}]=Q` sets another element than
     zsh, and than main.
-  - `setopt ksharrays; ${(t)h[k]}` is a character of the type in zsh, the
-    element here.
   - (z) works before (D), (V), (U), (L), (C), (g) and (%) here, after them
     in zsh (20cc moved (q), (b) and (Q) before it).  `a=('a*' '(b|c)'); eval
     "${(zU)=u-"${a[@]}"}"` is `no matches found: A*` in zsh, a parse error
@@ -13758,11 +13806,6 @@ Tests `WordsPatternsM20dd.*` in
     on main.
   - `print ( b | c )`, a group of patterns with blanks in it as an argument, is
     `no matches found` in zsh, a parse error here.
-  - `i=2; [[ 'a[$i]' -eq 5 ]]`: zsh expands the quoted `$`, jfsh's is a math
-    error.
-  - `k='a b'; let 'h[$k]=3'` sets the key `a b` in zsh, `$k` in jfsh;
-    `(( h[\[q\]]=3 ))`, or the same from `${u:-\[q\]}`, sets `[q]` in zsh,
-    `\[q\]` in jfsh.
   - `setopt globsubst; p='a\xb'; case 'a\xb' in $p)` matches in zsh, not in
     jfsh.
   - Left of the regressions (right on main) 20cc took: main was right by
@@ -13892,36 +13935,9 @@ Tests `WordsPatternsM20dd.*` in
     takes any `=(` for a process substitution, zsh only one that starts a
     word); a range of an integer with an error in a bound isn't assigned
     here (`integer s; s[(R)\[,1,(Ib:2:)x]=Q`).
-  - Arithmetic assigns to no (r), (R), (k) or (K) range (`(( s[(r)5,1] = 7
-    ))`): an error, nothing changed.  Main took the text a (k) one found for
-    an index, and so gave zsh's result now and then (22 of 32,000 generated
-    lines).
   - A range read with a failed index before a bound zsh parses goes on, with
     status 0 (`${s[(f)1+,(r)*b]}`), as assignments do now; here it is an
-    error, worse than main in `: ${s[(f)b~a,(rn:$n:)*b]:=W}`.  And
-    `(( s[(K)" ",(I)b,-0] += 2 ))`, a range of nothing before its second
-    comma, adds to the whole value, where zsh and main refuse it and change
-    nothing (`s=42; (( s[(R)z,0,1] = 7 ))` too).  The arithmetic branch in
-    math.cpp tests for an empty scalar only; it should ask for an empty
-    range, as assign_element does (range.empty).
-  - From round 3's review:
-    - A search nested in a plain index isn't read, as on main: `$a[a[(i)two]]`
-      and `a[a[(i)two]]=Q` are math errors here.  Under KSH_ARRAYS the failed
-      index is then 0, so `a=(one two three); unset 'a[a[(i)two]]'` empties
-      the first element, where zsh empties the second and main none.  The
-      subscript's math needs the flagged_element hook `$(( ))` has.
-    - A pattern that expands to text ending in a comma, in arithmetic:
-      `s='key=value=2'; p='a,'; $(( s[(w)1,(re)"$p"] ))` is 2 in zsh and on
-      main, `bad substitution` here.
-    - A math function in the subscript that unsets the parameter being
-      unset (`functions -M f 0; f() { unset a; (( 0 )) }; unset 'a[f()]'`)
-      reads it after it is freed (seen with ASAN; zsh crashes): builtin_unset
-      and assign_element should look it up again.
-    - `${(z)x}` takes quadratic time in the `}`s of one word in an open group
-      (80,000 in 94 ms, main 21): read_word's in_group looks for the `=` at
-      each.
-    - `unset "h[$k]"` copies the association each time, as on main: removing
-      60,000 keys one by one takes 6 s, in zsh 0.12.
+    error, worse than main in `: ${s[(f)b~a,(rn:$n:)*b]:=W}`.
   - With an empty $IFS and several empty elements zsh joins their Nulargs,
     and what works on that text sees them: `a=('' ''); "${(A)${a[@]}:-u}"`
     is empty there, `u` here; `"${(A)${a[@]}:+z}"` is `z` there, empty here;
@@ -13930,9 +13946,6 @@ Tests `WordsPatternsM20dd.*` in
     to a later `)`; here it is a word.  A function with that and
     `echo a (a;b) (a b)` after it is so no parse error in zsh nor on main
     (which took any `(a;b)` for a word), but is one here.
-  - A plain range of a scalar with a second comma, assigned, is all of it in
-    zsh (`s[2,1,2]=Q` is `Q`); here the third index is dropped.  (One with
-    a search or a word is right.)
   - A value's `)` that closes nothing is a bad pattern in zsh, matched as text
     here: `p='1|b)'; [[ x = ${~p} ]]`, `p='b)'; ${x:#${~p}}`; so is a value's
     unclosed `(` in [[ ]] and case (`[[ $s == ${~:-(a} ]]`).  Of p1.txt's
@@ -13963,6 +13976,66 @@ Tests `WordsPatternsM20dd.*` in
     zsh's contexts, one here.
   - After an unclosed group's word, `echo zz(a|b & print s`, zsh's message
     comes before the job's number; here after it.
+- Found in 20ee, as on main but where said:
+  - A subscript's error where zsh goes on with another value: a lone operand
+    is read after the error is looked at, so with `integer s=4` the index of
+    `a[s[1+]]=Q` is 4 with the error told, 0 here (both have status 1).  With
+    KSH_ARRAYS main took $s for `a[s[h[(i)k],9]]=Q` too, not seeing the
+    error: worse than main there.
+  - Worse than main, when a function in a subscript changes the parameter's
+    type (62 of 4,900 lines): `f() { unset a; a=xy; (( 0 )) }; unset
+    'a[f()]'` is an error in zsh, silent here; `f() { a=; (( 0 )) }; ((
+    a[(rn:f():)?] = 7 ))` assigns there, an error here; `integer s=5; f() {
+    unset s; s=xy; (( 1 )) }; printf -v 's[f()]' x` leaves `xy` there, `x`
+    here.
+  - Under SH_GLOB `a[(i)2]=Q` and `a[s[(i)x]]=Q` are parse errors in zsh,
+    taken here.  The second failed on main and assigns now.
+  - Worse than main, as zsh but for the status: the error of a flag's number
+    (`$n` there is `$$` and an `n`) that zsh tells and forgets at the second
+    bound, `$a[(n:$n:r)2,(r)?]`, fails the command here (main took $n's value).
+    (n:…:)'s number is read before (b:…:)'s, whichever is first, and not at
+    all without a search (`$a[(n:$n:)1]`, an error in zsh).
+  - A `[[ ]]` whose left side is a search with a bad (n:…:) number tells the
+    error and leaves status 0, zsh 1: `s=2341; ( [[ 's[(in:1+:)x]' -eq 5 ]] );
+    print $?`, as on main.  With `(in:$i:)` and `-eq 1` main's was 1: worse
+    than main in the status there.  The line is given up in each.
+  - `[[ -v h[(n:$(cmd):r)1] ]]`, `test -v` of such a text, `read -A
+    'h[(e)$(cmd)]'` and `*(N[$v])` with `v='a[)$(cmd)]'` run the command once,
+    zsh never.
+  - An element whose own text reads the element (`a[1]='a[f($(cmd))]'; ((
+    a[1] ))`) runs the command 255 times before the recursion ends, zsh 254
+    (128 for `a[1]='a[a[$(cmd)]]'`).
+  - `LINES`, `KEYTIMEOUT`, `LISTMAX` and `FUNCNEST` are integers in zsh, whose
+    values are evaluated as they are assigned; plain parameters here.
+    $FUNCNEST's text is evaluated at each call.
+  - A `((` that zsh reads to the end of the input finding no end
+    (`(( ${x ))`, or a `[` with no pair and a quoted `)`) is a parse error
+    there; here one that a `))` ends by its parentheses is evaluated, an error
+    of arithmetic with the lines after it run.
+  - TYPESET_TO_UNSET, on in sh and ksh: `typeset -A h; (( h[k] = 3 ))` stores
+    nothing in zsh, a quirk; here the key.
+  - zsh runs the substitutions of an association's key twice for `op=` and
+    `++` of a quoted text (`let 'h[$(cmd)]++'`); here once.
+  - A read-only association takes a new key in zsh's arithmetic; refused
+    here.
+  - `"${^}"`, `"${~}"` and `"${=}"` are empty in zsh, errors here, and so now
+    is `x='${^}'; [[ "h[$x]" -eq 1 ]]`, whose text is expanded: worse than main
+    there (its message and `(( ))`'s status 2 for 1).
+  - `eval '(( h[(]=1 ))'` is `not an identifier: h[(]` here, a parse error in
+    zsh and main (status 1 in each, nothing assigned).
+  - `(( h[\)\(]=1 ))` and `(( h[\(]=1 ))` are commands in both, but zsh takes
+    `h[(]=1` for an assignment with status 0 where here it is a parse error
+    (worse than main in the status; nothing is assigned in any).
+  - (Traps) A foreground pipeline runs a CHLD trap now and then: `trap 'echo
+    c' CHLD; repeat 40; do true | true; sleep .01 | cat; done` prints a `c`
+    for 23 of 480 (main 28, zsh none), under load.  So at times
+    TrapsM14Review.ChldTrapForStagesOfAPipelineRunInTheShell fails.
+  - `i[0,0,3]+=7` of an integer adds in both, and zsh also tells an error.
+  - Under NO_UNSET, `y=$(( nn[(w)…]-- ))` has status 1 here, 0 in zsh.
+  - `let 'a[…]'` after an index's error that zsh told has status 1 here, 0 in
+    some of zsh's (`let 's[(in:$n:)z]'`).
+  - The order of an association's keys and values (`(( ++h[(I)*] ))`'s
+    message), and `typeset -i10 SHLVL` for zsh's `-i`.
 - Found in 20z, as on main:
   - From round 3's review:
     - zsh's exectry returns `lastval ? lastval : errflag`: after a

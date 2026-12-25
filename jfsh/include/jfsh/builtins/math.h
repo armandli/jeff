@@ -84,13 +84,10 @@ struct MathOutput {
 };
 
 struct MathOptions {
-  // Reads `name[(flags)…]`, a subscript with flags, through the expander
-  // (words[(I)-x] in (( … ))), failing as the expander does; without it
-  // such a subscript is arithmetic.
-  func<Result<str>(const str& name, const str& sub, bool from_one)> flagged_element;
   // The shell whose $?, $$, $# and $ARGC/$argv `?`, `$`, `#` and those
-  // names read; without one they are 0 (and the names unset).
-  const ExecContext* shell = nullptr;
+  // names read; without one they are 0 (and the names unset), and a
+  // subscript's flags and `$` arithmetic (else subscript_element).
+  ExecContext* shell = nullptr;
   // Gets zsh's lastbase: the base of the last constant written with one
   // (`16#ff`, `0x10`, an OCTAL_ZEROES `010`), else -1.  An integer
   // parameter with no base of its own takes it when assigned.
@@ -107,14 +104,15 @@ struct MathOptions {
   bool multibyte          = true;    // MULTIBYTE: subscripts count code points
   bool sh_emulation       = false;   // NaN and Inf are names
   bool posix_identifiers  = false;   // POSIX_IDENTIFIERS: a new name is a scalar
-  // A subscript's index (zsh's mathevalarg): a character no expression
-  // takes ends it, unread (`$a[2\,3]`, `$a[2@]`), with no error.
+  // A subscript's index (zsh's mathevalarg): a top-level comma ends it, as
+  // does a character no expression takes (`$a[2\,3]`, `$a[2@]`), the rest
+  // unread, with no error.
   bool arg                = false;
 };
 
 MathOptions math_options(const OptionState& opts) noexcept;
 // The options of `ctx`, with `shell` set to it.
-MathOptions math_options(const ExecContext& ctx) noexcept;
+MathOptions math_options(ExecContext& ctx) noexcept;
 
 // `funcs` is the loaded modules' math function registry (zsh/mathfunc,
 // zsh/datetime, …).  Pass nullptr when the caller has no shell context.
