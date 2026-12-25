@@ -19,6 +19,7 @@
 namespace jfsh {
 namespace {
 
+using test::InDir;
 using test::Rig;
 using test::TempDir;
 
@@ -435,6 +436,7 @@ TEST(Computil, Compvalues) {
 TEST(Computil, Compfiles) {
   CRig t;
   TempDir dir;
+  InDir in{dir.path};
   t.sh.run("cd " + dir.path.string() + "; touch exactfile; mkdir -p igd/sub");
   auto pats = [&](strv args, strv word) {
     t.sh.run("f() { t=('' 'a b/'); ac=(); fk=('.:fakeA fakeB'); " + str(args)

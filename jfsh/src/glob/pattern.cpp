@@ -206,20 +206,18 @@ struct PatternParser {
     while (j < p.size() and (p[j] != ']' or first)) {
       first = false;
       if (p[j] == '[' and j + 1 < p.size() and p[j + 1] == ':') {
-        auto close = p.find(":]", j + 2);
-        if (close != strv::npos) {
+        // (The first `:` after it must be its end; a name that is no
+        // class's adds nothing.)
+        auto close = p.find(':', j + 2);
+        if (close != strv::npos and close + 1 < p.size() and p[close + 1] == ']') {
           str name(p.substr(j + 2, close - j - 2));
-          if (name == "INCOMPLETE" or name == "INVALID") {
+          if (name == "INCOMPLETE" or name == "INVALID")
             n.class_bad |= name[2] == 'C' ? CLASS_INCOMPLETE : CLASS_INVALID;
-            j = close + 2;
-            continue;
-          }
-          if (auto fn = class_fn(name)) {
+          else if (auto fn = class_fn(name))
             n.classes.emplace_back(fn, s::isupper(static_cast<unsigned char>(name[0]))
                                            ? wctype_t{} : ::wctype(name.c_str()));
-            j = close + 2;
-            continue;
-          }
+          j = close + 2;
+          continue;
         }
       }
       if (p[j] == '\\' and j + 1 < p.size()) ++j;

@@ -635,7 +635,8 @@ TEST(CompoundM14Review, NamedFdForAProcessSubstitution) {
   EXPECT_EQ(out(sh, "exec {fd}> >(sed s/^/P:/); echo hi; echo to >&$fd; exec {fd}>&-; "
                     "sleep 0.2"),
             "hi\nP:to\n");
-  EXPECT_EQ(out(sh, "exec {fd}< <(echo in); read x <&$fd; echo x=$x $(( fd >= 10 ))"),
+  EXPECT_EQ(out(sh, "exec {fd}< <(echo in); read x <&$fd; echo x=$x $(( fd >= 10 )); "
+                    "exec {fd}<&-"),
             "x=in 1\n");
   EXPECT_EQ(out(sh, "f() { : {fd}< <(echo a) }; functions f"),
             "f () {\n\t: {fd}< <(echo a)\n}\n");

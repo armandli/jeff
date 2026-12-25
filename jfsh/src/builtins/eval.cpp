@@ -46,6 +46,7 @@
 #include <jfsh/core/aliases.h>
 #include <jfsh/core/warn.h>
 #include <jfsh/exec/executor.h>
+#include <jfsh/exec/subst.h>
 #include <jfsh/exec/zwc.h>
 #include <jfsh/glob/glob.h>
 #include <jfsh/parser/parser.h>
@@ -160,25 +161,6 @@ Result<MathNum> call_user_math(ExecContext& ctx, const str& name, const str& fn,
   return last_math_value();
 }
 
-// An unclosed `(` outside brackets: zsh's patcompile fails on it (but
-// under SH_GLOB, where a `(` is text).
-bool unclosed_paren(strv pat) {
-  int open = 0;
-  for (s::size_t k = 0; k < pat.size(); ++k) {
-    if (pat[k] == '\\') {
-      ++k;
-    } else if (pat[k] == '[') {
-      s::size_t close = pat.find(']', k + 2);
-      if (close != strv::npos) k = close;
-    } else if (pat[k] == '(') {
-      ++open;
-    } else if (pat[k] == ')' and open > 0) {
-      --open;
-    }
-  }
-  return open > 0;
-}
-
 // zsh's listusermathfunc.
 void list_user_math(const MathFuncDef& f) {
   int show = not f.shfn.empty()                                  ? 3
@@ -225,7 +207,7 @@ int functions_math(const vec<str>& args, ExecContext& ctx) {
     int rc = 0;
     for (; i < args.size(); ++i) {
       auto pat = CompiledPattern::compile(args[i], false, ctx.opts.get(OPT_EXTENDEDGLOB));
-      if (pat.bad() or (not ctx.opts.get(OPT_SHGLOB) and unclosed_paren(args[i]))) {
+      if (pat.bad() or (not ctx.opts.get(OPT_SHGLOB) and unclosed_group(args[i]))) {
         rc = builtin_error(cmd, "bad pattern : " + args[i]);
         continue;
       }

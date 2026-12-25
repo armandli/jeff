@@ -13351,7 +13351,117 @@ Modules.StrftimeTextMustFitZshsBuffer).  Tests
   EditorM16c's ExpandWordOfADefaultUnderShGlob;
   ExpansionLeftoversM20bb's EvalAfterQuotingAsZshs)
 
-**Left after 20cc**
+**Phase 20dd — done** (branch `jfsh-m20dd-words-patterns`): words with an
+unclosed `(`, SH_GLOB as it was at parsing, bracket expressions, and searches
+that bound a range, of 20cc's Left list and one item of 20bb's.  jfsh's whole
+suite is 2557 tests, 33 of them these; one fails, as on main:
+Modules.StrftimeTextMustFitZshsBuffer (and at times a timed one:
+AsyncTrapM19b.ReadTimeoutGoesOnAfterTheChldTrap, CompletionM15Review's
+ArithmeticCompletesNames, TrapsM14Review.WaitForAJobForgottenMeanwhile, whose
+script gives its other answer in 27 of 150 runs of zsh).
+Tests `WordsPatternsM20dd.*` in
+`tests/words_patterns_m20dd_test.cpp`, expected values from zsh.
+- Lexer: a word whose `(` is never closed ends at a `;`, `&`, `<`, `>`, a
+  newline or the input's end, as zsh's gettokstr (LX2_BREAK); the open groups
+  are counted while the word is read (read_word's `parens`), not slurped.
+  `/bin/echo zz(; print r` prints `r`, and `until /bin/echo zz(; do print B;
+  break; done` ends.  (z) and an interactive line follow: `echo a(b` asks for
+  more input, `echo zz(; print r` runs at once.  Under SH_GLOB the `(` of
+  that loop is a parse error in both shells when `setopt shglob` is a line of
+  its own; 20cc's note that zsh reads it as text there was wrong.
+- SH_GLOB as it was when the program was parsed:
+  - A parenthesized case pattern skips `$(…)`, backquotes, `${…}` and `[…]`
+    to find its own parentheses and `|`: `case a in (${s:-a|b}) …`.
+  - A `|` of a default parsed with SH_GLOB off doesn't separate at $IFS
+    (`emulate -L ksh` in a function).
+  - A .zwc's body has a flag for it (BODY_SH_GLOB; ZWC_FORMAT 3).  Older
+    files are passed over by source, autoload and the like, and
+    `zcompile -t` says `wrong version`.
+- Patterns: a `)` nothing opens ends a search's pattern under SH_GLOB after a
+  bracket expression, `*` or `?` too; `[:nope:]` in a set is skipped;
+  `[[:INVALID:]]` isn't one of the classes a scalar's range finds in one run;
+  an operand's pattern and `functions -Mm` look for an unclosed `(` outside
+  bracket expressions as zsh ends them (unclosed_group); an exclusion with a
+  malformed bracket expression finds nothing.
+- Values: `"${(A)${a[@]}}"` of empty elements is a word where the join leaves
+  no text, one element or, with an empty $IFS, more; the empty pieces
+  of a split are quoted before they go (`${${(qs:,:)=~u:-,}:Q}`); a backslash
+  before a bracket stays in an (e) search's text, and (k) and (K) match an
+  association's keys as patterns with (e) too.
+- Subscripts: reads and assignments share one reckoning of a range
+  (subscript_range, assign_scalar_range), after zsh's getindex and
+  getstrvalue: (w), (f) and (s:x:) searches look at words in an assignment
+  and as a second bound; a failed (R) under KSH_ARRAYS ends a range before
+  the first element, and starts none (`s[(R)z]=X` is `assignment to invalid
+  subscript range`); an empty scalar or a word that isn't there under (w).
+  Found on the way: a range's bounds are expanded apart (`p='a,';
+  s[(r)$p,2]=Q` was a math error); `s=foo.tar.gz; s[(I)b]=Q`, whose index is
+  0, puts text as zsh's does; unset of a scalar's element by a search, and
+  `invalid subscript` for one with unbalanced parentheses.  From round 1's
+  review:
+  - A second bound left out is told and read as 0, and the assignment made
+    (`eval 's[(w)2,]=Q'`); an (i) or (I) first bound assigns at the index it
+    gives whatever commas follow; `${(k)a[(r)b,2]}` is `invalid subscript`.
+  - An index's error is forgotten where zsh parses a later bound for a
+    special character in it (parsed_bound: `a[1+,(r)2*]=Q` assigns, with
+    status 0), and while it stands nothing matches a scalar's characters
+    (`s[$e,(R)b]=Q` changes nothing); an unset name is left an empty array.
+  - A backslash before no pattern character is one, in an assignment's search
+    as in a read's (tokenized_search).
+  - A search in a typeset -u, -l, -L, -R or -Z scalar goes through the value
+    as it is held, as arithmetic takes it: `typeset -Z5 s=42; ${s[(i)4]}`
+    is 1.
+  - A second comma after a range is no subscript: `$s[1,2,3]` is $s and the
+    text `[1,2,3]`, `${s[1,2,3]}` a bad substitution.
+  - Under KSH_ARRAYS `(( a[(r)x] = 7 ))` assigns to the element found.
+  - unset leaves an array alone where the range starts past its end.
+  From round 2's: a `}` that ends the input in an open group is the word's
+  in (z) (`*(.}`), and in an assignment always (`x=a(b}`); a range that
+  starts with flags and has a second comma is the whole value in arithmetic
+  too, read or assigned (`$(( s[(r)1,2,3] ))`); and the `>(` of `<1-3>(` is
+  no process substitution in the lexer's errors (`x=a<1-3>(b`).
+  From round 3's: `unset 'name[sub]'` expands and reads its subscript as an
+  assignment does (expand_subscript and assign_element, for zsh's bin_unset
+  and getindex): `$n`, `$(…)` (run once) and searches in arrays and scalars,
+  text to the `]` that ends it (math_text_end), otherwise `invalid
+  subscript`; ranges from a negative element but the last leave an array
+  alone; two commas are the whole value; a read-only one is refused after its
+  subscript is read; an integer's or a float's is `invalid element for
+  unset`, and `[1]` an invalid parameter name; the status is the last one's.
+  An association's key stays as written.  And, for any subscript: a comma a
+  second bound expands to ends its number (`r=2,3; s[1,$r]=Q`), and a search
+  whose pattern expands to a `(` never closed finds nothing.
+- (Tests) The whole test binary runs in one process: 2,470 tests, one
+  failing, the one above.  The seven of 20cc's list, and those of
+  small_leftovers_m20w_test.cpp and parser_leftovers_m20x_test.cpp that run
+  the binary, Computil.Compfiles, SubstReview.SplittingOperandWords and
+  PromptM9Review.ConditionalsAndTheirTests go back to the directory they
+  began in (InDir).  The fixture's Shell also takes off zsh/nearcolor's
+  hooks and curses' SIGTERM handler; three tests leave no fd open; and
+  zsh/computil forgets its tags when it is loaded, as zsh's setup_ does.
+- Compared three ways (zsh, main, this), counting the scripts (or lines of
+  output) where main was right and this isn't, all on the final build:
+  hand-made scripts from a file, by -c and from stdin (291 each way) and 1,502
+  more, 1 (the second below, taken out of its script); generated ones of
+  splits, quoting, patterns and nested array values (17,000), 1; subscripts
+  read and assigned (7 seeds, 35,000 lines), none; the same in eval, the
+  variable printed after (5 seeds, 75,000), none; (A) and its neighbours, and
+  bounds with commas and errors (53,900), none; the reviewer's range lines
+  (192,000), 6, four of them multibyte (i) indices; 20cc's generators
+  (gen12, rv12's, genn, gen2: 13,500) and 9,000 lines of its r10, 2; its grid
+  of index forms (397,320), none, 396,240 of them right to main's 391,522.
+  All were run again after round 3's, the same.  `unset` (subscript forms
+  over scalars, arrays, associations and numbers, 78,400 lines) is right in
+  96%, on main 51%; 2 lines are worse: a read-only array's range that is
+  empty isn't told, and a multibyte (i) index as below.
+  Arithmetic on flagged subscripts (32,000 lines) is worse in 22.
+  Each case is under Found in 20dd.
+- Time: the 16 loops of bench.sh are within 2% of main's (and 23, with
+  searches, assignments, case and eval, were within 4% before the review);
+  words of 80,000 characters of unclosed groups and `[[:` lex and match in
+  linear time (20 ms, main 2.7 s for `[[:`).
+
+**Left after 20dd**
 - The skip list has no `M20:` entry left.  V01zmodload (`harness:`), the
   platform and self-skipping entries stay, and D03's `zsh-fails:` one.
 - 20m's Left list, above, but for the error line of a short `name()` body
@@ -13655,7 +13765,6 @@ Modules.StrftimeTextMustFitZshsBuffer).  Tests
     `\[q\]` in jfsh.
   - `setopt globsubst; p='a\xb'; case 'a\xb' in $p)` matches in zsh, not in
     jfsh.
-  - `a=('[q]' x); ${a[(ie)\[q\]]}` finds nothing in zsh, the first in jfsh.
   - Left of the regressions (right on main) 20cc took: main was right by
     accident on these, as it joined or counted otherwise.
     - `o=("" ""); "${(j::)${:-"${o[@]}"}:Q}"` is one blank in zsh (two or
@@ -13667,64 +13776,8 @@ Modules.StrftimeTextMustFitZshsBuffer).  Tests
     - The (A) value's length `IFS=; l='a b'; "${#${(A)=u::=$l}}"` is 1 in zsh
       (nojoin), 3 here and on main.
 - Found in 20cc, as on main but where said:
-  - A parenthesized `case` pattern with a group in a default: `case a in
-    (${s:-a|b}) echo y;; esac` is `bad substitution` here, `y` in zsh.
-  - With SH_GLOB off as the line is parsed, a `|` of a default separates
-    where $IFS has it: `emulate ksh; IFS='|'; set -- ${1:-a|b}; echo $#` on
-    one line (or `emulate -L ksh` in a function) is 2 here, 1 in zsh.
   - A glob that fails in preexec (`preexec() { print zz*; }`) drops the
     command typed; zsh reports it and still runs the command.
-  - The checks for an unclosed `(` in the pattern of ${x#…}, ${x/…} and the
-    like (operand_pattern) and in `functions -Mm`'s arguments (eval.cpp's
-    unclosed_paren) take the first `]` as a bracket expression's end:
-    `x='(a'; ${x#[[:space:](]}` is `a` in zsh, a bad pattern here.  Not this
-    phase's code; pattern::bracket_end would do.
-  - A `[:name:]` that names no class is skipped in zsh, but its characters
-    are members here and its `:]` ends the set (parse_class):
-    `[[:nope:])]` matches a `)` in zsh, `[`, `:`, `n`, `o`, `p` or `e` before
-    `)]` here, and as that `)` closes nothing a search for
-    `|[[:nope:])]` finds nothing (since round 5; 20bb found it as zsh);
-    `${s[1,(i)[[:space:])]|[[:nope:])]]}` too, which main and 20bb found).
-  - Under SH_GLOB a `)` in a search's pattern right after a bracket
-    expression, `*` or `?` ends the pattern in zsh, so that it matches
-    nothing: `setopt shglob; s='1) 2)'; p='[1-9])'; ${s[(i)$p]}` is 6 in zsh,
-    1 here and on main; after an alternative, `x|[1-9])`, as in 20bb too,
-    where main found nothing (it had no alternatives there).
-  - A search with (w), (f) or (s:x:) in an assignment to a scalar, or as a
-    scalar's second bound: zsh's looks at words, jfsh's at characters, as
-    main's: `s='a1'; "${s[1,(ws: :K)1]}"` is empty in zsh and on main (which
-    had nothing for any (K)), `a1` here, as in 20bb.  Which characters then
-    differs from main's at times, neither being zsh's.
-  - An exclusion with a malformed bracket expression after a whole one
-    (`p='~[a][[:b[:]'` under EXTENDED_GLOB) excludes nothing here, but zsh
-    finds nothing at all: `s[1,(R)$p]=Q` replaces s, where zsh and main
-    put Q in front (main's `${s[1,(R)$p]}` was s as well).
-  - An empty scalar, or a missing word, under a (w) first bound of a range
-    (`s=; ${s[(w)1,-9]-u}`) is set and empty in zsh, unset here, as on main;
-    and `=` to a range that a failed search starts is refused by zsh under
-    KSH_ARRAYS, done here.
-  - Reads whose bound is a search that finds nothing, as on main (with the
-    item above and errors told once more, most of what r12/grid.py still
-    shows): under KSH_ARRAYS an array's range still ends at its first
-    element (`a=(Q . b ,); ${a[@][0,(R)z]}` is nothing in zsh, `Q` here;
-    `set -A s p; ${s[-1,(R)z]-u}` is empty there, `p` here), and a scalar's
-    with a search at both ends is set and empty
-    (`s=; ${s[(R)z,(R)z]-u}`, unset in zsh); a search on an association's element
-    (`${h[k][(R)z]-u}`) is set and empty in zsh, unset here.
-  - `[[:INVALID:]]` in a search that ends a scalar's range: the ends are
-    found in one run (prefix_ends, since 20cc), where a character cut short
-    is invalid but in zsh, whose text ends there, incomplete:
-    `s=$'ab\xe6a,'; ${s[1,(i)[[:INVALID:]]]}` has 5 characters in zsh and on
-    main, 3 here (round 12's review; subst.cpp's at_once should leave the
-    class out as it does `[:INC`).
-  - (Tests) Seven tests of earlier phases leave the test process in a
-    directory that is gone (ShGlobParenthesesAreNoPatterns,
-    SubstitutionsBeforeGlobbing, GlobQualifierAfterATilde,
-    GlobQualifierAfterProcessSubstitution, GlobsWaitForLaterSubstitutions,
-    SplitOperandWordsGlob, GlobQualifiersWaitForTildeAndEquals), so that this
-    phase's fail after them in one process; ctest runs each alone.
-  - Under KSH_ARRAYS `s[(R)z]=X` where nothing matches is an error in zsh
-    (`assignment to invalid subscript range`), an assignment here, as on main.
   - Where a split operand's written separators count (main and 20bb the same):
     zsh splits at none in unquoted parentheses, but jfsh only at a `<`, `>` or
     `!` not there (`emulate sh; IFS=','; set -- ${u:-(a,b)}` is one word in
@@ -13732,30 +13785,9 @@ Modules.StrftimeTextMustFitZshsBuffer).  Tests
     ${=u:-<1-5>}`), which jfsh splits; and one in a default inside another
     (`${=u:-${v:-a,b}}` with `IFS=,` is `a,b` in zsh, with `<` for the `,`
     even `closing brace expected`) splits here.
-  - A word whose `(` is never closed runs to the end of the input here, over
-    `;`, `&`, `<` and `>`, where zsh's lexer ends it (LX2_BREAK in gettokstr;
-    slurp_nested() here): `/bin/echo zz(; print r` prints `r` in zsh.  So
-    `until /bin/echo zz(; do print B; break; done` is an `until` with no body
-    here, and as the failed glob no longer ends the list (round 7, as zsh) it
-    loops for ever, where main stopped with 1.  zsh loops as well on what jfsh
-    reads (`until /bin/echo zz(` alone).  Not fixed: the lexer's groups are
-    every word's (array assignments, qualifiers, `<(…)` and `<1-9>` in them),
-    not this phase's.  Under `setopt shglob` the `(` is text in zsh, so the
-    loop is whole and ends at once; it loops here too.
-  - A .zwc doesn't say what SH_GLOB was when zcompile parsed it: its
-    functions' `(`, `)` and `|` in a default are text by the option when it
-    is loaded; zsh's keeps the tokens of zcompile's parse.  A bit in the
-    body's flags word would do (older builds then pass the file over).
-  - `"${(A)${a[@]}}"` of one empty element is one word in zsh, main and 20bb,
-    none here since LoneEmptyElementIsNoWord (`a=('' '')` with $IFS
-    empty, `${a[@]#x}` and `${(@)a}` inside it too): zsh's nested list keeps
-    a Nularg, which is gone where jfsh sets Value::lone_element.
   - $_ after a glob of an external command's words that matches is the last
     match here and on main, in zsh the last word as it was before globbing:
     `/bin/echo q a*; print $_` is `a*`.
-  - Empty pieces of a quoted split nested under :Q: `emulate sh;
-    [[ -n ${${(qs:,:)=~u:-,}:Q} ]]` is true in zsh and on main, false here (`print` shows `''` twice in
-    zsh for `${${(qs:|:)=~u:-|}}`, once here).
   - `emulate ksh; IFS='!'; g ${u:-*(!(ab))}` is one glob in zsh, split at the
     `!` here and on main.
   - `${…}` with an unclosed `{` in a backquoted command within double quotes,
@@ -13834,9 +13866,6 @@ Modules.StrftimeTextMustFitZshsBuffer).  Tests
     `x='a\>M'; setopt globsubst; eval "v=${(qe)${(~r:9::|:)x}}"`, is zsh's
     parse error and 20bb's text, main and here a redirection (9 lines of
     round 2's redirection set).
-  - The scalar range form of a search in an assignment, `s[(i)$p,(I)$p]=Q`,
-    is `invalid subscript` in zsh for every pattern tried; jfsh refuses it
-    too but for `setopt shglob; p='(b'`, which it takes (as 20bb).
   - zsh's (q) quotes an empty array under ${^…} as no word: `a=();
     "${(q)^u:-${a[@]}}"` is none in zsh, `''` here and on main.
   - Deep ones still differing as in 20bb (r7/grid.py and fuzz3): nested (P)
@@ -13845,6 +13874,95 @@ Modules.StrftimeTextMustFitZshsBuffer).  Tests
     under RC_EXPAND_PARAM with empty elements, lengths of (A)= values with a
     cut in subscripts, (z) of `(b|c)` elements in double quotes, the key of
     `h[${(zj:;:)=u:-"" ""}]`.
+- Found in 20dd, as on main but where said:
+  - `unset`'s subscript, where zsh removes a part and this nothing (as main,
+    which had no expansion there): under KSH_ARRAYS a `$((1+))` that fails
+    (`a[$((1+))]`) reads on as 0 in zsh (`setopt ksharrays; s=abc; unset
+    's[$((1+))]'` leaves `bc` there and on main, `abc` here), as does an
+    empty word index (`s[(w)$e]`) with or without it; `a=(); unset
+    'a[(I)x]'` leaves one empty element there.  With `r=2,3`, a first bound
+    `$r` before a second with flags (`s[$r,(r)b]`) is 2 in zsh, 3 here, in
+    assignments too.  An empty subscript, or a bare `s[`, after a name that
+    failed (`unset 'h[1' 's['`) isn't told in zsh.
+  - Also worse than main, all contrived: `${(k)a[(n:1+:r)2,3]}` of an array
+    says `invalid subscript`, not the number's error; `emulate ksh; typeset
+    -A h; "${h[(ws:,:)0,]}"` tells an error for the bound left out, where an
+    empty association reads none; and `x=a(b=(` or `x=a(b=(  print -r -- E`
+    at the end of a file is a parse error here, accepted there (WordError
+    takes any `=(` for a process substitution, zsh only one that starts a
+    word); a range of an integer with an error in a bound isn't assigned
+    here (`integer s; s[(R)\[,1,(Ib:2:)x]=Q`).
+  - Arithmetic assigns to no (r), (R), (k) or (K) range (`(( s[(r)5,1] = 7
+    ))`): an error, nothing changed.  Main took the text a (k) one found for
+    an index, and so gave zsh's result now and then (22 of 32,000 generated
+    lines).
+  - A range read with a failed index before a bound zsh parses goes on, with
+    status 0 (`${s[(f)1+,(r)*b]}`), as assignments do now; here it is an
+    error, worse than main in `: ${s[(f)b~a,(rn:$n:)*b]:=W}`.  And
+    `(( s[(K)" ",(I)b,-0] += 2 ))`, a range of nothing before its second
+    comma, adds to the whole value, where zsh and main refuse it and change
+    nothing (`s=42; (( s[(R)z,0,1] = 7 ))` too).  The arithmetic branch in
+    math.cpp tests for an empty scalar only; it should ask for an empty
+    range, as assign_element does (range.empty).
+  - From round 3's review:
+    - A search nested in a plain index isn't read, as on main: `$a[a[(i)two]]`
+      and `a[a[(i)two]]=Q` are math errors here.  Under KSH_ARRAYS the failed
+      index is then 0, so `a=(one two three); unset 'a[a[(i)two]]'` empties
+      the first element, where zsh empties the second and main none.  The
+      subscript's math needs the flagged_element hook `$(( ))` has.
+    - A pattern that expands to text ending in a comma, in arithmetic:
+      `s='key=value=2'; p='a,'; $(( s[(w)1,(re)"$p"] ))` is 2 in zsh and on
+      main, `bad substitution` here.
+    - A math function in the subscript that unsets the parameter being
+      unset (`functions -M f 0; f() { unset a; (( 0 )) }; unset 'a[f()]'`)
+      reads it after it is freed (seen with ASAN; zsh crashes): builtin_unset
+      and assign_element should look it up again.
+    - `${(z)x}` takes quadratic time in the `}`s of one word in an open group
+      (80,000 in 94 ms, main 21): read_word's in_group looks for the `=` at
+      each.
+    - `unset "h[$k]"` copies the association each time, as on main: removing
+      60,000 keys one by one takes 6 s, in zsh 0.12.
+  - With an empty $IFS and several empty elements zsh joins their Nulargs,
+    and what works on that text sees them: `a=('' ''); "${(A)${a[@]}:-u}"`
+    is empty there, `u` here; `"${(A)${a[@]}:+z}"` is `z` there, empty here;
+    (Q), (P) and (As:,:) differ too.
+  - `local r=(#x)`: the `#x)` starts a comment in zsh, which reads the array on
+    to a later `)`; here it is a word.  A function with that and
+    `echo a (a;b) (a b)` after it is so no parse error in zsh nor on main
+    (which took any `(a;b)` for a word), but is one here.
+  - A plain range of a scalar with a second comma, assigned, is all of it in
+    zsh (`s[2,1,2]=Q` is `Q`); here the third index is dropped.  (One with
+    a search or a word is right.)
+  - A value's `)` that closes nothing is a bad pattern in zsh, matched as text
+    here: `p='1|b)'; [[ x = ${~p} ]]`, `p='b)'; ${x:#${~p}}`; so is a value's
+    unclosed `(` in [[ ]] and case (`[[ $s == ${~:-(a} ]]`).  Of p1.txt's
+    3,000 lines one is worse than main so: `setopt kshglob;
+    p=')[[:space:](][^[:nope:]a]1'; ${a:#${~p}}` was a bad pattern there for
+    its `(` in the bracket expression.
+  - A `)` in a bracket expression inside a group closes the group for zsh's
+    lexer, and what is left is a bad pattern: `${x/(b|a[)]c)/Q}`, `case b in
+    (a[)]|b)`; here it is a member, as on main (but `case a in (a(b[)])
+    print m;; esac` is a parse error here, no match on main, a bad pattern
+    in zsh).  One line of 2,500 is worse
+    than main (`${x/(*[[:space:])]|b)[]a][[:digit:](|]/Q}`, a bad pattern
+    there for its last bracket expression).
+  - An (i) or (I) index in a scalar with multibyte characters: zsh's
+    assignment takes the character count for bytes and can cut a character in
+    half (`s='é b ü'; s[(i)c]+=Q`); jfsh keeps characters, on purpose.  Main
+    gave zsh's text by chance for `s='aéb ü c'; eval 's[(in:2:)\ ,3]=x'`.
+  - `${#a[(R)x]}` of an empty array is 1 in zsh, 0 here; `set -A s;
+    "${s[0,2][@]:-u}"` empty there, `u` here.
+  - `${${a[@]}[(r)]+s}` and an association's search with a bad pattern
+    (which zsh tells once a key), and (Z:c:)'s comment in a group.
+  - `setopt shglob; s[(r)$p]=Q` is a parse error in zsh, as `case '' in ()`
+    is; jfsh takes both.  So `emulate sh; a[$#a,(r)$p]=(X Y)`, whose `$#a`
+    is `0a` there, tells the index's error and assigns, where zsh reads
+    nothing of it and main stopped at the error: one line of rv12's 3,000
+    is worse than main.
+  - `"${(@)"$a"}"` and `"${(A)"$a"}"` of an empty $a are no word in some of
+    zsh's contexts, one here.
+  - After an unclosed group's word, `echo zz(a|b & print s`, zsh's message
+    comes before the job's number; here after it.
 - Found in 20z, as on main:
   - From round 3's review:
     - zsh's exectry returns `lastval ? lastval : errflag`: after a

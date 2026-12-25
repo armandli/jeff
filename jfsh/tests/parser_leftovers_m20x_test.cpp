@@ -116,6 +116,7 @@ TEST(ParserLeftoversM20x, CmdStackSaysWhetherTheInputIsComplete) {
 // prompts, on stderr, with its output.
 str run_interactive(strv input) {
   TempDir dir;
+  test::InDir in{dir.path};
   Shell sh;
   sh.params.assign("T", test::sf::canonical(dir.path).string(), PM_SCALAR);
   str cmd = "cd $T; env -i PATH=/usr/bin:/bin PS1= HOME=$T " + str(JFSH_BINARY)

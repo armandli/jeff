@@ -47,6 +47,7 @@
 
 #include <jfsh/core/aliases.h>
 #include <jfsh/core/utf8.h>
+#include <jfsh/glob/pattern_syntax.h>
 #include <jfsh/lexer/input.h>
 
 namespace jfsh {
@@ -1610,24 +1611,46 @@ bool Parser::par_for() {
 // arm  := WC_CASE(BREAK|FALL|TESTNEXT, skip) words(patterns) body
 // `(a | b)` read whole as a case pattern and followed by the commands:
 // the alternatives inside, blanks around them dropped; null unless the
-// parentheses enclose the whole word.
+// parentheses enclose the whole word.  (zsh keeps it as one pattern: a `|`
+// in a `${…}`, a command substitution or a bracket expression is that's.)
 static opt<vec<str>> unparen_case_pattern(strv w) {
   vec<str> out;
   str cur;
-  int depth = 0;
+  int depth = 0, braces = 0;   // the `{` open from a `${` on
   for (s::size_t i = 1; i + 1 < w.size(); ++i) {
     char c = w[i];
+    if (s::size_t from = i; skip_cmdsubst(w, i)) {
+      cur += w.substr(from, i - from + 1);
+      continue;
+    }
     if (c == '\\' and i + 2 < w.size()) {
       cur += c;
       cur += w[++i];
       continue;
     }
-    if (c == '\'' or c == '"') {
+    if (c == '\'' or c == '"' or c == '`') {
       s::size_t e = i + 1;
-      while (e + 1 < w.size() and w[e] != c) e += (c == '"' and w[e] == '\\') ? 2 : 1;
+      while (e + 1 < w.size() and w[e] != c) e += (c != '\'' and w[e] == '\\') ? 2 : 1;
       cur += w.substr(i, e - i + 1);
       i = e;
       continue;
+    }
+    if (c == '{' and (braces > 0 or w[i - 1] == '$')) ++braces;
+    else if (c == '}' and braces > 0) --braces;
+    if (braces > 0) {
+      // (Blanks around its `|` go too, as zsh's par_case drops them.)
+      bool bar = c == '|' and depth == 0;
+      while (bar and (cur.back() == ' ' or cur.back() == '\t')) cur.pop_back();
+      cur += c;
+      while (bar and (w[i + 1] == ' ' or w[i + 1] == '\t')) ++i;
+      continue;
+    }
+    if (c == '[') {
+      if (s::size_t e = pattern::bracket_end(w.substr(0, w.size() - 1), i); e != strv::npos) {
+        cur += w.substr(i, e - i);
+        i = e - 1;
+        continue;
+      }
     }
     if (c == '(') ++depth;
     if (c == ')' and --depth < 0) return s::nullopt;

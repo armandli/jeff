@@ -38,6 +38,7 @@ str replace_all(str s, strv from, strv to) {
 // $PS1 and $PS2 empty, else as `jfsh -f -c`.
 str run_binary(strv script, bool interactive) {
   TempDir dir;
+  test::InDir in{dir.path};
   str t = test::sf::canonical(dir.path).string();
   Shell sh;
   sh.params.assign("T", t, PM_SCALAR);

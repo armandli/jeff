@@ -87,7 +87,7 @@ struct MathOptions {
   // Reads `name[(flags)…]`, a subscript with flags, through the expander
   // (words[(I)-x] in (( … ))), failing as the expander does; without it
   // such a subscript is arithmetic.
-  func<Result<str>(const str& name, const str& sub)> flagged_element;
+  func<Result<str>(const str& name, const str& sub, bool from_one)> flagged_element;
   // The shell whose $?, $$, $# and $ARGC/$argv `?`, `$`, `#` and those
   // names read; without one they are 0 (and the names unset).
   const ExecContext* shell = nullptr;

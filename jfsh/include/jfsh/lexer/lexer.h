@@ -371,8 +371,8 @@ protected:
   LexToken read_token();
   LexToken read_token_raw();
   // `prefix` is word text already read (a process substitution that
-  // more of the word follows).
-  LexToken read_word(int first_char, str prefix = {});
+  // more of the word follows); `parens` the groups open in it.
+  LexToken read_word(int first_char, str prefix = {}, int parens = 0);
   LexToken read_redir(int first_char);
   LexToken read_heredoc_delimiter();
   LexToken newline_token();
