@@ -157,11 +157,32 @@ struct LexInput : InputSource {
 
   int  next_char() override;
   void unget(int c) override;
-  int  line() const noexcept override { return mRaw.line(); }
+  // (Text pushed back is on the lines it was read from.)
+  int  line() const noexcept override { return mRaw.line() - mUnreadLines; }
   // The source's position less what was read ahead and pushed back but
   // not read again (alias text has no position of its own).
   s::size_t pos() const noexcept override;
-  InputSource& source() noexcept override { return mPushed.empty() ? mRaw.source() : *this; }
+  InputSource& source() noexcept override {
+    return mPushed.empty() and mTakes == 0 ? mRaw.source() : *this;
+  }
+
+  // While it lasts, what is read is kept as it was, less what is given
+  // back: a reader that looks ahead can put back the very characters.
+  struct Take {
+    explicit Take(LexInput& src) noexcept : mSrc{src}, mFrom{src.mTaken.size()} { ++src.mTakes; }
+    ~Take() {
+      if (--mSrc.mTakes == 0) mSrc.mTaken.clear();
+    }
+    Take(const Take&) = delete;
+    Take& operator=(const Take&) = delete;
+
+    strv text() const noexcept { return strv(mSrc.mTaken).substr(mFrom); }
+    void push_back() { mSrc.push_back_text(str(text())); }
+
+  private:
+    LexInput&   mSrc;
+    s::size_t   mFrom;
+  };
 
   // `blank_end`: once read past, the next word is an alias candidate.
   void push(str text, sptr<const vec<str>> names, bool alias = true, bool blank_end = false);
@@ -182,6 +203,9 @@ struct LexInput : InputSource {
 
 private:
   struct Pushed {
+    // Source text given back, not an alias's.
+    bool source() const noexcept { return not alias and not names; }
+
     str                  text;
     s::size_t            pos = 0;
     sptr<const vec<str>> names;
@@ -212,6 +236,9 @@ private:
 
   InputSource&  mRaw;
   vec<Pushed>   mPushed;
+  int           mTakes       = 0;   // the Takes there are
+  int           mUnreadLines = 0;   // newlines in the source text given back
+  str           mTaken;             // see Take
   RawHistory    mFromRaw;
   bool          mBlankDone = false;
   bool          mInAlias   = false;

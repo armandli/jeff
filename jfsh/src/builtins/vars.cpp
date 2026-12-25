@@ -249,19 +249,15 @@ static int typeset_one_param(strv cmd, strv arg, const TypesetAttrs& attrs,
   }
   if (element and name.back() == ']') {
     str base = name.substr(0, lb);
-    // Unbalanced parentheses make no subscript (zsh's parse_subscript).
-    int parens = 0;
-    for (s::size_t i = lb + 1; i + 1 < name.size() and parens >= 0; ++i) {
-      if (name[i] == '\\') ++i;
-      else if (name[i] == '(') ++parens;
-      else if (name[i] == ')') --parens;
-    }
     auto not_ident = [&] {
       zwarnf("not an identifier: %s", name.c_str());
       ctx.aborting = ctx.abort_line = true;
       return 1;
     };
-    if (parens != 0) return not_ident();
+    // Nor is one whose subscript ends before the last `]`, or doesn't
+    // (zsh's parse_subscript); an empty one is refused below.
+    if (lb + 2 < name.size() and math_text_end(name, lb + 1, ']') != name.size() - 1)
+      return not_ident();
     // An array value, `name[sub]=(…)`, is a slice's (zsh's assignaparam).
     const Assignment* array = ctx.typeset_array ? ctx.typeset_array->value : nullptr;
     // A scalar value for an array or association type is refused, as an
@@ -278,19 +274,16 @@ static int typeset_one_param(strv cmd, strv arg, const TypesetAttrs& attrs,
     if (array) {
       a = *array;
     } else {
-      a.name = s::move(base);
       // The subscript is expanded again, as zsh's getarg does (`typeset
       // 'h[$k]'=v` is $k's key); flags stay as written.
-      strv sub = strv(name).substr(lb + 1, name.size() - lb - 2);
-      s::size_t flags_len = note_written_subscript(a, sub);
-      auto key = Expander(*ctx.executor, ctx).subscript(sub.substr(flags_len));
-      if (not key) {
-        zwarn(key.error());
+      a.name = name;
+      Expander ex(*ctx.executor, ctx);
+      if (auto r = expand_subscript(ex, a); not r) {
+        zwarn(r.error());
         ctx.aborting = ctx.abort_line = true;
         return 1;
       }
-      a.subscript = str(sub.substr(0, flags_len)) + s::move(*key);
-      a.value     = s::move(value);
+      a.value = s::move(value);
     }
     auto target = ctx.params.lookup(a.name);
     bool readonly = target and target->get().is_readonly();
@@ -1776,9 +1769,20 @@ int builtin_unset(vec<str>& args, ExecContext& ctx) {
         }
       continue;
     }
+    // (Of several such errors zsh tells the first.)
+    auto bad_name = [&] {
+      if (not abort.fatal) zwarnnamf("unset", "%s: invalid parameter name", name.c_str());
+      rc = 1;
+      abort.fatal = true;
+    };
     // name[subscript]: one element of an array or associative array.
-    if (auto lb = name.find('['); lb != str::npos and lb > 0 and name.back() == ']') {
+    if (auto lb = name.find('['); lb != str::npos and name.back() == ']') {
       str base = name.substr(0, lb);
+      if (not is_identifier(base, ctx.opts.wide_idents())
+          and (base.empty() or base.find_first_not_of("0123456789") != str::npos)) {
+        bad_name();
+        continue;
+      }
       str key  = name.substr(lb + 1, name.size() - lb - 2);
       auto raw = ctx.params.lookup_raw(base);
       // A special hash with per-key handlers ($mapfile, a ztie'd db)
@@ -1810,9 +1814,7 @@ int builtin_unset(vec<str>& args, ExecContext& ctx) {
       // unsets it in the association's own table.  An array's or a scalar's
       // assignment fails, and zsh takes the error back: the line goes on.)
       if (prm.is_hash()) {
-        auto h = prm.hash();
-        h.erase(key);
-        prm.set(s::move(h));
+        if (auto* h = prm.hash_ptr()) h->erase(key);
       } else if (prm.is_array() or prm.is_scalar()) {
         // zsh's parse_subscript: the `]` that ends it needn't be the last.
         auto end = math_text_end(name, lb + 1, ']');
@@ -1839,8 +1841,11 @@ int builtin_unset(vec<str>& args, ExecContext& ctx) {
         abort.fatal = false;
         if (not r) {
           // (A read-only one says so rather than that the range is empty.)
-          if (prm.is_readonly() and r.error().message.ends_with("invalid subscript range"))
-            zwarnf("read-only variable: %s", prm.name.c_str());
+          // (Looked up again: a math function in the subscript may have unset it.)
+          p = ctx.params.lookup(base);
+          if (p and p->get().is_readonly()
+              and r.error().message.ends_with("invalid subscript range"))
+            zwarnf("read-only variable: %s", p->get().name.c_str());
           else
             zwarn(r.error());
         }
@@ -1852,9 +1857,7 @@ int builtin_unset(vec<str>& args, ExecContext& ctx) {
       continue;
     }
     if (not is_identifier(name, ctx.opts.wide_idents()) and name != "0") {
-      zwarnnamf("unset", "%s: invalid parameter name", name.c_str());
-      rc = 1;
-      abort.fatal = true;
+      bad_name();
       continue;
     }
     // A named reference to a positional parameter takes it out of $@ (not

@@ -2879,22 +2879,6 @@ struct Scan {
     }
     MathOptions mo = math_options(ctx());
     mo.output = out;
-    // (Arithmetic takes a typeset -L, -R or -Z value as it is held, not
-    // padded: `$((s[(R)?]))` is 2 of a -Z5 42.)
-    mo.flagged_element = [this](const str& name, const str& sub, bool from_one) -> Result<str> {
-      s::uint32_t padded = 0;
-      auto p = ctx().params.lookup(name);
-      if (p) {
-        padded = p->get().flags & PM_PADDED;
-        p->get().flags &= ~padded;
-      }
-      bool outer = s::exchange(ex.index_from_one(), from_one);
-      auto text = expand_scalar("${" + name + "[" + sub + "]}", Mode::Scalar);
-      ex.index_from_one() = outer;
-      if (padded)
-        if (auto q = ctx().params.lookup(name)) q->get().flags |= padded;
-      return text;
-    };
     return math_eval(expr, ctx().params, mo, &ctx().modules.math_funcs());
   }
 
@@ -2921,13 +2905,6 @@ struct Scan {
     if (text->empty()) return failed(subst_error("bad math expression: empty string"));
     if (s::all_of(text->begin(), text->end(), [](char c) { return c == ' ' or c == '\t'; }))
       return failed(subst_error("bad math expression: operand expected at end of string"));
-    int depth = 0;
-    for (s::size_t k = 0; k < text->size(); ++k) {
-      char c = (*text)[k];
-      if (c == '(' or c == '[') ++depth;
-      else if (c == ')' or c == ']') --depth;
-      else if (c == ',' and depth == 0) { text->resize(k); break; }
-    }
     MathOptions mo = math_options(ctx());
     mo.arg = true;
     auto v = math_eval(*text, ctx().params, mo, &ctx().modules.math_funcs());
@@ -4139,14 +4116,7 @@ struct Scan {
     strv sub = t.substr(i + 1, e - i - 1);
     if (sub.empty() or sub == "@" or sub == "*" or sub[0] == '(' or not parens_pair(sub))
       return s::nullopt;
-    if (not hash) {
-      int depth = 0;
-      for (char c : sub) {
-        if (c == '(' or c == '[') ++depth;
-        else if (c == ')' or c == ']') --depth;
-        else if (c == ',' and depth == 0) return s::nullopt;
-      }
-    }
+    if (not hash and subscript_comma_at(sub) != strv::npos) return s::nullopt;
     Value v;
     if (hash) {
       auto key = subscript_key(sub);
@@ -4226,12 +4196,21 @@ struct Scan {
     bool     bad_sep = false;
   };
 
-  // (n:…:)'s or (b:…:)'s number.  (Their errors are held as an index's:
-  // zsh's getarg goes on, 0.)
-  Result<s::int64_t> flag_number(const str& e) {
-    if (zero_math and ex.held_index_error()) return 0;
-    auto n = arith(e);
-    if (n or not zero_math) return n;
+  // (n:…:)'s or (b:…:)'s number: its text as written, a `$` in it $$ (zsh's
+  // getarg evaluates it unexpanded).  An error is told and the number 0 when
+  // `expr`, the bound after it, is one zsh parses (parsed_bound), which
+  // forgets the error; `told` then, and the next number is 0 unread.  (Else
+  // it is held as an index's: zsh's getarg goes on, 0.)
+  Result<s::int64_t> flag_number(const str& e, strv expr, bool& told) {
+    if (told or (zero_math and ex.held_index_error())) return 0;
+    auto n = math(e, nullptr, false);
+    if (n) return n->as_int();
+    if (parsed_bound(expr)) {
+      zwarn(n.error());
+      told = true;
+      return 0;
+    }
+    if (not zero_math) return s::unexpected(n.error());
     ex.held_index_error() = s::make_unique<ShellError>(s::move(n.error()));
     return 0;
   }
@@ -4253,13 +4232,14 @@ struct Scan {
     }
     b.search.kind  = f->kind;
     b.search.exact = f->exact;
+    bool told = false;
     if (not f->nth.empty()) {
-      auto n = flag_number(f->nth);
+      auto n = flag_number(f->nth, expr, told);
       if (not n) return s::unexpected(n.error());
       b.search.nth = *n;
     }
     if (not f->begin.empty()) {
-      auto n = flag_number(f->begin);
+      auto n = flag_number(f->begin, expr, told);
       if (not n) return s::unexpected(n.error());
       b.search.begin = *n;
     }
@@ -4313,9 +4293,6 @@ struct Scan {
     }
     if (not v.set) return {};
     vec<str> marked;
-    opt<OptionState> from_one;
-    if (ex.index_from_one() and opts().get(OPT_KSH_ARRAYS))
-      from_one.emplace(opts()).unset(OPT_KSH_ARRAYS);
     bool nul = not v.array and v.has_nul();   // (a Nularg is a character)
     // typeset -u, -l, -L, -R and -Z change what a parameter's value reads
     // as, not what a search goes through (zsh's getarg).
@@ -4326,7 +4303,7 @@ struct Scan {
         if (auto* held = s::get_if<str>(&p->get().value)) text = *held;
     auto range = subscript_range(v.array ? &with_nuls(v, marked) : nullptr,
                                  nul ? strv(&NUL_WORD, 1) : text, *lo,
-                                 hi ? &*hi : nullptr, from_one ? *from_one : opts(),
+                                 hi ? &*hi : nullptr, opts(),
                                  opts().extended_glob() or eglob,
                                  ifs());
     if (range.index) {
@@ -4361,11 +4338,8 @@ struct Scan {
       if (b >= 1 or e <= b) v.take_text(0, 0);
       return {};
     }
-    if (b < 0) b = s::max<s::int64_t>(b + n, 0);
-    if (e < 0) e = scalar_range_end(v.scalar, e, opts().multibyte());
-    b = s::min(b, n);
-    e = s::clamp(e, b, n);
-    v.take_text(static_cast<s::size_t>(b), static_cast<s::size_t>(e));
+    auto [from, to] = scalar_range_span(v.scalar, range, opts().multibyte());
+    v.take_text(from, to);
     return {};
   }
 
@@ -4595,21 +4569,22 @@ struct Scan {
     // A parameter that isn't set finds nothing, not even an index (zsh's
     // getvalue gives no value to search).
     if (not v.set) return {};
+    auto hash = name.empty() ? s::nullopt : ctx().params.lookup(name);
+    bool is_hash = hash and hash->get().is_hash();
+    if (not is_hash and not v.array) return bound_subscript(v, expr, &f, name);
     s::int64_t nth = 1;
+    bool told = false;
     if (not f.nth.empty()) {
-      auto n = flag_number(f.nth);
+      auto n = flag_number(f.nth, expr, told);
       if (not n) return s::unexpected(n.error());
       nth = *n;
     }
     opt<s::int64_t> begin;
     if (not f.begin.empty()) {
-      auto b = flag_number(f.begin);
+      auto b = flag_number(f.begin, expr, told);
       if (not b) return s::unexpected(b.error());
       begin = *b;
     }
-    auto hash = name.empty() ? s::nullopt : ctx().params.lookup(name);
-    bool is_hash = hash and hash->get().is_hash();
-    if (not is_hash and not v.array) return bound_subscript(v, expr, &f, name);
     bool keys_match = is_hash and (kind == 'k' or kind == 'K');
     auto sp = subscript_pattern(expr, keys_match);
     if (not sp) return s::unexpected(sp.error());
@@ -4622,6 +4597,13 @@ struct Scan {
 
     // Associations.
     if (is_hash) {
+      // (Looked up again: a math function above may have unset it, or made
+      // it another type.)
+      hash = ctx().params.lookup(name);
+      if (not hash or not hash->get().is_hash()) {
+        v.make_scalar("");
+        return {};
+      }
       const auto& h = hash->get().hash_ref();
       vec<const str*> keys;
       for (auto& [key, _] : h) keys.push_back(&key);
@@ -4660,7 +4642,7 @@ struct Scan {
     }
 
     // An array's elements.
-    bool ksh = opts().get(OPT_KSH_ARRAYS) and not ex.index_from_one();
+    bool ksh = opts().get(OPT_KSH_ARRAYS);
     s::int64_t n = static_cast<s::int64_t>(v.arr.size());
     // (k) without (v): (r) and (R) give the index, as (i) and (I) do
     // (zsh's getarg with SCANPM_WANTKEYS).
@@ -7420,7 +7402,8 @@ struct Scan {
       // Under (P) a (k) or (v) is the named parameter's (zsh fetches it
       // with them), not the subscript's: `${(Pv)h[(i)g*]}` is $git.
       bool own = not nested and not fl.indirect;
-      auto r = apply_subscript(v, sub, nested or i != subscripts ? "" : name, all,
+      // ((t)'s text is no parameter: `${(t)h[1]}` is its first character.)
+      auto r = apply_subscript(v, sub, nested or fl.type or i != subscripts ? "" : name, all,
                                fl.keys and own, fl.values and own);
       if (r and take_math_error()) fetch_told = true;
       if (not r) {
@@ -10378,6 +10361,16 @@ SubscriptRange subscript_range(const vec<str>* arr, strv scalar, const Subscript
   return range;
 }
 
+s::pair<s::size_t, s::size_t> scalar_range_span(strv scalar, SubscriptRange range, bool mb) {
+  auto n = static_cast<s::int64_t>(scalar.size());
+  s::int64_t b = range.start, e = range.end;
+  if (b < 0) b = s::max<s::int64_t>(b + n, 0);
+  if (e < 0) e = scalar_range_end(scalar, e, mb);
+  b = s::min(b, n);
+  e = s::clamp(e, b, n);
+  return {static_cast<s::size_t>(b), static_cast<s::size_t>(e)};
+}
+
 str assign_scalar_range(strv scalar, SubscriptRange range, strv value, bool append,
                         const OptionState& opts) {
   // (An index counts characters.)
@@ -11567,9 +11560,9 @@ Result<s::int64_t> Expander::arith(strv expr) {
   return scan.arith(expr);
 }
 
-Result<MathNum> Expander::math(strv expr) {
+Result<MathNum> Expander::math(strv expr, char end) {
   Scan scan{*this, Mode::Heredoc};
-  return scan.math(expr);
+  return scan.math(expr, nullptr, true, end);
 }
 
 Result<MathNum> Expander::eval_math(strv text) {

@@ -147,9 +147,6 @@ struct Expander {
   // An index's arithmetic error held while the subscript before an
   // assignment is read (the scanner's zero_math), to be told after it.
   uptr<ShellError>& held_index_error() noexcept { return mHeldIndexError; }
-  // An (i) or (I) search counts from 1 under KSH_ARRAYS too: an index
-  // arithmetic assigns to, 0 being a search that failed.
-  bool& index_from_one() noexcept { return mIndexFromOne; }
 
   // A pattern for `case`, `[[ = ]]` and ${x#pat}: expansions done, and
   // characters that were quoted come back backslash-escaped.  For the
@@ -162,7 +159,8 @@ struct Expander {
   // An arithmetic expression, as in `$((…))`: substitutions are expanded
   // first, then the text is evaluated.  Used by `(( ))`, `for ((;;))`,
   // `[[ -eq ]]`, and as an integer by `repeat` and subscripts.
-  Result<MathNum>    math(strv expr);
+  // (`end`: the character that ends it, before which a backslash goes.)
+  Result<MathNum>    math(strv expr, char end = 0);
   // Text that is already expanded (an operand of `[[ -eq ]]`), evaluated
   // as math() does, flagged subscripts (`a[(i)x]`) included.
   Result<MathNum>    eval_math(strv text);
@@ -228,7 +226,6 @@ private:
   bool         mRmStar = false;   // see rm_star
   opt<bool>    mTypesetWords;   // see typeset_words
   opt<int>     mCshList;   // see csh_list_begin
-  bool         mIndexFromOne = false;   // see index_from_one
   opt<vec<str>> mGlobAssign;   // see glob_assign
   opt<vec<str>> mAssignWords;  // see assign_words
   uptr<ShellError> mHeldIndexError;   // see held_index_error (rare: not inline)
@@ -375,10 +372,30 @@ struct SubscriptRange {
 SubscriptRange subscript_range(const vec<str>* arr, strv scalar, const SubscriptBound& lo,
                                const SubscriptBound* hi, const OptionState& opts, bool extended,
                                strv ifs);
+// The bytes of `scalar` the range holds, from and to.
+s::pair<s::size_t, s::size_t> scalar_range_span(strv scalar, SubscriptRange range, bool mb);
 // `scalar` with `value` put in place of the range, or with `append` after it
 // (zsh's assignsparam and assignstrvalue).
 str assign_scalar_range(strv scalar, SubscriptRange range, strv value, bool append,
                         const OptionState& opts);
+
+// What `name[sub]` names in arithmetic, its subscript expanded and read once
+// (zsh's getvalue): for one that has flags, or characters to expand; the
+// others math.cpp reads itself.  An error it has is told once the
+// arithmetic ends; the range is then where zsh still assigns.
+struct SubscriptElement {
+  enum class Kind : s::uint8_t {
+    Range,   // `range` of an array, a scalar or a number
+    Key,     // an association's key, `text`
+    Found,   // what a search of an association found, `text`: assigned nowhere
+  };
+  str             text;
+  SubscriptRange  range;
+  opt<ShellError> error;
+  Kind            kind = Kind::Range;
+};
+// `write`: only to assign to it, so an association isn't searched.
+SubscriptElement subscript_element(ExecContext& ctx, strv name, strv sub, bool write);
 
 // A search's pattern text as zsh's getarg and patcompile have it.
 struct SearchPattern {

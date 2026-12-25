@@ -235,8 +235,12 @@ static int array_slice_set(Executor& exec, ExecContext& ctx, strv name, strv sub
     if (not b) return 2;
     end = *b;
     if (comma != strv::npos) {
-      auto e = subscript_bound(ex, ctx, sub.substr(comma + 1));
+      // (After another comma zsh's getindex takes no subscript.)
+      strv hi = sub.substr(comma + 1);
+      s::size_t more = subscript_comma(hi);
+      auto e = subscript_bound(ex, ctx, hi.substr(0, more));
       if (not e) return 2;
+      if (more != strv::npos) return 1;
       end = *e;
     }
     // KSH_ARRAYS counts from 0 (zsh's getarg adds one).
