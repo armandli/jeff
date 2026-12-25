@@ -56,6 +56,7 @@ static s::pair<int, str> split_redir_token(const str& text);
 
 Result<ProgRef> Parser::parse() {
   auto prog = s::make_shared<CompiledProgram>();
+  prog->sh_glob = mLex.option(OPT_SHGLOB);
   mProg  = prog.get();
   mError = {};
   mIncomplete = false;
@@ -160,6 +161,7 @@ s::size_t cmdsubst_close(strv text) {
 
 Result<ProgRef> Parser::parse_line() {
   auto prog = s::make_shared<CompiledProgram>();
+  prog->sh_glob = mLex.option(OPT_SHGLOB);
   mProg  = prog.get();
   mError = {};
   mIncomplete = false;

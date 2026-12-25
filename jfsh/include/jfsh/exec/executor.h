@@ -218,6 +218,7 @@ struct ExecContext {
   vec<bool> hsubr_active{};
   int  break_level = 0;     // loops still to leave after `break N`/`continue N`
   bool continuing  = false; // … and the last of them goes on (`continue`)
+  bool prog_sh_glob = false;  // the running program's sh_glob
   int  loop_depth  = 0;     // loops being run, functions included
   int  func_depth  = 0;     // function calls being run (FUNCNEST)
   int  fork_func_depth = 0; // … when this subshell was forked (zsh's forklevel)

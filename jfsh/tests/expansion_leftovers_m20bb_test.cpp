@@ -854,13 +854,48 @@ TEST(ExpansionLeftoversM20bb, QuotingEscapesWhereZshDoesNot) {
          "    v=${(q)${x}}; eval \"print -r -- $v\"; v=${(q)${x:q}}; eval \"print -r -- $v\"\n"
          "    v=${(q)${u:-$~x}}; eval \"print -r -- $v\"; v=${(q)${u:-$x}}; eval \"print -r -- $v\"\n"
          "    v=${(q)${:-${^x}}}; eval \"print -r -- $v\"\n"
-         "    [[ $o = 'emulate zsh' ]] && continue; v=${(qe)${:-${^x}}}; eval \"print -r -- $v\"\n"
-         "    v=${(e)${:-${^x}}:q}; eval \"print -r -- $v\"\n"
          "  done\n"
          "done >/dev/null 2>&1; emulate zsh; x='\\|touch M'\n"
          "{ v=${(qe)${:-${~x}}}; eval \"print -r -- $v\"; v=${(e)${:-${~x}}:q}; eval \"print -r -- $v\"; } >/dev/null 2>&1\n"
          "print -rl -- *)",
          "a1\na2\nab\n");
+}
+
+// An (e) after the quoting takes the escapes, as zsh's: the eval writes M.
+TEST(ExpansionLeftoversM20bb, EvalAfterQuotingAsZshs) {
+  Files f;
+  Shell sh;
+  expect(sh,
+         "(cd " + f.t.path.string() + "\n"
+         "for o in 'emulate zsh; setopt globsubst' 'emulate sh' 'emulate ksh'; do\n"
+         "  eval $o\n"
+         "  for x in '\\|touch M' '\\\\|touch M' '>M' '\\>M' '\\$>M' '\\(touch M\\)' '$\\|touch M' '|touch M'; do\n"
+         "    v=${(qe)${:-${^x}}}; eval \"print -r -- $v\"; [[ -e M ]] && printf 1; rm -f M\n"
+         "    v=${(e)${:-${^x}}:q}; eval \"print -r -- $v\"; [[ -e M ]] && printf 2; rm -f M\n"
+         "    printf ,\n"
+         "  done; echo\n"
+         "done 2>/dev/null)",
+         ",\\|touch M\n"
+         "\\|touch M\n"
+         ",12,12,12,,,,\n"
+         "\\|touch M\n"
+         "\\|touch M\n"
+         ",2,12,12,12,\\(touch M\\)\n"
+         "\\(touch M\\)\n"
+         ",$\\|touch M\n"
+         "$\\|touch M\n"
+         ",|touch M\n"
+         "|touch M\n"
+         ",\n"
+         "\\|touch M\n"
+         "\\|touch M\n"
+         ",2,12,12,12,\\(touch M\\)\n"
+         "\\(touch M\\)\n"
+         ",$\\|touch M\n"
+         "$\\|touch M\n"
+         ",|touch M\n"
+         "|touch M\n"
+         ",\n");
 }
 
 // A (~j) separator is a value's text under SH_GLOB, and an operand's in

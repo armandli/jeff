@@ -184,6 +184,9 @@ struct CompiledPattern {
   // match exists where a longest one does and ends no later than it (the
   // VM decides): without groups, the shortest search then answers alone.
   bool ordered_ends() const noexcept;
+  // With ordered_ends(), where the prefixes of `text` that match end, in
+  // order, found in one run ((#e) is only at the end of `text`).
+  vec<s::size_t> prefix_ends(strv text) const;
   // (#b) groups, and (#m), which set $match … and $MATCH … after a match.
   bool backrefs() const noexcept;
   // Whether (#aN) allows errors somewhere: only the backtracker runs it.

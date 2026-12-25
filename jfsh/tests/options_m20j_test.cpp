@@ -432,6 +432,39 @@ TEST(OptionsM20j, RmStarAsks) {
   EXPECT_FALSE(sf::exists(dir.path / "sub/x"));
 }
 
+// A no ends the whole line, as an interrupt does: neither the rest of a
+// list, a loop, a condition nor a function's body runs, though a glob that
+// matches nothing after a yes fails just `rm`.
+TEST(OptionsM20j, RmStarRefusedEndsTheLine) {
+  TempDir dir;
+  sf::create_directory(dir.path / "sub");
+  for (const char* name : {"a", "b"})
+    dir.file(name, "", sf::perms::owner_read | sf::perms::owner_write);
+  Pty sh("/nonexistent/jfsh-test-zdotdir", "+Z");
+  ASSERT_TRUE(sh.expect("% ")) << sh.out;
+  sh.line("cd " + dir.path.string());
+  ASSERT_TRUE(sh.expect("% ")) << sh.out;
+  for (const char* cmd : {"rm *; print R''AN", "rm * || print R''AN", "rm * && print R''AN",
+                          "if rm *; then print R''AN; else print R''AN; fi; print R''AN",
+                          "for i in 1 2; do rm *; print R''AN; done",
+                          "f() { rm *; print R''AN; }; f; print R''AN", "! rm *; print R''AN"}) {
+    sh.line(cmd);
+    ASSERT_TRUE(sh.expect(" [yn]? \a")) << cmd << sh.out;
+    sh.send("n");
+    ASSERT_TRUE(sh.expect("% ")) << cmd << sh.out;
+    sh.line("print rc=$?.");
+    ASSERT_TRUE(sh.expect("rc=1.")) << cmd << sh.out;
+    ASSERT_TRUE(sh.expect("% ")) << cmd << sh.out;
+    EXPECT_EQ(sh.out.find("RAN"), str::npos) << cmd << sh.out;
+  }
+  EXPECT_TRUE(sf::exists(dir.path / "a"));
+  sh.line("rm sub/*; print R''AN $?");
+  ASSERT_TRUE(sh.expect(" [yn]? \a")) << sh.out;
+  sh.send("y");
+  ASSERT_TRUE(sh.expect("no matches found: sub/*")) << sh.out;
+  EXPECT_TRUE(sh.expect("RAN 1")) << sh.out;
+}
+
 // ^C during RM_STAR_WAIT's wait makes the answer a no, whatever it is,
 // the status 1 (zsh's errflag once the queued SIGINT runs).  (On its own:
 // it may sit through the wait.)

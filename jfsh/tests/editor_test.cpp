@@ -1801,6 +1801,16 @@ TEST(EditorM16c, ExpandWord) {
   }
 }
 
+// Under SH_GLOB the groups of a word's default are text, as where the
+// program is parsed with it.
+TEST(EditorM16c, ExpandWordOfADefaultUnderShGlob) {
+  WordRig t;
+  t.dir.file("ab", "", s::filesystem::perms::owner_read);
+  t.dir.file("a1", "", s::filesystem::perms::owner_read);
+  t.sh.run("emulate ksh");
+  EXPECT_EQ(t.line("echo ${s:-@(ab|a1)}\x18*\r"), "echo @\\(ab\\|a1\\)");
+}
+
 // list-expand (^Xg): the expansion listed below the line, which stays.
 TEST(EditorM16c, ListExpand) {
   WordRig t;

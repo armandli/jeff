@@ -50,9 +50,9 @@
 #include <jfsh/core/options.h>
 #include <jfsh/core/stack.h>
 #include <jfsh/core/utf8.h>
+#include <jfsh/glob/pattern_syntax.h>
 
 #include <glob/pattern_internal.h>
-#include <glob/pattern_syntax.h>
 
 namespace jfsh::pattern {
 
@@ -483,13 +483,11 @@ struct PatternParser {
   }
 
   // A branch: pieces up to a `|`, a `)` closing the group (`in_group`), a
-  // `~` exclusion or the end.  `lead_tilde`: a `~` first is an exclusion
-  // too, not text.
-  Branch parse_seq(bool in_group, PatFlags fl, bool lead_tilde = false) {
+  // `~` exclusion or the end.
+  Branch parse_seq(bool in_group, PatFlags fl) {
     const PatFlags entry = fl;
     Seq seq;
     bool can_count = false;   // the last thing read is a piece (#c) may repeat
-    bool any = false;         // a piece or globbing flags were read
     bool in_run = false;      // the last thing read is a literal of a string
     bool pure = true;         // see Branch::pure
     bool pure_last = false;   // the last piece read is a plain string
@@ -502,11 +500,10 @@ struct PatternParser {
       if (c == '|' or (in_group and c == ')')) break;
       // `~` excludes what follows; with nothing after it (`*~`, `(*~|x)`)
       // it is a plain `~`.
-      // In a group it may start an alternative: (~a) is nothing but `a`.
-      if (ext and c == '~' and (any or in_group or lead_tilde) and i + 1 < p.size()
+      // It may start an alternative: (~a) and ~a are nothing but `a`.
+      if (ext and c == '~' and i + 1 < p.size()
           and p[i + 1] != '|' and p[i + 1] != ')' and p[i + 1] != '~')
         break;
-      any = true;
       // Under KSH_GLOB `@(#…)` is globbing flags too.
       bool at_flags = ext and ksh_glob and c == '@' and i + 2 < p.size() and p[i + 1] == '('
                   and p[i + 2] == '#';
@@ -548,7 +545,7 @@ struct PatternParser {
         // with it: zsh's P_END is reached before the test.
         PatFlags rest_fl = in_group ? entry : fl;
         rest_fl.approx = 0;
-        auto rest = parse_seq(in_group, rest_fl, true);
+        auto rest = parse_seq(in_group, rest_fl);
         n.alts.push_back(s::move(rest.seq));
         n.alt_excludes.emplace_back();
         n.alt_end_reset.push_back(-1);
@@ -580,6 +577,9 @@ struct PatternParser {
         ++i;
         if (parse_group(n, fl)) ksh = c;
         else --i;
+        // One never closed is a bad pattern (zsh's patcompswitch), but under
+        // SH_GLOB its `(` is text and the character before it as anywhere.
+        if (not ksh and not sh_glob) bad = true;
         if (failed()) break;
       }
       if (ksh) {
@@ -588,9 +588,9 @@ struct PatternParser {
       } else if (c == '*') {
         n.kind = Kind::Star;
         // `**(x)` is a star before a KSH_GLOB `*(x)`.
+        do ++i;
         while (i < p.size() and p[i] == '*'
-               and not (ksh_glob and i + 1 < p.size() and p[i + 1] == '('))
-          ++i;
+               and not (ksh_glob and i + 1 < p.size() and p[i + 1] == '('));
       } else if (c == '?') {
         n.kind = Kind::Any;
         ++i;
@@ -1008,6 +1008,7 @@ using pattern::route;
 using pattern::tail_literal;
 using pattern::Verdict;
 using pattern::vm_filters;
+using pattern::vm_ends;
 using pattern::vm_find_start;
 using pattern::vm_matches;
 using pattern::vm_prefix;
@@ -1314,6 +1315,10 @@ bool CompiledPattern::ordered_ends() const noexcept {
   const Impl& impl = *mImpl;
   if (impl.bad or impl.approx) return false;
   return mEngine == PatternEngine::Vm or (mEngine == PatternEngine::Auto and not backtracked(impl));
+}
+
+vec<s::size_t> CompiledPattern::prefix_ends(strv text) const {
+  return vm_ends(*mImpl, text, 0, PrefixSearch{});
 }
 
 s::size_t CompiledPattern::find_start(strv text, s::size_t from, s::size_t until, bool whole,

@@ -372,6 +372,10 @@ struct CompiledProgram {
   // The body is the `{ … } redirs` of `f() { … } redirs` (WC_FUNCDEF_REDIRS).
   bool             redir_body = false;
   bool             keeps_patterns = false;   // see `patterns`
+  // SH_GLOB was on when the text was parsed: a `(`, `)` or `|` its words
+  // write in a `${…}` is text, whatever the option is when they are
+  // expanded (zsh's lexer makes no token of it).
+  bool             sh_glob = false;
   // Loaded from its file for the call about to run it: that call runs it
   // in zsh's "loadautofunc" context ($ZSH_EVAL_CONTEXT).
   bool             fresh_autoload = false;

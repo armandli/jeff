@@ -1,7 +1,7 @@
 #ifndef JFSH_GLOB_PATTERN_SYNTAX_H
 #define JFSH_GLOB_PATTERN_SYNTAX_H
-// What filename generation needs of the pattern parser (pattern.cpp),
-// apart from the matchers' internals.
+// What filename generation and subscript searches need of the pattern
+// parser (pattern.cpp), apart from the matchers' internals.
 
 #include <cstddef>
 
