@@ -69,6 +69,7 @@ add_executable(jfsh_tests
   expansion_regressions_m20cc_test.cpp
   words_patterns_m20dd_test.cpp
   math_subscripts_m20ee_test.cpp
+  words_leaving_m20ff_test.cpp
   exit_paths_m20z_test.cpp
   signals_test.cpp
   startup_test.cpp

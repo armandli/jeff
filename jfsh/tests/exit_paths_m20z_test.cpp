@@ -117,8 +117,10 @@ TEST(ExitPathsM20z, FunctionExitTrapRunsAsTheShellLeaves) {
        "tfexit 1\n", "f: u: msg\n", 1},
       {"zshexit() { print zx $? }; f() { trap 'print fexit; exit 7' EXIT; : ${u?msg}; }; f",
        "fexit\nzx 1\n", "f: u: msg\n", 7},
+      // (jfsh's own: zsh's retflag, left set by the `return`, keeps the
+      // first zshexit hook from running; here every hook runs.)
       {"zshexit() { print zx }; f() { trap 'print fexit; return 5' EXIT; : ${u?msg}; }; f",
-       "fexit\n", "f: u: msg\n", 1},
+       "fexit\nzx\n", "f: u: msg\n", 1},
       {"zshexit() { print zx }; f() { trap 'print fx; : ${u?again}; print no' EXIT;"
        " : ${u?msg}; }; f",
        "fx\n", "f: u: msg\nf: u: again\n", 1},

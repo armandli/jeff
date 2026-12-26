@@ -89,18 +89,27 @@ struct Expander {
   // (Gives what the list's globs found so far, 1 for one with no match and
   // 2 for one with some; the new list starts from `found`.)
   int csh_list_begin(int found = 0) noexcept { return s::exchange(mCshList, found).value_or(0); }
-  // The words to come are `rm`'s in an interactive shell without
-  // RM_STAR_SILENT: the glob words are kept unglobbed for rm_star_ask.
-  void rm_star(bool on) noexcept { mRmStar = on; }
-  // Once all the words in `out` are expanded: with `ask` (the command is
-  // `rm`) asks about each unquoted `*`, or one after a last `/`
-  // (Executor::check_rm_all, zsh's execcmd_exec, before globbing), then
-  // globs the words kept into their places.
-  // A no is an error with no message.
-  Result<void> rm_star_ask(vec<str>& out, bool ask);
+  // The glob words to come are a command's, kept unglobbed until all its
+  // words are expanded (glob_held), as zsh's execcmd_exec globs them once
+  // it has forked for an external command.
+  void hold_globs(bool on) noexcept { mHoldGlobs = on; }
+  // Where in the output the first word kept goes, npos with none left.
+  s::size_t held_at() const noexcept {
+    return mHeldDone < mHeld.size() ? mHeld[mHeldDone].at : str::npos;
+  }
+  // Whether globbing a word kept may run code: its qualifiers have an `e`,
+  // a `+` or a `[` (e:…:, +func, oe:…:, [n,m]).
+  bool held_runs_code() const noexcept;
+  // Globs the words kept into their places in `out`, or the first alone
+  // (`one`); with `literal` they stay as they are (after `noglob`).
+  Result<void> glob_held(vec<str>& out, bool one = false, bool literal = false);
+  // `rm`'s words in an interactive shell without RM_STAR_SILENT: asks about
+  // each kept `*`, or one after a last `/` (Executor::check_rm_all, zsh's
+  // execcmd_exec, before globbing).  False for a no.
+  bool rm_star_ask();
   Result<void> csh_list_end();
-  // After a glob of the words in `out` failed: the last word, not globbed
-  // (what zsh's execcmd_exec sets $_ to before it globs).
+  // The last of the words in `out`, one that is globbed as it was before
+  // (what zsh's execcmd_exec sets $_ to).
   str last_word(const vec<str>& out) const;
 
   // Text that isn't a word of the script ($mailpath messages): no process
@@ -189,17 +198,16 @@ struct Expander {
   opt<str>     equals_path(const str& name);
 
 private:
-  // A glob word of `rm`'s kept for rm_star_ask: where in the output it
-  // goes, the pattern and its text, and for a `*` or `dir/*` (`ask`) the
-  // directory asked about.
-  struct RmStar {
+  // A glob word kept by hold_globs: where in the output it goes, the
+  // pattern and its text; `star`: it ends in an unquoted `*`.
+  struct HeldGlob {
     s::size_t at;
-    str       pattern, text, dir;
-    bool      ask;
+    str       pattern, text;
+    bool      star;
   };
 
-  // A glob word that gave none, or one after a glob that failed: where in
-  // the output it would be, and its text.
+  // The last word globbed: where in the output its matches end, and its
+  // text.
   struct LastGlob {
     s::size_t at = 0;
     str       text;
@@ -211,7 +219,8 @@ private:
   Executor&    mExec;
   ExecContext& mCtx;
   GlobHooks    mGlobHooks;
-  vec<RmStar>  mRmStars;   // see rm_star
+  vec<HeldGlob> mHeld;     // see hold_globs
+  s::size_t    mHeldDone = 0;   // how many of them glob_held has done
   LastGlob     mLastGlob;   // see last_word
   opt<int>     mSubstStatus;
   bool         mProcSubst = true;
@@ -223,7 +232,7 @@ private:
   // A glob in words_into matched nothing and was removed (NULL_GLOB, (N)).
   bool         mGlobRemoved = false;
   bool         mGlobFailed = false;   // see glob_failed
-  bool         mRmStar = false;   // see rm_star
+  bool         mHoldGlobs = false;   // see hold_globs
   opt<bool>    mTypesetWords;   // see typeset_words
   opt<int>     mCshList;   // see csh_list_begin
   opt<vec<str>> mGlobAssign;   // see glob_assign
