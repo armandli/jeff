@@ -2823,7 +2823,7 @@ struct Scan {
       // nothing; it keeps its own status (zsh's cmdoutval), which an
       // assignment replaces (exec_simple).
       ex.exec().handle_signals();
-      if (ctx().aborting and ctx().trap_status >= 0) out.clear();
+      if (ctx().aborting and ctx().trap_status) out.clear();
     }
     ctx().last_exit = rc;
     ex.note_subst_status(rc);
@@ -11045,14 +11045,10 @@ Result<void> Expander::words_into(s::span<const str> words, vec<str>& out, bool 
       mLastGlob = {out.size(), s::move(f.text)};
       return;
     }
-    // For `rm` every glob waits for rm_star_ask (zsh globs after the
-    // query); a `*` or `dir/*` is asked about.
-    if (mRmStar and f.has_unlit_glob()) {
-      bool star = f.text.ends_with('*') and f.unlit(f.text.size() - 1)
-              and (f.text.size() == 1 or f.text[f.text.size() - 2] == '/');
-      str dir = f.text.size() == 2 ? str("/")
-              : f.text.size() > 2 ? f.text.substr(0, f.text.size() - 2) : str{};
-      mRmStars.push_back({out.size(), f.as_pattern(), f.text, s::move(dir), star});
+    if (mHoldGlobs and f.has_unlit_glob()) {
+      bool star = f.text.ends_with('*') and f.unlit(f.text.size() - 1);
+      mHeld.push_back({out.size(), f.as_pattern(),
+                       opts.nomatch() ? f.unescaped().text : s::move(f.text), star});
       return;
     }
     // (Under NO_EXEC nothing is globbed: zsh's globlist.)
@@ -11061,13 +11057,15 @@ Result<void> Expander::words_into(s::span<const str> words, vec<str>& out, bool 
       // (The word for the error, else what stays of one that has none.)
       gp.text = opts.nomatch() ? f.unescaped().text : f.text;
       auto matches = glob_expand(gp, opts, &glob_hooks());
-      if (not matches or matches->empty()) mLastGlob = {out.size(), s::move(f.text)};
       if (not matches) {
+        mLastGlob  = {out.size(), s::move(f.text)};
         glob_error = s::make_unique<ShellError>(s::move(matches.error()));
         return;
       }
       if (matches->empty()) mGlobRemoved = true;
       for (auto& m : *matches) out.push_back(s::move(m));
+      // (Not the command's name, globbed before $_ is set.)
+      if (not tokens) mLastGlob = {out.size(), s::move(f.text)};
       return;
     }
     out.push_back(s::move(f.text));
@@ -11127,12 +11125,28 @@ Result<void> Expander::words_into(s::span<const str> words, vec<str>& out, bool 
   return {};
 }
 
-Result<void> Expander::rm_star_ask(vec<str>& out, bool ask) {
-  mRmStar = false;
-  auto stars = s::exchange(mRmStars, {});
-  for (const auto& st : stars)
-    if (ask and st.ask and not mExec.check_rm_all(st.dir))
-      return s::unexpected(ShellError{ErrorKind::ExecError, {}});
+bool Expander::rm_star_ask() {
+  for (s::size_t k = mHeldDone; k < mHeld.size(); ++k) {
+    const str& w = mHeld[k].text;
+    if (not mHeld[k].star or (w.size() > 1 and w[w.size() - 2] != '/')) continue;
+    str dir = w.size() == 2 ? str("/") : w.size() > 2 ? w.substr(0, w.size() - 2) : str{};
+    if (not mExec.check_rm_all(dir)) return false;
+  }
+  return true;
+}
+
+bool Expander::held_runs_code() const noexcept {
+  for (s::size_t k = mHeldDone; k < mHeld.size(); ++k) {
+    // (The lists at the end; what is taken for one may be a group.)
+    strv p = mHeld[k].pattern;
+    if (not p.ends_with(')')) continue;
+    if (p.find_first_of("e+[", p.find('(')) != strv::npos) return true;
+  }
+  return false;
+}
+
+Result<void> Expander::glob_held(vec<str>& out, bool one, bool literal) {
+  if (mHeldDone >= mHeld.size()) return {};
   int  bad_csh_glob = 0;
   int* outer_csh    = s::exchange(mGlobHooks.bad_csh_glob, mCshList ? &*mCshList : &bad_csh_glob);
   struct Restore {
@@ -11141,32 +11155,42 @@ Result<void> Expander::rm_star_ask(vec<str>& out, bool ask) {
     GlobHooks& hooks;
     int*       outer;
   } restore{mGlobHooks, outer_csh};
-  if (not stars.empty() and stars.back().at >= out.size())
-    mLastGlob = {out.size(), stars.back().text};
-  // In order, into a new list: the words before each, then its matches.
-  vec<str> merged;
-  merged.reserve(out.size() + stars.size());
-  s::size_t k = 0;
-  for (const auto& st : stars) {
-    for (; k < st.at and k < out.size(); ++k) merged.push_back(s::move(out[k]));
-    if (mCtx.opts.get(OPT_GLOB) and mCtx.opts.get(OPT_EXEC)) {
-      auto gp = GlobPattern::compile(st.pattern);
-      gp.text = st.text;
-      auto matches = glob_expand(gp, mCtx.opts, &glob_hooks());
-      if (not matches) return s::unexpected(matches.error());
-      if (matches->empty()) mGlobRemoved = true;
-      for (auto& m : *matches) merged.push_back(s::move(m));
-    } else {
-      merged.push_back(st.text);
+  bool globbing = not literal and mCtx.opts.get(OPT_GLOB) and mCtx.opts.get(OPT_EXEC);
+  // In order: the words after the first one kept wait in `rest`, to go back
+  // between the matches.
+  s::size_t from = mHeld[mHeldDone].at;
+  vec<str>  rest(s::make_move_iterator(out.begin() + static_cast<s::ptrdiff_t>(from)),
+                 s::make_move_iterator(out.end()));
+  out.resize(from);
+  s::size_t taken = 0;
+  s::size_t end   = one ? mHeldDone + 1 : mHeld.size();
+  for (; mHeldDone < end; ++mHeldDone) {
+    HeldGlob& h = mHeld[mHeldDone];
+    for (; from + taken < h.at; ++taken) out.push_back(s::move(rest[taken]));
+    if (not globbing) {
+      out.push_back(s::move(h.text));
+      continue;
     }
+    auto gp = GlobPattern::compile(h.pattern);
+    gp.text = s::move(h.text);
+    auto matches = glob_expand(gp, mCtx.opts, &glob_hooks());
+    if (not matches) {
+      mGlobFailed = true;
+      return s::unexpected(s::move(matches.error()));
+    }
+    for (auto& m : *matches) out.push_back(s::move(m));
   }
-  for (; k < out.size(); ++k) merged.push_back(s::move(out[k]));
-  out = s::move(merged);
-  if (bad_csh_glob == 1) return s::unexpected(ShellError{ErrorKind::BadPattern, "no match"});
+  // Those still kept move with what came before them.
+  if (one) {
+    s::size_t was = from + taken, now = out.size();
+    for (s::size_t k = mHeldDone; k < mHeld.size(); ++k) mHeld[k].at = mHeld[k].at - was + now;
+  }
+  for (; taken < rest.size(); ++taken) out.push_back(s::move(rest[taken]));
   return {};
 }
 
 str Expander::last_word(const vec<str>& out) const {
+  if (mHeldDone < mHeld.size() and mHeld.back().at == out.size()) return mHeld.back().text;
   if (mLastGlob.at == out.size() and not mLastGlob.text.empty()) return mLastGlob.text;
   return out.empty() ? str{} : out.back();
 }
@@ -11332,7 +11356,11 @@ const GlobHooks& Expander::glob_hooks() {
     bool aborting = mCtx.aborting;
     EvalContextScope context{mCtx, "globqual"};
     // Its line numbers are the glob's (zsh's execstring keeps lineno).
-    int  rc       = mExec.exec_string_same_line(code);
+    // (After an `exit` there that only gave the status, nothing: zsh's
+    // retflag.)
+    bool exiting  = mCtx.exiting;
+    int  rc       = exiting ? last : mExec.exec_string_same_line(code);
+    if (mCtx.exiting and not mCtx.exit_now and not exiting) rc = 0;   // (`exit`'s)
     bool ok       = rc == 0 and not (mCtx.aborting and not aborting);
     inserts.reset();
     auto reply = params.lookup("reply");
@@ -11347,11 +11375,11 @@ const GlobHooks& Expander::glob_hooks() {
       inserts = vec<str>{r->get().scalar()};
     }
     // An `exit` there ends the shell: the glob stops (exiting()).
-    if (not (mCtx.exiting or mCtx.exit_now)) mCtx.aborting = aborting;
+    if (not mCtx.exit_now) mCtx.aborting = aborting;
     mCtx.last_exit = last;
     return ok;
   };
-  mGlobHooks.exiting = [this] { return mCtx.exiting or mCtx.exit_now; };
+  mGlobHooks.exiting = [this] { return mCtx.exit_now; };
   // oe:code: and o+func: $REPLY after running with it set to the name
   // (zsh's GS_EXEC sorting).
   mGlobHooks.sort_key = [this](strv code, const str& name) -> opt<str> {

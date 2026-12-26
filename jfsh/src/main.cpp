@@ -366,7 +366,8 @@ int main(int argc, char* argv[]) {
     bool fn_trap = jfsh::Signals.traps().get(jfsh::SIGEXIT).action == jfsh::TrapAction::Function;
     // (zsh's shell_exiting is still 0 then: a subshell the trap forks
     // leaves by zexit, with zshexit.)
-    if (ran_off) ctx.loop.shell_exiting = false;
+    // (Nor has -t called zexit.)
+    if (ran_off or ctx.loop.real_exit) ctx.loop.shell_exiting = false;
     rc = executor.run_exit_trap(rc, ran_off, error_fails);
     ctx.loop.shell_exiting = true;
     // A -c string that ran off its end runs its EXIT trap before zexit
@@ -394,9 +395,8 @@ int main(int argc, char* argv[]) {
     // lastval back); leaving by realexit (or ERR_EXIT in the trap), zsh
     // runs none.
     if (not ctx.loop.real_exit and not ctx.loop.exit_in_editor and not ctx.loop.zshexit_off) {
-      ctx.last_exit = ctx.loop.zshexit_status >= 0 ? ctx.loop.zshexit_status : status;
-      jfsh::run_hook(executor, "zshexit");
-      if (ctx.exiting) rc = ctx.exit_val;   // an `exit` in it (zsh's exit_val)
+      rc = executor.run_zshexit(rc, ctx.loop.zshexit_status >= 0 ? ctx.loop.zshexit_status
+                                                                 : status);
     }
     s::fflush(nullptr);
     return rc;
@@ -418,7 +418,9 @@ int main(int argc, char* argv[]) {
     // Its last command may run in place of the shell (zsh's execstring
     // with `exiting`).
     int rc = executor.exec_string(*inv.command, false, 1, false, true);
-    return finish(rc, not ctx.exiting, true);
+    bool by_trap = executor.ended_by_trap_exit();
+    if (by_trap) ctx.exiting = false;
+    return finish(rc, not ctx.exiting, not by_trap);
   }
 
   if (inv.script) {
@@ -590,6 +592,9 @@ int main(int argc, char* argv[]) {
         if (not exit_blocked()) break;
         ctx.exiting = false;
       }
+      // (An `exit` that was refused isn't going on.)
+      ctx.source_depth = 0;
+      ctx.loop.exit_pending = false;
       // 3–4. precmd, periodic, sched, mail.
       jfsh::before_prompt(executor, s::time(nullptr));
       ctx.aborting = false;
@@ -798,6 +803,12 @@ int main(int argc, char* argv[]) {
           // has it (HIST_REDUCE_BLANKS): zsh keeps it in the ring while it
           // runs even when the history then drops it.
           jfsh::before_exec(executor, stored, **prog);
+          // An error in preexec doesn't stop the command, an interrupt or
+          // `${x?}` does (zsh's loop clears ERRFLAG_ERROR).
+          if (ctx.aborting and not ctx.interrupt and not ctx.hard_error) {
+            ctx.aborting = ctx.abort_line = false;
+            ctx.end_trap_abort();
+          }
           // (zsh's loop, after preexec: a warning, or `jobs`, lets the exit
           // go ahead up to the next line.)
           if (ctx.loop.stop_msg > 0) --ctx.loop.stop_msg;
@@ -828,7 +839,7 @@ int main(int argc, char* argv[]) {
       // -t: after one line the shell runs its EXIT trap and leaves at once
       // (zsh's loop: dotrap, realexit), without the rest of zexit.
       if (opts.get(jfsh::OPT_SINGLECOMMAND)) {
-        ctx.loop.shell_exiting = true;
+        ctx.loop.real_exit = true;
         int rc = executor.run_exit_trap(ctx.last_exit, false, true);
         s::fflush(nullptr);
         return rc;

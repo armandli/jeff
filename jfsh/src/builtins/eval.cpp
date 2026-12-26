@@ -316,20 +316,25 @@ int builtin_eval(vec<str>& args, ExecContext& ctx) {
   int rc = frame ? ctx.executor->exec_string(text) : ctx.executor->exec_string_same_line(text);
   // As zsh's eval, an error ends just the evaluated text; an interrupt,
   // an exit and `${x?}` go on.  A TRAPxxx's failure is an error too, but
-  // its return (zsh's retflag) stays: the function the eval is in returns
-  // 1, and at the top of a script just the line ends.
+  // its return (zsh's retflag) stays, unless a function took it: the
+  // function the eval is in returns, and at the top of a script just the
+  // line ends.
   if (ctx.aborting and ctx.trap_failed) {
+    bool returning = ctx.trap_returning;
     ctx.aborting = ctx.abort_line = false;
     ctx.end_trap_abort();
-    rc = 1;
-    ctx.returning   = true;
-    ctx.return_val  = rc;
-    ctx.return_line = true;
+    if (rc == 0) rc = 1;
+    if (returning) {
+      ctx.returning   = true;
+      ctx.return_val  = rc;
+      ctx.return_line = true;
+    }
   } else if (ctx.aborting and not ctx.interrupt and not ctx.exiting and not ctx.hard_error) {
     ctx.aborting = ctx.abort_line = false;
     ctx.end_trap_abort();
     if (rc == 0) rc = 1;
   }
+  if (ctx.exiting) ctx.executor->trap_exit_ends(0);
   if (not ctx.hard_error) ctx.hard_only = hard_only;
   ctx.hard_error = ctx.hard_error or hard;
   return rc;
@@ -358,8 +363,12 @@ int builtin_exit(vec<str>& args, ExecContext& ctx) {
   }
   ctx.exiting  = true;
   ctx.exit_val = *n & 0xff;
-  // Outside a function zsh exits at once; in one, the exit unwinds it.
-  ctx.exit_now = ctx.func_depth == 0;
+  // Outside a function of the process's own zsh exits at once; in one, the
+  // exit unwinds it (exit_pending).  Once the shell is leaving, its zexit
+  // only returns: `always` blocks run.
+  if (ctx.loop.shell_exiting) return 0;
+  ctx.exit_now = ctx.func_depth <= ctx.fork_func_depth;
+  if (not ctx.exit_now) ctx.loop.exit_pending = true;
   // $? stays as it was until the shell has gone through its logout files
   // (zsh's zexit sets lastval to the exit value only after them).
   return ctx.last_exit;
@@ -385,9 +394,10 @@ int builtin_return(vec<str>& args, ExecContext& ctx) {
   // it is `exit` (zsh's bin_break: zexit), at once.
   if (ctx.func_depth == 0 and ctx.source_depth == 0
       and not (ctx.opts.interactive() and ctx.opts.get(OPT_SHINSTDIN))) {
-    ctx.exiting  = ctx.exit_now = true;
+    ctx.exiting  = true;
+    ctx.exit_now = not ctx.loop.shell_exiting;   // (as builtin_exit's)
     ctx.exit_val = *n & 0xff;
-    return *n;
+    return ctx.exit_now ? *n : 0;
   }
   ctx.returning    = true;
   ctx.return_val   = *n;

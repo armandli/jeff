@@ -13513,7 +13513,112 @@ which can crash zsh: those are jfsh's own).
   messages; 20dd's final.sh and its grid of 397,320 forms, nothing worse than
   main.  Lines of nothing but `((` parse 10% slower (30,000 in 66 ms).
 
-**Left after 20ee**
+**Phase 20ff — done** (branch `jfsh-m20ff-words-leaving`): the words of
+external commands, and leaving the shell, of 20cc's and 20z's lists.  jfsh's
+whole suite is 2608 tests, 27 of them these; one fails, as on main:
+Modules.StrftimeTextMustFitZshsBuffer (and at times a timed one:
+AsyncTrapM19b.ReadTimeoutGoesOnAfterTheChldTrap and
+TrapsM14Review.WaitForAJobForgottenMeanwhile, whose scripts fail now and then
+in zsh and main too, are two more).
+Tests `WordsM20ff.*` and `LeavingM20ff.*` in
+`tests/words_leaving_m20ff_test.cpp`, each script as a file, a -c string and
+standard input, expected values from zsh but in the four tests marked as
+jfsh's own.
+- A command's glob words wait until all its words are expanded and it is known
+  where it runs (Expander::hold_globs, glob_held), as in zsh's execcmd_exec.
+  - Those of an external command are globbed in its child when that can be
+    seen: a qualifier may run code (`e`, `+`, `[`), `time` prints the
+    command's times, or the shell is leaving.  So `/bin/echo ab*(e:'x=5':)`
+    leaves no x, and `exit 4` or `${x?}` there ends just the child.  Other
+    globs are matched in the shell, as before, the command spawned.
+  - $_ is the last word as it was before globbing, for functions and builtins
+    too; `builtin nosuch zz*` globs nothing; what the globs before a
+    command's name matched doesn't count for CSH_NULL_GLOB, and a modifier
+    that only appears once they are gone takes no options (`zz* command -v
+    print`).
+  - Once the shell is leaving, an `exit` or `return` in a qualifier only gives
+    the status and the command still runs (zsh's zexit returns);
+    `builtin command cmd` forks as `command cmd` does.
+  - A glob that fails in preexec ends the hook, and the line typed runs; an
+    interrupt or `${x?}` there still drops it.
+- Leaving, as zsh's zexit, realexit and _realexit:
+  - A subshell, `$(…)`, stage or job that runs to its end while the shell is
+    leaving (zshexit, the EXIT trap of a script or stdin, or an `exit`
+    unwinding a function) returns 0, `exit N` its N.  Not in a function's
+    EXIT trap or a signal's trap otherwise, nor in the EXIT trap of a -c
+    string that ran off its end, which zsh runs before it leaves.  A cleanup
+    trap that tests `( cmd )` sees success there, as in zsh.
+  - ERR_EXIT and a failed `exec` in a function that the EXIT trap calls leave
+    at once; `return`, `exit` and `${x?}` in that trap run the `always` blocks
+    around them; an `exit` in a zshexit hook only sets the status.
+  - An `exit` in a TRAPxxx function is an error to the `always` blocks around
+    it ($TRY_BLOCK_ERROR 1); past an `eval`, `.` or `(( ))` $? in the EXIT
+    traps of the functions around is the status that leaves.  A TRAPEXIT's
+    `return N` ends the line around the functions.
+  - Only a `return N` of the trap function's own, not one in a function or
+    file it called nor ERR_RETURN, ends the line (dotrapargs' trap_state),
+    nor a trap's that ran inside a trap string (but in a CHLD trap, as 19e
+    has it).  It stays forced when ERR_RETURN then ends an `always` block
+    around it (`TRAPINT() { { return 130 } always { cleanup } }`), as an
+    `exit` there stays pending; N may be negative; a `&&` after a function
+    that a trap's return ended makes a status 0 a 1; a failure under errflag
+    runs no ZERR, nor does the `eval` or `.` around it (execlist's
+    donetrap); a function's EXIT trap leaves this_noerrexit as it was
+    (execsave), so ERR_RETURN still sees the function's status.
+  - `${x?}` in a subshell is _exit there too: no `always` block runs.
+  - A hangup during a pipeline leaves at once.
+- A job's text is its own when code ran while its words were expanded
+  (`sleep 3 >a[b](e:'x=1':)`): it was read from a program already freed.
+- On purpose not as zsh, so that no cleanup is lost: every zshexit hook runs,
+  once.  zsh runs only the first after an `exit` in a function (doshfunc's
+  test of exit_pending ends the caller of the hooks), and skips the first
+  after a `return` that ended the EXIT trap or a TRAPxxx's `return N` that
+  ended the script's line (retflag is still set), a TRAPEXIT's at the top
+  among them (`f() { TRAPEXIT() { return 4 }; : }; f`; in an `eval`, a
+  sourced file or a function all run).  The exit status is then the last
+  hook's `exit`.  One test of 20z has the value changed for it
+  (ExitPathsM20z.FunctionExitTrapRunsAsTheShellLeaves).
+- Nor here, for the same reason: when a function's TRAPEXIT that does
+  `return N` ends the line, the EXIT traps still to run do run, once, with
+  $? N: the shell's in a -c string, a subshell's, and those of the functions
+  around it (`trap 'rm f' EXIT; f() { TRAPEXIT() { return 4 }; : }; f`).
+  zsh's errflag drops them.  The line itself ends with N, as in zsh.
+- Nor here: an `exit` in a TRAPxxx function (`TRAPINT() { exit 130 }`) that
+  interrupted functions runs their EXIT traps, innermost first, then the
+  shell's, once each, as `trap 'exit 130' INT` does in both.  zsh's errflag
+  drops the functions'.  Under `set -e` a command that fails in one of these
+  traps leaves at once, without the traps after it, as in zsh for an `exit`
+  in the function itself (but see the first of Found in 20ff below).
+- Compared three ways (zsh, main, this) on the final build, worse than main
+  only where the hooks above run (but for a race: whether a stage that kills
+  the shell with USR1 still prints, in zsh too):
+  - leaving routes, traps and hooks, and what runs in them (2,244 scripts in
+    six forms: file, -c, stdin, eval, `.`, a function): of 13,464 runs 10,587
+    match, 8,122 already on main, and 104 are worse.
+  - signals, ZERR, DEBUG and functions' EXIT traps by action and place (1,972
+    in the six forms): of 11,832, 9,337 match (8,871) and 3 are worse.  (In
+    both the functions' EXIT traps after a TRAPxxx's `exit`, above, are why
+    fewer match.)
+  - command, qualifier and option (4,592 scripts): 4,536 match (3,351), none
+    is worse.
+  - what a trap or hook ends with, by option, caller and place, with an EXIT
+    trap around it (7,371 runs): 6,922 match and none is worse; the shell's
+    EXIT trap runs once wherever it does in zsh or did on main (66 runs of
+    main's lost it).  The same with ERR_RETURN, `always` blocks and cleanup
+    functions that fail (9,828): 8,915 match, 10 are worse, by an EXIT trap
+    that runs where zsh's errflag drops it.  No EXIT trap of a shell or
+    function runs twice, or not at all where main ran it.
+  - 20z's probes: 202 of 204 and 444 of 450; the scope's 58 scripts, 57
+    (each miss by the hooks or by the traps after a TRAPxxx's `exit`).
+  - 127 lines typed at a pty (`rm *`, preexec): 117 match (109), none is
+    worse, and no `n` deleted anything.
+- Time against main (medians, and best runs): loops of /usr/bin/true with no
+  glob -0.1% (-0.6%), a glob -1.5% (-0.9%), a qualifier without code -0.6%
+  (-0.9%), one with code, now forked first, +1.7% (+0.9%).  Builtins, function
+  calls and `eval` take 0-3% more; `$(…)`, subshells and pipelines are within
+  2.4% either way (the same binary under another path differs by up to 10%).
+
+**Left after 20ff**
 - The skip list has no `M20:` entry left.  V01zmodload (`harness:`), the
   platform and self-skipping entries stay, and D03's `zsh-fails:` one.
 - 20m's Left list, above, but for the error line of a short `name()` body
@@ -13818,9 +13923,9 @@ which can crash zsh: those are jfsh's own).
       counted every such operand 0, `a[${#:-""}]=Q` too, where zsh sets a[1].
     - The (A) value's length `IFS=; l='a b'; "${#${(A)=u::=$l}}"` is 1 in zsh
       (nojoin), 3 here and on main.
-- Found in 20cc, as on main but where said:
-  - A glob that fails in preexec (`preexec() { print zz*; }`) drops the
-    command typed; zsh reports it and still runs the command.
+- Found in 20cc, as on main but where said (globbing an external command's
+  words, `$_`, CSH_NULL_GLOB, `builtin nosuch zz*`, a glob failing in
+  preexec: done in 20ff):
   - Where a split operand's written separators count (main and 20bb the same):
     zsh splits at none in unquoted parentheses, but jfsh only at a `<`, `>` or
     `!` not there (`emulate sh; IFS=','; set -- ${u:-(a,b)}` is one word in
@@ -13828,19 +13933,10 @@ which can crash zsh: those are jfsh's own).
     ${=u:-<1-5>}`), which jfsh splits; and one in a default inside another
     (`${=u:-${v:-a,b}}` with `IFS=,` is `a,b` in zsh, with `<` for the `,`
     even `closing brace expected`) splits here.
-  - $_ after a glob of an external command's words that matches is the last
-    match here and on main, in zsh the last word as it was before globbing:
-    `/bin/echo q a*; print $_` is `a*`.
   - `emulate ksh; IFS='!'; g ${u:-*(!(ab))}` is one glob in zsh, split at the
     `!` here and on main.
   - `${…}` with an unclosed `{` in a backquoted command within double quotes,
     ``"${a:-`echo ${b:-{}`}"``, is `{` in zsh, `closing brace expected` here.
-  - A glob qualifier's `${x?}` or `exit 4` in an external command's words ends
-    the shell or gives 1 here; in zsh the command's child alone, with its
-    status.
-  - Under CSH_NULL_GLOB, after a word that matched nothing: `zz* noglob print
-    zz*` prints `zz*` in zsh, `no match` here; `zz* command -v print` is
-    `command not found: -v` in zsh, `print` here (main `no match`).
   - A command line's assignment of a cut double-quoted value is an array
     (above); zsh keeps a Nularg in its empty element (`v="${=u:-a }";
     ${#v[2]}` is 1, `typeset -p` shows nothing there), jfsh an empty one.
@@ -13878,10 +13974,6 @@ which can crash zsh: those are jfsh's own).
     both without the quotes).
   - Of a split operand that writes a `-` and has a value's too, `y='a-b';
     ${(~s:-:)=u-$~y-q}` splits at the value's in zsh, at none here.
-  - A glob qualifier's command in an external command's words runs in the
-    shell here, in the forked child in zsh: `/bin/echo ab*(e:'x=5':); print
-    $x`.  `time` of one whose glob fails prints no times, and `builtin nosuch
-    zz*` is `no matches found`, not `no such builtin`.
   - GLOB_SUBST over a (b) or (q) of a value with three backslashes: `setopt
     globsubst; p='\\\*'; [[ '\*' = ${(b)${p}} ]]` is true in zsh, where two
     token backslashes together count for one; here it matches `\\*`.
@@ -14036,7 +14128,53 @@ which can crash zsh: those are jfsh's own).
     some of zsh's (`let 's[(in:$n:)z]'`).
   - The order of an association's keys and values (`(( ++h[(I)*] ))`'s
     message), and `typeset -i10 SHLVL` for zsh's `-i`.
-- Found in 20z, as on main:
+- Found in 20ff, as on main but where said:
+  - While an `exit` unwinds a function, a cleanup function that fails in its
+    EXIT trap under ERR_RETURN or ERR_EXIT loses the shell's own EXIT trap
+    (`trap 'rm f' EXIT; cl() { [[ -e nosuch ]] && rm nosuch }; setopt
+    errreturn; f() { trap 'cl; print c' EXIT; exit 9 }; f`); zsh runs it.
+    The same after an `exit` in a TRAPxxx function.  A cleanup is lost, so
+    this one first: the failure should end only that trap, and the held exit
+    go on.
+  - A loop around a function that a trap's `return N` ended gives N, 1 in zsh
+    and, for a negative N, on main (`TRAPZERR() { return -1 }; f() { false };
+    for i in 1 2; do f; done`: 255 here).  zsh's loops set 1 under errflag.
+  - After `n` to `rm d/*`'s question $_ isn't set, `d/*` in zsh.
+  - While the shell is leaving, a stage `{ /usr/bin/false; } | cat` has
+    $pipestatus `1 0` here, `0 0` in zsh.
+  - A subshell inside a trap that sets an EXIT trap of its own runs it here,
+    as main does; zsh only after an `exit`, and not at all while the shell is
+    leaving (`trap '( trap "rm f" EXIT; : )' EXIT`).  Left on purpose: a
+    cleanup would be lost.  So for a TRAPEXIT in such a subshell; one that a
+    `$(…)` inherits runs in zsh, not here.
+  - `f() { { exit 3 } always { return 4 } }; f; print after $?`: zsh leaves
+    with 3 all the same, the function's end taking the pending exit up again;
+    here the `return` replaces it.
+  - In a function's EXIT trap that an `exit` runs, zsh ends the trap once a
+    function it called returns (exit_pending again); here it goes on.
+  - $? is sometimes -2 or -3 in zsh in what an `exit` in a ZERR or DEBUG trap
+    runs, the negative status dotrapargs uses; here the last command's.
+  - With a DEBUG trap that exits, a zshexit hook's commands run the trap too
+    (main ran no hook there): of `q() { exit 4 }; trap 'q; print t' DEBUG` the
+    `print t` then runs here, not in zsh, and an EXIT trap that such a DEBUG
+    trap sets runs again after the hook (twice on main too, once in zsh; in a
+    function twice in zsh as well).
+  - With `set -e`, an `exit` in a TRAPxxx function for INT, ZERR or EXIT inside
+    a function leaves zsh with neither the EXIT trap nor zshexit; here both
+    run, as on main.
+  - `TRAPUSR1() { ( kill -USR1 $sysparams[pid] ) }` runs itself again in each
+    subshell without end (don't try it without a watchdog); once in zsh.
+  - `kill -TERM` of itself ends an interactive shell reading stdin; zsh
+    ignores it.
+  - Under POSIX_BUILTINS `builtin command print x` is `command not found`.
+  - The target of a redirection of an external command is expanded in the
+    shell: `/bin/echo ab* >${y:=ff}` sets y here, in the child alone in zsh.
+  - `command zz*` or `builtin zz*` whose glob fails, last in a subshell, is
+    status 1 here, 0 in zsh; `command {a,b}*` where one of the two fails
+    differs in what is told.
+- Found in 20z, as on main (what subshells return and how functions, `always`
+  blocks and hooks end while the shell leaves, `exit` in a TRAPxxx function,
+  a hangup during `f | cat`: done in 20ff):
   - From round 3's review:
     - zsh's exectry returns `lastval ? lastval : errflag`: after a
       `${x?}` in an always block with nothing failing before it, the
@@ -14044,61 +14182,14 @@ which can crash zsh: those are jfsh's own).
       always { TRY_BLOCK_ERROR=0 }; print after $?` is `after 4`, and
       `eval '{ : } always { : ${x?a} }'` leaves 4); jfsh's is 1 (main's
       0).  An artefact of zsh's flags, not copied.
-    - While the shell is leaving (in zshexit, or the EXIT trap of a
-      script or stdin), a subshell that runs to its end returns 0 in zsh:
-      entersubsh zeroes exit_val, and _realexit takes exit_val while
-      shell_exiting is set (only an explicit `exit N` sets it).  So
-      `x=$(return 2)`, `( false )` and `x=$((exit 6); print -u2 in)`
-      succeed there in zsh; jfsh gives 2, 1 and 6 (as main).  Fixing it
-      means exit_child returning 0 while loop.shell_exiting is set and no
-      `exit` was called, which would let the next item be redone.
-    - ERR_EXIT in a function the shell's EXIT trap calls (`set -e;
-      cleanup() { false; echo c2 }; trap 'cleanup; echo t2' EXIT`): zsh
-      leaves at once (realexit), jfsh returns from the function and the
-      trap goes on (`t2`), as main.  Making realexit end the trap there
-      (round 5's review) turned a fuzz3 case into a regression: there the
-      `$(…)` in `x=$((exit 6); print -u2 in)` returns 0 in zsh (the item
-      above), so nothing fails and the trap goes on in zsh and main.
-      (`(exit 6)` itself does fail: `trap 'set -e; f(){ (exit 6); echo
-      f2 }; f; echo t2' EXIT; exit 2` leaves at once in zsh, rc 2.)  Left
-      until that item is fixed.
-    - A failed `exec` in a function the EXIT trap calls (`cleanup() {
-      exec /nonexistent/x; echo c2 }; trap 'cleanup; echo t2 $?' EXIT`):
-      zsh _exits 127 at once; jfsh turns it into a return from the
-      function, so the trap goes on (`t2 0`, then `zx 0` for a script or
-      stdin), rc 127, as main (round 6's review).
-    - `${x?}` in the EXIT trap of a script or stdin (inside zexit): zsh's
-      second zexit only returns, so an `always` block around it still
-      runs (`{ . ./s2 } always { touch M }` touches M); jfsh leaves at
-      once.  (Main ran zshexit after it too; zsh and the branch don't.)
-      The same for a `return` there (it only sets retflag inside zexit):
-      `trap '{ return 5 } always { echo alw }; echo after' EXIT; exit 2`
-      prints `alw` in zsh, nothing in jfsh, rc 5 in both (as main; a -c
-      string that ran off its end is right).
     - `trap 'trap "echo inner" EXIT; exit 2' EXIT` as a -c string that
       ran off its end: zsh's real zexit from the trap runs the new EXIT
       trap (`inner`); jfsh runs one EXIT trap only (as main).
-    - An `exit` in one of the zshexit_functions hooks ends the rest in
-      jfsh; zsh still runs the others (`h1(){ exit 6 }` before h2 prints
-      `h1 3 h2 3` in zsh, `h1 3` in jfsh), in the shell and in subshells.
   - From round 2's review:
     - A hangup during `x=$(sleep 5)` or `sleep 5 & wait`: zsh leaves at
       once; jfsh is still there 4 s later.
-    - `f() { TRAPEXIT() { print ftx; return 4 }; :; }; f; print after
-      $?`: zsh leaves at once with 4, with no zshexit; jfsh with 4 after
-      `zx 4`.  Called from `g` zsh ends the line (status 4, zshexit then
-      runs at the end); jfsh returns from g and goes on (`after 4`).
-    - A hangup to the parent while a function runs as a pipeline's first
-      stage (`f | cat` where f kills $$): zsh's parent leaves at once (`ex
-      zx 1`, the stage's `fx 0` after); jfsh waits for the pipeline first
-      (`fx 0 ex zx 1`).
     - `( : ${u?x} )` as a -c string's last command (run in place of the
       shell): zsh runs zshexit there (`zx 1`), jfsh doesn't.
-  - An `exit` in a TRAPxxx function that a signal ran inside a function
-    with its own EXIT trap: zsh doesn't run that function's trap as it
-    unwinds (`ex zx`; dotrapargs's forced return seems to leave errflag
-    set), jfsh does (`fx ex zx`).  A trap given as a command string, or
-    an `exit` in a function the signal interrupted, match.
   - From round 1's review, as on main:
     - After `${x?}` in a trap run at the interactive prompt (`trap ':
       ${y?b}' USR1; kill -USR1 $$`), the line ends in both; $? is then 0 in

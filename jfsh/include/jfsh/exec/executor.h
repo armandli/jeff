@@ -98,8 +98,10 @@ struct LoopState {
   // runs).  No zshexit hook, no logout files and no history saved (an
   // `exec` saved it first).
   bool            real_exit = false;
-  // zshexit doesn't run: the EXIT trap zexit ran inside a function did
-  // `return` (zsh's retflag stays set) or `${x?}`.
+  // zshexit doesn't run: a TRAPEXIT function ended with `return N` (zsh's
+  // errflag stays set), the EXIT trap zexit ran inside a function did
+  // `${x?}`, or an `exit` in a function that a -c string's EXIT trap called
+  // leaves by realexit.
   bool            zshexit_off = false;
   // A trap's `exit` came while the line editor was reading (zsh's zexit
   // from the signal handler): the history is saved and the EXIT trap
@@ -114,6 +116,9 @@ struct LoopState {
   // clears it around the EXIT trap of a -c string that ran off its end
   // (zsh runs that one before zexit).
   bool            shell_exiting = false;
+  // An `exit` in a function is unwinding it (zsh's exit_pending, which
+  // stays set): what its `always` blocks and EXIT traps run.
+  bool            exit_pending = false;
 };
 
 // Where modules hook into the running shell (M11).  Each hook is tagged
@@ -162,8 +167,8 @@ struct ExecContext {
   // Clears trap_failed and trap_status (below); wherever `aborting` is
   // cleared.
   void end_trap_abort() noexcept {
-    trap_failed  = false;
-    trap_status  = -1;
+    trap_failed  = trap_returning = trap_exit_failed = false;
+    trap_status  = s::nullopt;
     lookup_error = false;
   }
 
@@ -281,12 +286,19 @@ struct ExecContext {
   // zsh counts as an interrupt rather than an error.  Cleared with
   // `aborting` where the line ends.
   bool trap_failed = false;
-  // N while that abort is in effect (else -1): what dotrapargs leaves in
-  // lastval, which the commands around then keep.
-  int  trap_status = -1;
+  // That abort hasn't reached the end of a function yet: zsh's retflag,
+  // which the function returned from clears, errflag staying set.
+  bool trap_returning = false;
+  // It was a function's TRAPEXIT that did.  The shell's or a subshell's own
+  // EXIT trap still runs if that ends it, where zsh drops it (errflag).
+  bool trap_exit_failed = false;
+  // N while that abort is in effect (it may be negative): what dotrapargs
+  // leaves in lastval, which the commands around then keep.
+  opt<int> trap_status;
   // The function depth the last `return` builtin ran at (zsh's
-  // trap_return tells a trap's forced return from ERR_RETURN's): an EXIT
-  // trap's `return` is that, not ERR_RETURN.  -1 when none has.
+  // trap_return tells a trap's forced return from ERR_RETURN's and from a
+  // nested function's or file's).  -1 when none has in the trap running;
+  // see Executor::call_trap_function and run_trap_string.
   int  return_depth = -1;
   // With `returning`: a return that at the top of a script ends just the
   // current line (the trap's return an `eval` keeps, zsh's retflag).
@@ -751,6 +763,9 @@ struct Executor {
   // `( … )` it runs last (zsh's ESUB_FAKE).
   void enter_child(ChildKind kind, bool again = false, bool fake = false);
   [[noreturn]] void exit_child(int rc);
+  // The zshexit hooks as zexit runs them, $? there `status`; the shell's
+  // exit status, `rc` or what an `exit` in one of them gave.
+  int run_zshexit(int rc, int status);
   // `.`/`source`: runs the file at `path` in this shell, with `args` (if
   // any) as the positional parameters meanwhile.  `name` is what errors
   // and $0 call it.  A `startup` file (zsh's source() without bin_dot)
@@ -911,6 +926,23 @@ struct Executor {
   // zsh's realexit: the shell leaves at once with `status`, without an
   // EXIT trap, zshexit, logout files or saving the history.
   void real_exit(int status);
+  // Whether the shell is leaving, so a child that just ends exits with 0,
+  // not its last status (zsh's realexit: exit_val, which entersubsh
+  // cleared), and only an `exit` in it gives another.
+  bool leaving() const noexcept { return mCtx.loop.shell_exiting or mCtx.loop.exit_pending; }
+  // The status zsh's realexit leaves with when the last one is `rc`.
+  int  real_status(int rc) const noexcept {
+    return not leaving() ? rc : mExitFromTrap >= 0 ? mExitFromTrap : mCtx.exit_val;
+  }
+  // `eval`, `.` and `(( ))` clear errflag as they end: an `exit` from a
+  // TRAPxxx function in one goes on, but $? in the EXIT traps of the
+  // functions around it is `status` (0: what a TRAPEXIT that failed
+  // returned, else 1).
+  void trap_exit_ends(int status) noexcept {
+    if (not s::exchange(mTrapExit, false)) return;
+    if (status != 0)               mTrapExitStatus = status;
+    else if (mTrapExitStatus == 0) mTrapExitStatus = 1;
+  }
   // A trap's `return` at the prompt (outside any function): it ends there,
   // and $? is its status, as zsh's.  False when there was none.
   bool end_prompt_trap() noexcept;
@@ -925,6 +957,9 @@ struct Executor {
   // The last run_exit_trap ran the trap and an error (not `${x?}`)
   // stopped it: zshexit then sees $? 1.
   bool exit_trap_erred() const noexcept { return mExitTrapErred; }
+  // A function's TRAPEXIT that did `return N` ended the -c string, which
+  // still counts as having run off its end.
+  bool ended_by_trap_exit() const noexcept { return mEndedByTrapExit; }
   // Sets $COLUMNS and $LINES from the terminal.
   void update_window_size();
   // What prompt expansion needs from this shell: PROMPT_SUBST's
@@ -972,7 +1007,7 @@ protected:
   // errflag); take_broke_on_error() tells.
   int loop_status(int rc, bool broke) const noexcept {
     if (mCtx.line_suspended) return rc;
-    if (mCtx.aborting and mCtx.trap_status >= 0) return mCtx.last_exit;
+    if (mCtx.aborting and mCtx.trap_status) return mCtx.last_exit;
     if (broke) return rc;
     return mCtx.aborting and not mCtx.interrupt ? 1 : rc;
   }
@@ -992,7 +1027,8 @@ protected:
   // no trap is set that would still have to run (zsh's nsigtrapped),
   // nor a lock held (fdtable_flocks).
   bool runs_in_place() const noexcept {
-    return not mCtx.signals.traps().any_trapped() and mCtx.flock_fds.empty();
+    return not mCtx.signals.traps().any_trapped() and not mInExitFunction
+       and mCtx.flock_fds.empty();
   }
   int exec_funcdef (ExecState& es, WordCode head);
   int exec_cond    (ExecState& es, WordCode head);
@@ -1016,7 +1052,7 @@ protected:
   // a stop, an exit or a failed TRAPxxx.
   bool line_error() const noexcept {
     return mCtx.aborting and not mCtx.interrupt and not mCtx.line_suspended
-       and not mCtx.exiting and mCtx.trap_status < 0;
+       and not mCtx.exiting and not mCtx.trap_status;
   }
   // After a loop's body: whether the loop stops.  Consumes one level of a
   // pending `break N`/`continue N`, also after an error, as zsh's loops
@@ -1167,6 +1203,18 @@ protected:
   // Where a simple command runs, decided before its redirections are
   // expanded (zsh forks first for an external one): see fork_kind.
   enum class ForkKind : s::uint8_t { Shell, Forks, NoCommand, NoBuiltin };
+  // `info`: of a command that runs, how it does and what was found; without
+  // it (NO_EXEC, a compound command's redirections) nothing is forked.
+  struct CommandInfo {
+    ForkKind  kind = ForkKind::Shell;
+    // The words from here on are read without options after a precommand
+    // modifier (see parse_precommands).
+    s::size_t options_to = str::npos;
+    // The external command's child, forked to glob its words: the shell
+    // only waits for it.  In the child itself -1, and `flags` has EF_NOFORK.
+    pid_t     child = -1;
+    ExecFlags flags = EF_NONE;
+  };
   bool expand_command(vec<str>& args,
                       vec<Redirection>& redirs,
                       opt<int>&         subst_status,
@@ -1175,7 +1223,7 @@ protected:
                       bool              may_fork    = false,
                       bool              noglob      = false,
                       bool              has_assigns = false,
-                      ForkKind*         kind        = nullptr,
+                      CommandInfo*      info        = nullptr,
                       bool              typeset_cmd = false);
   // The precommand modifiers of a command (see parse_precommands).
   struct Precommands {
@@ -1191,8 +1239,11 @@ protected:
     bool clear_env   = false; // exec -c
     bool command_p   = false; // command -p
     bool via_command = false; // run through `command`: no longer special
+    bool noglob      = false; // after a `noglob` among `args`
   };
-  Precommands parse_precommands(const vec<str>& args, bool noglob) const;
+  // `options_to`: `exec` and `command` from there on take no options.
+  Precommands parse_precommands(const vec<str>& args, bool noglob,
+                                s::size_t options_to = str::npos) const;
   // Whether `w` is a precommand modifier the shell reads as one.
   bool is_precommand(const str& w, bool functions) const;
   // What the words so far of a command name (see name_command).
@@ -1203,13 +1254,18 @@ protected:
   enum class Naming : s::uint8_t {
     More, MoreValue, MoreOption, Plain, Magic, ExecNoCommand, ExecNoParameter
   };
+  // `stop` gets the word whose token, or lack of words, ended it.
   Naming name_command(const vec<str>& words, const vec<bool>& tokens,
-                      const vec<s::size_t>& empties) const;
+                      const vec<s::size_t>& empties, s::size_t& stop) const;
   // What a command of only `redirs` runs ($NULLCMD, $READNULLCMD, `:`), or
   // nothing: "redirection with no command".
   opt<str> null_command(const vec<Redirection>& redirs, bool prefixed) const;
   // Where zsh runs the command `args` with `redirs` (see fork_kind).
-  ForkKind fork_kind(const vec<str>& args, const vec<Redirection>& redirs, bool noglob) const;
+  ForkKind fork_kind(const vec<str>& args, const vec<Redirection>& redirs, bool noglob,
+                     s::size_t options_to = str::npos) const;
+  // Whether an external command run with `flags` takes this process's place
+  // (run_external): not one with process substitutions of its own.
+  bool external_in_place(ExecFlags flags) const noexcept;
   // Where apply_assigns puts the assignments: the shell's parameters, or
   // (in front of a command) the current scope, which the caller pushed and
   // pops, optionally exported.
@@ -1300,12 +1356,22 @@ protected:
   int end_string(int rc);
   // A trap's command string, run as exec_string would run it.
   int run_trap_command(const Trap& trap);
+  // The same as dotrapargs does it: whether a `return` of the string's own
+  // ended it (zsh's TRAP_STATE_FORCE_RETURN), `returning` then left set.
+  // ERR_RETURN, or a bare `return` under POSIX_TRAPS, ends just the trap.
+  // `nested`: so does a trap's that ran inside it, as jfsh has it for one
+  // that comes while a CHLD trap waits (19e; zsh loses that return).
+  bool run_trap_string(const Trap& trap, bool nested = false);
+  // Runs a TRAPxxx function; `forced`: it ended with a `return N` of its
+  // own, N not 0.
+  int call_trap_function(const ProgRef& body, vec<str>& args, bool& forced);
   // zsh's dotrap(SIGEXIT) where zexit or ERR_EXIT leaves from inside what
   // the shell runs: the EXIT trap in force in the scope running (a
   // function's own, else POSIX_TRAPS's or the shell's) runs now, with $?
   // `status`, and no EXIT trap is left to run after it.  Returns the
-  // status to leave with (ScopeExit).
-  ScopeExit scope_exit_trap(int status);
+  // status to leave with (ScopeExit).  `ran_off`: for ERR_EXIT, not in
+  // zexit yet (see run_exit_trap).
+  ScopeExit scope_exit_trap(int status, bool ran_off = false);
   // ERR_EXIT for a failure with status `rc` (on_command_error).
   void err_exit(int rc);
 
@@ -1389,9 +1455,19 @@ private:
   bool           mScopeExitTrap = false;
   bool           mExitTrapReturned = false;   // run_exit_trap: the trap did `return`
   bool           mExitTrapErred = false;      // see exit_trap_erred
-  bool           mRealExitBeforeTrap = false; // loop.real_exit as the EXIT trap began
+  bool           mEndedByTrapExit = false;   // see ended_by_trap_exit
+  bool           mRealExiting = false;   // real_exit: nothing more runs
+  // An `exit` in a TRAPxxx function: zsh's dotrapargs left errflag set,
+  // which `always` blocks see.  (There the functions around it run no EXIT
+  // trap; here they do, so that no cleanup is lost.)
+  bool           mTrapExit    = false;
+  // The `exit` was in a trap's command string, run inside such a function:
+  // not the function's own.
+  bool           mTrapCommandExit = false;
+  int            mTrapExitStatus  = 0;   // see trap_exit_ends
   bool           mInExitTrap  = false;
   bool           mExitTrapRanOff = false;   // run_exit_trap's ran_off
+  bool           mInExitFunction = false;   // it runs TRAPEXIT, still set for zsh
   // An `always` block ended with the error still set, and nothing came
   // after it: a child's EXIT trap still runs (exit_child).
   bool           mTryEndedChild = false;
@@ -1399,6 +1475,7 @@ private:
   bool           mExitInSigTrap = false;   // an `exit` in a function there
   bool           mExitEndsExitTrap = false;   // ... which now ends the EXIT trap
   bool           mTrapReturned = false;   // a trap handle_signals ran did `return`
+  bool           mNestedReturn = false;   // so did one in the trap string running
   bool           mReturnAfterCommand = false;   // see exec_simple
   bool           mSelfSignal  = false;   // handle_signals after `kill` to the shell
   bool           mHoldReleased = false;   // see end_foreground_wait
@@ -1423,6 +1500,7 @@ private:
   s::uint8_t     mFuncTrace = 0;   // the running function's trace (zsh's oflags)
   bool           mEditing   = false;   // see report_jobs
   bool           mFakeExec  = false;   // see exec_simple_command
+  bool           mGlobChild = false;   // this is the child of CommandInfo
   // The command exec_simple_cmd is about to run was parsed as the reserved
   // word typeset (WC_TYPESET); exec_simple_command takes it.
   bool           mTypesetCmd = false;
