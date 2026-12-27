@@ -531,10 +531,24 @@ str dollar_escape(unsigned char c, bool nul_short) {
 // up once for all its words.
 char special_bang(BangChar b = bang_char()) { return b.special ? b.c : '\0'; }
 
+// Where zsh's ispecial `~` and `=` need quoting: where the text begins, a
+// `~` anywhere under EXTENDED_GLOB, and both after `=` or `:` under
+// MAGIC_EQUAL_SUBST (zsh's quotestring).
+struct EqTilde {
+  explicit EqTilde(const OptionState& o)
+      : tilde(o.extended_glob()), magic(o.get(OPT_MAGICEQUALSUBST)) {}
+
+  bool special(char c, char prev) const noexcept {
+    return (c == '~' or c == '=') and (prev == '\0' or (tilde and c == '~')
+                                       or (magic and (prev == '=' or prev == ':')));
+  }
+
+  bool tilde, magic;
+};
+
 // (q) and :q: a backslash before each special character, and $'…' for
-// each unprintable one.  `tilde`: before any `~` (EXTENDED_GLOB), not only
-// one that begins the text.
-str quote_backslash(strv s, bool mb, char bang, bool tilde) {
+// each unprintable one.  `eq`: where a `~` or `=` is special.
+str quote_backslash(strv s, bool mb, char bang, EqTilde eq) {
   // (A table: a search of the list per character cost more than the rest.)
   static constexpr auto SPECIAL = [] {
     s::array<bool, 256> t{};
@@ -549,8 +563,8 @@ str quote_backslash(strv s, bool mb, char bang, bool tilde) {
       ++i;
     } else {
       char c = s[i];
-      if (n == 1 and (SPECIAL[static_cast<unsigned char>(c)] or (i == 0 and (c == '~' or c == '='))
-                      or (tilde and c == '~') or (bang and c == bang)))
+      if (n == 1 and (SPECIAL[static_cast<unsigned char>(c)]
+                      or eq.special(c, i ? s[i - 1] : '\0') or (bang and c == bang)))
         out += '\\';
       out += s.substr(i, n);
       i += n;
@@ -596,27 +610,27 @@ str quote_dollar(strv s, bool mb, char bang) {
 }
 
 // Whether (q-) or (q+) must quote `s`.  (q+) also quotes `~` and `=`
-// anywhere, (q-) only at the start, or any `~` with `tilde`.
-bool needs_quotes(strv s, bool plus, char bang, bool tilde = false) {
+// anywhere, (q-) only where `eq` says.
+bool needs_quotes(strv s, bool plus, char bang, const EqTilde* eq = nullptr) {
   constexpr strv SPECIAL = " \t\n\"\\$`&|;<>()[]{}*?#^";
   for (s::size_t i = 0; i < s.size(); ++i) {
     char c = s[i];
     if (c == '\0' or SPECIAL.find(c) != strv::npos or (bang and c == bang)) return true;
-    if ((c == '~' or c == '=') and (plus or i == 0 or (tilde and c == '~'))) return true;
+    if ((c == '~' or c == '=') and (plus or (eq and eq->special(c, i ? s[i - 1] : '\0'))))
+      return true;
   }
   return false;
 }
 
 // (q-): quotes only where needed.  The text between single quotes goes in
-// '…' when it needs it, and each single quote becomes \'.  `tilde`: as
-// quote_backslash's.
-str quote_minimal(strv s, char bang, bool tilde) {
+// '…' when it needs it, and each single quote becomes \'.
+str quote_minimal(strv s, char bang, EqTilde eq) {
   if (s.empty()) return "''";
   str out;
   for (s::size_t b = 0;;) {
     auto e = s.find('\'', b);
     strv part = s.substr(b, e == strv::npos ? strv::npos : e - b);
-    if (needs_quotes(part, false, bang, tilde))
+    if (needs_quotes(part, false, bang, &eq))
       out += "'" + str(part) + "'";
     else
       out += part;
@@ -4049,6 +4063,10 @@ struct Scan {
       if (not *ev) return s::unexpected(ev->error());
       v = s::move(**ev);
       subscripted = true;
+    } else if (auto el = element_in_place(name, fl.keys and not fl.values, ref, j)) {
+      if (not *el) return s::unexpected(el->error());
+      v = s::move(**el);
+      subscripted = true;
     } else {
       v = get_param(name, fl);
     }
@@ -4076,7 +4094,8 @@ struct Scan {
         return s::unexpected(subst_error("invalid subscript"));
       }
       bool all = false;
-      if (auto r = apply_subscript(v, ref.substr(j + 1, e - j - 1), name, all); not r)
+      if (auto r = apply_subscript(v, ref.substr(j + 1, e - j - 1), name, all, fl.keys, fl.values);
+          not r)
         return s::unexpected(r.error());
       if (all) res.keep_separate = true;
     }
@@ -4104,7 +4123,9 @@ struct Scan {
   // ${a[i]} or ${h[key]} on an ordinary array or association: the one
   // element, read in place rather than from a copy of the whole value.
   // Null when the subscript is not a single index or key.  `key_only`: (k)
-  // without (v).
+  // without (v).  (Inlined for its use on every `$x`, though indirect() has
+  // another.)
+  [[gnu::always_inline]]
   opt<Result<Value>> element_in_place(strv name, bool key_only, strv t, s::size_t i) {
     if (i >= t.size() or t[i] != '[') return s::nullopt;
     auto p = ctx().params.lookup(name);
@@ -4188,7 +4209,7 @@ struct Scan {
     const str* separator() const noexcept { return sep ? &*sep : nullptr; }
 
     opt<str> sep;             // (s:sep:)'s, or (f)'s newline
-    str      nth, begin;      // (n:nth:), (b:begin:), as written
+    opt<str> nth, begin;      // (n:nth:), (b:begin:), as written
     char     kind    = 0;     // the search: the last of r R i I k K
     bool     exact   = false;
     bool     words   = false;
@@ -4203,7 +4224,12 @@ struct Scan {
   // it is held as an index's: zsh's getarg goes on, 0.)
   Result<s::int64_t> flag_number(const str& e, strv expr, bool& told) {
     if (told or (zero_math and ex.held_index_error())) return 0;
-    auto n = math(e, nullptr, false);
+    // (None is an error, as zsh's mathevalarg has it.)
+    bool blank = e.find_first_not_of(" \t\n") == str::npos;
+    auto n = not blank ? math(e, nullptr, false)
+           : Result<MathNum>(s::unexpected(subst_error(
+                 e.empty() ? "bad math expression: empty string"
+                           : "bad math expression: operand expected at end of string")));
     if (n) return n->as_int();
     if (parsed_bound(expr)) {
       zwarn(n.error());
@@ -4233,13 +4259,13 @@ struct Scan {
     b.search.kind  = f->kind;
     b.search.exact = f->exact;
     bool told = false;
-    if (not f->nth.empty()) {
-      auto n = flag_number(f->nth, expr, told);
+    if (f->nth) {
+      auto n = flag_number(*f->nth, expr, told);
       if (not n) return s::unexpected(n.error());
       b.search.nth = *n;
     }
-    if (not f->begin.empty()) {
-      auto n = flag_number(f->begin, expr, told);
+    if (f->begin) {
+      auto n = flag_number(*f->begin, expr, told);
       if (not n) return s::unexpected(n.error());
       b.search.begin = *n;
     }
@@ -4574,14 +4600,14 @@ struct Scan {
     if (not is_hash and not v.array) return bound_subscript(v, expr, &f, name);
     s::int64_t nth = 1;
     bool told = false;
-    if (not f.nth.empty()) {
-      auto n = flag_number(f.nth, expr, told);
+    if (f.nth) {
+      auto n = flag_number(*f.nth, expr, told);
       if (not n) return s::unexpected(n.error());
       nth = *n;
     }
     opt<s::int64_t> begin;
-    if (not f.begin.empty()) {
-      auto b = flag_number(f.begin, expr, told);
+    if (f.begin) {
+      auto b = flag_number(*f.begin, expr, told);
       if (not b) return s::unexpected(b.error());
       begin = *b;
     }
@@ -4727,7 +4753,7 @@ struct Scan {
       }
       case 'u': return map_case(s, 'U', mb);
       case 'l': return map_case(s, 'L', mb);
-      case 'q': return quote_backslash(s, mb, special_bang(), opts().extended_glob());
+      case 'q': return quote_backslash(s, mb, special_bang(), EqTilde{opts()});
       case 'Q': return unclosed_quote(s) ? s : unquote_text(s);
       case 'a': case 'A': case 'P': {
         if (s.empty() or s[0] != '/') {
@@ -5629,9 +5655,8 @@ struct Scan {
 
   // (q), (qq), (qqq), (qqqq), (q-), (q+) or (b) of `v`'s elements, whose
   // tokens stay as zsh's quotestring leaves them.  (q), (q-) and (q+) leave a
-  // separator's empty word empty (zsh quotes its nulstring as it is), and so
-  // do the others for a (z) to lex after them (`before_z`, zsh's order).
-  [[gnu::noinline]] void quote_value(Value& v, const ParamFlags& fl, bool before_z) {
+  // separator's empty word empty (zsh quotes its nulstring as it is).
+  [[gnu::noinline]] void quote_value(Value& v, const ParamFlags& fl) {
     BangChar bc = bang_char();
     auto quote = [&](const str& s) { return quote_text(s, fl, bc); };
     if (fl.quote >= 4) {
@@ -5641,7 +5666,7 @@ struct Scan {
       return;
     }
     bool raw = fl.quote == -3, around = fl.quote == -1 or fl.quote == -2;
-    bool skip_nul = before_z or (fl.quote < 2 and not raw);
+    bool skip_nul = fl.quote < 2 and not raw;
     if (skip_nul and not v.array and v.has_nul()) return;
     bool words = not raw and v.words_current(), bare = fl.quote == 1 or fl.quote_pat;
     vec<s::size_t> in_quotes;   // the words (q-) or (q+) put quotes in
@@ -5714,9 +5739,9 @@ struct Scan {
     char bang = special_bang(bc);
     switch (fl.quote) {
       case -3: return "'" + s + "'";
-      case -1: return quote_minimal(s, bang, opts().extended_glob());
+      case -1: return quote_minimal(s, bang, EqTilde{opts()});
       case -2: return quote_plus(s, mb, bang, rc);
-      case 1:  return s.empty() ? str("''") : quote_backslash(s, mb, bang, opts().extended_glob());
+      case 1:  return s.empty() ? str("''") : quote_backslash(s, mb, bang, EqTilde{opts()});
       case 2:  return quote_single(s, rc);
       case 3:  return quote_double(s, bang);
       default: return quote_dollar(s, mb, bc.c);
@@ -7076,6 +7101,18 @@ struct Scan {
     return {};
   }
 
+  // Whether the quotes at t[i] open on a `${` or `$(` that nests (`"$x"`
+  // doesn't, as `$x` alone) and close right after it.
+  static bool quoted_nest(strv t, s::size_t i) {
+    if (t.substr(i).starts_with("\"\""))   // no name, as `${}` and `${:-x}`
+      return i + 2 == t.size() or not is_name_char(t[i + 2]);
+    if (t[i] != '"' or i + 2 >= t.size() or t[i + 1] != '$'
+        or (t[i + 2] != '{' and t[i + 2] != '('))
+      return false;
+    s::size_t close = find_close(t, i + 2);
+    return close != strv::npos and close + 1 < t.size() and t[close + 1] == '"';
+  }
+
   // param_value_at()'s subject "…": ${~"${(@s.:.)x}"} is the words of
   // the quoted string, kept apart where (@) keeps them.
   [[gnu::noinline]] Result<void> quoted_subject(strv inner, Value& v) {
@@ -7159,8 +7196,10 @@ struct Scan {
     glob = glob_subst() ? 1 : 0;
     rc_expand = opts().get(OPT_RCEXPANDPARAM);
     // Prefix operators: ${=x} ${==x} ${~x} ${~~x} ${^x} ${^^x} ${+x} ${#x}.
-    while (i + 1 < t.size()) {
-      char c = t[i], n = t[i + 1];
+    // (The first three may end it: "${^}" is no name, unset.)
+    while (i < t.size()) {
+      char c = t[i], n = i + 1 < t.size() ? t[i + 1] : '\0';
+      if (n == '\0' and c != '=' and c != '~' and c != '^') break;
       if (c == '=' or c == '~') {
         bool twice = n == c;
         if (c == '=') eq_split = eq_given = not twice;
@@ -7201,7 +7240,7 @@ struct Scan {
     // Only `${`, `$(` and `$((` nest (zsh's paramsubst): `${$x}` is $$
     // followed by `x`, a bad substitution.
     if (i + 1 < t.size()
-        and ((t[i] == '$' and (t[i + 1] == '{' or t[i + 1] == '(')) or t[i] == '"')) {
+        and ((t[i] == '$' and (t[i + 1] == '{' or t[i + 1] == '(')) or quoted_nest(t, i))) {
       nested = true;
       s::size_t e = nested_end(t, i, dq);
       strv inner = t.substr(i, e - i);
@@ -8411,10 +8450,18 @@ struct Scan {
         str text = v.array ? join_words(v.arr, ifs_first()) : v.scalar;
         if (not text.empty()) {
           list = splits_up(text);
-          v.make_array(ifs_split(text, ifs(), opts().get(OPT_MULTIBYTE)));
-          // (A separator's empty pieces, which (q) leaves empty for (z).)
-          if (s::any_of(v.arr.begin(), v.arr.end(), [](const str& w) { return w.empty(); }))
-            for (const auto& w : v.arr) v.nul_elems.push_back(w.empty());
+          // (An empty piece, a separator's or, but in double quotes, one
+          // $IFS's blanks leave at an end, is one that (q) leaves empty for
+          // (z); (qq) and (qqq) quote it.)
+          vec<str>  words;
+          vec<bool> empties;
+          for (auto& p : ifs_pieces(text, ifs(), opts().get(OPT_MULTIBYTE))) {
+            empties.push_back(p.text.empty() and (p.keep or not dq));
+            words.push_back(s::move(p.text));
+          }
+          v.make_array(s::move(words));
+          if (s::find(empties.begin(), empties.end(), true) != empties.end())
+            v.nul_elems = s::move(empties);
         }
       }
       // Several words (s) or (f) joins first: the cut at the operand's ends
@@ -8482,7 +8529,7 @@ struct Scan {
           v.words.clear();   // (text from here on, as below)
           if (auto r = unquote_value(v, fl); not r) return s::unexpected(r.error());
         } else {
-          quote_value(v, fl, true);
+          quote_value(v, fl);
         }
         z_quoted = true;
       }
@@ -8654,7 +8701,10 @@ struct Scan {
                  and out[0].empty();
       bool none_made = (out.empty() or dq_none) and (made <= 1 or fl.split_words)
                    and not early_eq_split and not nojoin;
-      if ((dq or (early_eq_split and fl.quote and not nojoin)) and out.empty() and not none_made)
+      // (Nor when a (q) before (z) left all its words empty.)
+      bool q_empties = z_quoted and v.has_nul();
+      if ((dq or (early_eq_split and fl.quote and not nojoin and not q_empties)) and out.empty()
+          and not none_made)
         out.push_back(z_quoted ? quote_text({}, fl, bang_char()) : str{});
       if (early_eq_split and out.empty() and not fl.quote and not (of_array and nojoin)) {
         // Nothing to sort or pad: the empty value (an array joined) stays,
@@ -8665,7 +8715,7 @@ struct Scan {
       } else if (none_made) {
         v.make_scalar({});
         eq_split = false;
-        z_quoted = false;   // (its empty value is quoted below)
+        z_quoted = q_empties;   // (its empty value is quoted below)
       } else {
         split_made = fl.split or fl.split_words ? 's' : '=';
         split_count = out.size();
@@ -8722,15 +8772,16 @@ struct Scan {
     // or when an empty array was split here.
     // (An early ${=x} split settled it above.)
     if (fl.quote and v.array and v.arr.empty() and not res.keep_separate and not rc_expand
+        and not z_quoted
         and not (split_made and split_empty_array) and not (early_eq_split and split_made))
       v.make_array({str{}});
-    if ((fl.quote or fl.quote_pat) and not z_quoted) quote_value(v, fl, false);
+    if ((fl.quote or fl.quote_pat) and not z_quoted) quote_value(v, fl);
 
     // (D): $HOME as `~`, a named directory as `~name`, and the rest quoted
     // with backslashes (zsh's substnamedir and quotestring).
     if (fl.dirabbr) {
       char bang = special_bang(bang_char());
-      bool tilde = opts().extended_glob();
+      EqTilde eq{opts()};
       str home;
       if (auto p = ctx().params.lookup("HOME"); p and p->get().is_set())
         home = p->get().scalar();
@@ -8745,7 +8796,7 @@ struct Scan {
                                        and (*marks)[at].lit.size() == from + s.size()
                                    ? &(*marks)[at].lit : nullptr;
         if (not lit or s::all_of(lit->begin(), lit->end(), [](bool l) { return l; }))
-          return quote_backslash(s, mb, bang, tilde);
+          return quote_backslash(s, mb, bang, eq);
         // Tokens: an active character but blanks, and the whole of an
         // active `${…}`.
         vec<bool> tok(s.size());
@@ -8767,7 +8818,7 @@ struct Scan {
           s::size_t e = k;
           while (e < s.size() and tok[e] == tok[k]) ++e;
           out += tok[k] ? str(s.substr(k, e - k))
-                        : quote_backslash(s.substr(k, e - k), mb, bang, tilde);
+                        : quote_backslash(s.substr(k, e - k), mb, bang, eq);
           k = e;
         }
         return out;
@@ -11397,6 +11448,9 @@ const GlobHooks& Expander::glob_hooks() {
     return out;
   };
   mGlobHooks.math = [this](strv expr) -> Result<s::int64_t> {
+    // (zsh finds a subscript's end first, expanding nothing.)
+    if (not parens_pair(expr))
+      return s::unexpected(ShellError{ErrorKind::ExecError, "invalid subscript"});
     Scan scan{*this, Mode::Scalar};
     return scan.index(expr);
   };

@@ -152,10 +152,11 @@ Result<MathNum> call_user_math(ExecContext& ctx, const str& name, const str& fn,
   if (it == ctx.functions.end())
     return s::unexpected(ShellError{ErrorKind::ExecError, "no such function: " + fn});
   ProgRef body = it->second;
-  args.insert(args.begin(), name);
+  // Its $0 is the math function's name, the rest know it by its own.
+  args.insert(args.begin(), fn);
   int      last_exit  = ctx.last_exit;
   vec<int> pipestatus = ctx.pipestatus;
-  (void)ctx.executor->call_function(body, args);
+  (void)ctx.executor->call_function(body, args, nullptr, &name);
   ctx.last_exit  = last_exit;
   ctx.pipestatus = s::move(pipestatus);
   return last_math_value();
@@ -334,6 +335,9 @@ int builtin_eval(vec<str>& args, ExecContext& ctx) {
     ctx.end_trap_abort();
     if (rc == 0) rc = 1;
   }
+  // (After a TRAPINT's return a 0 is errflag's 2, ERRFLAG_INT.)
+  if (ctx.aborting and ctx.interrupt and ctx.trap_status and not ctx.exiting and rc == 0)
+    rc = ctx.last_exit = 2;
   if (ctx.exiting) ctx.executor->trap_exit_ends(0);
   if (not ctx.hard_error) ctx.hard_only = hard_only;
   ctx.hard_error = ctx.hard_error or hard;

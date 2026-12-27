@@ -343,6 +343,10 @@ void install_special_params(ExecContext& ctx) {
     .get_scalar = [&ctx] { return s::to_string(ctx.last_exit); },
   });
 
+  if (ctx.zsh_params) special(params, "ARGC", s::int64_t{0}, PM_INTEGER | PM_READONLY, {
+    .get_scalar = [&ctx] { return s::to_string(ctx.positional.size()); },
+  });
+
   if (ctx.zsh_params) special(params, "pipestatus", vec<str>{}, PM_ARRAY, {
     .get_array = [&ctx] {
       vec<str> out;
