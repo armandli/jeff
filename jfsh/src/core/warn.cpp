@@ -114,7 +114,7 @@ int TraceFd = -1;
 void put(const str& text) {
   if (Silent) return;
   if (TrashFn and ::isatty(STDERR_FILENO)) TrashFn();
-  flush_xtrace_pending();
+  if (TraceFd < 0) flush_xtrace_pending();
   s::fwrite(text.data(), 1, text.size(), stderr);
 }
 

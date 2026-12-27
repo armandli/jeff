@@ -1295,6 +1295,14 @@ bool Parser::par_simple() {
     if (lead_cmd) mBody->child = child;
     return false;
   }
+  // After `nocorrect` an anonymous function (zsh's par_simple: no names).
+  if (nocorrect and words.empty() and nassign == 0 and at(TokType::TK_LPAREN)
+      and mLex.peek().inout) {
+    mLex.consume();
+    if (not expect(TokType::TK_RPAREN)) return false;
+    ReadCmd cs{CS_FUNCDEF};
+    return par_anon_function(false, 0);
+  }
   if (words.empty() and nassign == 0 and nredir == 0) {
     if (not nocorrect) return error_near(mLex.peek());
     mNull = true;

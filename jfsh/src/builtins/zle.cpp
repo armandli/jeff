@@ -1259,6 +1259,7 @@ int builtin_vared(vec<str>& args, ExecContext& ctx) {
     if (tb) {
       ctx.last_exit   = *s::exchange(tb, s::nullopt);
       ctx.trap_status = ctx.last_exit;
+      ctx.trap_returning = true;
     } else if (not ed.sent_break()) {
       ctx.last_exit = 128 + SIGINT;
     }

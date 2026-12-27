@@ -575,8 +575,6 @@ struct Assignment {
   // `name[sub]=value`: the subscript, expanded, once `name` has been split
   // off it.
   opt<str> subscript;
-  // ... and as it was written, only under XTRACE: what the trace shows.
-  s::shared_ptr<const str> traced;
   // An argument of typeset: how many of its other words come before it.
   s::size_t position = 0;
   // Where the comma is in `subscript`, once its bounds were expanded apart
@@ -975,6 +973,7 @@ struct Executor {
 protected:
   int exec_list   (ExecState& es, ExecFlags);
   int exec_sublist(ExecState& es, ExecFlags);
+  int exec_left_chain(ExecState& es, WordCode& type, int rc, ExecFlags);
   int exec_pline  (ExecState& es, ExecFlags);
   // exec_pline's work, without `time` and $REPORTTIME.
   int exec_pline_stages(ExecState& es, ExecFlags);
@@ -999,15 +998,18 @@ protected:
   int exec_compound(ExecState& es, ExecFlags, bool simple);
   int exec_if      (ExecState& es, WordCode head, bool exiting);
   int exec_while   (ExecState& es, WordCode head);
-  // A loop that an error ended has status 1, as in zsh; one a TRAPxxx's
-  // failure ended has the trap's (zsh's trapreturn breaks out of the
-  // loops and leaves lastval).
+  // A loop that an error ended has status 1, as in zsh, and so has one
+  // around a function that a TRAPxxx's `return N` ended; one that itself
+  // ended with it has N (zsh's dotrapargs breaks out of the loops).
   // `broke`: a `break` that came with the error (`break '1 @'`) left the
   // loop, which keeps its status (zsh's loops look at breaks before
   // errflag); take_broke_on_error() tells.
-  int loop_status(int rc, bool broke) const noexcept {
+  int loop_status(int rc, bool broke) noexcept {
     if (mCtx.line_suspended) return rc;
-    if (mCtx.aborting and mCtx.trap_status) return mCtx.last_exit;
+    if (mCtx.aborting and mCtx.trap_status) {
+      if (not mCtx.trap_returning and not mCtx.returning and not broke) mCtx.last_exit = 1;
+      return mCtx.last_exit;
+    }
     if (broke) return rc;
     return mCtx.aborting and not mCtx.interrupt ? 1 : rc;
   }
@@ -1093,6 +1095,8 @@ protected:
   void on_command_error(int rc);
   // … or of one an error ended the line: ERR_EXIT alone.
   void errexit_on_error(int rc);
+  // … or of one under the error of a TRAPxxx's `return N`.
+  void trap_return_failed(int rc) noexcept;
   // `traced` is the command's xtrace text, printed (by the child) once
   // the assignments are made; nullptr when not tracing or already traced.
   // `lookup`: the command as already looked up (`command -p`).
@@ -1281,7 +1285,10 @@ protected:
   // later one sees the earlier ones (`a=1 b=$a`), as zsh's addvars does.
   // Prints the error and fails on a failed expansion or a readonly name.
   // `subst_status` receives the last command substitution's status.
-  AssignResult apply_assigns(vec<Assignment>& assigns, AssignTo to, opt<int>& subst_status);
+  // `traced`: PS4 and the assignments go into the pending trace
+  // (xtrace_pending) as they are made; the caller ends the line.
+  AssignResult apply_assigns(vec<Assignment>& assigns, AssignTo to, opt<int>& subst_status,
+                             bool traced = false);
   // assign_var's and assign_array_var's: the name checked (zsh's
   // isident), an element's subscript expanded, then assigned; with `warn`
   // as zsh's setsparam (ASSPM_WARN, ParamTable::check_warn).
@@ -1374,6 +1381,9 @@ protected:
   ScopeExit scope_exit_trap(int status, bool ran_off = false);
   // ERR_EXIT for a failure with status `rc` (on_command_error).
   void err_exit(int rc);
+  // ERR_EXIT in a function's EXIT trap that runs while an `exit` unwinds
+  // the function: only the trap ends.  False anywhere else.
+  bool end_held_trap() noexcept;
 
 public:
   ExecContext& context() noexcept { return mCtx; }
@@ -1457,6 +1467,8 @@ private:
   bool           mExitTrapErred = false;      // see exit_trap_erred
   bool           mEndedByTrapExit = false;   // see ended_by_trap_exit
   bool           mRealExiting = false;   // real_exit: nothing more runs
+  bool           mExitHeld      = false;   // see end_held_trap
+  bool           mHeldTrapEnded = false;   // it ended the trap, being unwound
   // An `exit` in a TRAPxxx function: zsh's dotrapargs left errflag set,
   // which `always` blocks see.  (There the functions around it run no EXIT
   // trap; here they do, so that no cleanup is lost.)
@@ -1476,6 +1488,8 @@ private:
   bool           mExitEndsExitTrap = false;   // ... which now ends the EXIT trap
   bool           mTrapReturned = false;   // a trap handle_signals ran did `return`
   bool           mNestedReturn = false;   // so did one in the trap string running
+  // A trap's `return N` ended a sublist at a script's top where ERR_EXIT acts.
+  bool           mTopTrapReturn = false;
   bool           mReturnAfterCommand = false;   // see exec_simple
   bool           mSelfSignal  = false;   // handle_signals after `kill` to the shell
   bool           mHoldReleased = false;   // see end_foreground_wait

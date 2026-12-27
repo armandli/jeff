@@ -13586,9 +13586,9 @@ jfsh's own.
 - Nor here: an `exit` in a TRAPxxx function (`TRAPINT() { exit 130 }`) that
   interrupted functions runs their EXIT traps, innermost first, then the
   shell's, once each, as `trap 'exit 130' INT` does in both.  zsh's errflag
-  drops the functions'.  Under `set -e` a command that fails in one of these
-  traps leaves at once, without the traps after it, as in zsh for an `exit`
-  in the function itself (but see the first of Found in 20ff below).
+  drops the functions'.  (Under `set -e` a command that failed in one of these
+  traps left at once, without the traps after it; since 20gg it ends just
+  that trap.)
 - Compared three ways (zsh, main, this) on the final build, worse than main
   only where the hooks above run (but for a race: whether a stage that kills
   the shell with USR1 still prints, in zsh too):
@@ -13618,7 +13618,164 @@ jfsh's own.
   calls and `eval` take 0-3% more; `$(…)`, subshells and pipelines are within
   2.4% either way (the same binary under another path differs by up to 10%).
 
-**Left after 20ff**
+**Phase 20gg — done** (branch `jfsh-m20gg-leaving-xtrace`): leaving the shell,
+xtrace, and small expansion cases, of 20ff's, 20bb's, 20cc's and 20ee's
+lists.  jfsh's whole suite is 2643 tests, 35 of them these; one fails, as on
+main: Modules.StrftimeTextMustFitZshsBuffer.
+Tests `LeavingXtraceM20gg.*` in `tests/leaving_xtrace_m20gg_test.cpp`, each
+script as a file, a -c string and standard input, expected values from zsh but
+in the four tests, and one case of another, marked as jfsh's own.
+- Leaving, as zsh's doshfunc, exectry, execwhile and dotrapargs:
+  - While an `exit` unwinds functions, a command that fails under ERR_RETURN or
+    ERR_EXIT in one of their EXIT traps ends just that trap; the exit held goes
+    on with its status, through the traps, `always` blocks and hooks around
+    (Executor::end_held_trap).  So also after a TRAPxxx's `exit`, and in
+    subshells and `$(…)`.
+  - A loop around a function that a trap's `return N` ended ends with 1, in a
+    `for`, `select`, `repeat`, `while` or `until`.  But the function's
+    caller is open to ERR_EXIT and ERR_RETURN again, whatever the trap's
+    command stood in (zsh's doshfunc drops retflag and this_noerrexit):
+    under ERR_EXIT the shell leaves with N at once (no `always` block runs),
+    under ERR_RETURN the caller returns too, and the loops keep N
+    (Executor::trap_return_failed). After the trap a `&&` or `||` chain goes
+    on as zsh's does under errflag and retflag.
+  - ERR_RETURN acts before a `&&` or `||` in a function that runs in a
+    condition (`f() { { false; print q } || print o }; f || print G` is `G`;
+    wrong on main too), but not after a `!` in the same chain, which turns it
+    off for the rest (`! cmd && { … }`; zsh's noerrexit).
+  - A chain goes on after a member that returned (by `return` or ERR_RETURN)
+    or left a loop, as zsh's execlist and execsimple do: a `!` inverts the
+    status (`f() { return 3 || ! cmd }` is 0, and cmd doesn't run), an
+    assignment, `[[ ]]`, `(( ))` or definition alone runs, an anonymous
+    function takes the `return`, and ERR_EXIT, ERR_RETURN and ZERR look at
+    the status of the last (Executor::exec_left_chain).  So also in the
+    condition of an `if` or `while` (`while continue && ! cmd` never ended).
+  - A trap's `return N` outlives the functions an `always` block calls
+    (exectry's retflag), so that the loops around keep N.  What arrives once
+    it has set errflag runs no trap (dotrap): a second Ctrl-C, or a TERM after
+    it.  A `break` or `continue` under way waits while any trap runs.
+    ERR_EXIT, ERR_RETURN and ZERR act on a failed `{ … } always { break }`
+    too, and ERR_RETURN at a script's top on a trap's `return N` that ends an
+    `always` block.
+  - `repeat` and `for (( ))` start with $? 0.
+  - `return`, `break` and `continue` in an `always` block don't take back the
+    `exit` of its try list, nor a `break` there its `return`.
+  - A `break` or `continue` in a function that leaves its caller's loop runs
+    the function's EXIT trap first (lost before, on main too).
+  - After `n` to `rm d/*`'s question $_ is `d/*`; `builtin command print x`
+    works under POSIX_BUILTINS, and is traced; `A=1 builtin command env` has A.
+  - An external command's redirection whose target can assign (`>${y:=ff}`,
+    `>$((n++))`: a substitution with a `=`, `++` or `--` in its text) is
+    expanded in its child, forked first once the shell has hashed the command;
+    any other in the shell, as before (`>$(cmd)` too, whose child is its own),
+    with no more forks.
+- xtrace, as zsh's addvars and execcmd_exec:
+  - The prompt and `name=` are written before a value is expanded, the value
+    after it, then the subscript is evaluated; what they run is traced in
+    between, and what was pending is repeated by a child that inherits it
+    (`+> x=+> print 2⏎+> x=2 y=3`).
+  - A command is traced once its redirections stand, to the stderr it had
+    before them, an external one by its child; none if one fails.  A
+    message told meanwhile no longer splits its line.  A builtin or function
+    in a pipeline's stage or a job, which keeps no copies of the descriptors
+    it redirects, has one of its stderr made first when it is traced
+    (`v=$(cmd 2>&1 | head -1)` isn't given the trace); what its assignments,
+    an `eval` or a `.` there trace goes to that copy too (main sent it to the
+    redirected stderr).
+  - `local x=a y`, typeset, export, readonly, integer and float in the order
+    written, with their options and arrays; one quoting everywhere; `[` as it
+    is; an autoloaded function's call before it loads;
+    a math function's body under its shell function's name; `%_` in `[[ ]]`;
+    `<sourcetrace>` under SOURCE_TRACE, on the file's line 1; XTRACE is off
+    while PS4 is expanded (a traced `$(…)` in it ran into itself).
+- Expansion:
+  - (zqq) and (zqqq) quote the empty pieces of a `=` split, (zq) and (zq-)
+    leave them out.
+  - (q), (q-), (D) and :q quote a `~` or `=` after a `=` or `:` under
+    MAGIC_EQUAL_SUBST.
+  - (Pk), (Pv) and (Pkv) with a subscript in the name; `${"$x"}` and
+    `${(f)"${x}b"}` are `bad substitution`, but not `${"":-d}` and the like;
+    `${^}`, `${~}` and `${=}` empty.
+  - An empty number of a search's (n::) or (b::) is an error.  A subscript
+    isn't expanded where zsh fails before it: an array's value for an
+    association's element (`h[$(cmd)]=(…)`, `read -A`), a read-only scalar's
+    (`read 'r[$(cmd)]'`), a glob qualifier's with parentheses that don't pair
+    (`*(N[$v])`).
+  - $ARGC is read-only, as an integer special; `nocorrect () { … }` runs an
+    anonymous function.
+- On purpose not as zsh, so that no cleanup is lost:
+  - In a function's EXIT trap that an `exit` runs, zsh ends the trap once a
+    function it called returns (exit_pending again): `f() { trap 'g; rm f'
+    EXIT; exit 3 }` skips the `rm`.  Here the trap goes on.
+  - A plain command that fails there under ERR_EXIT or ERR_RETURN, or a
+    cleanup function under ERR_EXIT, loses the traps around it and the shell's
+    own in zsh (and on main), but here ends just its trap.
+  - As zsh, all the same: after a failed `exec` there no other trap or hook
+    runs, after a `${x?}` the functions around run theirs, but not the shell.
+- On purpose not as zsh: of `x='a\>R'` the trace of `[[ x == ${(q)${~x}} ]]` is
+  `a\\\>R`, zsh's has a backslash more and is no longer the same test when
+  read again (`eval` of it is a parse error, or expands what was quoted).
+- Compared three ways (zsh, main, this):
+  - leaving routes, EXIT, signal and ZERR traps, hooks, 17 kinds of loops and
+    blocks around, 7 option sets (4,000 scripts): 3,189 match (3,051 on
+    main); 34 are worse, 29 of them only by traps or hooks that zsh and main
+    lose and 5 by what such a trap then does (`exit 4`, `${x?}`).  No trap or
+    hook that main ran is lost, but where main ran a loop again that an `exit`
+    should have ended, and none runs twice in one shell.
+  - a TRAPxxx's `return N` in every construct, in functions called from loops,
+    `||`, `eval` and sourced files, under ERR_EXIT, ERR_RETURN, both and
+    neither: of 660 runs 650 match (474), of 9,450 all (7,022), of 1,404 more
+    1,398 (933); none of these is worse.  With EXIT traps and hooks too, 9,000
+    random ones: 8,273 match; 73 are worse, by traps or hooks that zsh and
+    main lose.  With a real Ctrl-C (1,000): 904 match; 63 are worse, all by
+    the EXIT trap.  Two or three signals at once (1,800): 1,245 match (821),
+    none is worse.
+  - what goes on after a `return`, `break`, `continue` or ERR_RETURN: chains of
+    2 and 3 members of every kind (6,528): all match (5,944); 35,840 with `!`,
+    options and callers: all match (27,639); 23,840 inside loops, conditions
+    and `always`: 23,520 match (16,850).  None is worse.
+  - random scripts of functions, chains, loops, `always`, `eval` and sourced
+    files, two thirds of them under ERR_EXIT or ERR_RETURN, the last seeds:
+    8,000 without traps, 7,925 match (7,313), none is worse; 8,000 with
+    TRAPxxx or ZERR traps, 7,800 match (6,895), none is worse; 5,000 with EXIT
+    traps and zshexit, 3,928 match (3,633), 172 are worse, all by those only.
+    Of some 95,000 with other seeds two kinds of worse ones are left: a script
+    that calls itself without end stops at another depth, and an `always`
+    block at a script's top that zsh doesn't run (under Found in 20gg).
+    Round 4's review, with generators of its own, found 11 more that are
+    worse, all signals' traps within several nested constructs (the same
+    place).
+  - a loop and a function around `f`, `f || g`, `! f` and nine more that a
+    TRAPINT, TRAPQUIT or TRAPUSR1 `return` ends, under ERR_EXIT and ERR_RETURN
+    (3,240 runs, leaving out the traps zsh doesn't run): 3,228 match (2,083),
+    none is worse.
+  - 20ff's generators (leaving, signals, ZERR, held globs: about 14,000
+    runs): none is worse, but by traps or hooks that zsh and main lose.
+  - random traced scripts, stderr compared (2,500): 2,475 match (970), none is
+    worse; by hand, 522 runs: 483 match (186), none is worse but for the order
+    in which two processes write.
+  - fd 2 (and others) redirected in some 30 ways, for some 60 kinds of
+    command, first, in the middle, last, in a job, a subshell, `$(…)`,
+    `<(…)`, `=(…)`, a coprocess or a block, under XTRACE: what stdout and the
+    files hold and the status (2,000 scripts): 1,849 match (1,350), none is
+    worse.  The others differ as main does (messages of redirections that
+    fail), or are under Found in 20gg.
+  - the expansions above with other flags, operands and options (3,000
+    scripts of three each): 2,290 match (1,741), none is worse; another 3,000
+    had the one line under Found in 20gg.
+  - the 56 cases of this phase's scope: 49 match (30); the rest are out of
+    its scope, on purpose, or under Found.
+  - some 19,000 runs through an ASan and UBSan build: no report.
+- Time against main (medians of alternating runs, tracing off): external
+  commands +0.3% (runs before: -0.7 to +2.3%), with redirections +0.3 to
+  +0.8%, `$(…)` +0.2%, builtins +0.1%, assignments -1.0 to +0.1%, function
+  calls -4.1 to +0.5%, loops and `always` -1.0 to -0.3%, `[[ ]]` +1.7%,
+  `eval` 0.0%, (q) +1.7%, `${x%y}` +1.5%.  In
+  instructions, which don't vary: `[[ $x == a ]]` +0.3%, `: $x $x $x` +0.2%,
+  `${x%c}` +0.1%, a function call +0.3% (every `$x` costs some 20 more,
+  for the check whether it stands for an element, 90 before it was inlined).
+
+**Left after 20gg**
 - The skip list has no `M20:` entry left.  V01zmodload (`harness:`), the
   platform and self-skipping entries stay, and D03's `zsh-fails:` one.
 - 20m's Left list, above, but for the error line of a short `name()` body
@@ -13686,8 +13843,6 @@ jfsh's own.
     KEYTIMEOUT) is unset in jfsh after the command; zsh's is the special,
     with its value (main said `no such variable`).  A local `SHLVL` there
     shows `-ix` where zsh's is `-i10 -x` (jfsh's local SHLVL is plain).
-  - `ARGC` is not read-only in jfsh: `ARGC=3 local ARGC` is `read-only
-    variable: ARGC` in zsh, as on main.
   - The environment's order: zsh's environ has names in the order first
     exported (`HISTCHARS=@ histchars=% env` lists HISTCHARS first); jfsh's
     is its table's, as on main.
@@ -13865,20 +14020,8 @@ jfsh's own.
     (g) one alone.  Only the last one, or a count per scalar, could tell.
   - `h[${u:-"a b"}]=1` (a `"` and a blank or `$` in the key of a word that
     assigns) is zsh's `parse error`; jfsh stores `a b`.
-  - A subscript flag's argument isn't expanded in zsh: `${a[(n:$n:r)x]}` is a
-    math error, jfsh finds the $n'th, and runs a `$(…)` written there.  (In
-    arithmetic and assignments jfsh is as zsh since 20ee.)
-  - `x='\a*'; ${~x}`: a backslash before an ordinary character is one to
-    match in zsh (no match), jfsh drops it and globs: `rm ${~x}` would remove
-    what zsh doesn't.
-  - `${"$x"}` is zsh's `bad substitution` (only `${…}` and `$(…)` nest in
-    the quotes); jfsh takes it.
   - `[[ x == ${(AA)V::=k $y} ]]`: zsh has one word there and says `bad set of
-    key/value pairs`, (A) an array of one; jfsh assigns two, as on main.  And
-    of `x='a\>R'` the trace of `[[ x == ${(q)${~x}} ]]` is `a\\>R`, zsh's
-    `a\\\>R` (as since round 6), so that an `eval` of the trace writes R.
-  - xtrace writes an assignment before its subscript is expanded in zsh, and
-    again after a command that traced (`h[$(print x)]=1`); jfsh once, after.
+    key/value pairs`, (A) an array of one; jfsh assigns two, as on main.
   - `${${u:-a=b}:s/=/x/}` and `~`: zsh finds no token there either; jfsh's
     `=` and `~` are text by then.  `${${u:-a-b}[(i)-]}` likewise.
   - `${x:^n}` unquoted with x empty (`o=(""); ${${u:-$o}:^n}`) is nothing in
@@ -13947,16 +14090,8 @@ jfsh's own.
     empty word before the text beside it joins (one word, as on main).
     20bb's two under GLOB_SUBST came from splitting the value's newline,
     which 20cc made text (seps_written).
-  - (zq) of a `=` split's IFS-whitespace ends: `x=' '; ${(zq)=x}` is two
-    `''` words in zsh, one here (as 20bb); `${(zq)=u:=$a}` with `a=('' xx
-    '')` under SH_WORD_SPLIT three in zsh, one here.
   - ${(P)…} of a zip under KSH_ARRAYS: `a=(); ${${(P)=a:^b}}` is empty in
     zsh, $b's first here (as 20bb).
-  - (zqq), (zqqq), (zq-) and an array's (zq)= leave a separator's empty piece
-    out, where zsh quotes it: `IFS=:; x=aa:; ${(zqq)=x}` is `'aa'` `''` in
-    zsh, `'aa'` in every jfsh (main too); `a=(aa ''); ${(zq)=a}` likewise.
-  - (Pk) of a name with a subscript: `typeset -A h; h=(k1 v1); n='h[k1]';
-    ${(Pk)n}` is `k1` in zsh, `v1` here and on main.
   - Two inner (P)s with an assignment: `u=r; v=u; ${${(P)${(P)v}::=x}}`
     assigns u in zsh, r here (main r too, and prints `x`).
   - (q+) over tokens (r6/): zsh reads past its text there, and crashes (72
@@ -13967,8 +14102,6 @@ jfsh's own.
     for the (q+), where 20bb prints text.  So does main for some of these:
     `${(qe)${(q+)${(qe)${x}}}}` and `${(e)${(q+)${(qe)${x}}}:q}` of that x
     are text on main too (with a (q) innermost it tries the command).
-  - (q), (D) and :q leave a `~` or `=` after a `=` or `:` bare under
-    MAGIC_EQUAL_SUBST, where zsh quotes it: `x='a=~b'; ${(q)x}` is `a=\~b`.
   - (q) and (b) of an operand with quotes beside a value's `\*`: zsh quotes
     the `*` too, `x='\*'; v=${(q)u:-"b"$~x}` is `b\\\*`, `b\\*` here (and in
     both without the quotes).
@@ -14055,8 +14188,7 @@ jfsh's own.
     assignment takes the character count for bytes and can cut a character in
     half (`s='é b ü'; s[(i)c]+=Q`); jfsh keeps characters, on purpose.  Main
     gave zsh's text by chance for `s='aéb ü c'; eval 's[(in:2:)\ ,3]=x'`.
-  - `${#a[(R)x]}` of an empty array is 1 in zsh, 0 here; `set -A s;
-    "${s[0,2][@]:-u}"` empty there, `u` here.
+  - `set -A s; "${s[0,2][@]:-u}"` is empty in zsh, `u` here.
   - `${${a[@]}[(r)]+s}` and an association's search with a bad pattern
     (which zsh tells once a key), and (Z:c:)'s comment in a group.
   - `setopt shglob; s[(r)$p]=Q` is a parse error in zsh, as `case '' in ()`
@@ -14086,14 +14218,12 @@ jfsh's own.
     (`$n` there is `$$` and an `n`) that zsh tells and forgets at the second
     bound, `$a[(n:$n:r)2,(r)?]`, fails the command here (main took $n's value).
     (n:…:)'s number is read before (b:…:)'s, whichever is first, and not at
-    all without a search (`$a[(n:$n:)1]`, an error in zsh).
+    all without a search (`$a[(n:$n:)1]`, `h[(n::e)k]=1`, errors in zsh;
+    nothing it would hold is run in either).
   - A `[[ ]]` whose left side is a search with a bad (n:…:) number tells the
     error and leaves status 0, zsh 1: `s=2341; ( [[ 's[(in:1+:)x]' -eq 5 ]] );
     print $?`, as on main.  With `(in:$i:)` and `-eq 1` main's was 1: worse
     than main in the status there.  The line is given up in each.
-  - `[[ -v h[(n:$(cmd):r)1] ]]`, `test -v` of such a text, `read -A
-    'h[(e)$(cmd)]'` and `*(N[$v])` with `v='a[)$(cmd)]'` run the command once,
-    zsh never.
   - An element whose own text reads the element (`a[1]='a[f($(cmd))]'; ((
     a[1] ))`) runs the command 255 times before the recursion ends, zsh 254
     (128 for `a[1]='a[a[$(cmd)]]'`).
@@ -14110,9 +14240,6 @@ jfsh's own.
     `++` of a quoted text (`let 'h[$(cmd)]++'`); here once.
   - A read-only association takes a new key in zsh's arithmetic; refused
     here.
-  - `"${^}"`, `"${~}"` and `"${=}"` are empty in zsh, errors here, and so now
-    is `x='${^}'; [[ "h[$x]" -eq 1 ]]`, whose text is expanded: worse than main
-    there (its message and `(( ))`'s status 2 for 1).
   - `eval '(( h[(]=1 ))'` is `not an identifier: h[(]` here, a parse error in
     zsh and main (status 1 in each, nothing assigned).
   - `(( h[\)\(]=1 ))` and `(( h[\(]=1 ))` are commands in both, but zsh takes
@@ -14129,17 +14256,6 @@ jfsh's own.
   - The order of an association's keys and values (`(( ++h[(I)*] ))`'s
     message), and `typeset -i10 SHLVL` for zsh's `-i`.
 - Found in 20ff, as on main but where said:
-  - While an `exit` unwinds a function, a cleanup function that fails in its
-    EXIT trap under ERR_RETURN or ERR_EXIT loses the shell's own EXIT trap
-    (`trap 'rm f' EXIT; cl() { [[ -e nosuch ]] && rm nosuch }; setopt
-    errreturn; f() { trap 'cl; print c' EXIT; exit 9 }; f`); zsh runs it.
-    The same after an `exit` in a TRAPxxx function.  A cleanup is lost, so
-    this one first: the failure should end only that trap, and the held exit
-    go on.
-  - A loop around a function that a trap's `return N` ended gives N, 1 in zsh
-    and, for a negative N, on main (`TRAPZERR() { return -1 }; f() { false };
-    for i in 1 2; do f; done`: 255 here).  zsh's loops set 1 under errflag.
-  - After `n` to `rm d/*`'s question $_ isn't set, `d/*` in zsh.
   - While the shell is leaving, a stage `{ /usr/bin/false; } | cat` has
     $pipestatus `1 0` here, `0 0` in zsh.
   - A subshell inside a trap that sets an EXIT trap of its own runs it here,
@@ -14147,11 +14263,6 @@ jfsh's own.
     leaving (`trap '( trap "rm f" EXIT; : )' EXIT`).  Left on purpose: a
     cleanup would be lost.  So for a TRAPEXIT in such a subshell; one that a
     `$(…)` inherits runs in zsh, not here.
-  - `f() { { exit 3 } always { return 4 } }; f; print after $?`: zsh leaves
-    with 3 all the same, the function's end taking the pending exit up again;
-    here the `return` replaces it.
-  - In a function's EXIT trap that an `exit` runs, zsh ends the trap once a
-    function it called returns (exit_pending again); here it goes on.
   - $? is sometimes -2 or -3 in zsh in what an `exit` in a ZERR or DEBUG trap
     runs, the negative status dotrapargs uses; here the last command's.
   - With a DEBUG trap that exits, a zshexit hook's commands run the trap too
@@ -14166,12 +14277,82 @@ jfsh's own.
     subshell without end (don't try it without a watchdog); once in zsh.
   - `kill -TERM` of itself ends an interactive shell reading stdin; zsh
     ignores it.
-  - Under POSIX_BUILTINS `builtin command print x` is `command not found`.
-  - The target of a redirection of an external command is expanded in the
-    shell: `/bin/echo ab* >${y:=ff}` sets y here, in the child alone in zsh.
   - `command zz*` or `builtin zz*` whose glob fails, last in a subshell, is
     status 1 here, 0 in zsh; `command {a,b}*` where one of the two fails
     differs in what is told.
+- Found in 20gg, as on main but where said:
+  - From round 4's review:
+    - A member that runs after a `return 0` in a chain and fails with an
+      error leaves a subshell around the function with 0, zsh's with 1:
+      `readonly R=1; f() { return 0 && R=2 }; ( f )`, and under `set -u`
+      `return 0 && [[ -n $nope ]]` (exec_left_chain hands back the status
+      without storing it in return_val; main gives 0 with no message).
+    - A loop whose condition ran `return N` hands back 0, so a `!` around it
+      gives 1, zsh 0: `f() { ! while return 3; do :; done }`.  exec_while
+      should give return_val (exec_left_chain works around it).
+    - A `{ … } always { … }` reached in a chain after a `return` or `break`
+      doesn't run its `always` block, zsh's does (exectry clears retflag):
+      `f() { return 0 && { x=1 } always { x=6 } }` leaves x alone.
+    - Worse than main: 11 random scripts in which a TRAPxxx's `return N` or a
+      ZERR trap acts within several nested constructs.  Several give N where
+      zsh and main give 1; after a WINCH trap's return in a `wait` one gives
+      156 for 0; in a USR2 list trap one has another $?.
+  - Traces that differ from zsh's:
+    - After an assignment whose value ran a traced function, zsh repeats PS4
+      before an external command's words (its doneps4).
+    - `h=([k]=v)` has marker bytes there (`$'\M-"'`), and the `]=` of
+      `typeset -A k=([a]=b)` goes to stderr by itself.  Not copied.
+    - `private z=1` is `'z=1'` in zsh; a builtin given a bad option isn't
+      traced there; command_not_found_handler's body isn't (its stderr's
+      copy is closed).
+    - `typeset x=$(a) $(b)`: plain words are expanded before the assignments
+      here, as they stand in zsh, so what they run is traced in another order.
+    - Where pending text is repeated by an external command with redirections
+      inside a `$(…)`, or by `x=$( ( … ) 2>&1 )`; a quote under RC_QUOTES.
+    - `[[ "a b" -eq 1 && x ]]`: after the math error zsh takes 0 and goes on to
+      the right side, which can print; here it stops.
+  - `f() { /bin/echo a >${y:?no}; print after }; f; print more`: the child
+    alone fails in zsh; here the shell, which expands the target, goes on
+    in f but ends the script after it.
+  - A redirection that fails after the command's stderr was redirected
+    (`print b 2>r1 >/nosuch/y`) says so in r1; zsh, which puts the
+    descriptors back first, on the shell's stderr (or, for a command it
+    forked, nowhere).
+  - `${""x}` is `${x}` in zsh, whose quotes just vanish (so are `${""1}`,
+    `${""$}` and `${''}`), `bad substitution` here; `${""-d}` and `${""#x}`
+    are read as `${-d}` and `${#x}` there, as operators on nothing here.
+  - `coproc x=1 <<<h; cat <&p` never ends: the assignment with a redirection
+    alone, as a coprocess, keeps its pipe open.
+  - Two signals that arrive together, or while one's trap waits: zsh runs
+    the traps in the order the signals came, here by their numbers.  So after
+    TERM, then INT, both traps with `return N`, N is TERM's there, INT's here.
+  - `{ false } always { … }` at a script's top under ERR_RETURN, or ended by a
+    trap's `return N`: zsh leaves without the `always` block, which runs here.
+    Kept, as no cleanup is lost.
+  - `until break && ! cmd; do …; done` is 1 in zsh, 0 here.
+  - Under LOCAL_LOOPS a `break` or `continue` that can't leave its function is
+    told in another order, or once more, in some chains.
+  - After a real Ctrl-C in the word of a `case`, `for` or `[[ a -eq b ]]` that a
+    TRAPINT's `return N` then ends, the status is mostly 0 or 1 in zsh, N or
+    130 here; `b || ! x=3 >file` after b's trap returned gives 2 there.
+  - With the shell's stderr closed (`exec 2>&-; set -x`) zsh leaves with 1,
+    for the traces it couldn't write.
+  - A loop around `vared` that a TRAPINT's `return N` ended: `while` and
+    `repeat` give 1 in zsh (its editor drops breaks, and those loops look at
+    errflag first), N here.
+  - `set -e; zshexit() { false; print z }` runs `print z` in zsh when the
+    `exit` came in the condition of an if, `!`, `&&` or `||` (noerrexit is
+    still set); here the hook ends at the `false`.
+  - A function's TRAPEXIT that a `$(…)` in it inherits runs there too in zsh.
+  - `typeset -x ARGC; f 1 2`: a command in f has ARGC=0 in its environment in
+    zsh, 2 here; `local -h ARGC=5` hides the special there, not here.
+  - `"${"${(Pk)n}"}"` with `n='a[(r)*b]'` is the value in zsh, the index here:
+    worse than main, which had the value everywhere; without the outer quotes
+    or `${ }` zsh has the index too.
+  - `${#a[(R)x]}` of an empty array is 1 in zsh (0 in double quotes, and the
+    value empty in both): no one place here to take it from.
+  - `[[ -v h[(n:$(cmd):r)1] ]]` runs cmd in zsh as here, and says `empty
+    string`; the status of the -c line is then 0 there, 1 here.
 - Found in 20z, as on main (what subshells return and how functions, `always`
   blocks and hooks end while the shell leaves, `exit` in a TRAPxxx function,
   a hangup during `f | cat`: done in 20ff):
@@ -14186,8 +14367,6 @@ jfsh's own.
       ran off its end: zsh's real zexit from the trap runs the new EXIT
       trap (`inner`); jfsh runs one EXIT trap only (as main).
   - From round 2's review:
-    - A hangup during `x=$(sleep 5)` or `sleep 5 & wait`: zsh leaves at
-      once; jfsh is still there 4 s later.
     - `( : ${u?x} )` as a -c string's last command (run in place of the
       shell): zsh runs zshexit there (`zx 1`), jfsh doesn't.
   - From round 1's review, as on main:
