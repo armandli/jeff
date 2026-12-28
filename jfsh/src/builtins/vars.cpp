@@ -96,6 +96,8 @@ constexpr int TYPESET_WARNED = -1;
 // Declares or updates one `name` / `name=value` argument of typeset.
 static int typeset_one_param(strv cmd, strv arg, const TypesetAttrs& attrs, ExecContext& ctx);
 
+bool ro_by_design(const Param& p);
+
 // The name typeset acts on for `name`: what a named reference of the
 // scope typeset declares in stands for (see typeset_one_param).
 static str typeset_target(const str& name, const TypesetAttrs& attrs, ExecContext& ctx) {
@@ -680,6 +682,10 @@ static int typeset_one_param(strv cmd, strv arg, const TypesetAttrs& attrs,
       if (plain_special)
         kind = plain_special->flags & (PM_SCALAR | PM_INTEGER | PM_FLOAT | PM_ARRAY | PM_HASH);
       ParamValue plain_value = plain_special ? plain_special->value : ParamValue{};
+      // One that has no code of its own ($LINES, $FUNCNEST): an integer from 0.
+      bool plain_int = hidden_special and not special and not plain_special
+                   and zsh_special_type(name) == "integer";
+      if (plain_int) kind = PM_INTEGER;
       // The array of a tied special ($path, whose scalar has the getter)
       // makes a tied special array, empty but when the scalar is a local
       // of this scope: zsh's pair is one store, which that local took.
@@ -699,7 +705,7 @@ static int typeset_one_param(strv cmd, strv arg, const TypesetAttrs& attrs,
       p = &ctx.params.declare_local(name, kind | (ctx.func_depth ? +PM_LOCAL : 0));
       // (An integer special shows its base, `typeset -i10 -r PPID=…`,
       // unless -i gives none: `typeset -ir PPID=…`.)
-      bool base10 = (kind & PM_INTEGER) and (special or plain_special);
+      bool base10 = kind & PM_INTEGER;
       p->base = attrs.type == 'i' ? 0 : (base != 0 or not base10) ? base : 10;
       if (ro_special) p->flags |= PM_READONLY;
       if (plain_special) {
@@ -719,6 +725,8 @@ static int typeset_one_param(strv cmd, strv arg, const TypesetAttrs& attrs,
       } else if (tied_array) {
         p->flags |= PM_SPECIAL | PM_TIED;
         p->set(s::move(tied_value));
+      } else if (plain_int) {
+        p->set(s::int64_t{0});
       } else {
         p->set(str{});
       }
@@ -824,6 +832,11 @@ static int typeset_one_param(strv cmd, strv arg, const TypesetAttrs& attrs,
         }
       }
   }
+  // One the shell sets itself ($ARGC, $LINENO) is in the environment as it
+  // was when it was exported: nothing assigns it later (zsh's addenv).
+  if ((attrs.on & PM_EXPORTED) and not p->is_exported() and p->scope == 0 and ro_by_design(*p))
+    ctx.params.pin_env(name, p->scalar());
+  if (attrs.off & PM_EXPORTED) ctx.params.unpin_env(name);
   p->flags = (p->flags | attrs.on) & ~attrs.off;
   // ALL_EXPORT: what typeset makes is exported (zsh's createparam), and
   // what it gives a value (assignstrvalue), +x or not.

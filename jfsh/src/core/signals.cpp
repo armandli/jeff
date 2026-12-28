@@ -283,11 +283,17 @@ static_assert(s::atomic<s::uint64_t>::is_always_lock_free,
               "the signal handler needs lock-free 64-bit atomics");
 static_assert(s::atomic<s::uint16_t>::is_always_lock_free,
               "the signal handler needs lock-free 16-bit atomics");
+static_assert(s::atomic<s::uint32_t>::is_always_lock_free,
+              "the signal handler needs lock-free 32-bit atomics");
 
 void PendingSignals::mark(int sig) noexcept {
   if (sig < 0 or sig >= 128) return;
   // The count before the bit: take() reads the count of every bit it took.
-  if (sig <= MAX_SIG) count[static_cast<s::size_t>(sig)].fetch_add(1, s::memory_order_relaxed);
+  if (sig <= MAX_SIG) {
+    auto i = static_cast<s::size_t>(sig);
+    if (count[i].fetch_add(1, s::memory_order_relaxed) == 0)
+      stamp[i].store(clock.fetch_add(1, s::memory_order_relaxed), s::memory_order_relaxed);
+  }
   if (sig < 64) lo.fetch_or(1ULL << sig, s::memory_order_relaxed);
   else          hi.fetch_or(1ULL << (sig - 64), s::memory_order_relaxed);
 }

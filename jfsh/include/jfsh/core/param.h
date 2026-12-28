@@ -482,6 +482,9 @@ struct ParamTable {
   // Keeps `name`'s environment entry at `value` until it is assigned again
   // (zsh's environment holds what export_param read).
   void pin_env(const str& name, str value) { mEnvPinned[name] = s::move(value); }
+  void unpin_env(strv name) {
+    if (not mEnvPinned.empty()) mEnvPinned.erase(str(name));
+  }
   // zsh's `home` is null: a shell not started as zsh had no $HOME from
   // the environment (no_home at startup), and none was assigned or unset
   // since.

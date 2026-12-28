@@ -25,6 +25,7 @@
 #include <memory>
 #include <tuple>
 
+#include <jfsh/builtins/math.h>
 #include <jfsh/core/aliases.h>
 #include <jfsh/core/warn.h>
 #include <jfsh/exec/executor.h>
@@ -119,7 +120,8 @@ void special(ParamTable& params, str name, ParamValue initial, s::uint32_t flags
       if (auto q = params.lookup_raw(key)) q->get().flags |= PM_UNSET;
     };
   if (env and import and not (flags & PM_READONLY) and p.handlers->set_scalar) {
-    p.handlers->set_scalar(s::move(*env));
+    p.handlers->set_scalar(flags & PM_INTEGER ? s::to_string(zstrtol(*env, 0, 0).value)
+                                              : s::move(*env));
     p.flags |= PM_EXPORTED;
   }
 }
@@ -337,6 +339,26 @@ void install_special_params(ExecContext& ctx) {
       .get_scalar = [value] { return s::to_string(*value); },
       .set_scalar = [value, least](str v) { *value = s::max<s::int64_t>(to_int(v), least); },
     });
+  }
+
+  // zsh's other integers: text assigned to one is evaluated.  One from the
+  // environment is only a number (zsh's createparamtable).  ($COLUMNS and
+  // $LINES are 0 until a terminal gives them, which the code that lays
+  // out for them takes as no size.)
+  struct Integer { const char* name; s::int64_t value; s::uint32_t flags; };
+  for (auto [name, value, flags] : {
+         Integer{"COLUMNS", 0, PM_SPECIAL}, Integer{"LINES", 0, PM_SPECIAL},
+         Integer{"FUNCNEST", DEFAULT_FUNC_NEST, PM_SPECIAL},
+         Integer{"KEYTIMEOUT", 40, 0}, Integer{"LISTMAX", 100, 0}}) {
+    opt<str> env;
+    if (auto p = params.lookup(name); p and p->get().is_exported() and p->get().is_set())
+      env = p->get().scalar();
+    if (env) value = zstrtol(*env, 0, 0).value;
+    Param& p = params.assign(name, value, PM_INTEGER | flags | (env ? +PM_EXPORTED : 0));
+    if (flags) p.base = 10;
+    // (No special of zsh's core: its children get the text until it is
+    // assigned.)
+    else if (env) params.pin_env(name, *env);
   }
 
   if (ctx.zsh_params) special(params, "status", s::int64_t{0}, PM_INTEGER | PM_READONLY, {

@@ -1895,7 +1895,7 @@ CompletionResult CompletionEngine::run_function(const CompContext& ctx, const st
   st.orig_lpre = st.qiprefix.size() + st.iprefix.size() + st.prefix.size();
   st.orig_lsuf = st.qisuffix.size() + st.isuffix.size() + st.suffix.size();
   if (auto p = mParams.lookup("COLUMNS"); p and p->get().is_set())
-    st.columns = s::atoi(p->get().scalar().c_str());
+    if (int n = s::atoi(p->get().scalar().c_str()); n > 0) st.columns = n;
   CompState* outer = mState;
   mState = &st;
   int status = mSources.call_function ? mSources.call_function(fn, st) : 0;

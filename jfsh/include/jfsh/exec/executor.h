@@ -159,6 +159,10 @@ struct AutoloadMark {
 
 struct Assignment;
 
+// zsh's default limit on nested function calls, $FUNCNEST's value to start
+// with, and used when it is unset.
+inline constexpr s::int64_t DEFAULT_FUNC_NEST = 700;
+
 struct ExecContext {
   // A coprocess sees the end of its input once its shell is gone, also one
   // that ends without exiting (an in-process shell of the tests).
@@ -167,7 +171,7 @@ struct ExecContext {
   // Clears trap_failed and trap_status (below); wherever `aborting` is
   // cleared.
   void end_trap_abort() noexcept {
-    trap_failed  = trap_returning = trap_exit_failed = false;
+    trap_failed  = trap_returning = trap_exit_failed = trap_rebroken = false;
     trap_status  = s::nullopt;
     lookup_error = false;
   }
@@ -234,6 +238,7 @@ struct ExecContext {
   // The exit leaves at once, without unwinding through `always` blocks:
   // `exit` outside a function, and ERR_EXIT (zsh's zexit).
   bool exit_now    = false;
+  bool exit_exempt = false;   // … and it left a condition (see end_exempt)
   // Ctrl-C under job control, or a TRAPxxx function that failed: unwind
   // the command line.  An interactive shell goes back to the prompt, any
   // other shell exits.
@@ -289,6 +294,10 @@ struct ExecContext {
   // That abort hasn't reached the end of a function yet: zsh's retflag,
   // which the function returned from clears, errflag staying set.
   bool trap_returning = false;
+  // A `break` or `continue` in an always block has taken the place of that
+  // trap's (zsh's breaks = loops): a loop it no longer leaves ends in the
+  // error.
+  bool trap_rebroken = false;
   // It was a function's TRAPEXIT that did.  The shell's or a subshell's own
   // EXIT trap still runs if that ends it, where zsh drops it (errflag).
   bool trap_exit_failed = false;
@@ -343,9 +352,6 @@ struct ExecContext {
   // While the startup files run: no ZERR and no ERR_EXIT, and ERR_RETURN
   // only inside a function (zsh's run_init_scripts sets noerrexit).
   bool in_startup   = false;
-  // Counts the function bodies, evals and sourced files run: a `! f` whose
-  // f ran commands is not exempt from ERR_EXIT and ZERR, as in zsh 5.9.
-  s::uint64_t code_runs = 0;
   // The parameters only a shell started in zsh's emulation has (zsh's
   // special_params after its sh ones): $argv, $ARGC, $status, $pipestatus,
   // $HISTCHARS, $prompt and $PROMPT…, $MANPATH, and the arrays tied to
@@ -932,6 +938,14 @@ struct Executor {
   int  real_status(int rc) const noexcept {
     return not leaving() ? rc : mExitFromTrap >= 0 ? mExitFromTrap : mCtx.exit_val;
   }
+  // The code of an `eval` or `.` is done: its status, `rc`, already says what
+  // a TRAPxxx's `return N` in it did (an `always` block takes that back).
+  int code_ended(int rc) noexcept {
+    if (mTrapAbort) mCtx.last_exit = rc;
+    mTrapAbort.reset();
+    return rc;
+  }
+
   // `eval`, `.` and `(( ))` clear errflag as they end: an `exit` from a
   // TRAPxxx function in one goes on, but $? in the EXIT traps of the
   // functions around it is `status` (0: what a TRAPEXIT that failed
@@ -973,7 +987,7 @@ struct Executor {
 protected:
   int exec_list   (ExecState& es, ExecFlags);
   int exec_sublist(ExecState& es, ExecFlags);
-  int exec_left_chain(ExecState& es, WordCode& type, int rc, ExecFlags);
+  int exec_left_chain(ExecState& es, WordCode& type, int rc, ExecFlags, bool negated);
   int exec_pline  (ExecState& es, ExecFlags);
   // exec_pline's work, without `time` and $REPORTTIME.
   int exec_pline_stages(ExecState& es, ExecFlags);
@@ -1004,10 +1018,13 @@ protected:
   // `broke`: a `break` that came with the error (`break '1 @'`) left the
   // loop, which keeps its status (zsh's loops look at breaks before
   // errflag); take_broke_on_error() tells.
-  int loop_status(int rc, bool broke) noexcept {
+  // `is_for`: `for` looks at retflag before errflag.
+  int loop_status(int rc, bool broke, bool is_for = false) noexcept {
     if (mCtx.line_suspended) return rc;
     if (mCtx.aborting and mCtx.trap_status) {
-      if (not mCtx.trap_returning and not mCtx.returning and not broke) mCtx.last_exit = 1;
+      bool returns = mCtx.trap_returning or mCtx.returning;
+      if (not broke and not (returns and (is_for or not mCtx.trap_rebroken)))
+        mCtx.last_exit = mCtx.return_val = 1;
       return mCtx.last_exit;
     }
     if (broke) return rc;
@@ -1036,8 +1053,8 @@ protected:
   int exec_cond    (ExecState& es, WordCode head);
   int exec_cond_node(ExecState& es, WordCode head);
   int exec_cond_leaf(ExecState& es, WordCode head);
-  // A ProcSubstNoJob error of an operand: told, and the word as written.
-  Result<str> no_job_procsubst(Result<str> r, strv word);
+  // An operand whose expansion failed: told, and what the condition reads.
+  Result<str> cond_operand(Result<str> r, strv word, bool pattern);
   int exec_arith   (ExecState& es, WordCode head);
   int exec_always  (ExecState& es, WordCode head, bool exiting);
 
@@ -1049,6 +1066,12 @@ protected:
   // True while a break, continue, return or exit is unwinding the lists.
   bool interrupted() const noexcept {
     return mCtx.exiting or mCtx.returning or mCtx.aborting or mCtx.break_level > 0;
+  }
+  // Leaves a condition (or a member of a chain that isn't the last), noting
+  // an exit that leaves the shell from there (see ExemptScope).
+  void end_exempt() noexcept {
+    --mCtx.noerrexit;
+    if (mCtx.exit_now) mCtx.exit_exempt = true;
   }
   // An error (zsh's ERRFLAG_ERROR alone) ends the line: not an interrupt,
   // a stop, an exit or a failed TRAPxxx.
@@ -1097,6 +1120,7 @@ protected:
   void errexit_on_error(int rc);
   // … or of one under the error of a TRAPxxx's `return N`.
   void trap_return_failed(int rc) noexcept;
+  void trap_error_failed(int rc);
   // `traced` is the command's xtrace text, printed (by the child) once
   // the assignments are made; nullptr when not tracing or already traced.
   // `lookup`: the command as already looked up (`command -p`).
@@ -1218,6 +1242,8 @@ protected:
     // only waits for it.  In the child itself -1, and `flags` has EF_NOFORK.
     pid_t     child = -1;
     ExecFlags flags = EF_NONE;
+    // `command zz*`, whose glob failed: no command at all (zsh's lastval 0).
+    bool      no_name = false;
   };
   bool expand_command(vec<str>& args,
                       vec<Redirection>& redirs,
@@ -1446,7 +1472,22 @@ private:
   int            mTrapDepth  = 0;     // traps being run
   int            mHoldTraps  = 0;     // see handle_signals
   int            mFgWaits    = 0;     // foreground waits running
+  // The signals handle_signals has taken but not run the traps of yet.
+  struct DueSignals {
+    s::size_t                  size = 0;
+    s::array<int, MAX_SIG + 1> order;   // the first `size`
+    SignalCounts               counts{};
+    s::array<bool, MAX_SIG + 1> trapped{};   // ... when they were taken
+    // They came in a foreground wait, which queues them all in zsh; what
+    // comes while a `$(…)` is read has its trap run there one by one.
+    s::array<bool, MAX_SIG + 1> waited{};
+  };
+  DueSignals*    mDue        = nullptr;
+  // The signals' times when the last foreground wait began and ended.
+  s::uint32_t    mWaitFrom   = 0;
+  s::uint32_t    mWaitTo     = 0;
   int            mStringDepth = 0;   // nested exec_string calls
+  int            mTryDepth    = 0;   // `{ … } always` lists running, functions included
   // A TRAPxxx run by handle_signals aborted with a status: {signal, status}.
   opt<s::pair<int, int>> mTrapAbort;
   // The status of an `exit` in a signal trap run from the EXIT trap, or -1.
@@ -1488,6 +1529,7 @@ private:
   bool           mExitEndsExitTrap = false;   // ... which now ends the EXIT trap
   bool           mTrapReturned = false;   // a trap handle_signals ran did `return`
   bool           mNestedReturn = false;   // so did one in the trap string running
+  bool           mTrapErred = false;      // the last trap run ended in an error
   // A trap's `return N` ended a sublist at a script's top where ERR_EXIT acts.
   bool           mTopTrapReturn = false;
   bool           mReturnAfterCommand = false;   // see exec_simple
@@ -1529,7 +1571,8 @@ private:
   bool           mBrokeOnError = false;   // see loop_done
   // zsh's this_noerrexit: a compound command (exec_compound) or a `!`
   // before the last pipeline was run since the list's last sublist
-  // started (exec_sublist).
+  // started (exec_sublist).  What runs a list inside clears it, so `! f`
+  // isn't exempt from ERR_EXIT and ZERR once f ran commands, as in zsh.
   bool           mThisNoErrexit = false;
   // `case` and `[[ = ]]` patterns compiled, by their text after expansion
   // and the options compile() takes (cached_pattern).
@@ -1542,6 +1585,7 @@ private:
   s::uint64_t    mHashedGen = 0;   // ParamTable::path_generation() then
   uptr<Zle>              mOwnZle;
   uptr<CompletionEngine> mOwnCompletion;
+  DueSignals     mDueOnExit;   // those an `exit` in a trap left (big: last)
 };
 
 // Lets the line editor run shell functions (user widgets, compdef

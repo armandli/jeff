@@ -177,6 +177,10 @@ struct PendingSignals {
   s::atomic<s::uint64_t> lo{0};  // signals 0–63
   s::atomic<s::uint64_t> hi{0};  // signals 64–127
   s::array<s::atomic<s::uint16_t>, MAX_SIG + 1> count{};
+  // When the first of each signal's arrivals came, as a number that grows:
+  // only for the order the traps run in, the counts say what arrived.
+  s::array<s::atomic<s::uint32_t>, MAX_SIG + 1> stamp{};
+  s::atomic<s::uint32_t> clock{0};
 
   void mark(int sig)  noexcept;
   bool test(int sig)  const noexcept;
@@ -310,6 +314,17 @@ struct SignalManager {
   void note(int sig) noexcept;
   bool has_pending() const noexcept { return mPending.any(); }
   bool pending(int sig) const noexcept { return mPending.test(sig); }
+  // When the first of the `sig` last taken came, and what the next signal's
+  // time will be (they wrap: earlier() compares them).
+  s::uint32_t arrival(int sig) const noexcept {
+    return mPending.stamp[static_cast<s::size_t>(sig)].load(s::memory_order_relaxed);
+  }
+  s::uint32_t next_arrival() const noexcept {
+    return mPending.clock.load(s::memory_order_relaxed);
+  }
+  static bool earlier(s::uint32_t a, s::uint32_t b) noexcept {
+    return static_cast<s::int32_t>(a - b) < 0;
+  }
   // Takes the pending set and drains the self-pipe.
   SignalCounts take_pending() noexcept;
   // Empties the self-pipe and leaves the pending set as it is.

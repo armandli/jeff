@@ -833,8 +833,8 @@ TEST(TrapsM6Review, NamesAreUpperCaseAndErrIsListedAsErr) {
   Shell sh;
   auto r = sh.run("trap 'echo x' sigint SIGint; echo $?; trap");
   EXPECT_EQ(r.out, "1\n");
-  EXPECT_EQ(r.err,
-            "jfsh:trap:1: undefined signal: sigint\njfsh:trap:1: undefined signal: SIGint\n");
+  // (Those after the first unknown one are left, as zsh's bin_trap.)
+  EXPECT_EQ(r.err, "jfsh:trap:1: undefined signal: sigint\n");
   EXPECT_EQ(out(sh, "trap 'echo x' ERR; trap; trap y ZERR; trap"),
             "trap -- 'echo x' ERR\ntrap -- y ZERR\n");
 }
