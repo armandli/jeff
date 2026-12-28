@@ -18,6 +18,8 @@
 
 namespace jfsh {
 
+struct CompiledPattern;
+
 struct ExecContext;
 struct OptionState;
 
@@ -32,6 +34,8 @@ bool dosetopt(OptIndex idx, bool value, OptionState& new_opts, ExecContext& ctx)
 
 // Prints zsh's `jfsh:cmd:1: msg` (warn.h) on stderr; returns 1 for `return builtin_error(…)`.
 int builtin_error(strv cmd, strv msg);
+// Whether the pattern `text` given to `cmd -m` is a bad one, which is told.
+bool bad_match_pattern(strv cmd, const CompiledPattern& pat, strv text);
 
 // zsh's getkeystring with GETKEYS_SEP: the backslash escapes of a (p)
 // subscript flag's separator (`(pws:\t:)`).  A \u or \U the locale has

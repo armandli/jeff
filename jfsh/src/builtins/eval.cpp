@@ -736,6 +736,7 @@ int builtin_functions(vec<str>& args, ExecContext& ctx) {
         bool any = false;
         if (o.has('m')) {
           auto pat = CompiledPattern::compile(r);
+          bad_match_pattern(args[0], pat, r);
           for (const auto& n : all)
             if (pat.matches(n)) {
               set_trace(n);
@@ -768,6 +769,7 @@ int builtin_functions(vec<str>& args, ExecContext& ctx) {
   for (const auto& r : requested) {
     if (o.has('m')) {
       auto pat = CompiledPattern::compile(r);
+      bad_match_pattern(args[0], pat, r);
       bool any = false;
       for (const auto& n : all)
         if (pat.matches(n)) { print(n); any = true; }
@@ -785,13 +787,6 @@ int builtin_functions(vec<str>& args, ExecContext& ctx) {
 // patterns.  With no names, the disabled (enabled) ones are listed.
 // With -p, pattern characters (zsh's pat_enables), with -r reserved
 // words (listed sorted); aliases (-a, -s) can't be disabled yet.
-// enable/disable -m's warning for a pattern that doesn't compile (zsh's
-// bin_enable): status 1, the others go on.
-static int bad_enable_pattern(strv cmd, const str& pat) {
-  zwarnnamf(cmd, "bad pattern : %s", pat.c_str());
-  return 1;
-}
-
 static int enable_common(vec<str>& args, ExecContext& ctx, bool on) {
   strv cmd = args[0];
   OptParse o;
@@ -843,8 +838,8 @@ static int enable_common(vec<str>& args, ExecContext& ctx, bool on) {
     for (const auto& name : names) {
       bool any = false;
       auto pat = o.has('m') ? opt<CompiledPattern>(CompiledPattern::compile(name)) : s::nullopt;
-      if (pat and pat->bad()) {
-        rc = bad_enable_pattern(cmd, name);
+      if (pat and bad_match_pattern(cmd, *pat, name)) {
+        rc = 1;
         continue;
       }
       for (strv w : words) {
@@ -887,8 +882,8 @@ static int enable_common(vec<str>& args, ExecContext& ctx, bool on) {
     vec<str> hits;
     if (o.has('m')) {
       auto pat = CompiledPattern::compile(name);
-      if (pat.bad()) {
-        rc = bad_enable_pattern(cmd, name);
+      if (bad_match_pattern(cmd, pat, name)) {
+        rc = 1;
         continue;
       }
       for (const auto& n : all)

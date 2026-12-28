@@ -240,6 +240,7 @@ int whence_common(vec<str>& args, ExecContext& ctx, WhenceOpts w, bool takes_x =
       // -m: patterns over each table in turn, as zsh's bin_whence:
       // aliases, reserved words, functions, builtins, then the commands.
       auto pat = CompiledPattern::compile(args[i]);
+      bad_match_pattern(args[0], pat, args[i]);
       bool any = false;
       auto scan = [&](unsigned kind, vec<str> names) {
         s::sort(names.begin(), names.end());
@@ -416,6 +417,7 @@ int hash_named_dirs(vec<str>& args, const OptParse& o, ExecContext& ctx) {
     const str& a = args[i];
     if (o.has('m')) {
       auto pat = CompiledPattern::compile(a);
+      if (bad_match_pattern(cmd, pat, a)) rc = 1;
       for (const auto& [name, dir] : named.sorted())
         if (pat.matches(name)) print_named_dir(name, dir, as_command);
       continue;
@@ -485,6 +487,7 @@ int builtin_hash(vec<str>& args, ExecContext& ctx) {
     const str& a = args[i];
     if (o.has('m')) {
       auto pat = CompiledPattern::compile(a);
+      if (bad_match_pattern(cmd, pat, a)) rc = 1;
       list([&](const str& n) { return pat.matches(n); });
       continue;
     }
@@ -566,11 +569,13 @@ int builtin_alias(vec<str>& args, ExecContext& ctx) {
     return 0;
   }
   if (o.has('m') or o.has_plus('m')) {
+    int rc = 0;
     for (s::size_t i = o.next; i < args.size(); ++i) {
       auto pat = CompiledPattern::compile(args[i]);
+      if (bad_match_pattern(args[0], pat, args[i])) rc = 1;
       list([&](const str& n) { return pat.matches(n); });
     }
-    return 0;
+    return rc;
   }
   int rc = 0;
   for (s::size_t i = o.next; i < args.size(); ++i) {
@@ -624,6 +629,7 @@ int builtin_unalias(vec<str>& args, ExecContext& ctx) {
     const str& name = args[i];
     if (o.has('m')) {
       auto pat = CompiledPattern::compile(name);
+      if (bad_match_pattern(cmd, pat, name)) rc = 1;
       auto hit = [&](const auto& kv) { return pat.matches(kv.first); };
       matched = (suffix ? s::erase_if(ctx.aliases.suffix, hit)
                         : s::erase_if(ctx.aliases.regular, hit)) != 0 or matched;
@@ -660,9 +666,11 @@ int builtin_unhash(vec<str>& args, ExecContext& ctx) {
   if (ops.isset('d')) {
     auto& named = ctx.params.named_dirs();
     int rc = pattern ? 1 : 0;
+    bool bad = false;
     for (const auto& n : rest) {
       if (pattern) {
         auto pat = CompiledPattern::compile(n);
+        bad = bad_match_pattern(args[0], pat, n) or bad;
         for (const auto& [name, dir] : named.sorted())
           if (pat.matches(name) and named.remove(name)) rc = 0;
       } else if (not named.remove(n)) {
@@ -670,7 +678,7 @@ int builtin_unhash(vec<str>& args, ExecContext& ctx) {
         rc = 1;
       }
     }
-    return rc;
+    return bad ? 1 : rc;
   }
   if (ops.isset('f')) return forward(builtin_unset, "-f");
   if (ops.isset('s')) return forward(builtin_unalias, "-s");
@@ -678,12 +686,13 @@ int builtin_unhash(vec<str>& args, ExecContext& ctx) {
   auto& hash = ctx.executor->command_hash();
   int rc = 0;
   if (pattern) {
-    bool any = false;
+    bool any = false, bad = false;
     for (const auto& n : rest) {
       auto pat = CompiledPattern::compile(n);
+      bad = bad_match_pattern(args[0], pat, n) or bad;
       any = s::erase_if(hash, [&](const auto& kv) { return pat.matches(kv.first); }) or any;
     }
-    return any ? 0 : 1;
+    return any and not bad ? 0 : 1;
   }
   for (const auto& n : rest) {
     if (hash.erase(n)) continue;

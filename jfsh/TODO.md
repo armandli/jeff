@@ -13928,7 +13928,93 @@ but in one test marked as jfsh's own.
   (q) +1.0%, external commands -0.1%, `$(…)` +0.7%.  In instructions: `:s`
   -5.1%, all the others -0.6 to +0.5%.
 
-**Left after 20hh**
+**Phase 20ii — done** (branch `jfsh-m20ii-parser-patterns`): regressions of
+20hh, the parser's leftovers, and patterns with odd parentheses.  jfsh's whole
+suite is 2,702 tests, 15 of them these; one fails, as on main:
+Modules.StrftimeTextMustFitZshsBuffer.  Tests `ParserPatternsM20ii.*` in
+`tests/parser_patterns_m20ii_test.cpp`, each script as a file, a -c string and
+standard input where they apply, expected values from zsh.  One old expectation
+changed: ParserLeftoversM20x.Ps2ShowsTheCmdStack (`echo a (` at a prompt is a
+bad pattern once the next line is read, as in zsh, no parse error).  The .zwc
+format and function text are unchanged.
+- Regressions of 20hh:
+  - An untrapped HUP that came with a trapped signal while the shell waited for
+    a foreground job ends it first; the wait counts from before the job's first
+    fork (mForkedAt, ProcSubstResources::from), so that a child quicker than
+    its parent is no race.  Traps still run in the order of
+    their signals, the EXIT trap and the hooks on HUP.
+  - The byte a `:s` keeps its text apart with is looked for among 255 (it never
+    ended when a word held them all).
+  - An `always` block starts without the trap's end of the loop before it, so
+    that a `break` outside a loop there is status 1 (exec_always).
+  - (q+) in double quotes writes the bytes of zsh's tokens there.
+- Words, as zsh's gettok and gettokstr read them:
+  - `(` out of command position starts a glob word, blanks and all, for
+    arguments, `for` words, redirections and `repeat`'s count; `()` is one
+    token everywhere (LEX_ARGPAREN).
+  - An assigned array ends its word at the `)` (`a=(x)b=y`, `a=(x)# c`); it can
+    start only where an assignment can (Lexer::assign_pos), so that `print
+    x=(a b)c` is one word.  `=(…)` is a process substitution only at the start
+    of a word or of a value.  A comment may follow `x=(`.
+  - `v=}` and `>{` have a word there; `cmd &(…)` is `&` and a subshell; `x=1
+    {a,b}`, `for i & cmd` and `f ( )` are zsh's errors or commands.
+  - `$((` is read as dquote_parse reads it, to the end of the input when it has
+    no end (`(( ${x ))` runs nothing); `$(( $(… (echo 3) | case 3 in 3) …)))`
+    parses.  A word the input ends in, in a `$(` or `${`, is never run.
+  - In the key of an assigned subscript a `"` in a `${…}` with a blank or `$`
+    is refused, an unclosed `$[` too, and a `(` under SH_GLOB.  Its `\"` stays
+    outside a `${…}` and goes inside one (requoted_key, as getindex and getarg).
+  - In arithmetic a `\)` is quoted, for a pattern or a subscript in it too; its
+    backslash goes only in plain text, as of `${x:-\)}` (Scan::arith_end).  An
+    index keeps the backslashes of its `${…}` (Scan::index_text), and one whose
+    `$((…))` holds a `\(`, `\[` or `\]` has no end (subscript_pairs_up).
+  - `for ((a; b; c))` ends its parts outside `${…}` (for_part_end).
+  - A word that starts with `+=` assigns to no name (`x=(a)+= …` runs nothing);
+    `}}` is two closing braces.  An unclosed backquote in a
+    here-document is an error and runs nothing (open_backquote).
+  - Conditions: `<` and `>` need no blanks around them (`[[ a<b ]]`); `!(…)` is one word there too, so that `[[ !(-n a) ]]` is
+    true, as in zsh (a negated group on main, and still under SH_GLOB); `<`, `>` and `()` end an operand, `{` is one, and a `#` before
+    one starts a comment.  (`[[ a == $v ]]` in an eval, $v `# $(cmd)`, ran cmd.)
+- Errors: that of a `$(…)` or `<(…)` names the failing token's line, counted
+  from the function's body, and the word's the line where reading stopped
+  (ShellError::inner_line).  A script on standard input goes on with the next
+  line after one, but not after one in another `$(…)`.
+- `limit -1` and `read -1` read their options as execbuiltin does.
+- Patterns: a `)` that closes nothing and a `(` never closed are bad patterns
+  (not under SH_GLOB, nor for a `)` with `disable -p '('`), from a value too,
+  in `${…}`, `[[ ]]`, `case` and globs; a `)` written in a `${…}` operand with
+  no `(` open is a character.  A `)` in a bracket expression closes a written
+  group.  A `case` group is checked whole once an alternative matched, only if
+  a later one has a pattern character.
+  With `(` disabled a `)` that starts a branch is bad.  `-m` of alias, unalias,
+  functions, unfunction, unset, typeset, hash, unhash, whence, disable, enable,
+  setopt, print and fc tells a bad pattern (bad_match_pattern).
+- Compared with zsh.  "Worse" is a script main matches and this doesn't, by
+  output or status.
+  - the 79 cases of the phase's scope: 55 match (main 21).  Left: `$(…)` whose
+    `case` comes from an alias, the lost text of `$((`, one message's line, and
+    the ones of the phases to come.
+  - `zsh -n` and the text of functions (2,285 files of /usr/share/zsh, ohmyzsh and
+    prezto; 1,204 functions): the same as main in every one.
+  - 11,000 pieces of them with a character or two changed, parsed: 10,880 match
+    (10,721), none is worse.
+  - random scripts of odd words (32,000): output and status match in 31,544
+    (30,479), 4 are worse, the messages too in 29,944 (26,419).
+  - ordinary scripts (11,000): 10,945 match (10,618), 2 are worse.
+  - patterns (21,000): 20,850 match (19,827), one is worse.
+  - quotes and escapes in subscripts, patterns and operands (24,000): 22,599
+    match (21,814), 17 are worse: 14 by an error in a `for ((…))` on standard
+    input, where main ran what zsh refuses.
+  - values with code (7,000): 6,398 match (5,350), 12 are worse, all by a bad
+    pattern in a here-document.  No command of a value ran here alone.
+  - control flow, chains and signals (20,528): 19,831 match, as on main, none is
+    worse.  A HUP with a trapped signal in 30 kinds of wait: as zsh but for
+    races (Found in 20ii).
+  - 20,852 runs through an ASan and UBSan build: no report.
+- Instructions against main: parsing +0.5% to +1.8%, `case` +0.8%, with groups
+  +0.7%, `[[ ]]` +0.6%, `$x` +0.6%, function calls +0.6%, `h[$k]=` +1.1%.
+
+**Left after 20ii**
 - The skip list has no `M20:` entry left.  V01zmodload (`harness:`), the
   platform and self-skipping entries stay, and D03's `zsh-fails:` one.
 - 20m's Left list, above, but for the error line of a short `name()` body
@@ -13970,9 +14056,7 @@ but in one test marked as jfsh's own.
 - Found in 20s (xtrace of `case` after an error and a case pattern
   `\<tab>`: done in 20w; `a=(x;;y)` in a function's body: done in 20x):
   - A group arm of `case` is expanded whole before it is tried, which
-    costs about 3-4% in a loop of group arms; a lazy path (no `$`, `` ` ``,
-    `~` or `=` in the group, not tracing) could stop at the first match,
-    but would then not compile, and report, a bad pattern after it.
+    costs about 3-4% in a loop of group arms.
   - The status after an error in typeset's assignments with the reserved
     word disabled (`disable -r typeset`) is 0 in zsh, 1 in jfsh (the
     words are then a builtin's, expanded as typeset's).
@@ -14055,12 +14139,7 @@ but in one test marked as jfsh's own.
     directory still names the old one, as zsh's does (no way back without
     a descriptor; lost_directory could be used, but zsh doesn't).
 - Found in 20w (ERR_EXIT's realexit and the interactive `. ./s` that
-  runs `${y?b}`: done in 20z):
-  - A group arm of `case` that matches before a bad alternative (`case a
-    in (a|[) ;; esac`): zsh compiles the group as one pattern, `bad
-    pattern: a|[`; jfsh compiles each alternative as it tries it and
-    matches `a` (as on main).  Checking every alternative would cost the
-    lookups of those after the match in each loop of group arms.
+  runs `${y?b}`: done in 20z; a bad alternative of a `case` group: 20ii):
   - From round 1's review, as on main (`echo {a}<(echo b)`: done in 20x):
     - `time { sleep 0.1 & jobs; wait } & wait` numbers the job `[3]`,
       zsh `[2]` (the timed job's slot in the child).
@@ -14076,7 +14155,8 @@ but in one test marked as jfsh's own.
     - `read -t 9223372036854775808` and `-t 1e400`: zsh's timeout
       overflows and it reads nothing, status 1; jfsh reads, status 0.
 - Found in 20x, as on main (a script's status after a later line's parse
-  error: done in 20z):
+  error: done in 20z; the lines of errors in `$(…)`, `f ( )`, `nocorrect ()`, `a=(x
+  (y;z))` and the condition's and alias's: 20ii):
   - A `$(…)` whose `case` comes from an alias (20m's Left) is still cut
     at the case pattern's `)` when expanded.  jfsh keeps a word as its
     text and the expansion finds each `$(…)`'s end again (find_close,
@@ -14099,47 +14179,16 @@ but in one test marked as jfsh's own.
     near `\n'` where zsh's is `bad pattern: (⏎…`.  Parsing (and running)
     the line with its newline touches the history text, $LINENO and every
     caller of the loop's parse.
-  - A `$(…)` or `<(…)` whose commands don't parse: in a script zsh names
-    the failing token's line for the first error and the line it stopped
-    reading at for the word's; jfsh names the last line read for both
-    (`:3:` twice where zsh gives `:1:` and `:3:`).  In a function's body
-    zsh counts the first from the body (none on its first line) and the
-    word's from the file (`f() { echo <(fi) ; }`: `parse error near fi'`
-    without a line, then `:1:`; `f() {⏎echo <(fi) ; }`: `:1:` and `:2:`);
-    jfsh's one error has one line, the body's count for both.  A short
-    `f() ((` at the end of a script: zsh's error names the line within
-    the body (1), jfsh the file's (3).
-  - `[[ x == <(fi) ]]`: zsh's second message is `condition expected: x`;
-    jfsh's pattern operand reads the word, so it is run (`process
-    substitution <(fi) cannot be used here`).  `echo {a}<>(echo y)`: zsh's
-    `missing end of string`, jfsh's `parse error near `('` (main's
-    `expected target after `{a}<>'`).
-  - Error lines of definitions nested in short bodies that are left
-    (round 3's review; `h() >x ( :; )⏎f() () fi`: done in round 4):
-    `f() [[ a == > ]]` is zsh's `condition expected: a` and parses in
-    jfsh (as main); `a=(x () y)` ends the array word at the `()`'s `)`
-    (`near (`, zsh's `near ()`), as main.
-  - From round 5's review, as main: an alias that expands to `{` after
-    `()` (`alias B={⏎f() g() B⏎fi⏎}` in a script) is read as a short
-    body holding a `{ … }` command, so the error counts from the file
-    (`:3:`, zsh's `:1:`); zsh's lexer expands the alias before par_simple
-    tests for a brace body.
-  - `nocorrect () { echo hi }` and `f() nocorrect () echo x` are a parse
-    error near `()` in jfsh; zsh runs them (as main).
+  - A short `f() ((` at the end of a script: zsh's error names the line within
+    the body (1), jfsh the file's.
   - Contrived error lines with no main baseline: `d0() { :; }⏎d1() {
     :; }⏎function s : ok⏎{⏎p()⏎}; }` is zsh's `:4:`, jfsh's `:5:`
     (main's `:6:`).  (`() () () x=(a;;b)`, `>x f() () x=(a;;b)`, `f() ()
     g() { > }` and `m()⏎() h() { case a in a)⏎>x }; ;; esac;⏎}`, which
     round 4's review found, match zsh after its BodyFrame rework.)
-  - `f ( )` (a blank in the parentheses) at the end of a -c string: zsh
-    reads `( )` as a glob word and runs `f` (`unknown file attribute`);
-    jfsh takes a function definition without a body, as on main, its
-    error now without a line (as zsh's `f()`).
-  - `y=$(( $(echo 2 # c ) ) + 1 ))` with lines after it: zsh's messages
-    name `z=$(( $()` and the `y=` word; jfsh one, naming `( $(echo 2 # c
-    ) ) +...`.
-  - `a=(x (y;z))`: zsh's `parse error near `)'`; jfsh reads `(y;z)` as a
-    glob group word (`unknown file attribute: y`).
+  - `y=$(( $(echo 2 # c ) ) + 1 ))` with lines after it: zsh's message names
+    the `y=` word, jfsh's `( $(echo 2 # c ) ) +...`; a `$((` that ends so is
+    named from its second `(` in others too.
   - 20n's zq_h1.zsh (five nested `$((` that are commands, the first with
     a here-document holding `)`): zsh parses the first and names the
     second's word, then fails the first when run; jfsh names the first's
@@ -14147,12 +14196,6 @@ but in one test marked as jfsh's own.
 - Found in 20y: done in 20aa (a function's EXIT trap as `${u?msg}` or a
   failed index exits the shell: in 20z).
 - Found in 20aa (20bb did the rest):
-  - `(( a[(]=5 )); cmd` is zsh's parse error (``near `$?'``), jfsh's `not an
-    identifier` (alone, `(( a[(]=5 ))` matches).  Once its `((` finds no end
-    both read `( ( … ) )`; zsh's lexer then takes `a[(]=5 )); cmd` as one
-    word, a glob group left open, jfsh's ends the word at the subscript's
-    `]`.  Reading words as zsh does there is the lexer's word loop, not an
-    arithmetic matter.
   - Of the lines main before 20aa had right (the fuzz's variables:
     `a=(a1 "x y" "" b1)`, `p="a*"`), two are left: `emulate ksh;
     ${(u)${(ou)${(zA)${(s::)h[-1]}}:h}:-$((1+2))}` (zsh 3, jfsh `.`) and
@@ -14163,8 +14206,9 @@ but in one test marked as jfsh's own.
     `o=(git "" ab); "${(l:4::.:)"${o[@]}"}"` is ` ab` (one blank), jfsh's
     `  ab`; (qqqq) and a (q+) that quotes print them (`$'git \241 ab'`), and
     (g) one alone.  Only the last one, or a count per scalar, could tell.
-  - `h[${u:-"a b"}]=1` (a `"` and a blank or `$` in the key of a word that
-    assigns) is zsh's `parse error`; jfsh stores `a b`.
+  - `h[${u:-"a""b""c"}]=1`, several quoted pieces in the key of a word that
+    assigns, is an error in zsh for some counts of quotes; jfsh stores `abc`
+    (one with a blank or `$` in the quotes is refused as in zsh since 20ii).
   - `[[ x == ${(AA)V::=k $y} ]]`: zsh has one word there and says `bad set of
     key/value pairs`, (A) an array of one; jfsh assigns two, as on main.
   - `${${u:-a=b}:s/=/x/}` and `~`: zsh finds no token there either; jfsh's
@@ -14191,10 +14235,6 @@ but in one test marked as jfsh's own.
     words in zsh, three here.
   - `IFS=; b=(1 2); "${=b:^a}"` with a empty is no word in zsh, one here and
     on main.
-  - `print ( b | c )`, a group of patterns with blanks in it as an argument, is
-    `no matches found` in zsh, a parse error here.
-  - `setopt globsubst; p='a\xb'; case 'a\xb' in $p)` matches in zsh, not in
-    jfsh.
   - Left of the regressions (right on main) 20cc took: main was right by
     accident on these, as it joined or counted otherwise.
     - `o=("" ""); "${(j::)${:-"${o[@]}"}:Q}"` is one blank in zsh (two or
@@ -14217,8 +14257,6 @@ but in one test marked as jfsh's own.
     even `closing brace expected`) splits here.
   - `emulate ksh; IFS='!'; g ${u:-*(!(ab))}` is one glob in zsh, split at the
     `!` here and on main.
-  - `${…}` with an unclosed `{` in a backquoted command within double quotes,
-    ``"${a:-`echo ${b:-{}`}"``, is `{` in zsh, `closing brace expected` here.
   - A command line's assignment of a cut double-quoted value is an array
     (above); zsh keeps a Nularg in its empty element (`v="${=u:-a }";
     ${#v[2]}` is 1, `typeset -p` shows nothing there), jfsh an empty one.
@@ -14294,11 +14332,8 @@ but in one test marked as jfsh's own.
   - Also worse than main, all contrived: `${(k)a[(n:1+:r)2,3]}` of an array
     says `invalid subscript`, not the number's error; `emulate ksh; typeset
     -A h; "${h[(ws:,:)0,]}"` tells an error for the bound left out, where an
-    empty association reads none; and `x=a(b=(` or `x=a(b=(  print -r -- E`
-    at the end of a file is a parse error here, accepted there (WordError
-    takes any `=(` for a process substitution, zsh only one that starts a
-    word); a range of an integer with an error in a bound isn't assigned
-    here (`integer s; s[(R)\[,1,(Ib:2:)x]=Q`).
+    empty association reads none; a range of an integer with an error in a
+    bound isn't assigned here (`integer s; s[(R)\[,1,(Ib:2:)x]=Q`).
   - A range read with a failed index before a bound zsh parses goes on, with
     status 0 (`${s[(f)1+,(r)*b]}`), as assignments do now; here it is an
     error, worse than main in `: ${s[(f)b~a,(rn:$n:)*b]:=W}`.
@@ -14306,23 +14341,6 @@ but in one test marked as jfsh's own.
     and what works on that text sees them: `a=('' ''); "${(A)${a[@]}:-u}"`
     is empty there, `u` here; `"${(A)${a[@]}:+z}"` is `z` there, empty here;
     (Q), (P) and (As:,:) differ too.
-  - `local r=(#x)`: the `#x)` starts a comment in zsh, which reads the array on
-    to a later `)`; here it is a word.  A function with that and
-    `echo a (a;b) (a b)` after it is so no parse error in zsh nor on main
-    (which took any `(a;b)` for a word), but is one here.
-  - A value's `)` that closes nothing is a bad pattern in zsh, matched as text
-    here: `p='1|b)'; [[ x = ${~p} ]]`, `p='b)'; ${x:#${~p}}`; so is a value's
-    unclosed `(` in [[ ]] and case (`[[ $s == ${~:-(a} ]]`).  Of p1.txt's
-    3,000 lines one is worse than main so: `setopt kshglob;
-    p=')[[:space:](][^[:nope:]a]1'; ${a:#${~p}}` was a bad pattern there for
-    its `(` in the bracket expression.
-  - A `)` in a bracket expression inside a group closes the group for zsh's
-    lexer, and what is left is a bad pattern: `${x/(b|a[)]c)/Q}`, `case b in
-    (a[)]|b)`; here it is a member, as on main (but `case a in (a(b[)])
-    print m;; esac` is a parse error here, no match on main, a bad pattern
-    in zsh).  One line of 2,500 is worse
-    than main (`${x/(*[[:space:])]|b)[]a][[:digit:](|]/Q}`, a bad pattern
-    there for its last bracket expression).
   - An (i) or (I) index in a scalar with multibyte characters: zsh's
     assignment takes the character count for bytes and can cut a character in
     half (`s='é b ü'; s[(i)c]+=Q`); jfsh keeps characters, on purpose.  Main
@@ -14330,15 +14348,8 @@ but in one test marked as jfsh's own.
   - `set -A s; "${s[0,2][@]:-u}"` is empty in zsh, `u` here.
   - `${${a[@]}[(r)]+s}` and an association's search with a bad pattern
     (which zsh tells once a key), and (Z:c:)'s comment in a group.
-  - `setopt shglob; s[(r)$p]=Q` is a parse error in zsh, as `case '' in ()`
-    is; jfsh takes both.  So `emulate sh; a[$#a,(r)$p]=(X Y)`, whose `$#a`
-    is `0a` there, tells the index's error and assigns, where zsh reads
-    nothing of it and main stopped at the error: one line of rv12's 3,000
-    is worse than main.
   - `"${(@)"$a"}"` and `"${(A)"$a"}"` of an empty $a are no word in some of
     zsh's contexts, one here.
-  - After an unclosed group's word, `echo zz(a|b & print s`, zsh's message
-    comes before the job's number; here after it.
 - Found in 20ee, as on main but where said:
   - A subscript's error where zsh goes on with another value: a lone operand
     is read after the error is looked at, so with `integer s=4` the index of
@@ -14351,8 +14362,6 @@ but in one test marked as jfsh's own.
     a[(rn:f():)?] = 7 ))` assigns there, an error here; `integer s=5; f() {
     unset s; s=xy; (( 1 )) }; printf -v 's[f()]' x` leaves `xy` there, `x`
     here.
-  - Under SH_GLOB `a[(i)2]=Q` and `a[s[(i)x]]=Q` are parse errors in zsh,
-    taken here.  The second failed on main and assigns now.
   - Worse than main, as zsh but for the status: the error of a flag's number
     (`$n` there is `$$` and an `n`) that zsh tells and forgets at the second
     bound, `$a[(n:$n:r)2,(r)?]`, fails the command here (main took $n's value).
@@ -14366,21 +14375,12 @@ but in one test marked as jfsh's own.
   - An element whose own text reads the element (`a[1]='a[f($(cmd))]'; ((
     a[1] ))`) runs the command 255 times before the recursion ends, zsh 254
     (128 for `a[1]='a[a[$(cmd)]]'`).
-  - A `((` that zsh reads to the end of the input finding no end
-    (`(( ${x ))`, or a `[` with no pair and a quoted `)`) is a parse error
-    there; here one that a `))` ends by its parentheses is evaluated, an error
-    of arithmetic with the lines after it run.
   - TYPESET_TO_UNSET, on in sh and ksh: `typeset -A h; (( h[k] = 3 ))` stores
     nothing in zsh, a quirk; here the key.
   - zsh runs the substitutions of an association's key twice for `op=` and
     `++` of a quoted text (`let 'h[$(cmd)]++'`); here once.
   - A read-only association takes a new key in zsh's arithmetic; refused
     here.
-  - `eval '(( h[(]=1 ))'` is `not an identifier: h[(]` here, a parse error in
-    zsh and main (status 1 in each, nothing assigned).
-  - `(( h[\)\(]=1 ))` and `(( h[\(]=1 ))` are commands in both, but zsh takes
-    `h[(]=1` for an assignment with status 0 where here it is a parse error
-    (worse than main in the status; nothing is assigned in any).
   - (Traps) A foreground pipeline runs a CHLD trap now and then: `trap 'echo
     c' CHLD; repeat 40; do true | true; sleep .01 | cat; done` prints a `c`
     for 23 of 480 (main 28, zsh none), under load.  So at times
@@ -14453,24 +14453,9 @@ but in one test marked as jfsh's own.
   - `[[ -v h[(n:$(cmd):r)1] ]]` runs cmd in zsh as here, and says `empty
     string`; the status of the -c line is then 0 there, 1 here.
 - Found in 20hh, as on main but where said:
-  - From round 2's review, worse than main (all contrived; for the next phase):
-    - A trapped signal and then an untrapped HUP during one foreground command
-      (`trap 'echo term; exit 143' TERM; ( kill -TERM $$; kill -HUP $$; sleep
-      .05 )`): the trap runs as the shell dies, with 129 in `$?`; zsh and main
-      print nothing.  The status is 1 in all.  handle_signals could act on the
-      untrapped HUP first.
-    - A `:s` that follows a replacement with a quote, `$` or backquote as its
-      delimiter never ends when its word holds all 256 bytes (NO_MULTIBYTE):
-      `for (as = '\1'; ...) ++as` in subst.cpp finds no byte that is free.  It
-      must stop after 255.
-    - `set -e; TRAPINT() { return 7 }`, and a `{ f } always { break }` outside a
-      loop, f's own `while` ended by the trap: the status is 2, not 1
-      (trap_rebroken, loop_status).
-    - `"${(q+)v:s/a/$p/}"`: zsh's byte in double quotes is 0x8c, here 0x85
-      (main left `$p`).
-    - Commands of a value that only this build ran: 4 of the reviewer's 40,000
-      scripts, each with an (e), eval or a second pass and a lone backquote or
-      `[` as the replacement, or `$((&))` with (pBg::).
+  - Commands of a value that only 20hh ran: 4 of 40,000 scripts, each with an
+    (e), eval or a second pass and a lone backquote or `[` as the replacement,
+    or `$((&))` with (pBg::).
   - A signal that comes again after its trap did `trap - TERM` ends the shell
     here (its default action); zsh, whose handler had taken it while it was
     trapped, drops it.  Kept: a second TERM isn't lost.  (As traps now run in
@@ -14541,9 +14526,6 @@ but in one test marked as jfsh's own.
   - (q), (q+) and (qqqq) leave a code point that Unicode 9 hasn't assigned as it
     is; zsh writes it as `$'\315\270'`.  typeset and `set -x` write U+0093 as
     `\u0093`, zsh as `\M-\C-S`.
-  - `a[${v:s/t/$[/}]=9`: zsh doesn't parse the line (`closing brace expected`),
-    for an unclosed `$[` in an assigned subscript; here the index is expanded
-    and is an error.
   - Quotes in a replacement go before its `$` is expanded: `"$(print a b)"` and,
     under SH_WORD_SPLIT, `"$p"` there are split (`${b:s/a/"$(print a b)"/}` is
     one word in zsh).  Worse than main where that is counted: with `1='a b'`,
@@ -14565,6 +14547,72 @@ but in one test marked as jfsh's own.
     it is left as text.
   - `LINES=0` or `COLUMNS=0` at a terminal asks it for its size again in zsh.
     ${(t)LINES} after `typeset -Z5 LINES=3` lacks `right_zeros`.
+- Found in 20ii, as on main but where said:
+  - From round 2's review, worse than main:
+    - A trapped WINCH and another trapped signal that a foreground job sends at
+      once: `trap 'print w' WINCH; trap 'print i' INT; ( kill -INT $$; kill
+      -WINCH $$; sleep .02 ) | cat` runs WINCH's trap first, zsh and main INT's.
+      WINCH's arrival is clamped to mWaitFrom, which is now from before the
+      fork; it wants a mark of its own, taken when the wait begins.
+    - `setopt shglob kshglob⏎[[ $n = # c⏎(a b) ]]` and `[[ ab = # c⏎} ]]` are
+      taken: the checks of a word's `(` and `}` come before the comment is
+      skipped.
+    - `v=$'\nq`t>\\| r\\)'; print -m ${(Q)v} x y` is a bad pattern here, none in
+      zsh.  Simpler forms match.
+  - From round 2's review, as on main:
+    - `emulate ksh⏎[[ a == (a|b) ]]` (SH_GLOB and KSH_GLOB) and `[[ a < b} ]]`
+      are parse errors in zsh, and so is `function g {( echo a )⏎}`.
+    - `for ((i=0;i<$(echo 2);i++)) { false }; echo $?` is 0 in zsh, 1 here.
+    - `trap "echo bye" EXIT | cat` runs the trap here, not in zsh.
+  - An argument's `(` in double quotes inside `$((` that is commands:
+    `print "$(( print a=( b >/dev/null ) ; print c⏎)"` runs them in zsh, an
+    error on main; here the text is printed as it stands (nothing is run).
+    The count of parentheses that finds its end when it is read ahead
+    (shell_state) doesn't end a word at `>`.
+  - `$(( $[ ( ] ))` and `$((echo $((echo $((echo a)⏎)) )) )`: parse errors in
+    zsh (the second as the text it reads back is lost), an error of arithmetic
+    and `a` here.
+  - `[[ x == >(cmd) ]]` and `=(cmd)` have status 2, 1 in zsh.
+  - `autoload -m` isn't done: zsh says `bad pattern : x)` for one, status 1.
+  - `2=(a b)` sets the positional parameters from the second in zsh, an error
+    here; `[a]=foo` is told as no match, not as no identifier.
+  - An unclosed `$((` in a here-document is a parse error in zsh, text here.
+    After an error in one the script goes on here (see below).
+  - `[[ }} == }} ]]` is a parse error in zsh, true here.  A `}` word in an array
+    (`f() { a=( } ) }`) is one too; here the assignment fails when it runs.
+  - `$[ ${a[(r)\"]} ]` is a parse error in zsh (the `"` opens a quote).  A read's
+    index with a `\(`, `\[` or `\]` in its `$((…))` is a bad substitution there,
+    as `${a[${#v%"("}]}` is not; here the first is read, the second an
+    `invalid subscript`.  An index of `\(` and a `)` with none for it, or a `[`
+    in quotes in `$((…))` (`a[$(( ${v%"["} ))]=q`), is assigned in zsh only.
+    `a[$m[\)]]=q` takes the key `)` there, an error here.
+  - With `(` disabled and GLOB_SUBST a value `)a(` is a bad pattern here.
+  - `case a { a) … }` under IGNORE_BRACES ends at its `}` here; zsh wants
+    `esac`.
+  - Messages: `$((` that ends inside a `$(…)` is named from its second `(`;
+    `[[ a =~ #b ]]` names `=~`; `(( ${x ))` in (z) is three words; `echo $(echo
+    $(fi))` in a file is a line off; an error in a function that ends in a
+    comment in an array (`f() { local r=(#x)⏎}`) too; a parse error in a `$(…)`
+    in a here-document is told as `parse error in command substitution`.
+  - A script on standard input that has `$(<<E⏎$(fi)⏎E⏎)` goes on with status 0,
+    1 in zsh.
+  - A bad pattern in a here-document's `${v:#…}` ends the script in zsh; the
+    command is skipped here, and the script goes on.
+  - A script on standard input ends after an error in a `$(…)` that is in
+    another, as in zsh, but zsh goes on after a few of them (a comment before
+    the inner `)`, a `$((` that is commands).
+  - On standard input an array left open is read to the end of the input before
+    an error in it is told: under SH_GLOB `h=(#*); print⏎x.@(⏎print y⏎` ends
+    there, where zsh stops at the `(` and runs the last line.  Worse than main,
+    which took the `#*)` for an element.  An error in a `for ((…))` whose text
+    has an open `"` likewise (`for (( i=${v%\"}; …`; main ran that).
+  - A trapped signal with an untrapped HUP while `wait` waits for a job, or from
+    a background job or the first stage of `( … ) | { … }`, sometimes runs the
+    trap before the shell ends (in 16% of the runs, main 96%; zsh in few).  In a script
+    whose EXIT trap or zshexit hook forks, zsh runs the trap of the signal
+    within the hook, jfsh before it.
+  - `{ … } always { break }` at a script's top under ERR_RETURN, after a trap's
+    `return N`: status N as in zsh, with `break`'s message, as the block is run.
 - Found in 20z, as on main (what subshells return and how functions, `always`
   blocks and hooks end while the shell leaves, `exit` in a TRAPxxx function,
   a hangup during `f | cat`: done in 20ff):

@@ -1091,13 +1091,16 @@ int typeset_list(const TypesetAttrs& attrs, const CompiledPattern* pattern, Exec
 
 // typeset_list for each of `patterns` in turn, as zsh's bin_typeset scans
 // the table for each (`typeset -m b a` shows b's, then a's).
-int typeset_list(const TypesetAttrs& attrs, const vec<str>& patterns, ExecContext& ctx) {
+int typeset_list(strv cmd, const TypesetAttrs& attrs, const vec<str>& patterns,
+                 ExecContext& ctx) {
   if (patterns.empty()) return typeset_list(attrs, nullptr, ctx);
+  int rc = 0;
   for (const auto& pat : patterns) {
     auto c = CompiledPattern::compile(pat);
+    if (bad_match_pattern(cmd, c, pat)) rc = 1;
     typeset_list(attrs, &c, ctx);
   }
-  return 0;
+  return rc;
 }
 
 // typeset -T SCALAR[=text] array [sep]: declares both and ties them; an
@@ -1479,8 +1482,7 @@ int typeset_common(vec<str>& args, ExecContext& ctx, strv implied) {
     vec<str> good;
     for (auto& name : names) {
       str pat = name.substr(0, name.find('='));
-      if (CompiledPattern::compile(pat).bad()) {
-        zwarnnamf(cmd, "bad pattern : %s", pat.c_str());
+      if (bad_match_pattern(cmd, CompiledPattern::compile(pat), pat)) {
         pattern_rc = 1;
       } else {
         good.push_back(s::move(name));
@@ -1531,7 +1533,7 @@ int typeset_common(vec<str>& args, ExecContext& ctx, strv implied) {
     if (attrs.tie) attrs.on |= PM_TIED;
     // `export -p` lists the exported parameters as `export X=…`; plain
     // `export` lists them as `X=…`.
-    return typeset_list(attrs, names, ctx) | pattern_rc;
+    return typeset_list(cmd, attrs, names, ctx) | pattern_rc;
   }
   if (attrs.tie) return typeset_tie_assign(cmd, names, attrs, ctx);
   if (attrs.off & PM_TIED) {
@@ -1724,6 +1726,7 @@ int builtin_unset(vec<str>& args, ExecContext& ctx) {
   if (o.next >= args.size()) return builtin_error(args[0], "not enough arguments");
   int  rc = 0;
   bool matched = false;   // -m: by any of the patterns
+  bool bad     = false;   // ... one of which is no pattern
   // A name that isn't one, or a read-only parameter, is zsh's zerrnam /
   // zerr: the command line ends once the rest are done.
   struct Abort {
@@ -1738,6 +1741,7 @@ int builtin_unset(vec<str>& args, ExecContext& ctx) {
       if (pattern) {
         // Autoload-only names too.
         auto pat = CompiledPattern::compile(name);
+        bad = bad_match_pattern(args[0], pat, name) or bad;
         for (const auto& [n, body] : ctx.functions)
           if (pat.matches(n)) victims.push_back(n);
         for (const auto& [n, _] : ctx.autoloads)
@@ -1765,6 +1769,7 @@ int builtin_unset(vec<str>& args, ExecContext& ctx) {
     }
     if (pattern) {
       auto pat = CompiledPattern::compile(name);
+      bad = bad_match_pattern(args[0], pat, name) or bad;
       vec<str> victims;
       // jfsh's own read-only specials ($aliases, $EPOCHSECONDS, …, which
       // `zsh -f` doesn't have) are passed over.
@@ -1911,7 +1916,7 @@ int builtin_unset(vec<str>& args, ExecContext& ctx) {
   }
   // Nothing that a pattern matched (parameters, or functions with -f):
   // status 1, as zsh's.
-  if (pattern and not matched) rc = 1;
+  if (pattern and (bad or not matched)) rc = 1;
   return rc;
 }
 

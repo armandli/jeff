@@ -44,6 +44,14 @@ s::size_t find_close(strv w, s::size_t open, bool dq = false);
 // `)` or `]` closes none (no arithmetic) or the text ends first.  A quote
 // is a character (but a `"` in `${…}`).
 s::size_t math_text_end(strv w, s::size_t i, char endchar);
+// An association's key as zsh's getarg reads its text again, before it is
+// expanded: without the `"` of a `${…}` a bracket follows.  Only a key with
+// quotes in one (quotes_in_braces) changes.
+Result<str> requoted_key(strv key);
+inline bool quotes_in_braces(strv key) noexcept {
+  s::size_t open = key.find("${");
+  return open != strv::npos and key.substr(open, key.rfind('}') - open).find('"') != strv::npos;
+}
 
 struct Executor;
 struct ExecContext;

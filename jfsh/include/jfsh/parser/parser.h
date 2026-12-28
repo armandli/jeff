@@ -153,8 +153,13 @@ protected:
   // the options ignore or a process substitution, but not the closing
   // `]]`.
   bool at_cond_word() noexcept {
-    return (at_list_word() or at_close_brace_word())
+    return (at_list_word() or at_close_brace_word() or at(TokType::TK_LBRACE))
        and not (at(TokType::TK_WORD) and mLex.peek().text == "]]");
+  }
+  // One after the first: an unquoted `<` or `>` there is an operator.
+  bool at_cond_operand() noexcept {
+    return at_cond_word()
+       and not (at(TokType::TK_WORD) and (mLex.peek().text == "<" or mLex.peek().text == ">"));
   }
   // Puts a header in front of the instructions from `start` on.
   void insert(s::size_t start, WordCode w) {
@@ -240,6 +245,9 @@ protected:
   // par_simple counts the lines from the `()` there (lineno 0), so it
   // names the line in the body, none on the first (always false).
   bool   body_error(const LexToken& tok);
+  // zsh's COND_ERROR, whose line counts from the function body it is in
+  // (always false).
+  bool   cond_error(str msg);
   // A `<(`, `>(` or `=(` token the lexer couldn't close (always false).
   bool   procsubst_error(const LexToken& tok);
   bool   unsupported(strv what) {

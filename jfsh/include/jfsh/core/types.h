@@ -58,6 +58,9 @@ struct ShellError {
   // A byte of `message` zsh's %c writes as it is (zerr_char): this many
   // bytes before its end, or -1.  zwarn(const ShellError&) reads it.
   s::int32_t raw_tail = -1;
+  // The line of the messages before the last one, where it isn't `code`
+  // (the errors of a `$(…)`'s commands, before its word's); -1 otherwise.
+  s::int32_t inner_line = -1;
 
   static ShellError from_errno(ErrorKind k, const char* ctx) noexcept;
 };

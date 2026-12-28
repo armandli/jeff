@@ -223,7 +223,7 @@ void Executor::report_parse_error(const ShellError& e) {
   str text;
   for (s::size_t at = 0; at <= e.message.size();) {
     s::size_t nl = s::min(e.message.find('\n', at), e.message.size());
-    text += warn_prefix(e.code);
+    text += warn_prefix(nl < e.message.size() and e.inner_line >= 0 ? e.inner_line : e.code);
     text.append(e.message, at, nl - at).push_back('\n');
     at = nl + 1;
   }
@@ -258,6 +258,7 @@ int Executor::exec_string(strv src, bool by_line, int first_line, bool shell_inp
     s::fflush(stderr);
   });
   Lexer lex{in};
+  lex.set_by_line();
   set_comments(lex, mCtx.opts, shell_input);
   Parser parser{lex};
   int rc = 0;
@@ -518,7 +519,8 @@ static Result<void> expand_assignment(Expander& ex, Assignment& a, bool glob_ass
   // preforks the value, assignsparam's getarg reads the subscript):
   // `a[$((1+))]=$(cmd)` runs cmd.  A name that is no identifier (`a[]`,
   // `a[(]`) is refused then.
-  bool bad = bad_subscript(a.name);
+  // So is an empty one (`+=x`; zsh names an array's `+`).
+  bool bad = a.name.empty() or bad_subscript(a.name);
   if (typeset and not bad)
     if (auto sub = expand_subscript(ex, a, false, true); not sub) return sub;
   if (a.array) {
@@ -542,7 +544,9 @@ static Result<void> expand_assignment(Expander& ex, Assignment& a, bool glob_ass
     }
   }
   if (traced) xtrace_pending() += trace_value(a) + ' ';
-  if (bad) return s::unexpected(ShellError{ErrorKind::ExecError, "not an identifier: " + a.name});
+  if (bad)
+    return s::unexpected(ShellError{ErrorKind::ExecError, "not an identifier: "
+                                    + (a.name.empty() and a.array ? str("+") : a.name)});
   if (typeset) return {};
   return expand_subscript(ex, a, true);
 }
@@ -2417,7 +2421,7 @@ namespace {
 
 // A foreground wait of the executor's own (begin/end_foreground_wait).
 struct ForegroundWait {
-  explicit ForegroundWait(Executor& e) : ex(e), held(e.begin_foreground_wait()) {}
+  ForegroundWait(Executor& e, s::uint32_t from) : ex(e), held(e.begin_foreground_wait(from)) {}
   ~ForegroundWait() { ex.end_foreground_wait(held); }
   ForegroundWait(const ForegroundWait&) = delete;
   ForegroundWait& operator=(const ForegroundWait&) = delete;
@@ -2534,6 +2538,7 @@ int Executor::exec_pline_stages(ExecState& es, ExecFlags flags) {
   s::uint32_t forked = async or fork_last ? n : n - 1;
   vec<pid_t> pids;
   pid_t pgid = 0;
+  s::uint32_t from = mCtx.signals.next_arrival();   // (of the wait below)
   for (s::uint32_t i = 0; i < forked; ++i) {
     pid_t pid = fork_child(pgid, not async, async ? ChildKind::Subshell : ChildKind::Stage);
     if (pid < 0) {
@@ -2689,12 +2694,14 @@ int Executor::exec_pline_stages(ExecState& es, ExecFlags flags) {
 
   int rc = 0;
   bool was_aborting = mCtx.aborting;
+  // (A last stage the shell ran itself had the signals till then.)
+  if (in_shell) from = mCtx.signals.next_arrival();
   if (jc) {
-    rc = wait_foreground_job(mCtx, jid, true);
+    rc = wait_foreground_job(mCtx, jid, true, from);
     if (mCtx.jobs.get(jid)) return rc;   // stopped: it stays a job
   } else if (auto found = mCtx.jobs.get(jid)) {
     auto& job = found->get();
-    ForegroundWait waiting{*this};
+    ForegroundWait waiting{*this, from};
     for (auto& p : job.procs) {
       int status = 0;
       while (not p.done()) {
@@ -3387,8 +3394,30 @@ int Executor::exec_case(ExecState& es, WordCode head, bool exiting) {
         one = s::move(*pat);
       }
       const str& pat = grouped ? group[k] : one;
-      const CompiledPattern& cp = kept_pattern(*es.prog, at, raw, pat);
-      if (cp.bad()) {
+      const CompiledPattern* cp = &kept_pattern(*es.prog, at, raw, pat);
+      PatternMatch pm;
+      match = cp->matches(word, &pm);
+      bool bad = cp->bad();
+      CompiledPattern held;   // (looking at another pattern can drop *cp)
+      // zsh compiles a group whole, before it is tried: those after the one
+      // that matches are looked at just then, where they can be bad.
+      for (s::size_t j = k + 1; grouped and match and not bad and j < group.size(); ++j) {
+        if (group[j].find_first_of("[]()#^~") == str::npos) continue;
+        if (cp != &held) held = *s::exchange(cp, &held);
+        bad = kept_pattern(*es.prog, words_at + 1 + j, expand(j), group[j]).bad();
+      }
+      if (bad and grouped) {
+        // (Values may open a group in one and close it in another.)
+        str whole;
+        for (const auto& g : group) (whole += &g == group.data() ? "" : "|") += g;
+        held  = cached_pattern(whole);
+        cp    = &held;
+        bad   = held.bad();
+        match = held.matches(word, &pm);
+        k     = group.size();
+      }
+      if (bad) {
+        match = false;
         // As in zsh: the command line ends, with status 0.  A group is
         // named whole.
         str shown = glob_unescape(pat);
@@ -3402,10 +3431,8 @@ int Executor::exec_case(ExecState& es, WordCode head, bool exiting) {
         mCtx.aborting = mCtx.abort_line = true;
         continue;
       }
-      PatternMatch pm;
-      match = cp.matches(word, &pm);
       if (match)
-        set_match_params(mCtx.params, cp, word, 0, word.size(), pm,
+        set_match_params(mCtx.params, *cp, word, 0, word.size(), pm,
                          mCtx.opts.get(OPT_KSH_ARRAYS));
     }
     if (tracing) write_trace(")", STDERR_FILENO);
@@ -4371,6 +4398,7 @@ int Executor::exec_always(ExecState& es, WordCode head, bool exiting) {
   bool trap_abort = mCtx.aborting and mCtx.trap_returning;
   bool rebroken   = mCtx.trap_rebroken;
   auto trap_error = s::pair{mCtx.trap_status, mCtx.trap_failed};
+  bool exit_failed = mCtx.trap_exit_failed, lookup_error = mCtx.lookup_error;
   bool trap_exit  = s::exchange(mTrapExit, false) and mCtx.exiting;
   // zsh's exectry clears errflag for the block and puts back only
   // ERRFLAG_ERROR and ERRFLAG_INT: the try block's `${x?}` (ERRFLAG_HARD)
@@ -4380,7 +4408,11 @@ int Executor::exec_always(ExecState& es, WordCode head, bool exiting) {
   mCtx.hard_error = mCtx.hard_only = false;
   mCtx.try_error     = trap_exit or (mCtx.aborting and not interrupt and not hard_only) ? 1 : 0;
   mCtx.try_interrupt = interrupt ? 1 : 0;
-  mCtx.aborting    = mCtx.abort_line = false;
+  mCtx.aborting    = mCtx.abort_line = mCtx.interrupt = false;
+  // (An error of the block's own is no trap's: ERR_EXIT acts on it.  But at a
+  // script's top under ERR_RETURN, where zsh has left without the block, the
+  // trap's status stays.)
+  if (rebroken or mCtx.func_depth > 0 or not mCtx.opts.get(OPT_ERRRETURN)) mCtx.end_trap_abort();
   mCtx.break_level = 0;
   mCtx.continuing  = false;
   mCtx.returning   = false;
@@ -4413,6 +4445,8 @@ int Executor::exec_always(ExecState& es, WordCode head, bool exiting) {
   if (not mCtx.aborting) {
     mCtx.end_trap_abort();
   } else {
+    mCtx.trap_exit_failed = mCtx.trap_exit_failed or exit_failed;
+    mCtx.lookup_error     = mCtx.lookup_error or lookup_error;
     if (trap_abort) {
       mCtx.trap_returning = true;
       mCtx.trap_rebroken  = rebroken or mCtx.break_level > 0;
@@ -4605,6 +4639,7 @@ int Executor::procsubst_in(const CompiledProgram& prog, Pid* child) {
   int pfd[2];
   if (not pipe_high(pfd)) return -1;
   s::fflush(nullptr);
+  if (mPsubst and not mPsubst->from) mPsubst->from = mCtx.signals.next_arrival();
   pid_t pid = ::fork();
   if (pid < 0) { ::close(pfd[0]); ::close(pfd[1]); return -1; }
   if (pid == 0) {
@@ -4636,6 +4671,7 @@ int Executor::procsubst_out(const CompiledProgram& prog, Pid* child) {
   int pfd[2];
   if (not pipe_high(pfd)) return -1;
   s::fflush(nullptr);
+  if (mPsubst and not mPsubst->from) mPsubst->from = mCtx.signals.next_arrival();
   pid_t pid = ::fork();
   if (pid < 0) { ::close(pfd[0]); ::close(pfd[1]); return -1; }
   if (pid == 0) {
@@ -6147,19 +6183,29 @@ static WrittenFlags written_flags(strv key) {
 // Whether the brackets and parentheses of a subscript that is assigned to
 // pair up, those in its `$(…)` and `${…}` too, quoted or not (zsh's getarg,
 // which finds no end otherwise), but for escaped ones and those of a "…"
-// inside a `${…}`.
+// inside a `${…}`.  A backslash escapes just a `)` in `$((…))`, none of them
+// in `$(…)`.
 static bool subscript_pairs_up(strv raw) {
   int brackets = 0, parens = 0, braces = 0;
-  bool dq = false;
+  int sub = 0;   // the parentheses open in the `$(` it is in
+  bool dq = false, math = false;
   for (s::size_t k = 0; k < raw.size(); ++k) {
     char c = raw[k];
-    if (c == '\\') ++k;
+    if (c == '\\') {
+      strv n = raw.substr(k + 1, 1);
+      if (sub == 0 or (math and n == ")") or strv("[]()").find(n) == strv::npos) ++k;
+    }
     else if (c == '"' and braces > 0) dq = not dq;
     else if (dq) continue;
+    else if (c == '$' and sub == 0 and raw.substr(k + 1, 1) == "(") {
+      sub = ++parens;
+      math = raw.substr(++k + 1, 1) == "(";
+    }
     else if (c == '$' and k + 1 < raw.size() and raw[k + 1] == '{') ++braces, ++k;
     else if (c == '}' and braces > 0) --braces;
     else if (c == '[' or c == ']') brackets += c == '[' ? 1 : -1;
     else if (c == '(' or c == ')') parens += c == '(' ? 1 : -1;
+    if (parens < sub) sub = 0;
   }
   return brackets == 0 and parens == 0;
 }
@@ -6205,6 +6251,13 @@ Result<void> expand_subscript(Expander& ex, Assignment& a, bool index, bool word
       else if (a.subscript_commas)             raw = raw.substr(0, written_comma(raw, comma + 1));
     }
     if (not index) comma = strv::npos;
+    str key;
+    if (not word and p and p->get().is_hash() and quotes_in_braces(raw)) {
+      auto k = requoted_key(raw.substr(flags_len));
+      if (not k) return s::unexpected(k.error());
+      key = str(raw.substr(0, flags_len)) + *k;
+      raw = key;
+    }
     auto sub = ex.subscript(raw.substr(flags_len, comma == strv::npos ? comma : comma - flags_len),
                             math, word);
     if (not sub) return s::unexpected(sub.error());
@@ -6431,7 +6484,14 @@ SubscriptElement subscript_element(ExecContext& ctx, strv name, strv sub, bool w
         for (const auto& w : **found) e.text += (&w == &(*found)->front() ? "" : " ") + w;
       return e;
     }
-    auto text = ex.subscript(sub.substr(flags_len));
+    strv raw = sub.substr(flags_len);
+    Result<str> text;
+    if (quotes_in_braces(raw)) {
+      text = requoted_key(raw);
+      if (text) text = ex.subscript(*text);
+    } else {
+      text = ex.subscript(raw);
+    }
     if (text) {
       e.text = s::move(*text);
     } else {   // (assigned nowhere)
@@ -8017,10 +8077,10 @@ int Executor::wait_command(pid_t pid) {
     p.pid  = pid;
     p.text = mCtx.jobs.get(jid)->get().text;   // ($jobtexts joins these)
     mCtx.jobs.add_process(jid, s::move(p));
-    return waited(wait_foreground_job(mCtx, jid, true));
+    return waited(wait_foreground_job(mCtx, jid, true, mForkedAt));
   }
   int status = 0;
-  ForegroundWait waiting{*this};
+  ForegroundWait waiting{*this, mForkedAt};
   // (A trap run while waiting may reap it: its status is kept then.)
   struct Expected {
     JobTable& jobs;
@@ -8726,6 +8786,7 @@ pid_t Executor::fork_child(Pid pgid, bool foreground, ChildKind kind) {
   sigset_t all, old;
   sigfillset(&all);
   ::sigprocmask(SIG_BLOCK, &all, &old);
+  mForkedAt = mPsubst and mPsubst->from ? *mPsubst->from : mCtx.signals.next_arrival();
   pid_t pid = ::fork();
   if (pid < 0) {
     int err = errno;
@@ -8921,18 +8982,29 @@ void Executor::handle_signals() {
   s::uint32_t winch = sigs.arrival(SIGWINCH);
   bool winch_last   = mFgWaits == 0 and not sigs.earlier(winch, mWaitTo);
   if (sigs.earlier(winch, mWaitFrom)) winch = mWaitFrom;
+  // While the shell waits for a foreground command zsh queues the traps, not
+  // the signals: an untrapped HUP (or $TMOUT's ALRM) then ends the shell from
+  // the handler, before the traps of those that came with it.
+  auto in_wait = [&](int sig) {
+    return not sigs.earlier(sigs.arrival(sig), mWaitFrom)
+       and (mFgWaits > 0 or sigs.earlier(sigs.arrival(sig), mWaitTo));
+  };
+  auto at_once = [&](int sig) {
+    return (sig == SIGHUP or sig == SIGALRM) and sigs.shell_handles(sig)
+       and not sigs.traps().trapped(sig) and not mCtx.opts.get(OPT_TRAPSASYNC) and in_wait(sig);
+  };
   for (int sig = 1; sig <= MAX_SIG; ++sig) {
     if (not has(sig) and sig != SIGCHLD) continue;
     auto before = [&](int other) {
       if (not has(sig) or not has(other)) return false;
+      if (at_once(sig)) return not sigs.earlier(sigs.arrival(other), mWaitFrom);
+      if (at_once(other)) return sig != SIGWINCH and sigs.earlier(sigs.arrival(sig), mWaitFrom);
       if (sig == SIGWINCH) return not winch_last and not sigs.earlier(sigs.arrival(other), winch);
       if (other == SIGWINCH) return winch_last or sigs.earlier(sigs.arrival(sig), winch);
       return sigs.earlier(sigs.arrival(sig), sigs.arrival(other));
     };
     due.trapped[static_cast<s::size_t>(sig)] = mCtx.signals.traps().trapped(sig);
-    due.waited[static_cast<s::size_t>(sig)]  =
-        not sigs.earlier(sigs.arrival(sig), mWaitFrom)
-        and (mFgWaits > 0 or sigs.earlier(sigs.arrival(sig), mWaitTo));
+    due.waited[static_cast<s::size_t>(sig)]  = in_wait(sig);
     s::size_t at = due.size++;
     for (; at > 0 and before(order[at - 1]); --at) order[at] = order[at - 1];
     order[at] = sig;
@@ -9073,8 +9145,8 @@ void Executor::while_waiting(int fg_jid) {
   mCtx.signals.pass_interrupt();
 }
 
-bool Executor::begin_foreground_wait() noexcept {
-  if (mFgWaits++ == 0) mWaitFrom = mCtx.signals.next_arrival();
+bool Executor::begin_foreground_wait(s::uint32_t from) noexcept {
+  if (mFgWaits++ == 0) mWaitFrom = from;
   // SIGINT waits for the command (zsh's signal_suspend), unless its trap
   // or TRAPS_ASYNC is to run as it comes.
   bool hold = not mCtx.opts.get(OPT_TRAPSASYNC) and not mCtx.signals.traps().trapped(SIGINT);

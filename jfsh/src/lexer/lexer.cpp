@@ -309,10 +309,11 @@ static bool read_cmdsubst(LexInput& src, str& text, bool comments) {
   s::size_t start = text.size();
   str unread;
   ShellError error;
+  bool nested = false;
   Lexer& lex = *CurrentLexer;
   auto r = Lexer::Cmdsubst::PARSED;
   if (CmdsubstRecording) {
-    r = CmdsubstParserHook(lex, src.source(), comments, unread, error);
+    r = CmdsubstParserHook(lex, src.source(), comments, unread, error, nested);
     if (r == Lexer::Cmdsubst::PARSED) text += ')';
   } else {
     struct Recording {
@@ -320,7 +321,7 @@ static bool read_cmdsubst(LexInput& src, str& text, bool comments) {
     } recording;
     CmdsubstRecording = true;
     RecordingInput rec{src.source(), text};
-    r = CmdsubstParserHook(lex, rec, comments, unread, error);
+    r = CmdsubstParserHook(lex, rec, comments, unread, error, nested);
     text.resize(text.size() - s::min(unread.size(), text.size() - start));
   }
   src.push_back_text(s::move(unread));
@@ -330,7 +331,7 @@ static bool read_cmdsubst(LexInput& src, str& text, bool comments) {
       if (keep) text += static_cast<char>(c);
   }
   if (r != Lexer::Cmdsubst::PARSED and not (lex.state() & LEX_ACTIVE))
-    lex.note_cmdsubst_error(error, text, start, r == Lexer::Cmdsubst::BAD);
+    lex.note_cmdsubst_error(error, text, start, r == Lexer::Cmdsubst::BAD, nested);
   return r != Lexer::Cmdsubst::ENDED;
 }
 
@@ -468,16 +469,25 @@ static thread_local MathCommands* MathCommandsSeen = nullptr;
 // as commands, as slurp_nested_at reads them: the parentheses open (the
 // `$(`'s own counted), the quote it ends inside (`'`, `"`, `` ` ``, `$`
 // for `$'…'`, `#` for a comment), where it closes when it does (npos if
-// not), and whether a comment or a here-document's `<<` came first; the
+// not), and whether a comment, a here-document's `<<` or a `case` came
+// first; the
 // `$(…)` and `$[…]` in `spans` are skipped whole.
 namespace {
 struct ShellState {
   s::size_t closed = strv::npos;
   int       depth  = 1;
   char      quote  = 0;
-  bool      hidden = false;   // a comment or `<<` before it closes
+  bool      hidden = false;   // a comment, `<<` or `case` before it closes
 };
 }  // namespace
+
+// Whether the word `case` is at t[i], in front of its subject: its arms'
+// `)`s close nothing.
+static bool case_word(strv t, s::size_t i) {
+  return t.substr(i).starts_with("case") and i + 4 < t.size()
+     and strv(" \t\n\\").find(t[i + 4]) != strv::npos
+     and (i == 0 or strv(" \t\n;&|({`").find(t[i - 1]) != strv::npos);
+}
 
 static ShellState shell_state(strv t, const TextSpans& spans) {
   ShellState st;
@@ -518,6 +528,8 @@ static ShellState shell_state(strv t, const TextSpans& spans) {
     } else if (c == '<' and i + 1 < t.size() and t[i + 1] == '<') {
       st.hidden = true;
       ++i;
+    } else if (c == 'c' and case_word(t, i)) {
+      st.hidden = true;
     } else if (c == '(') {
       ++st.depth;
     } else if (c == ')' and --st.depth == 0) {
@@ -548,13 +560,15 @@ static bool finish_quote(LexInput& src, str& text, char quote) {
 }
 
 // Whether commands text read on after `before` (counted, not parsed) may
-// hide a `)` from the count: a comment (a `#` starting a word) or a
-// here-document.  (Quotes aren't looked at: such text is only parsed.)
+// hide a `)` from the count: a comment (a `#` starting a word), a
+// here-document or a `case`.  (Quotes aren't looked at: such text is only
+// parsed.)
 static bool may_hide_paren(char before, strv t) {
   for (s::size_t i = 0; i < t.size(); ++i) {
     char prev = i > 0 ? t[i - 1] : before;
     if (t[i] == '#' and strv(" \t\n;&|").find(prev) != strv::npos) return true;
     if (t[i] == '<' and prev == '<') return true;
+    if (t[i] == 'c' and case_word(t, i)) return true;
   }
   return false;
 }
@@ -724,7 +738,8 @@ static bool slurp_nested_at(LexInput& src, str& text, char open,
   ReadCmd braces;   // a `{` in `${…}` (zsh's CS_BRACE)
   for (int c; (c = src.next_char()) != -1;) {
     if (c == '#' and comments and not text.empty() and not (array and depth > 1)
-        and (text.back() == ' ' or text.back() == '\t' or text.back() == '\n')) {
+        and (text.back() == ' ' or text.back() == '\t' or text.back() == '\n'
+             or (array and text.back() == ';'))) {
       while ((c = src.next_char()) != -1 and c != '\n') {}
       if (c == -1) return false;
     }
@@ -847,7 +862,10 @@ static bool numeric_range_follows(InputSource& src) {
 // quotes, `$(…)`) a blank or `|` belongs to the subscript, outside them it
 // ends the word, so it is no assignment (`h[a b]=1` is a bad pattern,
 // `h[(a b)]=1` sets the key); `;`, `&`, `>` and `<` end it anywhere.
-static bool read_assign_subscript(LexInput& src, str& text) {
+// `open` gets the parentheses still open in it (`h[(]=x y)`): the value
+// goes on through them, as in any word of zsh's gettokstr, but for an
+// array's (`h[(]=(1 2)`), a token of its own.
+static bool read_assign_subscript(LexInput& src, str& text, int& open, bool sh_glob) {
   str seen = "[";
   int depth = 1, parens = 0, braces = 0;
   char quote = 0;
@@ -866,7 +884,9 @@ static bool read_assign_subscript(LexInput& src, str& text) {
     // `;`, `&`, `>` and a `<` that starts no <n-m> range end the word even
     // inside parentheses (zsh's lexer then reports the `)`); blanks, `|`
     // and `)` only outside them.
+    // A `(` does under SH_GLOB.
     if (braces == 0 and (c == ';' or c == '&' or c == '>' or c == '\n')) break;
+    if (braces == 0 and c == '(' and sh_glob) break;
     if (braces == 0 and c == '<') {
       int d = src.next_char();
       src.unget(d);
@@ -882,7 +902,7 @@ static bool read_assign_subscript(LexInput& src, str& text) {
         seen += '(';
         // (Read after the word so far, which an error names.)
         str word = text + seen;
-        bool ok = read_cmdsubst(src, word, true);
+        bool ok = read_dollar_paren(src, word, true);
         seen = word.substr(text.size());
         if (not ok) { c = -1; break; }
         continue;
@@ -891,6 +911,11 @@ static bool read_assign_subscript(LexInput& src, str& text) {
       if (d == '{') {
         seen += '{';
         ++braces;
+        continue;
+      }
+      if (d == '[') {
+        seen += '[';
+        if (read_math(src, seen, ']') != 0) { c = -1; break; }
         continue;
       }
       src.unget(d);
@@ -916,8 +941,13 @@ static bool read_assign_subscript(LexInput& src, str& text) {
   }
   int n = depth == 0 ? src.next_char() : c;
   if (depth == 0 and (n == '=' or n == '+')) {
-    src.unget(n);
     text += seen;
+    str ahead(1, static_cast<char>(n));
+    if (parens > 0) {
+      if (n == '+' and next_is(src, '=')) ahead += static_cast<char>(src.next_char());
+      if (not ahead.ends_with('=') or not next_is(src, '(')) open = parens;
+    }
+    src.push_back_text(s::move(ahead));
     return true;
   }
   // Given back whole, however long (a character at a time, where each came
@@ -939,7 +969,9 @@ static bool is_varid(strv w, bool wide) noexcept {
 // `NAME=` or `NAME+=`: the start of an assignment, where a following `(`
 // opens an array value instead of ending the word.  With `wide`, NAME may
 // have letters past ASCII (OptionState::wide_idents()).
+// (An empty name's `+=` too, as zsh's lexer has it: an error when run.)
 static bool is_assignment_prefix(strv w, bool wide) noexcept {
+  if (w == "+=") return true;
   if (w.empty() or w.back() != '=') return false;
   w.remove_suffix(1);
   if (not w.empty() and w.back() == '+') w.remove_suffix(1);
@@ -972,8 +1004,10 @@ struct WordError {
   // pattern; elsewhere zsh's pattern code reports it later.  `whole`: the
   // word `text` starts, which a `parse error near` names (the rest of the
   // input after a `$(…)` that doesn't parse: `text` ends at its `$(`).
-  WordError(strv text, bool case_pattern, bool wide_idents, strv whole = {})
-    : t(text), w(whole.empty() ? text : whole), groups(case_pattern), wide(wide_idents) {}
+  // `assigns`: `x=(` can start an array there (assign_pos).
+  WordError(strv text, bool case_pattern, bool wide_idents, bool assigns, strv whole = {})
+    : t(text), w(whole.empty() ? text : whole), groups(case_pattern), wide(wide_idents),
+      arrays(assigns) {}
 
   // The messages; empty when the word ended in no construct (a trailing
   // backslash), or when it nests too deeply to look into.
@@ -996,6 +1030,7 @@ struct WordError {
   bool        groups = false;
   bool        deep   = false;   // the stack ran low
   bool        wide   = true;    // OptionState::wide_idents()
+  bool        arrays = true;
 
 protected:
   bool at_end() const noexcept { return i >= t.size(); }
@@ -1014,26 +1049,38 @@ protected:
 
   // `NAME=(` or `NAME+=(` (with a subscript): an array value.
   bool array_start() {
-    s::size_t p = t.find('(');
-    if (p == strv::npos or p == 0) return false;
-    if (not is_assignment_prefix(t.substr(0, p), wide)) return false;
-    i = p + 1;
+    // (Its subscript may have parentheses too.)
+    s::size_t p = arrays ? t.find("=(") : strv::npos;
+    while (p != strv::npos and not is_assignment_prefix(t.substr(0, p + 1), wide))
+      p = t.find("=(", p + 1);
+    if (p == strv::npos) return false;
+    i = p + 2;
     return true;
   }
   // The elements: a construct the input ends in names the element; else
-  // zsh's parser names the last element, or the name with none.
+  // zsh's parser names the last element, a newline after it, or the name
+  // with none.
   void array() {
     s::size_t last = strv::npos;
+    bool newline = false;
     while (not at_end()) {
       char c = t[i];
       if (c == ' ' or c == '\t' or c == '\n') {
+        newline = newline or c == '\n';
         ++i;
         continue;
       }
       wstart = last = i;
+      newline = false;
+      // (A `}` of its own is no element: the error is there.)
+      if (c == '}' and (i + 1 == t.size() or strv(" \t\n").find(t[i + 1]) != strv::npos)) break;
       while (not at_end() and t[i] != ' ' and t[i] != '\t' and t[i] != '\n' and t[i] != ')')
         if (not unquoted_char()) return;
       if (next(')')) return;
+    }
+    if (newline) {
+      msgs.push_back("parse error near `\\n'");
+      return;
     }
     if (last == strv::npos) {
       s::size_t eq = t.find('=');
@@ -1058,7 +1105,7 @@ protected:
       case '(':  return group();
       case '<': case '>': case '=':
         if (c == '<' and numeric_range()) return true;
-        if (next('(')) {
+        if (next('(') and (c != '=' or word_start(i - 1))) {
           ++i;
           return cmdsub();
         }
@@ -1066,6 +1113,14 @@ protected:
       case '$': return dollar(false);
       default:   return true;
     }
+  }
+
+  // Whether a word, or an assignment's value, starts at t[at]: only there
+  // is `=(` a process substitution (zsh's intpos).
+  bool word_start(s::size_t at) const {
+    if (at <= wstart or strv(" \t\n;&|(").find(t[at - 1]) != strv::npos) return true;
+    return arrays and t[at - 1] == '='
+       and is_assignment_prefix(t.substr(wstart, at - wstart), wide);
   }
 
   // After a `<`: the rest of a `<n-m>`, whose `>` starts no `>(…)`.
@@ -1148,11 +1203,24 @@ protected:
     return fail("unmatched \"");
   }
 
-  // `$((…))` and `$[…]`: zsh reads them as text, counting the brackets.
+  // `$((…))` and `$[…]`: zsh reads them as text, counting the brackets
+  // outside `${…}` (as read_math does; a backslash keeps few of them).
   bool arith(char open, char close, int depth) {
+    int braces = 0;
     while (not at_end()) {
       char c = t[i++];
-      if (c == open) ++depth;
+      if (c == '\\') {
+        if (next('$') or next('\\') or next('`') or next(close) or (braces > 0 and next('}'))
+            or (open == '[' and not at_end() and strv("[](){}").find(t[i]) != strv::npos))
+          ++i;
+      } else if (c == '$' and next('{')) {
+        ++i;
+        ++braces;
+      } else if (braces > 0) {
+        if (c == '}') --braces;
+      } else if (c == open) {
+        ++depth;
+      }
       else if (c == close and --depth == 0) return true;
     }
     return fail(near());
@@ -1221,8 +1289,9 @@ protected:
 }  // namespace
 
 void Lexer::note_cmdsubst_error(const ShellError& error, strv text, s::size_t open,
-                                bool failed) {
+                                bool failed, bool nested) {
   if (mWordError) return;
+  mNestedFailed   = failed and nested;
   mCmdsubstFailed = failed;
   mCmdsubstNoted  = true;
   // What encloses the `$(` is never closed either (zsh's lexer stops):
@@ -1230,18 +1299,33 @@ void Lexer::note_cmdsubst_error(const ShellError& error, strv text, s::size_t op
   // text from the `$(` on isn't scanned again: a comment there may hold
   // its `)`.)
   str all = error.message;
-  for (auto& m : WordError{text.substr(0, open), false, wide_idents(), text}.scan()) {
+  for (auto& m : WordError{text.substr(0, open), false, wide_idents(), assign_pos(), text}.scan()) {
     if (not all.empty()) all += '\n';
     all += m;
   }
-  int line = mSrc.line() - (mFuncLine >= 0 ? mFuncLine : 0);
-  mWordError = ShellError{ErrorKind::ParseError, s::move(all), line};
+  mWordError = ShellError{ErrorKind::ParseError, s::move(all), mSrc.line()};
+  if (failed) {
+    // The commands' own error is on its line, counted from the function
+    // body it is in; the word's where reading stopped (which isn't).
+    int inner = error.inner_line >= 0 ? error.inner_line : error.code;
+    if (mByLine) mWordError->code = s::min(inner + 1, mWordError->code);
+    mWordError->inner_line = inner - s::max(mFuncLine, 0);
+  } else if (mFuncLine >= 0) {
+    mWordError->code -= mFuncLine;
+  }
 }
 
 void Lexer::note_word_error(strv text) {
   if (mWordError) return;
-  vec<str> msgs = WordError{text, (mFlags & LEX_CASEPAT) != 0, wide_idents()}.scan();
-  if (msgs.empty()) return;
+  bool groups = (mFlags & (LEX_CASEPAT | LEX_COND)) != 0;
+  WordError word{text, groups, wide_idents(), assign_pos()};
+  vec<str> msgs = word.scan();
+  if (msgs.empty()) {
+    // (An open group or a trailing backslash is no error here.  With a `$(`,
+    // `$((`, `$[` or `${` open the word is never run as if it was whole.)
+    if (word.deep or not mUnclosed) return;
+    msgs.push_back(parse_error_near(text));
+  }
   str all;
   for (const auto& m : msgs) {
     if (not all.empty()) all += '\n';
@@ -1430,7 +1514,6 @@ LexToken Lexer::read_token_raw() {
       case '&': {
         int n = mSrc.next_char();
         if (n == '&') return {TokType::TK_AMPAMP,   "&&", mSrc.line()};
-        if (n == '(') return {TokType::TK_AMPPAREN, "&(", mSrc.line()};
         if (n == '>') { mSrc.unget(n); return read_redir('&'); }
         // `&|` and `&!` run the list in the background, disowned.
         if (n == '|' or n == '!') return {TokType::TK_AMP, n == '|' ? "&|" : "&!", mSrc.line()};
@@ -1450,8 +1533,8 @@ LexToken Lexer::read_token_raw() {
       case '!': {
         int n = mSrc.next_char();
         mSrc.unget(n);
-        // After the command word `!(…)` is one word (a pattern), as in zsh.
-        bool group = n == '(' and (mFlags & LEX_ARGPAREN);
+        // `!(…)` is one word (a pattern), in a condition too.
+        bool group = n == '(' and (not option(OPT_SHGLOB) or option(OPT_KSH_GLOB));
         if (not group and (n == -1 or is_word_break(n)) and not reserved_word_disabled("!"))
           return {TokType::TK_BANG, "!", mSrc.line()};
         if (n != '}') return read_word(c);
@@ -1485,12 +1568,9 @@ LexToken Lexer::read_token_raw() {
         bool group = (mFlags & LEX_CASEPAT) and not sh_glob;
         // Under SH_GLOB an argument can't start with a group (zsh's
         // gettok returns INPAR).
-        if (not group and (mFlags & LEX_ARGPAREN) and not option(OPT_SHGLOB)) {
-          int n = mSrc.next_char();
-          mSrc.unget(n);
-          group = n != -1 and n != ')' and n != ' ' and n != '\t' and n != '\n';
-        }
-        if (group) return read_word(mSrc.next_char(), "(", 1);
+        if ((mFlags & LEX_ARGPAREN) and not option(OPT_SHGLOB)) group = true;
+        // (Blanks and newlines may come first; `()` is INOUTPAR anywhere.)
+        if (group and not next_is(mSrc, ')')) return read_word(mSrc.next_char(), "(", 1);
         int n = mSrc.next_char();
         if (n == '(' and not (mFlags & LEX_COND)) {
           // `((` is arithmetic when, read as its text, it ends at a `))`;
@@ -1499,6 +1579,7 @@ LexToken Lexer::read_token_raw() {
           // pair, for a backslash here quotes none (`(( a[\[]=1 ))`).
           LexInput::Take take{mSrc};
           bool math = true;
+          mArithEnds = false;
           {
             ReadCmd cs{CS_MATH};   // (zsh's cmd_or_math)
             str read;
@@ -1507,7 +1588,7 @@ LexToken Lexer::read_token_raw() {
               int c = mSrc.next_char();
               math = c == ')';
             } else {
-              math = bad < 0;
+              math = mArithEnds = bad < 0;
             }
           }
           take.push_back();
@@ -1537,12 +1618,11 @@ LexToken Lexer::read_token_raw() {
             return {TokType::TK_WORD, s::move(text), mSrc.line()};
           }
         }
-        // A lone `<` or `>` inside [[ ]] compares strings.
-        int n = mSrc.next_char();
-        mSrc.unget(n);
-        if ((mFlags & LEX_COND) and (n == -1 or n == ' ' or n == '\t' or n == '\n'))
-          return {TokType::TK_WORD, str(1, static_cast<char>(c)), mSrc.line()};
         LexToken tok = read_redir(c);
+        // A lone `<` or `>` inside [[ ]] compares strings, but not after a
+        // digit (`2>`).
+        bool fd = s::exchange(mCondFd, false);
+        if ((mFlags & LEX_COND) and tok.text.size() == 1 and not fd) tok.type = TokType::TK_WORD;
         // A process substitution with more of the word after it
         // (`<(cmd)x`, a glob qualifier `<(cmd)(:t)`) is a word.
         if (tok.text.size() > 2 and tok.text[1] == '(') {
@@ -1562,7 +1642,14 @@ opt<str> Lexer::read_arith(bool for_parts) {
   ActiveLexer active{this};
   ReadCmd cs{CS_MATH};
   str text;
-  // (`(( 1 )`: the `)` it ended at.  Not counted from a function body.)
+  // (Its line isn't counted from a function body.)
+  auto fail = [&](strv rest) -> opt<str> {
+    if (rest.empty()) rest = "((";   // nothing in it but blanks
+    if (not mWordError)
+      mWordError = ShellError{ErrorKind::ParseError, parse_error_near(rest), mSrc.line()};
+    return s::nullopt;
+  };
+  // (`(( 1 )`: the `)` it ended at.)
   auto at_end = [&](bool close = false) -> opt<str> {
     strv rest = close ? strv(")") : strv(text);
     auto blank = [](char c) { return c == ' ' or c == '\t' or c == '\n'; };
@@ -1573,52 +1660,42 @@ opt<str> Lexer::read_arith(bool for_parts) {
       if (auto semi = rest.rfind(';'); semi != strv::npos) rest.remove_prefix(semi + 1);
       while (not rest.empty() and blank(rest[0])) rest.remove_prefix(1);
     }
-    if (rest.empty()) rest = "((";   // nothing in it but blanks
-    if (not mWordError)
-      mWordError = ShellError{ErrorKind::ParseError, parse_error_near(rest), mSrc.line()};
-    return s::nullopt;
+    return fail(rest);
   };
-  int depth = 0;
-  for (int c; (c = mSrc.next_char()) != -1;) {
-    if (c == '$' and next_is(mSrc, '(')) {
-      // (A `$(…)` is read as zsh's cmd_or_math reads it, its commands
-      // parsed; a `$((` is counted.)
-      text += '$';
-      text += static_cast<char>(mSrc.next_char());
-      if (next_is(mSrc, '(')) ++depth;
-      else if (not read_cmdsubst(mSrc, text, true)) return at_end();
-      continue;
-    }
-    if (c == '(') {
-      ++depth;
-    } else if (c == ')') {
-      if (depth > 0) {
-        --depth;
-      } else {
-        int n = mSrc.next_char();
-        if (n == ')') {
-          // `(( … ))` is one word, from the `((` token on (zsh's DINPAR).
-          if (mSpans and not mSpans->empty() and not mTokInAlias)
-            mSpans->back().second = mSrc.pos();
-          return text;
-        }
-        if (n == -1) return at_end(true);
-        text += ')';
-        c = n;
+  if (s::exchange(mArithEnds, false)) {
+    // Something in it (a `${`) that the input ends inside took its `))`.
+    if (for_parts) {
+      // The part it is in: zsh's lexer reads them one by one.
+      // One with nothing in it names the last that has something.
+      str last;
+      auto trim = [&] { text.erase(0, s::min(text.find_first_not_of(" \t\n"), text.size())); };
+      while (read_math(mSrc, text, ';') == 0) {
+        trim();
+        text.pop_back();
+        if (not text.empty()) last = text;
+        text.clear();
       }
-    } else if (c == '\n') {
-      if (not mHeredocQueue.empty()) read_heredoc_bodies();
+      trim();
+      if (text.empty()) text = s::move(last);
     }
-    text += static_cast<char>(c);
+    for (int c; (c = mSrc.next_char()) != -1;) text += static_cast<char>(c);
+    return fail(text);
   }
-  return at_end();
+  // (Read as read_token_raw did to find that it is arithmetic.)
+  if (read_math(mSrc, text, ')') < 0) return at_end();
+  int close = mSrc.next_char();
+  if (close == -1) return at_end(true);
+  text.pop_back();
+  // `(( … ))` is one word, from the `((` token on (zsh's DINPAR).
+  if (mSpans and not mSpans->empty() and not mTokInAlias) mSpans->back().second = mSrc.pos();
+  return text;
 }
 
 opt<str> Lexer::read_cond_pattern(str prefix) {
   ActiveLexer active{this};
   bool rc = option(OPT_RCQUOTES);
   int c = mSrc.next_char();
-  // Blanks, newlines (as between any parts of a condition), and a
+  // Blanks, newlines (as between any parts of a condition), a comment and a
   // backslash-newline, before it.
   for (;;) {
     if (c == ' ' or c == '\t' or (c == '\n' and prefix.empty())) {
@@ -1626,6 +1703,8 @@ opt<str> Lexer::read_cond_pattern(str prefix) {
     } else if (c == '\\' and prefix.empty() and next_is(mSrc, '\n')) {
       mSrc.next_char();
       c = mSrc.next_char();
+    } else if (c == '#' and prefix.empty() and (mFlags & LEX_SKIPCOMMENTS)) {
+      while ((c = mSrc.next_char()) != -1 and c != '\n') {}
     } else {
       break;
     }
@@ -1643,10 +1722,17 @@ opt<str> Lexer::read_cond_pattern(str prefix) {
       mSrc.unget(c);
       break;
     }
-    // (These end the word in a group too, as in read_word.)
-    if (depth > 0 and (c == ';' or c == '&' or c == '<' or c == '>')) {
+    // (`()` is a token of its own, even in a group.)
+    if (c == '(' and next_is(mSrc, ')')) {
+      mSrc.unget(c);
+      break;
+    }
+    // (These end the word in a group too, as in read_word.  At its start
+    // `=(` is a process substitution.)
+    bool procsubst = c == '=' and text.empty() and next_is(mSrc, '(');
+    if (c == ';' or c == '&' or c == '<' or c == '>' or procsubst) {
       if (c == '<' and read_numeric_range(mSrc, text)) continue;
-      if ((c != '<' and c != '>') or not next_is(mSrc, '(')) {
+      if (c == ';' or c == '&' or not next_is(mSrc, '(')) {
         mSrc.unget(c);
         break;
       }
@@ -1692,6 +1778,7 @@ opt<str> Lexer::read_cond_pattern(str prefix) {
     }
   }
   if (text.empty()) return s::nullopt;
+  if (c == -1 and depth > 0) mIncomplete = true;
   if (mIncomplete) note_word_error(text);
   if (mSpans and not from_alias) {
     if (joined and not mSpans->empty()) mSpans->back().second = mSrc.pos();
@@ -1719,18 +1806,9 @@ LexToken Lexer::read_word(int first_char, str prefix, int parens) {
     if (mFlags & LEX_ACTIVE) return LexToken{TokType::TK_WORD, text, ln};
     return LexToken{TokType::TK_LEXERR, str(1, q), ln};
   };
-  // Whether the word starts as an assignment does.  (Its text only grows
-  // before the last character, so its first `=` is looked for once.)
-  s::size_t before_eq = 0;   // no `=` before here
-  bool eq_seen = false, assigns = false;
-  auto starts_assignment = [&] {
-    if (eq_seen) return assigns;
-    s::size_t eq = text.find('=', before_eq);
-    eq_seen = eq != str::npos;
-    if (eq_seen) assigns = is_assignment_prefix(strv(text).substr(0, eq + 1), wide_idents());
-    else before_eq = text.empty() ? 0 : text.size() - 1;
-    return assigns;
-  };
+  // The word's first `=` out of quotes, in `text`.
+  s::size_t eq_at = str::npos;
+  const bool assigning = assign_pos();
   for (;;) {
     if (c == -1) break;
     if (c == '\n' and (in_single or in_double) and csh_quotes) {
@@ -1748,9 +1826,15 @@ LexToken Lexer::read_word(int first_char, str prefix, int parens) {
       // `{name}>file`: the fd goes into $name.  A process substitution
       // after them is part of the word (`2<(cmd)`, `{a}<(cmd)`): zsh's
       // lexer reads `<(` on in a word.
-      if ((c == '<' or c == '>') and not (mFlags & LEX_COND)
-          and ((all_digits_so_far and text.size() == 1) or is_varid(text, wide_idents()))
+      if ((c == '<' or c == '>')
+          and ((all_digits_so_far and text.size() == 1)
+               or (not (mFlags & LEX_COND) and is_varid(text, wide_idents())))
           and not next_is(mSrc, '(')) {
+        if (mFlags & LEX_COND) {   // an error there, which names the operator alone
+          mCondFd = true;
+          mSrc.unget(c);
+          return {TokType::TK_WORD, s::move(text), mSrc.line()};
+        }
         LexToken redir = read_redir(c);
         redir.text = text + redir.text;
         return redir;
@@ -1802,6 +1886,14 @@ LexToken Lexer::read_word(int first_char, str prefix, int parens) {
         all_digits_so_far = false;
         continue;
       }
+      // So is one that is an assignment's value (`x==(cmd)`).
+      if (c == '(' and parens == 0 and assigning and text.ends_with("==")
+          and is_assignment_prefix(strv(text).substr(0, text.size() - 1), wide_idents())) {
+        text += '(';
+        if (not read_cmdsubst(mSrc, text, true)) mIncomplete = true;
+        c = mSrc.next_char();
+        continue;
+      }
       // `<(…)` or `>(…)` after other text is a process substitution in
       // the word (`--file=<(cmd)`, in `[[ ]]` too), which the expansion
       // runs in place.
@@ -1818,8 +1910,11 @@ LexToken Lexer::read_word(int first_char, str prefix, int parens) {
         mSrc.unget(n);
       }
       // `name[sub]=value`: the subscript up to its `]`, as one piece.
-      if (c == '[' and parens == 0 and is_assignment_prefix(text + '=', wide_idents())
-          and not (mFlags & LEX_COND) and read_assign_subscript(mSrc, text)) {
+      if (c == '[' and parens == 0 and text != "+"
+          and is_assignment_prefix(text + '=', wide_idents())
+          and not (mFlags & LEX_COND)
+          and read_assign_subscript(mSrc, text, parens,
+                                    option(OPT_SHGLOB) and not option(OPT_KSH_GLOB))) {
         all_digits_so_far = false;
         c = mSrc.next_char();
         continue;
@@ -1830,15 +1925,20 @@ LexToken Lexer::read_word(int first_char, str prefix, int parens) {
       // Under SH_GLOB (without KSH_GLOB) a `(` ends the word instead
       // (zsh's gettokstr).
       if (c == '(' and not text.empty()) {
-        if (parens == 0 and is_assignment_prefix(text, wide_idents())) {
+        if (parens == 0 and assigning and is_assignment_prefix(text, wide_idents())) {
           // An array assignment the input ends in goes on on the next line.
           text += '(';
+          // (A comment right after it, `x=(# …`.)
+          if ((mFlags & LEX_SKIPCOMMENTS) and next_is(mSrc, '#')) {
+            for (c = mSrc.next_char(); c != -1 and c != '\n';) c = mSrc.next_char();
+            mSrc.unget(c);
+          }
           ReadCmd cs{CS_ARRAY};
           if (stack_low() or not slurp_nested_at(mSrc, text, '(', ')', true, false, rc, 1, true))
             mIncomplete = true;
-          all_digits_so_far = false;
-          c = mSrc.next_char();
-          continue;
+          // Its `)` ends the word whatever follows (`a=(x)b=y`): zsh's
+          // ENVARRAY and OUTPAR.
+          return {TokType::TK_WORD, text, ln};
         }
         if ((not option(OPT_SHGLOB) or option(OPT_KSH_GLOB)) and not next_is(mSrc, ')')) {
           ++parens;
@@ -1880,7 +1980,7 @@ LexToken Lexer::read_word(int first_char, str prefix, int parens) {
           if (n == '(' ? not read_dollar_paren(mSrc, text, comments)
                        : not slurp_nested(mSrc, text, static_cast<char>(n), close_of(n), false,
                                           in_double and n == '{', rc))
-            mIncomplete = true;
+            mIncomplete = mUnclosed = true;
           all_digits_so_far = false;
           c = mSrc.next_char();
           continue;
@@ -1932,6 +2032,7 @@ LexToken Lexer::read_word(int first_char, str prefix, int parens) {
     if (not in_single and not in_double and not (mFlags & LEX_COND)
         and not option(OPT_IGNOREBRACES)) {
       if (c == '{') ++braces;
+      if (c == '=' and eq_at == str::npos) eq_at = text.size();
       if (c == '}') {
         if (braces > 0) {
           --braces;
@@ -1940,16 +2041,21 @@ LexToken Lexer::read_word(int first_char, str prefix, int parens) {
           mSrc.unget(n);
           // (Not before a group: `a}(x)` is one word, as `}(x)` is; nor
           // before a process substitution, which goes on the word: `a}<(x)`.)
-          // In a group's word it stays before what goes on there, always in an
-          // assignment (zsh's ENVSTRING), and at the input's end for (z).
-          bool in_group = parens > 0
-              and ((n == -1 ? (mFlags & LEX_ACTIVE) != 0
-                            : strv(" \t\n|)").find(static_cast<char>(n)) != strv::npos)
-                   or numeric_range_follows(mSrc)
-                   or starts_assignment());
-          if (not in_group and (n == -1 or (is_word_break(n) and not group_follows(mSrc)
+          // It always stays in an assignment (zsh's ENVSTRING), and in a
+          // group's word before what goes on there, and at the input's end
+          // for (z).
+          bool stays = (assigning and eq_at != str::npos
+                        and is_assignment_prefix(strv(text).substr(0, eq_at + 1), wide_idents()))
+              or (parens > 0
+                  and ((n == -1 ? (mFlags & LEX_ACTIVE) != 0
+                                : strv(" \t\n|)").find(static_cast<char>(n)) != strv::npos)
+                       or numeric_range_follows(mSrc)));
+          if (not stays and (n == -1 or (is_word_break(n) and not group_follows(mSrc)
                                             and not procsubst_follows(mSrc)))) {
             mSrc.unget(c);
+            // (`}}` is two of them.)
+            if (text == "}" and not reserved_word_disabled("}"))
+              return {TokType::TK_RBRACE, text, ln};
             break;
           }
         }

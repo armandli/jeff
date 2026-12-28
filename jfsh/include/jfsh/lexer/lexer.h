@@ -74,7 +74,6 @@ enum class TokType : s::uint16_t {
   TK_PIPEPIPE,     // ||
   TK_PIPEAMP,      // |& (stderr + stdout pipe)
   TK_BANG,         // !
-  TK_AMPPAREN,     // &(  async subshell
   TK_LPAREN,       // (
   TK_RPAREN,       // )
   TK_DLPAREN,      // ((
@@ -130,9 +129,12 @@ enum LexFlags : s::uint32_t {
   // A case pattern: a leading `(…)` group, blanks and all, is part of the
   // word, as zsh's lexer reads one in incasepat.
   LEX_CASEPAT      = 1 << 5,
-  // After a command's first word: `(` starts a glob group word
-  // (`echo (a|b).c`, `ls (#i)x*`) unless `)` follows (`f () …`).
+  // After a command's first word: `(` starts a glob group word, blanks and
+  // all (`echo (a|b).c`, `ls ( a | b )`), unless `)` follows (`f () …`).
   LEX_ARGPAREN     = 1 << 6,
+  // An argument that is an assignment (typeset's), where `x=(…)` is an
+  // array and `x==(…)` a process substitution, as before the command word.
+  LEX_ASSIGNARG    = 1 << 7,
 };
 
 struct InputSource {
@@ -293,6 +295,9 @@ struct Lexer {
   vec<s::pair<s::size_t, s::size_t>>* spans() const noexcept { return mSpans; }
   // Puts `text` back in front of the input, to be read as tokens again.
   void push_back_text(str text) { mSrc.push_back_text(s::move(text)); }
+  // The input is a file or standard input, read line by line: a word an
+  // error ends ends with its line, not with all of the input.
+  void set_by_line() noexcept { mByLine = true; }
   // Reads a peeked word that starts with `(` again under the current
   // flags: one peeked as a case pattern can be a subshell instead.
   void relex_peeked() {
@@ -317,8 +322,9 @@ struct Lexer {
   // `unread` what was read past the `)`; ENDED when the input ended first.
   // The parser installs it; without one the text is read as it nests.
   // For BAD, `error` is the parser's; for ENDED, its lexer's, if any.
+  // `nested`: it is that of a `$(…)` inside this one.
   using CmdsubstParser = Cmdsubst (*)(const Lexer& outer, InputSource& src, bool comments,
-                                      str& unread, ShellError& error);
+                                      str& unread, ShellError& error, bool& nested);
   static void set_cmdsubst_parser(CmdsubstParser fn) noexcept;
   // The source text read ahead and given back but not read again, taken
   // off.
@@ -372,7 +378,8 @@ struct Lexer {
 
   // The input ended inside a quote, after a trailing backslash, or before
   // a here-document's delimiter line: more input would continue it.
-  bool incomplete() const noexcept { return mIncomplete; }
+  // (No more input ends a word whose `$(…)` doesn't parse.)
+  bool incomplete() const noexcept { return mIncomplete and not mCmdsubstFailed; }
   // zsh's error for the word the input ended inside (`unmatched "`,
   // `closing brace expected`, …), with the line it ended on; none when it
   // ended in no such word (a here-document, a backslash-newline).
@@ -380,12 +387,16 @@ struct Lexer {
   // That error is a `$(…)`'s whose commands don't parse, which ends the
   // input (zsh's skipcomm): no more input would continue it.
   bool cmdsubst_failed() const noexcept { return mCmdsubstFailed; }
+  // It is in another `$(…)`: a script on standard input ends there, as
+  // zsh's lexer doesn't start again after it.
+  bool nested_cmdsubst_failed() const noexcept { return mNestedFailed; }
   // That error is a `$(…)`'s, whose word it names last.
   bool cmdsubst_noted() const noexcept { return mCmdsubstNoted; }
   // Notes `error`, of the `$(…)` that word `text` has at `open` (past its
   // `$(`), whose commands don't parse (`failed`, as cmdsubst_failed() says)
   // or that the input ends inside.
-  void note_cmdsubst_error(const ShellError& error, strv text, s::size_t open, bool failed);
+  void note_cmdsubst_error(const ShellError& error, strv text, s::size_t open, bool failed,
+                           bool nested);
   // Inside a function definition's body zsh counts that error's line from
   // the line the body starts on (par_funcdef sets lineno to 0); -1 outside.
   int  func_line() const noexcept { return mFuncLine; }
@@ -405,6 +416,11 @@ protected:
   LexToken newline_token();
   void     read_heredoc_bodies();
   bool     is_keyword(strv s) const noexcept;
+  // An assignment can be read where the lexer is: not as an argument, in a
+  // condition or as a pattern.
+  bool     assign_pos() const noexcept {
+    return not (mFlags & (LEX_ARGPAREN | LEX_COND | LEX_CASEPAT)) or (mFlags & LEX_ASSIGNARG);
+  }
   void     note_word_error(strv text);
 
 private:
@@ -436,8 +452,13 @@ private:
   bool                 mTokInAlias    = false;   // (spans) it began in alias text
   bool                 mAliasExpand   = true;
   bool                 mIncomplete    = false;
+  bool                 mUnclosed      = false;   // in a word's `$(`, `$((`, `$[` or `${`
+  bool                 mByLine        = false;
+  bool                 mCondFd        = false;   // in [[ ]], a digit ends at the next `<` or `>`
+  bool                 mArithEnds     = false;   // the input ends in the last `((`
   bool                 mCmdsubstFailed = false;
   bool                 mCmdsubstNoted  = false;
+  bool                 mNestedFailed   = false;
   bool                 mLastInout     = false;   // the last token was the `(` of `()`
 };
 

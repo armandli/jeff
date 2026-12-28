@@ -896,8 +896,9 @@ struct Executor {
   // CHLD trap run during an outer wait lets the traps that trap held in,
   // as zsh's unqueue_traps.  begin holds SIGINT for the wait unless
   // TRAPS_ASYNC or an INT trap (SignalManager::hold_interrupt), and says
-  // whether it did, for end to let go.
-  bool begin_foreground_wait() noexcept;
+  // whether it did, for end to let go.  `from`: when the command was forked
+  // (SignalManager::next_arrival), as it may send a signal before the wait.
+  bool begin_foreground_wait(s::uint32_t from) noexcept;
   void end_foreground_wait(bool held) noexcept;
   // Runs the trap for `sig` (a real or pseudo-signal), keeping $?.
   void run_trap(int sig);
@@ -1218,6 +1219,8 @@ protected:
     vec<int> open_fds;
     vec<str> tmp_files;
     vec<Pid> wait_pids;
+    // When the first was forked: the command's wait is from then on.
+    opt<s::uint32_t> from{};
   };
   void procsubst_release(ProcSubstResources& res) noexcept;
   // Expands the words, then the redirection targets, of a simple command
@@ -1486,6 +1489,7 @@ private:
   // The signals' times when the last foreground wait began and ended.
   s::uint32_t    mWaitFrom   = 0;
   s::uint32_t    mWaitTo     = 0;
+  s::uint32_t    mForkedAt   = 0;   // ... and when fork_child last forked
   int            mStringDepth = 0;   // nested exec_string calls
   int            mTryDepth    = 0;   // `{ … } always` lists running, functions included
   // A TRAPxxx run by handle_signals aborted with a status: {signal, status}.
@@ -1609,7 +1613,7 @@ void unbind_completion_params(ExecContext& ctx);
 // exit status.  Ctrl-C killing the job sets ctx.aborting.
 // `nested`: the job was started inside a command the shell runs itself,
 // which a stop forks (Executor::fork_rest).
-int wait_foreground_job(ExecContext& ctx, int jid, bool nested = false);
+int wait_foreground_job(ExecContext& ctx, int jid, bool nested, s::uint32_t from);
 
 // Continues job `jid` (SIGCONT if stopped): in the foreground, `fg`, which
 // then waits for it, or in the background, `bg`.  Prints the job line
