@@ -266,7 +266,8 @@ LimitNumber limit_number(strv text) {
 }
 
 // -h and -s, as zsh's option parsing for limit and unlimit: where the
-// arguments start; nothing after a bad option.
+// arguments start (after a `-` or `--` too; a digit after the `-` makes it
+// one, as in execbuiltin); nothing after a bad option.
 struct LimitOptions {
   s::size_t next = 1;
   bool      hard = false;
@@ -277,12 +278,13 @@ opt<LimitOptions> limit_options(const vec<str>& args) {
   LimitOptions o;
   for (; o.next < args.size(); ++o.next) {
     const str& a = args[o.next];
-    if (a == "--") {
+    if (a[0] != '-' or s::isdigit(static_cast<unsigned char>(a[1]))) break;
+    strv letters = strv(a).substr(a[1] == '-' ? 2 : 1);
+    if (letters.empty()) {
       ++o.next;
       break;
     }
-    if (a.size() < 2 or a[0] != '-') break;
-    for (char c : strv(a).substr(1)) {
+    for (char c : letters) {
       if (c == 'h') {
         o.hard = true;
       } else if (c == 's') {

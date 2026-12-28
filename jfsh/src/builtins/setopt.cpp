@@ -213,6 +213,10 @@ bool set_matching(strv cmd, strv pattern, bool on, ExecContext& ctx) {
   for (char c : pattern)
     if (c != '_') pat += static_cast<char>(s::tolower(static_cast<unsigned char>(c)));
   auto compiled = CompiledPattern::compile(pat);
+  if (compiled.bad()) {
+    builtin_error(cmd, "bad pattern: " + pat);
+    return false;
+  }
   // As zsh's setoption, the ones that can't be changed are passed over.
   for (const auto& info : OPTION_INFO)
     if (compiled.matches(info.name)) (void)dosetopt(info.index, on, ctx.opts, ctx);
@@ -271,6 +275,7 @@ int setopt_common(vec<str>& args, ExecContext& ctx, bool on) {
     }
     bool ok = match ? set_matching(cmd, a, on, ctx) : set_named(cmd, a, on, ctx);
     if (not ok) rc = 1;
+    if (not ok and match) break;   // (a bad pattern; zsh looks at no other)
   }
   return rc;
 }

@@ -226,6 +226,7 @@ int fc_common(vec<str>& args, ExecContext& ctx, bool list_mode) {
   opt<CompiledPattern> match;
   if (o.has('m') and not rest.empty()) {
     match = CompiledPattern::compile(rest.front());
+    if (match->bad()) return builtin_error(cmd, "invalid match pattern");
     rest.erase(rest.begin());
   }
   // `old=new` words come before the event range.

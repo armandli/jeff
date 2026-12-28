@@ -828,6 +828,7 @@ int builtin_print(vec<str>& args, ExecContext& ctx) {
   if (o.has('m')) {
     if (words.empty()) return builtin_error(cmd, "no pattern specified");
     auto pat = CompiledPattern::compile(words[0]);
+    if (pat.bad()) return builtin_error(cmd, "bad pattern: " + words[0]);
     vec<str> kept;
     for (s::size_t k = 1; k < words.size(); ++k)
       if (pat.matches(words[k])) kept.push_back(words[k]);

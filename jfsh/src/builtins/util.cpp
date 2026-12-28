@@ -42,6 +42,7 @@
 #include <jfsh/core/aliases.h>
 #include <jfsh/core/utf8.h>
 #include <jfsh/core/warn.h>
+#include <jfsh/glob/glob.h>
 #include <jfsh/lexer/lexer.h>
 
 namespace jfsh {
@@ -49,6 +50,11 @@ namespace jfsh {
 int builtin_error(strv cmd, strv msg) {
   zwarnnam(cmd, msg);
   return 1;
+}
+
+bool bad_match_pattern(strv cmd, const CompiledPattern& pat, strv text) {
+  if (pat.bad()) builtin_error(cmd, "bad pattern : " + str(text));
+  return pat.bad();
 }
 
 namespace {

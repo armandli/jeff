@@ -287,6 +287,11 @@ struct PatternParser {
       }
       if (failed()) return false;
       if (i >= p.size()) return not in_group;
+      // Outside a group a `)` closes nothing (zsh's patcompswitch).
+      if (p[i] == ')' and not in_group) {
+        bad = true;
+        return false;
+      }
       ++i;   // `|`, or the `)` closing the group
       if (p[i - 1] == ')') return true;
     }
@@ -296,7 +301,7 @@ struct PatternParser {
   // whole pattern literal text (`too_deep`), so that neither parsing nor
   // matching runs off the end of the stack and the pattern stays
   // consistent.  False, with i left alone, when the group is never closed:
-  // then `(` is text.
+  // a bad pattern then, but under SH_GLOB, where its `(` is text.
   bool parse_group(Node& n, PatFlags fl) {
     if (too_deep or stack_low()) { too_deep = true; return false; }
     s::size_t save = i;
@@ -313,6 +318,7 @@ struct PatternParser {
       return true;
     }
     level_flags = outer_flags;
+    if (not sh_glob and not too_deep) bad = true;
     i = save;
     n = Node{};
     impl.captures = saved_captures;
@@ -493,9 +499,12 @@ struct PatternParser {
     // Flags right at the end of the pattern are left for nothing, as zsh
     // does: they do not reach its end (`end_flags`).
     PatFlags end_flags = fl;
+    const s::size_t start = i;
     while (i < p.size() and not failed()) {
       char c = p[i];
-      if (c == '|' or (in_group and c == ')')) break;
+      // (With `(` disabled a `)` is text but at a branch's start.)
+      if (c == '|' or (c == ')' and (in_group or not close_text or (i == start and not sh_glob))))
+        break;
       // `~` excludes what follows; with nothing after it (`*~`, `(*~|x)`)
       // it is a plain `~`.
       // It may start an alternative: (~a) and ~a are nothing but `a`.
@@ -655,6 +664,7 @@ struct PatternParser {
   s::size_t i  = 0;
   bool      mb = false;
   bool      sh_glob = false;   // SH_GLOB: `(` and `<…>` are literal
+  bool      close_text = false;   // a `)` outside a group is text: no `(` is active
   bool      ksh_glob = false;  // KSH_GLOB: `@(…)` and the like are groups
   bool      too_deep = false;
   bool      bad = false;
@@ -1186,6 +1196,7 @@ CompiledPattern CompiledPattern::compile_with(strv written, const PatternFlags& 
   PatternParser pp{pattern, extended, *impl};
   pp.mb      = multibyte;
   pp.sh_glob  = sh_glob();
+  pp.close_text = pp.sh_glob or disabled(ZPC_INPAR);
   pp.ksh_glob = ksh_glob();
   PatFlags fl;
   fl.nocase  = in.nocase;

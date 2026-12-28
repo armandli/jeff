@@ -37,7 +37,7 @@ static Pid wait_target(const Job& j) {
   return -j.pgid;
 }
 
-int wait_foreground_job(ExecContext& ctx, int jid, bool nested) {
+int wait_foreground_job(ExecContext& ctx, int jid, bool nested, s::uint32_t from) {
   auto found = ctx.jobs.get(jid);
   if (not found) return 0;
   Job& j = found->get();
@@ -56,7 +56,7 @@ int wait_foreground_job(ExecContext& ctx, int jid, bool nested) {
   } waiting{ctx, s::exchange(ctx.waiting_jid, jid), ctx.waiting_noprint};
   ctx.waiting_noprint = ctx.executor and ctx.executor->nested_pipeline()
                         and not (j.flags & JOB_TIMED);
-  if (ctx.executor) waiting.held = ctx.executor->begin_foreground_wait();
+  if (ctx.executor) waiting.held = ctx.executor->begin_foreground_wait(from);
 
   // A trap run meanwhile may report the job done and remove it (its
   // `wait`, `jobs`): its status is lost then, $? left as it was (zsh's
@@ -301,7 +301,7 @@ int resume_job(ExecContext& ctx, int jid, bool foreground) {
     }
     j.continued();
   }
-  return wait_foreground_job(ctx, jid);
+  return wait_foreground_job(ctx, jid, false, ctx.signals.next_arrival());
 }
 
 int wait_background_process(ExecContext& ctx, int jid, s::size_t proc_index) {

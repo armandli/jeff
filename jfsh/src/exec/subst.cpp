@@ -179,10 +179,16 @@ bool unclosed_command_subst(strv w) {
 
 // An index subscript as zsh's getarg reads it in an assignment (parsestr:
 // double-quoted text): a backslash before a bracket is no quote there, so
-// it is doubled for Mode::Subscript, which takes it for one.
+// it is doubled for Mode::Subscript, which takes it for one.  In a `${…}` or
+// `$(…)` it stays as it is, that one's own (Scan::index_text).
 str math_subscript(strv text) {
   str out;
   for (s::size_t k = 0; k < text.size(); ++k) {
+    if (text[k] == '$' and k + 1 < text.size() and strv("({").find(text[k + 1]) != strv::npos) {
+      s::size_t end = s::min(find_close(text, k + 1), text.size() - 1);
+      out += text.substr(k, end - k);
+      k = end;
+    }
     if (text[k] == '\\' and k + 1 < text.size()) {
       if (strv("()[]{}").find(text[k + 1]) != strv::npos) out += '\\';
       out += text[k++];
@@ -281,6 +287,66 @@ static bool may_hide_close(strv t) noexcept {
       return true;
   }
   return false;
+}
+
+// Reads a key as zsh's dquote_parse does: the quotes in its `${…}`, and the
+// backslash of a `\"` in those, are set in `nulls`.  Returns what is left
+// open, a `"` or a `{`, else 0.
+static char key_nulls(strv t, vec<bool>& nulls) {
+  nulls.assign(t.size(), false);
+  str open;   // the `${` and `"` open, the outer ones first
+  for (s::size_t i = 0; i < t.size(); ++i) {
+    char c = t[i], n = i + 1 < t.size() ? t[i + 1] : 0, in = open.empty() ? '\0' : open.back();
+    if (c == '\\') {
+      // (Outside "…" the backslash is a character, and the `"` a quote.)
+      if (n == '"' and in != '"') continue;
+      nulls[i] = n == '"';
+      ++i;
+    } else if (c == '$' and (n == '(' or n == '[')) {
+      i = s::min(find_close(t, i + 1), t.size());
+    } else if (c == '`') {
+      while (++i < t.size() and t[i] != '`')
+        if (t[i] == '\\') ++i;
+    } else if (c == '$' and n == '{') {
+      open += '{';
+      ++i;
+    } else if (c == '}' and in == '{') {
+      open.pop_back();
+    } else if (c == '"' and in) {
+      nulls[i] = true;
+      if (in == '"') open.pop_back();
+      else           open += '"';
+    }
+  }
+  return open.empty() ? '\0' : open.back();
+}
+
+// (zsh's getarg: of those the ones before a bracket or a `"` go, but in a
+// `[…]` of the key; the text is then read again.)
+Result<str> requoted_key(strv key) {
+  vec<bool> nulls;
+  if (key_nulls(key, nulls)) return s::unexpected(subst_error("invalid subscript"));
+  // (Of two together the second is a character by then: zsh's getindex.)
+  for (s::size_t i = 0; i + 1 < key.size(); ++i)
+    if (nulls[i]) nulls[++i] = false;
+  str out;
+  int depth = 0;
+  for (s::size_t i = 0; i < key.size(); ++i) {
+    char c = key[i], n = i + 1 < key.size() ? key[i + 1] : 0;
+    bool bracket = n and strv("[](){}").find(n) != strv::npos;
+    if (nulls[i]) {
+      if (bracket ? depth > 0 : n != '"' or nulls[i + 1]) out += c;
+      if (bracket) out += key[++i];
+      continue;
+    }
+    out += c;
+    if      (c == '\\' and n) out += key[++i];
+    else if (c == '[')        ++depth;
+    else if (c == ']')        --depth;
+  }
+  if (char open = key_nulls(out, nulls))
+    return s::unexpected(subst_error(open == '"' ? "parse error" : "closing brace expected"));
+  return out;
 }
 
 s::size_t math_text_end(strv w, s::size_t i, char endchar) {
@@ -2131,6 +2197,12 @@ struct Scan {
   // escape too, and a `"` opens a nested double-quoted region instead of
   // ending the quotes, as in zsh.
   bool brace_dq : 1 = false;
+  // The text is in a ${…} of arithmetic: the character that ends that
+  // (ArithEnd), whose backslash goes in an operand there too.
+  char arith_end = 0;
+  // The text is an index's (math_subscript), where a backslash before a
+  // bracket stays in an operand.
+  bool index_text : 1 = false;
   // An operand of a word that stays one word: SH_WORD_SPLIT is off.
   bool no_shwordsplit : 1 = false;
   // A :s's replacement in a subscript, expanded again: its values are text
@@ -2398,9 +2470,10 @@ struct Scan {
         if (c == '$' or c == '`') {
           // (A subscript's values are pattern text where glob_values says.
           // What is nested in arithmetic text is not that arithmetic's.)
-          char arith_end = s::exchange(ArithEnd, 0);
+          char outer = s::exchange(ArithEnd, 0);
+          if (mode == Mode::Arith) arith_end = outer;
           auto r = substitution(w, i, true);
-          ArithEnd = arith_end;
+          ArithEnd = outer;
           if (not r) return cut(r);
           // After a failed autoload the rest of the word is dropped (zsh's
           // stringsubst stops at errflag).
@@ -2482,7 +2555,9 @@ struct Scan {
         if (c == '\\' and i + 1 < w.size()
             and (strv("$`\"\\\n").find(w[i + 1]) != strv::npos
                  or (brace_dq and not inner and w[i + 1] == '}')
-                 or (in_sub and not inner and strv("[](){}").find(w[i + 1]) != strv::npos))) {
+                 or (((in_sub and not index_text) or arith_end == ']') and not inner
+                     and strv("[](){}").find(w[i + 1]) != strv::npos)
+                 or (arith_end == ')' and not inner and w[i + 1] == ')'))) {
           if (w[i + 1] != '\n') put(w[i + 1], true);
           i += 2;
           continue;
@@ -2524,9 +2599,11 @@ struct Scan {
       }
       if (not dq) open += (c == '(') - (c == ')');
       if (literal_bar and not dq) {
+        // (A `)` with none open is no token to zsh's lexer, which counts
+        // them in a bracket expression too: `(b|a[)]c)` closes at the first.)
         if (c == '(') ++parens;
         else if (c == ')' and parens > 0) --parens;
-        else if (c == '|' and parens == 0) {
+        else if ((c == '|' or c == ')') and parens == 0) {
           put(c, true);
           ++i;
           continue;
@@ -2903,6 +2980,8 @@ struct Scan {
     sub.singsub = one_word;
     sub.brace_dq = dq;
     sub.in_sub = nested_in_sub();
+    sub.index_text = index_text;
+    if (dq) sub.arith_end = arith_end;   // (a replacement's)
     if (auto r = sub.scan(text, dq); not r) return s::unexpected(r.error());
     if (one_word) sub.first_word();
     str out;
@@ -3814,6 +3893,8 @@ struct Scan {
   void as_operand(Scan& sub, bool dq, bool assign) {
     sub.brace_dq = dq;
     sub.in_sub = nested_in_sub();
+    sub.arith_end = arith_end;
+    sub.index_text = index_text;
     // There SH_WORD_SPLIT does not split a plain $x; ${=x} still does.
     sub.no_shwordsplit = no_shwordsplit or mode != Mode::Word or assign;
     sub.no_globsubst = no_globsubst;
@@ -4031,9 +4112,6 @@ struct Scan {
     auto bad = [&] {   // (as written, a value's backslashes too)
       return s::unexpected(ShellError{ErrorKind::BadPattern, "bad pattern: " + all.text});
     };
-    // An unclosed `(` is a bad pattern, as in a file glob (zsh's
-    // patcompile; under SH_GLOB a `(` is text).
-    if (not opts().get(OPT_SHGLOB) and unclosed_group(pat)) return bad();
     auto cp = CompiledPattern::compile(pat, false, opts().extended_glob() or eglob,
                                        opts().multibyte());
     if (cp.bad()) return bad();
@@ -4575,7 +4653,11 @@ struct Scan {
   // loses the backslash of each `\"`, nested substitutions' too (zsh's
   // getarg removes the Bnulls parse_subscript made before expanding it).
   Result<str> subscript_key(strv sub) {
-    if (not sub_dq or sub.find("\\\"") == strv::npos) return expand_scalar(sub, Mode::Subscript);
+    if (not sub_dq or sub.find("\\\"") == strv::npos) {
+      if (not quotes_in_braces(sub)) return expand_scalar(sub, Mode::Subscript);
+      auto key = requoted_key(sub);
+      return key ? expand_scalar(*key, Mode::Subscript) : s::move(key);
+    }
     str t;
     for (s::size_t k = 0; k < sub.size(); ++k) {
       if (sub[k] == '\\' and k + 1 < sub.size() and sub[++k] != '"') t += '\\';
@@ -5580,9 +5662,16 @@ struct Scan {
       auto delimited = [&](int parts) {   // ... each ended by the character here
         char d = t[j], as = d;
         text = d == '\\';
-        // (One that would be read as a quote or a `$`: another in its place.)
-        if (strv("$`\"'").find(d) != strv::npos)
-          for (as = '\1'; t.find(as) != strv::npos;) ++as;
+        // (One that would be read as a quote or a `$`: another in its place.
+        // The text it ends is all there is to look in; with every byte there,
+        // it is not read, as a backslash isn't.)
+        if (strv("$`\"'").find(d) != strv::npos) {
+          strv in = t.substr(j + 1, end - j - 1);
+          for (as = '\1'; as and (strv("$`\"'\\").find(as) != strv::npos
+                                 or in.find(as) != strv::npos);)
+            ++as;
+          text = as == '\0';
+        }
         code += as;
         for (++j; not text and parts > 0 and j < end; --parts) {
           arg(s::min(t.find(d, j), end));
@@ -5812,31 +5901,40 @@ struct Scan {
   // The tokens among `v`'s words, where zsh goes on with the text they are
   // in as plain characters: their bytes.  `quoted`: only in the words (q+)
   // put quotes around (in `$'…*'` they are text).
-  [[gnu::noinline]] static void token_texts(Value& v, bool quoted = false) {
+  [[gnu::noinline]] static void token_texts(Value& v, bool dq, bool quoted = false) {
     for (s::size_t e = 0; e < v.words.size(); ++e) {
       Field& w = v.words[e];
       if (quoted and w.text.starts_with("$'")) w.lit.assign(w.lit.size(), true);
       if (quoted and not w.text.starts_with('\'')) continue;
-      str bytes = token_text(w, not v.dash_text and not v.words_from_value);
+      str bytes = token_text(w, not v.dash_text and not v.words_from_value, dq);
       w.text = bytes;
       w.lit.assign(w.text.size(), true);
       (v.array ? v.arr[e] : v.scalar) = s::move(bytes);
     }
   }
   // `w`'s text with zsh's byte for each of its tokens, `dash`: a `-` too.
-  static str token_text(const Field& w, bool dash) {
+  // (In double quotes a `$` or backquote is zsh's Qstring or Qtick.)
+  static str token_text(const Field& w, bool dash, bool dq = false) {
     str out = w.text;
     for (s::size_t k = 0; k < out.size(); ++k) {
       bool dash_token = dash and w.text[k] == '-' and not w.lit[k] and not in_numeric_glob(w, k);
       if (dash_token or bare_token(w, k) or is_token(w, k)) out[k] = token_byte(w.text[k]);
       // (A :s replacement's, not expanded yet.)
-      else if (code_at(w, k)) out[k] = w.text[k] == '$' ? '\x85' : '\x93';
-      else if (w.settled and w.unlit(k) and w.text[k] == '{') out[k] = '\x8f';
+      else if (code_at(w, k)) {
+        // (A `$[` has the plain token there too.)
+        bool in_dq = dq and w.text[k + 1] != '[';
+        out[k] = w.text[k] == '$' ? (in_dq ? '\x8c' : '\x85') : (in_dq ? '\x99' : '\x93');
+      } else if (w.settled and w.unlit(k) and w.text[k] == '{') out[k] = '\x8f';
       else if (w.settled and w.unlit(k) and w.text[k] == '}') out[k] = '\x90';
     }
     for (s::size_t k = 0; k < out.size(); ++k)   // (and of a `$((…))`)
       if (code_at(w, k) and is_math(w, k))
-        if (s::size_t e = code_end(w, k); e != NONE) out[k + 1] = '\x89', out[e] = '\x8b';
+        if (s::size_t e = code_end(w, k); e != NONE) {
+          // (Of its parentheses only the outer ones are tokens.)
+          for (s::size_t q = k + 2; q < e; ++q)
+            if (w.text[q] == '(' or w.text[q] == ')') out[q] = w.text[q];
+          out[k + 1] = '\x89', out[e] = '\x8b';
+        }
     return out;
   }
   // The words of `v` as zsh sorts them, with the bytes of their tokens.
@@ -5964,7 +6062,7 @@ struct Scan {
     BangChar bc = bang_char();
     auto quote = [&](const str& s) { return quote_text(s, fl, bc); };
     if (fl.quote >= 4) {
-      if (v.words_current()) token_texts(v);
+      if (v.words_current()) token_texts(v, dq);
       v.drop_nuls();   // (zsh's QT_DOLLARS skips it)
       each(v, quote);
       return {};
@@ -6006,7 +6104,7 @@ struct Scan {
       for (s::size_t c = 0; bare and fl.quote == -1 and c < v.words[k].text.size(); ++c)
         if (bare_token(v.words[k], c)) v.words[k].lit[c] = true;
     // (Where (q+) put quotes the tokens are text: zsh prints their bytes.)
-    if (words and fl.quote == -2) token_texts(v, true);
+    if (words and fl.quote == -2) token_texts(v, dq, true);
     return {};
   }
   // (b) puts its backslashes in the code of a :s replacement too, where the
@@ -6185,8 +6283,11 @@ struct Scan {
     // (An index's backslash before a bracket stays: math_subscript.)
     auto p = ctx().params.lookup(name);
     bool math = not (p and p->get().is_hash()) and inside.find('\\') != strv::npos;
+    bool outer = index_text;
+    index_text = math;
     auto key = math ? expand_scalar(math_subscript(inside.substr(flags_len)), Mode::Subscript)
                     : subscript_key(inside.substr(flags_len));
+    index_text = outer;
     if (not key) return s::unexpected(key.error());
     as.subscript = str(inside.substr(0, flags_len)) + s::move(*key);
     return as;
@@ -11979,7 +12080,20 @@ Result<vec<str>> Expander::array_elements(strv src, vec<KeyedWord>* keyed) {
   return out;
 }
 
+// Whether a backquote of a here-document's text is never closed (zsh's
+// parsestr: a parse error, and none of it is run).
+static bool open_backquote(strv t) {
+  bool open = false;
+  for (s::size_t i = t.find('`') == strv::npos ? t.size() : 0; i < t.size(); ++i) {
+    if (t[i] == '\\') ++i;
+    else if (t[i] == '`') open = not open;
+    else if (not open and t.substr(i, 2) == "$(") i = s::min(find_close(t, i + 1), t.size());
+  }
+  return open;
+}
+
 Result<str> Expander::heredoc(strv body) {
+  if (open_backquote(body)) return s::unexpected(subst_error("parse error"));
   Scan scan{*this, Mode::Heredoc};
   scan.singsub = true;
   if (auto r = scan.scan(body); not r) return s::unexpected(r.error());
@@ -11996,6 +12110,7 @@ Result<str> Expander::subscript(strv text, bool math, bool word) {
   if (text.find_first_of(word ? "$`\\'\"" : "$`\\") == strv::npos) return str(text);
   Scan scan{*this, Mode::Heredoc};
   if (word) return scan.expand_scalar(text, Mode::Scalar);
+  scan.index_text = math;
   if (math) return scan.expand_scalar(math_subscript(text), Mode::Subscript);
   return scan.expand_scalar(text, Mode::Subscript);
 }

@@ -150,10 +150,10 @@ TEST(ParserLeftoversM20x, Ps2ShowsTheCmdStack) {
                             "do echo $l; done\n"),
             "<pipe while heredoc><pipe while heredoc><pipe while>x\n");
   // A line ending in a `(` word goes on (zsh reads the `(` on), and the
-  // next line is no command of its own.
+  // next line is no command of its own but the rest of a bad pattern.
   str out = run_interactive("PS2='<%_>'\necho a (\necho NEXT\n");
-  EXPECT_TRUE(out.starts_with("<>")) << out;
-  EXPECT_EQ(out.find("NEXT\n"), str::npos) << out;
+  EXPECT_TRUE(out.starts_with("<><>jfsh: bad pattern: (")) << out;
+  EXPECT_EQ(out.find("\nNEXT\n"), str::npos) << out;
 }
 
 // A process substitution whose commands don't parse takes the rest of the
