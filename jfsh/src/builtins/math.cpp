@@ -937,6 +937,7 @@ MathNum Arith::setmathvar(Entry& e, MathNum v, bool plain) {
         if (params.lookup_failures != failures) halted = true;
       }
       else if (integer) {
+        params.unpin_env(name);
         param.set(v.as_int());
         take_base(param);
       }

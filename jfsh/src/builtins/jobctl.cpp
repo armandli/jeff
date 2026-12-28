@@ -120,8 +120,14 @@ int builtin_trap(vec<str>& args, ExecContext& ctx) {
     ctx.signals.set_trap(sig, TrapAction::Default);
   };
 
+  // (Of a word that starts with a number only that counts: zsh's getsignum.)
+  auto signum = [](strv s) {
+    auto digit = [](char c) { return s::isdigit(static_cast<unsigned char>(c)); };
+    if (not s.empty() and digit(s[0])) s = s.substr(0, s.find_first_not_of("0123456789"));
+    return SignalTable::name_to_sig(s);
+  };
   str action = args[i];
-  bool first_is_signal = action != "-" and SignalTable::name_to_sig(action).has_value();
+  bool first_is_signal = action != "-" and signum(action).has_value();
   if (not first_is_signal) ++i;
   if (i >= args.size()) {
     // `trap -` resets everything; an action with no signal does nothing.
@@ -143,13 +149,11 @@ int builtin_trap(vec<str>& args, ExecContext& ctx) {
     prog = s::move(*parsed);
     prog->keeps_patterns = true;   // kept by the trap, as zsh's dupeprog
   }
-  int rc = 0;
   for (; i < args.size(); ++i) {
-    auto sig = SignalTable::name_to_sig(args[i]);
-    if (not sig) {
+    auto sig = signum(args[i]);
+    if (not sig) {   // (those after it are left)
       zwarnnamf("trap", "undefined signal: %s", args[i].c_str());
-      rc = 1;
-      continue;
+      return 1;
     }
     if (first_is_signal or action == "-") {
       reset(*sig);
@@ -161,7 +165,7 @@ int builtin_trap(vec<str>& args, ExecContext& ctx) {
     else                ctx.signals.set_trap(*sig, TrapAction::Command, action, prog,
                                          args[i] == "ERR" or args[i] == "SIGERR");
   }
-  return rc;
+  return 0;
 }
 
 // ---- jobs ------------------------------------------------------------------

@@ -1503,8 +1503,8 @@ void ParamTable::note_assigned(strv name) {
     if (mLocalePending.empty()) snapshot_locale_environment();
     mLocalePending.emplace_back(name);
   }
+  unpin_env(name);
   if (mShared.empty()) return;
-  mEnvPinned.erase(str(name));
   auto group = mShared.find(str(name));
   if (group == mShared.end()) return;
   auto storage = lookup(group->second.second);

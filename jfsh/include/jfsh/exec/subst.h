@@ -179,6 +179,8 @@ struct Expander {
   opt<int> subst_status() const noexcept { return mSubstStatus; }
   // words_into failed globbing (no match, a bad qualifier), not expanding.
   bool glob_failed() const noexcept { return mGlobFailed; }
+  // Whether there was a word after that glob.
+  bool glob_not_last() const noexcept { return mGlobNotLast; }
 
   // Empty words are kept (see mKeepEmpty).
   bool keep_empty() const noexcept { return mKeepEmpty; }
@@ -232,6 +234,7 @@ private:
   // A glob in words_into matched nothing and was removed (NULL_GLOB, (N)).
   bool         mGlobRemoved = false;
   bool         mGlobFailed = false;   // see glob_failed
+  bool         mGlobNotLast = false;   // see glob_not_last
   bool         mHoldGlobs = false;   // see hold_globs
   opt<bool>    mTypesetWords;   // see typeset_words
   opt<int>     mCshList;   // see csh_list_begin

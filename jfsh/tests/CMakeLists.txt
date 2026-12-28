@@ -71,6 +71,7 @@ add_executable(jfsh_tests
   math_subscripts_m20ee_test.cpp
   words_leaving_m20ff_test.cpp
   leaving_xtrace_m20gg_test.cpp
+  chains_replacements_m20hh_test.cpp
   exit_paths_m20z_test.cpp
   signals_test.cpp
   startup_test.cpp

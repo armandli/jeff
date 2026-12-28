@@ -311,7 +311,6 @@ int builtin_eval(vec<str>& args, ExecContext& ctx) {
     frame.emplace(ctx, "(eval)", FuncFrame::Frame::Eval);
     named.emplace(ctx, "(eval)");
   }
-  ++ctx.code_runs;
   bool hard = s::exchange(ctx.hard_error, false);
   bool hard_only = s::exchange(ctx.hard_only, false);
   int rc = frame ? ctx.executor->exec_string(text) : ctx.executor->exec_string_same_line(text);
@@ -320,7 +319,8 @@ int builtin_eval(vec<str>& args, ExecContext& ctx) {
   // its return (zsh's retflag) stays, unless a function took it: the
   // function the eval is in returns, and at the top of a script just the
   // line ends.
-  if (ctx.aborting and ctx.trap_failed) {
+  bool error = not ctx.interrupt and not ctx.exiting and not ctx.hard_error;
+  if (ctx.aborting and (ctx.trap_failed or error)) {
     bool returning = ctx.trap_returning;
     ctx.aborting = ctx.abort_line = false;
     ctx.end_trap_abort();
@@ -330,10 +330,6 @@ int builtin_eval(vec<str>& args, ExecContext& ctx) {
       ctx.return_val  = rc;
       ctx.return_line = true;
     }
-  } else if (ctx.aborting and not ctx.interrupt and not ctx.exiting and not ctx.hard_error) {
-    ctx.aborting = ctx.abort_line = false;
-    ctx.end_trap_abort();
-    if (rc == 0) rc = 1;
   }
   // (After a TRAPINT's return a 0 is errflag's 2, ERRFLAG_INT.)
   if (ctx.aborting and ctx.interrupt and ctx.trap_status and not ctx.exiting and rc == 0)
@@ -341,7 +337,7 @@ int builtin_eval(vec<str>& args, ExecContext& ctx) {
   if (ctx.exiting) ctx.executor->trap_exit_ends(0);
   if (not ctx.hard_error) ctx.hard_only = hard_only;
   ctx.hard_error = ctx.hard_error or hard;
-  return rc;
+  return ctx.executor->code_ended(rc);
 }
 
 // `exec` is handled by the executor as a precommand modifier; this runs
@@ -372,6 +368,7 @@ int builtin_exit(vec<str>& args, ExecContext& ctx) {
   // only returns: `always` blocks run.
   if (ctx.loop.shell_exiting) return 0;
   ctx.exit_now = ctx.func_depth <= ctx.fork_func_depth;
+  ctx.exit_exempt = false;
   if (not ctx.exit_now) ctx.loop.exit_pending = true;
   // $? stays as it was until the shell has gone through its logout files
   // (zsh's zexit sets lastval to the exit value only after them).

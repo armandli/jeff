@@ -6550,9 +6550,9 @@ superseded: compsys is zsh's shell-function library, run as is.
   built in, so there is no `$module_path` with module files.
 - (Coprocesses, `coproc` and `>&p`, came in M19a.)
 - Parameters zsh always defines that jfsh leaves unset in `-c` mode:
-  `IFS`, `PS1`…`PS4`, `PROMPT*`, `LINES`/`COLUMNS`, `HISTSIZE`/`SAVEHIST`,
-  `WORDCHARS`, `TTY`, `ZSH_SUBSHELL`, `histchars`, `MAILCHECK`, `FUNCNEST`,
-  `TIMEFMT`, `KEYTIMEOUT`, `LISTMAX`, `ZSH_ARGZERO`, `module_path`, …
+  `IFS`, `PS1`…`PS4`, `PROMPT*`, `HISTSIZE`/`SAVEHIST`, `WORDCHARS`, `TTY`,
+  `ZSH_SUBSHELL`, `histchars`, `MAILCHECK`, `TIMEFMT`, `ZSH_ARGZERO`,
+  `module_path`, …
 - Patterns: `${a:#a|b}` alternates in jfsh; in zsh it does not.  An
   unclosed group's word runs past `;` (`echo a (b; echo c` says "bad
   pattern: (b; echo c"; zsh "bad pattern: (b").  KSH_GLOB's `@(…)`,
@@ -8782,9 +8782,9 @@ and $nameddirs' order and the shell's name in a message).
   those unset at zsh's start (`zsh_special_unset_at_start`: LANG, LC_*,
   TERM, TERMINFO, TERMINFO_DIRS, POSTEDIT, ERRNO, ZLE_RPROMPT_INDENT,
   RPS1, RPS2, …) or unset by the user (`unset IFS; typeset IFS`) stay
-  unset when typeset declares them without a value; $COLUMNS, $LINES,
-  $WORDCHARS, $FUNCNEST, … (always set in zsh, not kept by jfsh:
-  `zsh_special_not_kept`) are set as on main.  Those of zsh's scalar or
+  unset when typeset declares them without a value; $WORDCHARS, … (always
+  set in zsh, not kept by jfsh: `zsh_special_not_kept`) are set as on
+  main.  Those of zsh's scalar or
   integer type take no array (`refuses_array`: `LANG=(a b)`,
   `${(A)=IFS::=…}` after `unset IFS`: `attempt to assign array value to
   non-array`; `typeset -a LANG=(a)`: `can't assign array value to
@@ -8860,9 +8860,9 @@ and $nameddirs' order and the shell's name in a message).
   keep) then `${(AA)=WORDCHARS::=…}` says `can't change type` where zsh,
   having it unset, says `attempt to assign array value to non-array`;
   `typeset -a watch` is accepted (zsh -f: `can't change type of
-  autoloaded parameter`); `unset COLUMNS; typeset COLUMNS` (LINES,
-  WORDCHARS, WATCH, watch, FUNCNEST, KEYBOARD_HACK: zsh's always set,
-  jfsh doesn't keep them) sets it again where zsh leaves it unset; a named
+  autoloaded parameter`); `unset WORDCHARS; typeset WORDCHARS` (WATCH,
+  watch, KEYBOARD_HACK: zsh's always set, jfsh doesn't keep them) sets it
+  again where zsh leaves it unset; a named
   reference to LANG takes an array (`typeset -n r=LANG; r=(a b)`: the
   refusal looks at the name written, unconfirmed against zsh master);
   `typeset LINES COLUMNS` prints nothing (zsh
@@ -13775,7 +13775,160 @@ in the four tests, and one case of another, marked as jfsh's own.
   `${x%c}` +0.1%, a function call +0.3% (every `$x` costs some 20 more,
   for the check whether it stands for an element, 90 before it was inlined).
 
-**Left after 20gg**
+**Phase 20hh — done** (branch `jfsh-m20hh-chains-replacements`): what 20gg left
+of chains, loops and leaving, the `$` of a :s replacement, and small cases of
+20ee's and 20gg's lists.  jfsh's whole suite is 2687 tests, 44 of them
+these; one fails, as on main: Modules.StrftimeTextMustFitZshsBuffer.
+Tests `ChainsReplacementsM20hh.*` in `tests/chains_replacements_m20hh_test.cpp`,
+each script as a file, a -c string and standard input, expected values from zsh
+but in one test marked as jfsh's own.
+- Chains and leaving, as zsh's execlist, exectry, execwhile and dotrapargs:
+  - A member of a chain that runs after a `return` gives the function's status
+    when it fails; a loop whose condition ran `return N` hands back N; an
+    `always` block reached in a chain after a `return` or `break` runs; `until
+    break && ! cmd` is 1.
+  - A trap's `return N`, and an error in a trap's command, end the `{ … }` of
+    an `always` with the status the trap left, also when blocks nest; the 11
+    random scripts of 20gg's review that were worse than main match zsh.  A
+    `break` or `continue` in the `always` block takes the place of the trap's
+    return for the loop around it, as execwhile looks at breaks first; `for`
+    looks at the return first (loop_status).  Ending the `always` block of an
+    eval or a sourced file, it leaves the try list's status (code_ended).
+  - A trap that ended in an error leaves its command 1, for `&&`, `||`, `!`,
+    ERR_RETURN and ERR_EXIT to act on, and in a try list ends it, from inside
+    a `$(…)`, an eval or a pipeline too, with no ZERR for it (donetrap);
+    another's `return N` in a trap's command under ERR_RETURN leaves the
+    script with N.
+  - An error that ends the line of an `eval` makes the function around it return
+    under ERR_RETURN, in a `&&` or `||` too (`eval ': $((1 @))' && :`).
+    A TRAPxxx's `return N` in the `always` block that follows an error in an
+    eval's try list ends the line.
+  - A trap that came while a command ran has run before ERR_RETURN, ERR_EXIT
+    or ZERR acts on that command's failure (ERR_RETURN at a script's top left
+    with the command's status, main too).
+  - An `exit` in the condition of an if, `!`, `&&` or `||` keeps the exemption
+    from ERR_EXIT on in the EXIT trap and the zshexit hooks (ExemptScope), so
+    that they don't end at a command that fails.
+  - `coproc x=1 <<<h` ends: a child that is done with its command no longer
+    waits for the helper that feeds its input.
+  - `/bin/echo a >${y:?no}` fails in its child alone; a redirection that fails
+    says so on the shell's stderr, whatever was redirected before it; `command
+    zz*` with a glob that fails gives 0 when the glob is its last word
+    (Expander::glob_not_last), else 1.
+  - An error in a `[[ ]]` ends the line, but the condition goes on as in zsh's
+    evalcond, for which only the status counts at a `&&` or `||`: its words are
+    then as written, up to their first `$` or backquote, and numbers are 0
+    (`[[ 1 -eq "1 @" || a == a ]]` is 0).  `return 0 && [[ -n x && 0 -eq "1 @"
+    ]]` ends the line too.
+  - `trap` stops at the first name that is no signal, and takes one that starts
+    with digits as that number.
+- Signals: traps run in the order their signals came, as in zsh's queue.  The
+  handler stamps the first of each signal's arrivals with a counter (lock-free
+  atomics; PendingSignals::stamp).  Those due after a trap that waits for a
+  command run while it waits (Executor::DueSignals), so that its `return N`
+  doesn't drop them (only those of a foreground wait: what comes while a
+  `$(…)` is read has its trap run one by one, as in zsh).  One still due when
+  a trap that ran in another's wait exits goes to the outer one's.  WINCH,
+  which zsh blocks but in a foreground wait, has its place there and comes last
+  elsewhere.
+- `:s/x/repl/`, with one model, zsh's tokens: each character of a value's words
+  is active or text (Field::lit).  What the replacement wrote in the script is
+  active, but for what is quoted there or in the body of a `$(…)`, and what
+  comes from a value is always text (Field::put).  The flags, :q, :u, padding,
+  splits, joins, sorting and another :s move the marks with the characters,
+  and the quoting ones leave the active ones alone; once they are done
+  Scan::expand_late scans the words again as zsh's stringsubst does.  It
+  expands each active `$` or backquote on its own, with the subscript,
+  modifiers and flags zsh reads after it, a value's text there included, and
+  with zsh's errors, which end the line.  The words are scanned where zsh
+  does: all of the word's text, or an array of two elements and more; never
+  under `${#…}`, whose length is of the replacement as written; not in double
+  quotes with text beside it.  In an index a `$` left over is an error.  This
+  replaced Value::subst_live, the marks for (D), the `subst_*` bits of Scan
+  and the list of flags under which nothing was expanded.
+  - As in zsh, and by choice (main left the `$p` as text): a `[…]` in a value
+    that comes to stand after an active `$p` is `$p`'s subscript, so code in it
+    runs without any eval.  `v='a[$(touch R)]'; print -r -- ${v:s/a/$p/}` makes
+    R.  Scripts must not use a `$` in a replacement on text they don't trust.
+  - A `$(…)`, `${…}` or backquote whose start or end is cut off (padding, a
+    split) is text, or zsh's error.
+  - In double quotes the second `$` of `$$` is no token; (q+) prints the bytes
+    of the tokens where it quotes, as zsh does (another byte in double quotes).
+  - (b) puts its backslashes in the text of a `$(…)` and a backquoted command,
+    and makes `$((…))` and `$[1*2]` math errors, as in zsh; so with `${p#1}` in
+    double quotes and in an index (`bad substitution`).
+  - In arithmetic, a `$` or backquote of a value (what `&` puts in `$((&))`, or
+    a `[…]` of the value's after an active `$`) is a character, not code.
+  - An (A)'s or (u)'s one element is expanded when it is the whole of another
+    ${…}, not with text beside it; `>` in a replacement is quoted; `$(cmd
+    >file)` there redirects (it was an argument), and a blank that `&` puts in
+    a `$(…)` ends a word.
+- Expansion:
+  - Empty quotes before a name are read past (`${""x}`, `${''1}`, `${""#x}`,
+    `${""${x}}`, `${""x::=5}`).
+  - (e) expands what the padding and the joining in quotes left (it did so
+    before them: `${(er:9:)p}`).  Of several words, one with an unclosed `$(`
+    or backquote keeps those before it as text; nothing of them is run.
+  - (q), (qqqq) and (q+) write a character of several bytes that doesn't print
+    (U+0093, U+00AD, U+200B) as an escape, as zsh's quotestring.
+  - A (P) in a quoted subject gives the outer ${…} its name, as without the
+    quotes: `"${"${(Pk)n}"}"` with `n='a[(r)*b]'` is the value again.  (A
+    command in the name's subscript is not run, as elsewhere.)
+  - The parentheses and brackets of a subscript that is assigned to pair up,
+    those in its `$(…)` and `${…}` too, or it is an error and nothing in it
+    runs (zsh's getarg).
+- LISTMAX (100), KEYTIMEOUT (40), LINES, COLUMNS and FUNCNEST (700) are there
+  from the start, as integers: what is assigned is evaluated, from the
+  environment only a number is read (octal `010` and `0x1f` too, for HISTSIZE
+  and SAVEHIST as well), and a local of the last three is an integer too.
+  Children get an outside LISTMAX or KEYTIMEOUT as it was until it is assigned.
+  0 lines or columns is no size, as no value was.  The terminal's size is
+  stored in them as an integer (a string made `local -i COLUMNS` fail); after
+  `unset LINES` it is no longer exported.
+- A read-only special exported ($ARGC, $LINENO, $status) is in the environment
+  as it was then.
+- Compared with zsh.  "Worse" is a script main matches and this doesn't.
+  - the 59 cases of the phase's scope: 53 match (main 22).  Left: `${#a[(R)x]}`
+    of an empty array, two traces, three out of its scope.
+  - random scripts of functions, chains, loops, `always`, `eval`, sourced
+    files and traps, seeds 2100 and 3300 to 3500: 8,000 without traps, 7,957
+    match (7,904), none is worse; 8,000 with TRAPxxx or ZERR traps, 7,923 match
+    (7,796), none is worse; 4,000 with EXIT traps and zshexit, 3,168 match
+    (3,134), one is worse; 12,000 under wrappers, 11,821 match (11,457), none
+    is worse; 8,000 ordinary ones, 7,988 match (7,988), none is worse.
+  - scripts of `kill`, `wait` and traps of all kinds (11,200): 10,455 match
+    (9,590), 6 are worse.  The seven worse ones: a zshexit hook that zsh loses
+    (the status is the same); WINCH's time; a signal that comes again after
+    `trap - SIG`; the end of a pipeline's stage after an error in its last one.
+  - all chains of two and three (6,528): all match, as on main.
+  - two signals, one's trap or both ended by an error or a `return N`, in 9
+    constructs under ERR_EXIT and ERR_RETURN (2,000): 1,946 match (1,265),
+    none is worse; several signals within a trap's wait (1,200): 898 match
+    (460), none is worse; functions, `always` and eval under traps (4,000):
+    3,904 match (3,792), none is worse; two signals sent at once (1,600): 1,498
+    match (1,064), 7 are worse, by the order a race gives them (Found in 20hh).
+    Errors in conditions, evals and traps (1,500): 1,455 match (858), none is
+    worse.
+  - 20gg's two sets of leaving under traps: 660 of 660 (650), and 384 of 630
+    as on main; none is worse, no trap is lost or runs twice.
+  - `:s` with a `$` in its replacement, with flags, modifiers, values and
+    contexts (93,000 lines): 86,662 match (78,789), 46 are worse, nearly all a
+    replacement's code that a split cuts, or `${(g::)…}` (under Found in 20hh);
+    20aa's 1,500 lines: 1,482 match (1,459), none is worse.
+  - (e) with padding, splits, joins and values with code (1,800): 1,660 match
+    (1,147), one is worse (an empty line that zsh doesn't print).
+  - security: 56,000 scripts with `$(touch R)`, a backquoted one, `${x:-$(touch
+    R)}` and `a[$(touch R)]` as values, keys, elements and arguments: 53,182
+    match (44,301), 30 are worse.  In 4 only this build ran a value's command,
+    and in 4 of the 93,000 lines above: under Found in 20hh.
+  - 16,465 runs through an ASan and UBSan build: no report.
+- Time against main (medians of alternating runs): `$x` -0.2%, in quotes
+  -0.3%, `[[ ]]` +1.0%, function calls +1.2%, `for` -0.1%, `while` -0.2%, chains
+  -0.4%, `always` +1.3%, `${a[i]}` +0.5%, `${x%c}` -0.1%, `${x:s/a/b/}` -3.7%,
+  (q) +1.0%, external commands -0.1%, `$(…)` +0.7%.  In instructions: `:s`
+  -5.1%, all the others -0.6 to +0.5%.
+
+**Left after 20hh**
 - The skip list has no `M20:` entry left.  V01zmodload (`harness:`), the
   platform and self-skipping entries stay, and D03's `zsh-fails:` one.
 - 20m's Left list, above, but for the error line of a short `name()` body
@@ -13839,9 +13992,8 @@ in the four tests, and one case of another, marked as jfsh's own.
   - `_=u cmd`: zsh sets `$_` to the command's last word before it runs;
     jfsh's `$_` in it is `u` (put back after it now; main kept `u`).
   - A local made over a prefix assignment's copy of one of zsh's
-    specials jfsh doesn't keep (COLUMNS, LINES, WORDCHARS, FUNCNEST,
-    KEYTIMEOUT) is unset in jfsh after the command; zsh's is the special,
-    with its value (main said `no such variable`).  A local `SHLVL` there
+    specials jfsh doesn't keep (WORDCHARS) is unset in jfsh after the
+    command; zsh's is the special, with its value.  A local `SHLVL` there
     shows `-ix` where zsh's is `-i10 -x` (jfsh's local SHLVL is plain).
   - The environment's order: zsh's environ has names in the order first
     exported (`HISTCHARS=@ histchars=% env` lists HISTCHARS first); jfsh's
@@ -13995,13 +14147,6 @@ in the four tests, and one case of another, marked as jfsh's own.
 - Found in 20y: done in 20aa (a function's EXIT trap as `${u?msg}` or a
   failed index exits the shell: in 20z).
 - Found in 20aa (20bb did the rest):
-  - Chains of :s, :q and flags that quote: 38 of p20aa/fuzz3.txt's 1500
-    lines still differ, one only by a temporary name and 36 where a stage
-    after the :s (case, quoting, (D), padding, a split, (u), (o)) works on a
-    replacement's `$x`: `${(U)${u:-a*}:s/a/$x/}`.  zsh expands it once those
-    are done; jfsh leaves it as text on purpose (see subst_literal), so as
-    never to run a command zsh would not: expanding it last needs the
-    `$(…)`'s marks kept through each of them.
   - `(( a[(]=5 )); cmd` is zsh's parse error (``near `$?'``), jfsh's `not an
     identifier` (alone, `(( a[(]=5 ))` matches).  Once its `((` finds no end
     both read `( ( … ) )`; zsh's lexer then takes `a[(]=5 )); cmd` as one
@@ -14037,17 +14182,11 @@ in the four tests, and one case of another, marked as jfsh's own.
     array is active there too, so `a=(x cmd); eval "print -r --
     ${(q)${(~j:|:)a}}"` is `no matches found` in zsh, and runs cmd here and on
     main (an operand's separator is text, above).
-  - A :s whose replacement has a `$` in a subscript, with (q) or `=` there:
-    the `$` isn't expanded (as on main): `h[${(~j:|:q)b:s/x/$p/}]=1`'s key is
-    `\$pa|y`, zsh's `|y`; `a[${#${=n:s/x/$p/}}]=Q` sets another element than
-    zsh, and than main.
   - (z) works before (D), (V), (U), (L), (C), (g) and (%) here, after them
     in zsh (20cc moved (q), (b) and (Q) before it).  `a=('a*' '(b|c)'); eval
     "${(zU)=u-"${a[@]}"}"` is `no matches found: A*` in zsh, a parse error
     here.  `unset IFS; v=${(zq)=1+${(z)=l}}` keeps the elements apart in
     zsh (`k m RUN b`), one word quoted here.
-  - A :s replacement's `$` in an index that is read isn't expanded: `p=1;
-    x=x; ${a[${x:s/x/$p/}]}` is $a's first in zsh, a math error here.
   - A cut at an operand's end beside another: `"${=u:-a }${=u:- b}"` is two
     words in zsh, three here.
   - `IFS=; b=(1 2); "${=b:^a}"` with a empty is no word in zsh, one here and
@@ -14227,9 +14366,6 @@ in the four tests, and one case of another, marked as jfsh's own.
   - An element whose own text reads the element (`a[1]='a[f($(cmd))]'; ((
     a[1] ))`) runs the command 255 times before the recursion ends, zsh 254
     (128 for `a[1]='a[a[$(cmd)]]'`).
-  - `LINES`, `KEYTIMEOUT`, `LISTMAX` and `FUNCNEST` are integers in zsh, whose
-    values are evaluated as they are assigned; plain parameters here.
-    $FUNCNEST's text is evaluated at each call.
   - A `((` that zsh reads to the end of the input finding no end
     (`(( ${x ))`, or a `[` with no pair and a quoted `)`) is a parse error
     there; here one that a `))` ends by its parentheses is evaluated, an error
@@ -14277,59 +14413,28 @@ in the four tests, and one case of another, marked as jfsh's own.
     subshell without end (don't try it without a watchdog); once in zsh.
   - `kill -TERM` of itself ends an interactive shell reading stdin; zsh
     ignores it.
-  - `command zz*` or `builtin zz*` whose glob fails, last in a subshell, is
-    status 1 here, 0 in zsh; `command {a,b}*` where one of the two fails
-    differs in what is told.
+  - `command {a,b}*` where one of the two fails differs in what is told.
 - Found in 20gg, as on main but where said:
-  - From round 4's review:
-    - A member that runs after a `return 0` in a chain and fails with an
-      error leaves a subshell around the function with 0, zsh's with 1:
-      `readonly R=1; f() { return 0 && R=2 }; ( f )`, and under `set -u`
-      `return 0 && [[ -n $nope ]]` (exec_left_chain hands back the status
-      without storing it in return_val; main gives 0 with no message).
-    - A loop whose condition ran `return N` hands back 0, so a `!` around it
-      gives 1, zsh 0: `f() { ! while return 3; do :; done }`.  exec_while
-      should give return_val (exec_left_chain works around it).
-    - A `{ … } always { … }` reached in a chain after a `return` or `break`
-      doesn't run its `always` block, zsh's does (exectry clears retflag):
-      `f() { return 0 && { x=1 } always { x=6 } }` leaves x alone.
-    - Worse than main: 11 random scripts in which a TRAPxxx's `return N` or a
-      ZERR trap acts within several nested constructs.  Several give N where
-      zsh and main give 1; after a WINCH trap's return in a `wait` one gives
-      156 for 0; in a USR2 list trap one has another $?.
   - Traces that differ from zsh's:
     - After an assignment whose value ran a traced function, zsh repeats PS4
       before an external command's words (its doneps4).
     - `h=([k]=v)` has marker bytes there (`$'\M-"'`), and the `]=` of
       `typeset -A k=([a]=b)` goes to stderr by itself.  Not copied.
-    - `private z=1` is `'z=1'` in zsh; a builtin given a bad option isn't
-      traced there; command_not_found_handler's body isn't (its stderr's
-      copy is closed).
+    - `private z=1` is `'z=1'` in zsh on the line that loads its module (no
+      reserved word yet when it is parsed).  A builtin given a bad option isn't
+      traced there: zsh parses the options first, from the option string each
+      builtin has, which jfsh's builtins (each parses its own) don't.
+      command_not_found_handler's body isn't traced (its stderr's copy is
+      closed).
     - `typeset x=$(a) $(b)`: plain words are expanded before the assignments
       here, as they stand in zsh, so what they run is traced in another order.
     - Where pending text is repeated by an external command with redirections
       inside a `$(…)`, or by `x=$( ( … ) 2>&1 )`; a quote under RC_QUOTES.
     - `[[ "a b" -eq 1 && x ]]`: after the math error zsh takes 0 and goes on to
       the right side, which can print; here it stops.
-  - `f() { /bin/echo a >${y:?no}; print after }; f; print more`: the child
-    alone fails in zsh; here the shell, which expands the target, goes on
-    in f but ends the script after it.
-  - A redirection that fails after the command's stderr was redirected
-    (`print b 2>r1 >/nosuch/y`) says so in r1; zsh, which puts the
-    descriptors back first, on the shell's stderr (or, for a command it
-    forked, nowhere).
-  - `${""x}` is `${x}` in zsh, whose quotes just vanish (so are `${""1}`,
-    `${""$}` and `${''}`), `bad substitution` here; `${""-d}` and `${""#x}`
-    are read as `${-d}` and `${#x}` there, as operators on nothing here.
-  - `coproc x=1 <<<h; cat <&p` never ends: the assignment with a redirection
-    alone, as a coprocess, keeps its pipe open.
-  - Two signals that arrive together, or while one's trap waits: zsh runs
-    the traps in the order the signals came, here by their numbers.  So after
-    TERM, then INT, both traps with `return N`, N is TERM's there, INT's here.
   - `{ false } always { … }` at a script's top under ERR_RETURN, or ended by a
     trap's `return N`: zsh leaves without the `always` block, which runs here.
     Kept, as no cleanup is lost.
-  - `until break && ! cmd; do …; done` is 1 in zsh, 0 here.
   - Under LOCAL_LOOPS a `break` or `continue` that can't leave its function is
     told in another order, or once more, in some chains.
   - After a real Ctrl-C in the word of a `case`, `for` or `[[ a -eq b ]]` that a
@@ -14340,19 +14445,126 @@ in the four tests, and one case of another, marked as jfsh's own.
   - A loop around `vared` that a TRAPINT's `return N` ended: `while` and
     `repeat` give 1 in zsh (its editor drops breaks, and those loops look at
     errflag first), N here.
-  - `set -e; zshexit() { false; print z }` runs `print z` in zsh when the
-    `exit` came in the condition of an if, `!`, `&&` or `||` (noerrexit is
-    still set); here the hook ends at the `false`.
   - A function's TRAPEXIT that a `$(…)` in it inherits runs there too in zsh.
-  - `typeset -x ARGC; f 1 2`: a command in f has ARGC=0 in its environment in
-    zsh, 2 here; `local -h ARGC=5` hides the special there, not here.
-  - `"${"${(Pk)n}"}"` with `n='a[(r)*b]'` is the value in zsh, the index here:
-    worse than main, which had the value everywhere; without the outer quotes
-    or `${ }` zsh has the index too.
+  - `local -h ARGC=5` hides the special in zsh, not here; `local -x ARGC`
+    isn't in a command's environment there.
   - `${#a[(R)x]}` of an empty array is 1 in zsh (0 in double quotes, and the
     value empty in both): no one place here to take it from.
   - `[[ -v h[(n:$(cmd):r)1] ]]` runs cmd in zsh as here, and says `empty
     string`; the status of the -c line is then 0 there, 1 here.
+- Found in 20hh, as on main but where said:
+  - From round 2's review, worse than main (all contrived; for the next phase):
+    - A trapped signal and then an untrapped HUP during one foreground command
+      (`trap 'echo term; exit 143' TERM; ( kill -TERM $$; kill -HUP $$; sleep
+      .05 )`): the trap runs as the shell dies, with 129 in `$?`; zsh and main
+      print nothing.  The status is 1 in all.  handle_signals could act on the
+      untrapped HUP first.
+    - A `:s` that follows a replacement with a quote, `$` or backquote as its
+      delimiter never ends when its word holds all 256 bytes (NO_MULTIBYTE):
+      `for (as = '\1'; ...) ++as` in subst.cpp finds no byte that is free.  It
+      must stop after 255.
+    - `set -e; TRAPINT() { return 7 }`, and a `{ f } always { break }` outside a
+      loop, f's own `while` ended by the trap: the status is 2, not 1
+      (trap_rebroken, loop_status).
+    - `"${(q+)v:s/a/$p/}"`: zsh's byte in double quotes is 0x8c, here 0x85
+      (main left `$p`).
+    - Commands of a value that only this build ran: 4 of the reviewer's 40,000
+      scripts, each with an (e), eval or a second pass and a lone backquote or
+      `[` as the replacement, or `$((&))` with (pBg::).
+  - A signal that comes again after its trap did `trap - TERM` ends the shell
+    here (its default action); zsh, whose handler had taken it while it was
+    trapped, drops it.  Kept: a second TERM isn't lost.  (As traps now run in
+    the order of their signals, a script where another trap's `return N`
+    dropped it on main can be worse than main.)
+  - Signals queued for a trap that sets another in its place and then waits for
+    a command (`trap 'trap "print new" TERM; ( : )' TERM`) are lost; in zsh the
+    new one runs there.  (After an `exit` instead of the `( : )` they run.)
+  - `wait $!` that a trap interrupted is 0 in zsh when the trap's command ran a
+    `( … )`; here it has the signal's status, as without one.
+  - Signals of one kind are counted, not queued, so of USR1, HUP, USR1 close
+    together the traps run U, U, H (zsh: U, H, U).
+  - All signals are blocked around a fork, and the kernel then delivers those
+    that wait by number: when a `( … )` sends the shell two before its parent
+    has got on (`( kill -TERM $$; kill -INT $$ )`, a race: about one run in
+    three), INT's trap comes first.  zsh takes them, and queues, all the time.
+  - WINCH: zsh keeps it blocked but while it waits for a foreground job, so the
+    trap of one that comes elsewhere (`kill -WINCH $$`, in `$(…)`) runs when
+    the shell next waits; here at the first chance, as on main.  Nor does a
+    trapped WINCH end `wait $!` here (its handler restarts the wait), as it
+    does in zsh with 156.  Random scripts whose WINCH trap has a `return N`
+    can be worse than main by this: one in some 2,000.  So can one whose WINCH
+    trap is `break` or `continue` outside a loop: `trap break WINCH; { kill
+    -WINCH $$ } always { : }; print x` ends at the `{ … }`, as it does in zsh
+    (and here) for USR1; main went on.
+  - A signal still due when another's trap leaves the shell has its trap run
+    where the EXIT trap waits for a command; zsh drops it, at times, as main
+    did: of `trap 'print h' TERM; TRAPHUP() { exit 3 }; trap 'print E; ( : )'
+    EXIT; ( kill -HUP $$; sleep .05; kill -TERM $$; sleep .05 )` in a function
+    in a `{ … } always { … }` the `h` is printed here alone.  Kept, as no
+    signal is lost.
+  - Three signals, one's trap within another's within the third's, a TRAPxxx's
+    `return N` among them, in a condition under ERR_RETURN: zsh leaves with N,
+    here the script can go on (one in some 2,000 of scripts made for this).
+  - A TRAPQUIT's `return N` that runs while another signal's trap waits, in an
+    `always` block of a function: zsh's exectry drops the interrupt, as the
+    other trap had put retflag back, and the function goes on; here it ends.
+    Main went on (one in some 5,000 of scripts made for this).
+  - An error in a trap's command (`trap continue HUP` outside a loop) during
+    `wait $! || y=1` in a function in a `{ … }` of an `always`: the status is
+    wait's, 129, where zsh's execsimple, which starts `y=1` under errflag, has
+    1.  Main went on as if there were no error.
+  - After an error in the last stage of a pipeline, which runs in the shell, the
+    end of the other stages runs the CHLD trap in zsh, where the shell next
+    waits; not here.  A script whose USR2 trap is a `continue` that fails there,
+    with a CHLD trap that exits, can be worse than main by this.
+  - A failing redirection's message is kept here where zsh loses it: with the
+    shell's stderr closed, and in a child whose stderr was redirected first.
+  - A `:s` replacement's code that zsh runs in part, or reads with bytes of its
+    own, is text here on purpose, so that no command is run that the script
+    doesn't hold: a `$(…)` whose end was cut off (zsh runs the rest of the word
+    as a command), one with a blank in it that SH_WORD_SPLIT cuts in an operand
+    or a nested `${…}` (`${:-${v:s/t/$(print Q R)/}}` runs `prin` in zsh), and
+    an unclosed `$(`, `$[` or backquote, which is a parse error there.
+  - `v='ab(c'; ${v:s/a/$((1))/:s/(/x/}` is `1b(c` in zsh, whose second :s
+    finds a bracket of its own token; here, as on main, `1bxc`.
+  - `"${=:-$v:s/b/`print q`/}"`, a backquoted command or a `${…}` with a blank
+    in it that is split in double quotes, is an error in zsh; here it is run.
+  - `(g::)` takes the `$` of a replacement away in zsh (`${(g::)v:s/t/$p/}` is
+    `p`); here it stays, as text.
+  - `"x${(@)a:s/b/$b/}y"` and `x${^a:s/b/$b/}y` lose the `y`, or elements, in
+    zsh; not here.
+  - `${${~v:s/x/$p/}}`: a value's pattern characters are text here once the
+    replacement's code beside them is expanded; in zsh they still glob (with
+    `v='in*x'; p=p` it is a file's name).  `"${(q)@:s/a/${p:-b}/}"` quotes the
+    values; zsh, after a `${…:-…}` in double quotes, doesn't.
+  - (q+) in zsh can print stray bytes after the tokens', and with (e) crash.
+  - (q), (q+) and (qqqq) leave a code point that Unicode 9 hasn't assigned as it
+    is; zsh writes it as `$'\315\270'`.  typeset and `set -x` write U+0093 as
+    `\u0093`, zsh as `\M-\C-S`.
+  - `a[${v:s/t/$[/}]=9`: zsh doesn't parse the line (`closing brace expected`),
+    for an unclosed `$[` in an assigned subscript; here the index is expanded
+    and is an error.
+  - Quotes in a replacement go before its `$` is expanded: `"$(print a b)"` and,
+    under SH_WORD_SPLIT, `"$p"` there are split (`${b:s/a/"$(print a b)"/}` is
+    one word in zsh).  Worse than main where that is counted: with `1='a b'`,
+    `${#${1:s/a/"$p"/}}` under SH_WORD_SPLIT is 3 for a $p of two words, 2 in
+    zsh and, which left `$p` as text, on main.
+  - Where zsh's line ends at an error of its own, or loses the text, and here it
+    goes on, a later `eval` or (e) of the script's can run a command that came
+    from a value, as zsh would without the error.  Seen: after (g::), whose `$`
+    zsh loses; an unknown glob qualifier in a nested `${~a:s/…}`; `$\(` in a
+    subscript that zsh doesn't parse; `"${(q)@:s/a/${p:-b}/}"`; (e) of a text
+    that padding cut in a `$(…)`, which is empty in zsh and left as it is here
+    when a :s wrote in it.
+  - As in zsh, a value's text right after a replacement's `$p` is its
+    subscript: `${a:s/a/$p/}` with an element `a[$(cmd)]` runs cmd.  (Main left
+    it all as text.)
+  - After `unset LINES` a resize sets it again here; in zsh it stays unset, and
+    is exported again when it is assigned if it was before.
+  - `${''x}` in a prompt under PROMPT_SUBST ends the prompt there in zsh; here
+    it is left as text.
+  - `LINES=0` or `COLUMNS=0` at a terminal asks it for its size again in zsh.
+    ${(t)LINES} after `typeset -Z5 LINES=3` lacks `right_zeros`.
 - Found in 20z, as on main (what subshells return and how functions, `always`
   blocks and hooks end while the shell leaves, `exit` in a TRAPxxx function,
   a hangup during `f | cat`: done in 20ff):
