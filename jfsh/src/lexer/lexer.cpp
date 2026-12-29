@@ -1552,9 +1552,13 @@ LexToken Lexer::read_token_raw() {
         int n = mSrc.next_char();
         mSrc.unget(n);
         // (`}(x)` is one word, as in zsh: a `(` there starts a group; so
-        // is `}<(x)`, a process substitution going on the word.)
+        // is `}<(x)`, a process substitution going on the word.  `{(x)` is
+        // one out of command position.)
+        bool arg = (mFlags & (LEX_ARGPAREN | LEX_CASEPAT))
+               and (not option(OPT_SHGLOB) or option(OPT_KSH_GLOB));
         bool group = c == '}'
-                 and (group_follows(mSrc) or ((n == '<' or n == '>') and procsubst_follows(mSrc)));
+                 ? group_follows(mSrc) or ((n == '<' or n == '>') and procsubst_follows(mSrc))
+                 : arg and group_follows(mSrc);
         if ((n == -1 or (is_word_break(n) and not group))
             and not reserved_word_disabled(c == '{' ? "{" : "}"))
           return c == '{' ? LexToken{TokType::TK_LBRACE, "{", mSrc.line()}
@@ -1716,6 +1720,8 @@ opt<str> Lexer::read_cond_pattern(str prefix) {
   bool from_alias = mSrc.in_alias();
   str text = s::move(prefix);
   int depth = text.empty() ? 0 : 1;
+  int braces = 0;               // unquoted `{` not closed yet
+  bool stray_brace = false;     // it ends in a `}` that closes none
   for (; c != -1; c = mSrc.next_char()) {
     if (depth == 0 and (c == ' ' or c == '\t' or c == '\n' or c == ')' or c == '|'
                         or c == ';' or c == '&')) {
@@ -1731,7 +1737,10 @@ opt<str> Lexer::read_cond_pattern(str prefix) {
     // `=(` is a process substitution.)
     bool procsubst = c == '=' and text.empty() and next_is(mSrc, '(');
     if (c == ';' or c == '&' or c == '<' or c == '>' or procsubst) {
-      if (c == '<' and read_numeric_range(mSrc, text)) continue;
+      if (c == '<' and read_numeric_range(mSrc, text)) {
+        stray_brace = false;
+        continue;
+      }
       if (c == ';' or c == '&' or not next_is(mSrc, '(')) {
         mSrc.unget(c);
         break;
@@ -1739,13 +1748,20 @@ opt<str> Lexer::read_cond_pattern(str prefix) {
       text += static_cast<char>(c);
       text += static_cast<char>(mSrc.next_char());
       if (not read_cmdsubst(mSrc, text, true)) { mIncomplete = true; break; }
+      stray_brace = false;
       continue;
     }
     text += static_cast<char>(c);
+    stray_brace = false;
     if (c == '(') {
       ++depth;
     } else if (c == ')') {
       --depth;
+    } else if (c == '{') {
+      ++braces;
+    } else if (c == '}') {
+      if (braces > 0) --braces;
+      else            stray_brace = text.size() > 1;
     } else if (c == '\\') {
       int n = mSrc.next_char();
       if (n == -1) { mIncomplete = true; break; }
@@ -1778,6 +1794,11 @@ opt<str> Lexer::read_cond_pattern(str prefix) {
     }
   }
   if (text.empty()) return s::nullopt;
+  // (A token of its own, as in read_word.)
+  if (stray_brace and depth == 0 and not option(OPT_IGNOREBRACES)) {
+    text.pop_back();
+    mSrc.unget('}');
+  }
   if (c == -1 and depth > 0) mIncomplete = true;
   if (mIncomplete) note_word_error(text);
   if (mSpans and not from_alias) {
@@ -2027,10 +2048,9 @@ LexToken Lexer::read_word(int first_char, str prefix, int parens) {
     }
     if (not s::isdigit(static_cast<unsigned char>(c))) all_digits_so_far = false;
     // A `}` that closes no `{` of the word and ends it is a token of its
-    // own, so `echo x}` ends the brace group it is in, as in zsh.
-    // (Not under IGNORE_BRACES.)
-    if (not in_single and not in_double and not (mFlags & LEX_COND)
-        and not option(OPT_IGNOREBRACES)) {
+    // own, so `echo x}` ends the brace group it is in, as in zsh (and `[[ a <
+    // b} ]]` is an error).  (Not under IGNORE_BRACES.)
+    if (not in_single and not in_double and not option(OPT_IGNOREBRACES)) {
       if (c == '{') ++braces;
       if (c == '=' and eq_at == str::npos) eq_at = text.size();
       if (c == '}') {

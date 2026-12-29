@@ -289,8 +289,9 @@ strv zsh_special_type(strv name) noexcept;
 
 // Removes one level of shell quoting ('…', "…", $'…', backslash) from `w`
 // without expanding anything; used by ${(Q)x}.
-str remove_quotes(strv w);
-// The quote `w` leaves open (`'` or `"`), or 0, as remove_quotes reads it.
+str remove_quotes(strv w, bool keep_substs = false);
+// The quote `w` leaves open (`'`, `"` or a backquote, `(` or `{` for a
+// substitution), or 0, as remove_quotes reads it.
 char unclosed_quote(strv w);
 
 // Splits `s` on the characters of `ifs` the way the shell splits unquoted

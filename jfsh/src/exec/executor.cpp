@@ -1642,8 +1642,11 @@ int Executor::exec_list(ExecState& es, ExecFlags flags) {
           // from 2.
           mOwnJob = true;
         }
-        exit_child(exec_sublist(se, static_cast<ExecFlags>(
-                                      EF_NOERRCHECK | EF_EXITING | (lone ? +EF_NOFORK : 0))));
+        bool simple = mForkedSimple or (lone and wc_code(es.prog->prog[es.pc + 2]) == WC_FUNCDEF);
+        rc = exec_sublist(se, static_cast<ExecFlags>(
+                                  EF_NOERRCHECK | EF_EXITING | (lone ? +EF_NOFORK : 0)));
+        if (simple) forget_exit_trap();
+        exit_child(rc);
       } else if (disown) {
         mCtx.parent_jobs.clear();
         mCtx.jobs_copied = false;
@@ -2587,7 +2590,10 @@ int Executor::exec_pline_stages(ExecState& es, ExecFlags flags) {
       ExecState se{es.prog, stages[i].start};
       mStageChild = not async;
       mForkedSimple = stages[i].simple;
-      exit_child(exec_cmd(se, stage_flags));
+      bool def = wc_code(es.prog->prog[stages[i].start]) == WC_FUNCDEF;
+      int  rc  = exec_cmd(se, stage_flags);
+      if (stages[i].simple or def) forget_exit_trap();
+      exit_child(rc);
     }
     if (i == 0) pgid = jc ? mChildPgid : pid;
     pids.push_back(pid);
@@ -3210,9 +3216,11 @@ int Executor::exec_for_cond(ExecState& es, WordCode head) {
       rc = 1;
       break;
     }
+    // (A `$(…)` in the condition or the step leaves its status: zsh's lastval.)
+    rc = mCtx.last_exit;
     if (not value) break;
     es.pc = body;
-    rc = exec_list(es, EF_NONE);
+    mCtx.last_exit = rc = exec_list(es, EF_NONE);
     if (loop_done()) break;
     if (not eval(step, value, true)) {
       rc = 1;
@@ -4108,7 +4116,8 @@ Result<str> Executor::cond_operand(Result<str> r, strv word, bool pattern) {
   if (r or mCtx.exit_now) return r;
   zwarn(r.error());
   mCtx.aborting = mCtx.abort_line = true;
-  if (r.error().kind == ErrorKind::ProcSubstNoJob) mCondNoJobFailed = true;
+  mCondNoJobFailed = r.error().kind == ErrorKind::ProcSubstNoJob
+                 and r.error().message.starts_with("process substitution <");
   word = before_substitution(word);
   return pattern ? pattern_as_written(word) : str(word);
 }
@@ -4277,8 +4286,8 @@ int Executor::exec_cond_leaf(ExecState& es, WordCode head) {
     mCondNoJobFailed = false;
     auto pat = pattern(rhs_word);
     if (not pat) return fail(pat.error());
-    // A pattern that failed so is no pattern: 2, as zsh's patcompile under
-    // errflag.
+    // A pattern that failed at a `<(` is no pattern: 2, as zsh's patcompile
+    // takes that token for a numeric glob's.
     if (s::exchange(mCondNoJobFailed, false)) return finish(2);
     // After a failed TRAPxxx, zsh's patmatch stops at errflag before any
     // glob operator matches: only a plain string can be equal.
@@ -4865,8 +4874,15 @@ bool Executor::apply_redirects(const vec<Redirection>& redirs,
     }
     return fd;
   };
-  auto failed_open = [&](const str& what) {
-    return interrupted ? abandon() : report(what);
+  auto failed_open = [&](const Redirection& r) {
+    if (interrupted) return abandon();
+    if (r.shown.empty()) return report(r.target);
+    // (zsh opens the name with its tokens' bytes in it.)
+    bool append = r.type == REDIR_APPEND or r.type == REDIR_APPEND_ERR;
+    errno = r.type == REDIR_READ or (append and not mCtx.opts.get(OPT_CLOBBER)
+                                     and not mCtx.opts.get(OPT_APPENDCREATE))
+          ? ENOENT : EILSEQ;
+    return report(r.shown);
   };
   // dst couldn't be copied to put it back after: left alone (zsh's
   // addfd's zerr).
@@ -4985,7 +5001,7 @@ bool Executor::apply_redirects(const vec<Redirection>& redirs,
   // to 2.
   auto both = [&](const Redirection& r, int dst, bool append, bool force) {
     int fd = retry([&] { return open_output(mCtx.opts, r.target, append, force); });
-    if (fd < 0) return failed_open(r.target);
+    if (fd < 0) return failed_open(r);
     int fd2 = ::fcntl(fd, F_DUPFD_CLOEXEC, 10);
     if (fd2 < 0) {
       ::close(fd);
@@ -5136,7 +5152,7 @@ bool Executor::apply_redirects(const vec<Redirection>& redirs,
         zwarnf("redirection type %d not supported", static_cast<int>(r.type));
         return abandon();
     }
-    if (fd < 0) return failed_open(r.target);
+    if (fd < 0) return failed_open(r);
     int high = fd >= 10 ? fd : ::fcntl(fd, F_DUPFD, 10);
     int moved_errno = errno;
     if (high != fd) ::close(fd);
@@ -5172,7 +5188,9 @@ bool Executor::apply_redirects(const vec<Redirection>& redirs,
         and (r.type == REDIR_WRITE or r.type == REDIR_CLOBBER or r.type == REDIR_APPEND
              or r.type == REDIR_APPEND_CLOBBER or r.type == REDIR_READWRITE
              or r.type == REDIR_MERGEOUT or r.type == REDIR_MERGEOUT_CLOBBER
-             or r.type == REDIR_APPEND_ERR or r.type == REDIR_APPEND_ERR_CLOBBER)) {
+             or r.type == REDIR_APPEND_ERR or r.type == REDIR_APPEND_ERR_CLOBBER
+             or (r.type == REDIR_MERGE and r.target != "-" and r.target != "p"
+                 and not parse_fd_target(r.target)))) {
       zwarn("writing redirection not allowed in restricted mode");
       return abandon();
     }
@@ -5181,7 +5199,7 @@ bool Executor::apply_redirects(const vec<Redirection>& redirs,
     switch (r.type) {
       case REDIR_READ: {
         int fd = retry([&] { return ::open(r.target.c_str(), O_RDONLY | O_NOCTTY | O_CLOEXEC); });
-        if (fd < 0) return failed_open(r.target);
+        if (fd < 0) return failed_open(r);
         return place(fd, dst, false);
       }
 
@@ -5189,7 +5207,7 @@ bool Executor::apply_redirects(const vec<Redirection>& redirs,
         int fd = retry([&] {
           return ::open(r.target.c_str(), O_RDWR | O_CREAT | O_NOCTTY | O_CLOEXEC, 0666);
         });
-        if (fd < 0) return failed_open(r.target);
+        if (fd < 0) return failed_open(r);
         return place(fd, dst, false);
       }
 
@@ -5198,7 +5216,7 @@ bool Executor::apply_redirects(const vec<Redirection>& redirs,
         bool append = r.type == REDIR_APPEND or r.type == REDIR_APPEND_CLOBBER;
         bool force  = r.type == REDIR_CLOBBER or r.type == REDIR_APPEND_CLOBBER;
         int fd = retry([&] { return open_output(mCtx.opts, r.target, append, force); });
-        if (fd < 0) return failed_open(r.target);
+        if (fd < 0) return failed_open(r);
         return place(fd, dst, true);
       }
 
@@ -5354,7 +5372,7 @@ static Result<vec<Redirection>> expand_redirection(Expander& ex, const OptionSta
         r.target = s::move(*body);
       }
       out.push_back(s::move(r));
-    break; case REDIR_HERESTR: case REDIR_MERGE: case REDIR_IN_DUP: {
+    break; case REDIR_HERESTR: {
       auto v = ex.scalar(r.target);
       if (not v) return s::unexpected(v.error());
       r.target = s::move(*v);
@@ -5380,9 +5398,22 @@ static Result<vec<Redirection>> expand_redirection(Expander& ex, const OptionSta
       }
       auto targets = ex.words(s::span<const str>(&r.target, 1));
       if (not targets) return s::unexpected(targets.error());
-      // No words at all is a file with an empty name, which fails to
-      // open as zsh's does: the command fails, the line goes on.
-      if (targets->empty()) targets->emplace_back();
+      // No words at all (`f${^empty}`) leave what stands before the first
+      // expansion, as zsh's do: a file's name, or one that fails to open,
+      // empty or with zsh's tokens in it (here empty too).
+      if (targets->empty()) {
+        str name = r.target.substr(0, r.target.find_first_of("$`"));
+        if (name.find_first_of("\\'\"~<>(){[]*?^#=|-") != str::npos)
+          r.shown = s::exchange(name, {});
+        if (r.shown == "\"") r.shown.clear();
+        targets->push_back(s::move(name));
+        if (r.type == REDIR_MERGE) r.type = REDIR_MERGEOUT;
+        if (r.type == REDIR_IN_DUP) targets->back().clear();   // (no number)
+      } else if (targets->size() > 1) {
+        // `>& $files` writes them all; `<&` takes one number.
+        if (r.type == REDIR_MERGE) r.type = REDIR_MERGEOUT;
+        if (r.type == REDIR_IN_DUP) targets->assign(1, {});
+      }
       for (auto& t : *targets) {
         Redirection copy = r;
         copy.target = s::move(t);
@@ -8733,6 +8764,10 @@ int Executor::run_zshexit(int rc, int status) {
   return mCtx.exiting ? mCtx.exit_val : mExitFromTrap >= 0 ? mExitFromTrap : rc;
 }
 
+void Executor::forget_exit_trap() noexcept {
+  if (not mCtx.exiting and not mCtx.signal_exit) mExitTrapRan = true;
+}
+
 void Executor::exit_child(int rc) {
   // While the shell that forked it is leaving, its last status isn't the
   // one it leaves with, but its EXIT trap sees it.
@@ -8981,7 +9016,7 @@ void Executor::handle_signals() {
   const SignalManager& sigs = mCtx.signals;
   s::uint32_t winch = sigs.arrival(SIGWINCH);
   bool winch_last   = mFgWaits == 0 and not sigs.earlier(winch, mWaitTo);
-  if (sigs.earlier(winch, mWaitFrom)) winch = mWaitFrom;
+  if (sigs.earlier(winch, mWinchFrom)) winch = mWinchFrom;
   // While the shell waits for a foreground command zsh queues the traps, not
   // the signals: an untrapped HUP (or $TMOUT's ALRM) then ends the shell from
   // the handler, before the traps of those that came with it.
@@ -9146,7 +9181,10 @@ void Executor::while_waiting(int fg_jid) {
 }
 
 bool Executor::begin_foreground_wait(s::uint32_t from) noexcept {
-  if (mFgWaits++ == 0) mWaitFrom = from;
+  if (mFgWaits++ == 0) {
+    mWaitFrom  = from;
+    mWinchFrom = mCtx.signals.next_arrival();
+  }
   // SIGINT waits for the command (zsh's signal_suspend), unless its trap
   // or TRAPS_ASYNC is to run as it comes.
   bool hold = not mCtx.opts.get(OPT_TRAPSASYNC) and not mCtx.signals.traps().trapped(SIGINT);

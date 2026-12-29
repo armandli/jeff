@@ -73,6 +73,7 @@ add_executable(jfsh_tests
   leaving_xtrace_m20gg_test.cpp
   chains_replacements_m20hh_test.cpp
   parser_patterns_m20ii_test.cpp
+  joins_flags_m20jj_test.cpp
   exit_paths_m20z_test.cpp
   signals_test.cpp
   startup_test.cpp
