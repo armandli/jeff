@@ -636,6 +636,7 @@ struct Redirection {
   bool      literal = false;   // here-doc with a quoted delimiter
   // After a `{name}` redirection: expanded as it is applied, to see $name.
   bool      expand_late = false;
+  str       shown;             // what an error calls an empty target
 };
 
 // RAII guard that restores a set of fds when it goes out of scope.
@@ -767,6 +768,9 @@ struct Executor {
   // `( … )` it runs last (zsh's ESUB_FAKE).
   void enter_child(ChildKind kind, bool again = false, bool fake = false);
   [[noreturn]] void exit_child(int rc);
+  // A child forked for one simple command or function definition ran off its
+  // end: an EXIT trap it set isn't run (zsh's _realexit).
+  void forget_exit_trap() noexcept;
   // The zshexit hooks as zexit runs them, $? there `status`; the shell's
   // exit status, `rc` or what an `exit` in one of them gave.
   int run_zshexit(int rc, int status);
@@ -1489,6 +1493,7 @@ private:
   // The signals' times when the last foreground wait began and ended.
   s::uint32_t    mWaitFrom   = 0;
   s::uint32_t    mWaitTo     = 0;
+  s::uint32_t    mWinchFrom  = 0;   // ... and as it waits, WINCH's turn
   s::uint32_t    mForkedAt   = 0;   // ... and when fork_child last forked
   int            mStringDepth = 0;   // nested exec_string calls
   int            mTryDepth    = 0;   // `{ … } always` lists running, functions included

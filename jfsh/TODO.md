@@ -14014,7 +14014,104 @@ format and function text are unchanged.
 - Instructions against main: parsing +0.5% to +1.8%, `case` +0.8%, with groups
   +0.7%, `[[ ]]` +0.6%, `$x` +0.6%, function calls +0.6%, `h[$k]=` +1.1%.
 
-**Left after 20ii**
+**Phase 20jj — done** (branch `jfsh-m20jj-joins-flags`): regressions of 20ii,
+empty elements joined, the order of flags, what splits an operand, and small
+cases of conditions, functions, loops, redirections and EXIT traps.  jfsh's
+whole suite is 2,715 tests, 13 of them these; one fails, as on main:
+Modules.StrftimeTextMustFitZshsBuffer.  Tests `JoinsFlagsM20jj.*` in
+`tests/joins_flags_m20jj_test.cpp`, each script as a file, a -c string and
+standard input where they apply, expected values from zsh.  No old expectation
+changed.
+- Regressions of 20ii:
+  - WINCH's arrival is clamped to a mark of its own, taken when the wait for a
+    foreground job begins (mWinchFrom), so an INT sent before it runs first.
+  - A comment before a `(` or `}` in a condition is skipped before they are
+    looked at.
+  - (Q) and :Q leave a value with an unclosed backquote, `$(` or `$[` as it is,
+    as with an unclosed quote, and what is in a closed one (`$(echo "x") "y"` is
+    `$(echo "x") y`); (QX) names what is open.  In a nested `${…}` with a
+    subscript after it the line goes on, the value empty (`${${(QX)v}[1]}`).
+- Empty elements joined (one model, zsh's Nularg): where several are joined each
+  is a character of the text (Value::nul_char, a byte the text doesn't have)
+  that lengths, padding, (q), (qqqq), (g), searches and splits see, until the
+  word is done or something untokenizes the text (hide_nuls, drop_nuls).  It is
+  looked for only when an array with such an element is joined, so other
+  expansions pay nothing.
+  - The place before the first element of an empty array, `[0]` or a failed (R),
+    counts 1 as a length (below_none).
+- An operand of no words (`${u:-$(true)}`, `${u:-$emptyarray}`) gives none under
+  `${^…}`, quoted or not.  Joined, split or under (P), or where a word stays one
+  (an assignment, a pattern, `<<<`), it is one empty text.  A zip with one is
+  empty.
+  - Inside another `${…}` it is an empty array, made one in a single place
+    (nested_value), and so is what (z) leaves of an array without words: the
+    outer subscript, `:+`, `:-` or modifier does to it what it does to any empty
+    array.  `--opt${${u:-$(true)}:+=on}` keeps `--opt` under RC_EXPAND_PARAM.
+- Redirections whose word is no words (`>f${^o}h` with o empty) open what stands
+  before its first `$`, `f`.  With quotes, a `~`, a `-` or a pattern there they
+  fail and name it (`a-b`), since zsh opens a name holding its tokens' bytes.
+  `>& word` is taken as the other writes are: every file of `>& $files`,
+  `>& {p,q}` or `>& *.log` is written, and none is in a restricted shell.
+- Flags: (z) works last, after (D), (V), (U), (L), (C), (g) and (%), but before
+  (q) and (D) where a (~j), (~l) or (~r) separator is text of an operand.  (D)
+  quotes what (Q) made plain.  The empty words of `${=x}` go under (V), (%) and
+  (Q).  (~l) and (~r) make their padding active over a value too, the last of
+  several deciding; in double quotes the value stays text, so another (q), (b)
+  or (D) quotes all of it.  `( )` is two words of (z), `()` one.
+- What splits a written operand: nothing in unquoted parentheses, no comma of an
+  operand in another or in braces, no `<` and `>` of a numeric glob.  A `-`
+  written there is text (`${=u:-[a-c]}` has no range, as in zsh), one of a value
+  isn't.  A `!` that is active matches a (~s) separator only.
+- Parser: a `}` that ends a word and closes nothing is a token in a condition
+  and in an array too, `{(` starts a word among a function's names, `(` starts
+  no pattern under SH_GLOB with KSH_GLOB either, and `function f & …` is an
+  error.  Under IGNORE_BRACES or IGNORE_CLOSE_BRACES a `}` is an array's word.
+  An error in an array never closed names the line it is on.
+- Statuses: a `$(…)` in the condition or step of a `for ((…))` leaves its
+  status (`false` in the body gives 0 with one, 1 without); `[[ x == >(cmd) ]]`
+  is 1, with `<(cmd)` 2.  A builtin or function definition that is all of a
+  pipeline's stage or of a `&` job runs no EXIT trap at its end (`trap "echo
+  bye" EXIT | cat`), but at an `exit`.
+- Compared with zsh, all on the final binary.  "Worse" is a script that main
+  matches and this doesn't, by output or status; main's matches in brackets.
+  - the 103 cases of the phase's scope: 99 match (60).  Left: `$(…)` whose
+    `case` comes from an alias, and three below.
+  - random joins, flags and nested `${…}` (24,000): 23,818 match (23,145), none
+    is worse.
+  - operands of no words in another `${…}`, each with every operator, subscript
+    and flag tried (12,144): 12,136 match (8,054); random ones (20,000): 19,894
+    (17,100).  None is worse.
+  - redirections to such words, every file's contents compared (5,000): 4,988
+    match (3,741), none is worse and no file is written here alone.
+  - operands that are split (12,000): 10,801 match (10,539), 23 are worse, none
+    where zsh runs the line.
+  - joined empty elements under every later flag and operator (12,000): 11,280
+    match (11,147), 3 are worse.
+  - the reviewer's quoting and splitting, in 14 kinds of place (28,000): 25,694
+    match (25,147), none is worse.
+  - everyday expansions under 13 settings and in 14 places (9,000): 8,985 match
+    (8,984), none is worse.
+  - 9,502 expansions of 20cc's review: 9,403 match (9,394), none is worse.
+  - values with code (57,000), through quoting, splits, joins, active separators
+    and padding, eval and (e): 54,093 match (53,557), 7 are worse, and no
+    command of a value ran here alone.
+  - the generators of 20ii, words, patterns, quotes and values (24,000): 23,176
+    match (23,157), the messages too in 22,289 (22,193), none is worse.
+  - control flow, chains and signals (4,800): 4,583 match (4,580); EXIT traps
+    and hooks in children (4,000): 3,921 match (3,678).  None is worse.
+  - arrays, conditions and names full of braces and parentheses (52,000):
+    51,063 match (47,707), 5 are worse, where main stopped at an earlier error
+    of its own and this goes on to one that only zsh sees.
+  - `zsh -n` and the text of functions (2,285 files of /usr/share/zsh, ohmyzsh
+    and prezto; 1,204 functions): the same as main in every one.
+  - 13,312 runs through an ASan and UBSan build: three reports, all the stack of
+    a function that calls itself forever, whose frames are larger there; the
+    usual build ends them as zsh and main do.
+- Time against main, 25 loops of expansions, calls, `for` and `[[ ]]`, medians
+  of 9 runs: -1.4% to +3.7%.  Reading 40,000 arrays of nested `${…}` with flags
+  is 15% slower (an array whose braces need the lexer is read twice).
+
+**Left after 20jj**
 - The skip list has no `M20:` entry left.  V01zmodload (`harness:`), the
   platform and self-skipping entries stay, and D03's `zsh-fails:` one.
 - 20m's Left list, above, but for the error line of a short `name()` body
@@ -14202,73 +14299,32 @@ format and function text are unchanged.
     `${(q-)~${(@q)${=u:-<x>$a:h}:s/a/b/}[(r)a*]-k=v:gs/a/X/}`.
 - Found in 20bb, as on main but where said:
   - :A and :P keep an operand's `-` (above), on purpose.
-  - Several Nulargs joined into one text stay characters in zsh:
-    `o=(git "" ab); "${(l:4::.:)"${o[@]}"}"` is ` ab` (one blank), jfsh's
-    `  ab`; (qqqq) and a (q+) that quotes print them (`$'git \241 ab'`), and
-    (g) one alone.  Only the last one, or a count per scalar, could tell.
   - `h[${u:-"a""b""c"}]=1`, several quoted pieces in the key of a word that
     assigns, is an error in zsh for some counts of quotes; jfsh stores `abc`
     (one with a blank or `$` in the quotes is refused as in zsh since 20ii).
   - `[[ x == ${(AA)V::=k $y} ]]`: zsh has one word there and says `bad set of
     key/value pairs`, (A) an array of one; jfsh assigns two, as on main.
-  - `${${u:-a=b}:s/=/x/}` and `~`: zsh finds no token there either; jfsh's
-    `=` and `~` are text by then.  `${${u:-a-b}[(i)-]}` likewise.
-  - `${x:^n}` unquoted with x empty (`o=(""); ${${u:-$o}:^n}`) is nothing in
-    zsh, ` git` here; `o=(); ${(q)^${u:-"${o[@]}"}}` is nothing in zsh, `''`
-    here.
-  - (~l) and (~r) make their padding active in zsh, here only over an
-    operand's words (pad_words): `x=a; ${(q)${(~l:4::|:)x}}` is `\|\|\|a`,
-    zsh's `|||a`.
-  - `setopt shwordsplit; h[${(q)${(~j:|:)u:-${a[@]}}}]=1` escapes the `|` of
-    the key, which is active in zsh (and here without the option), so the
-    key, or an index counted from it, differs; a search's stays active.
   - What zsh's glob of a word in double quotes stops: a (~j) separator of an
     array is active there too, so `a=(x cmd); eval "print -r --
     ${(q)${(~j:|:)a}}"` is `no matches found` in zsh, and runs cmd here and on
     main (an operand's separator is text, above).
-  - (z) works before (D), (V), (U), (L), (C), (g) and (%) here, after them
-    in zsh (20cc moved (q), (b) and (Q) before it).  `a=('a*' '(b|c)'); eval
-    "${(zU)=u-"${a[@]}"}"` is `no matches found: A*` in zsh, a parse error
-    here.  `unset IFS; v=${(zq)=1+${(z)=l}}` keeps the elements apart in
-    zsh (`k m RUN b`), one word quoted here.
-  - A cut at an operand's end beside another: `"${=u:-a }${=u:- b}"` is two
-    words in zsh, three here.
-  - `IFS=; b=(1 2); "${=b:^a}"` with a empty is no word in zsh, one here and
-    on main.
   - Left of the regressions (right on main) 20cc took: main was right by
     accident on these, as it joined or counted otherwise.
-    - `o=("" ""); "${(j::)${:-"${o[@]}"}:Q}"` is one blank in zsh (two or
-      three Nulargs alike), nothing here; main joined with a blank (two
-      blanks of three).
     - `a[${#:-${"${x}"[(r)q]}}]=Q`, a `"` inside a written index: zsh counts
       the subscripted value as 0 (in double quotes 1), jfsh 1 there; main
       counted every such operand 0, `a[${#:-""}]=Q` too, where zsh sets a[1].
-    - The (A) value's length `IFS=; l='a b'; "${#${(A)=u::=$l}}"` is 1 in zsh
-      (nojoin), 3 here and on main.
 - Found in 20cc, as on main but where said (globbing an external command's
   words, `$_`, CSH_NULL_GLOB, `builtin nosuch zz*`, a glob failing in
   preexec: done in 20ff):
-  - Where a split operand's written separators count (main and 20bb the same):
-    zsh splits at none in unquoted parentheses, but jfsh only at a `<`, `>` or
-    `!` not there (`emulate sh; IFS=','; set -- ${u:-(a,b)}` is one word in
-    zsh, two here), nor at the `<`, `-` and `>` of a numeric glob (`IFS='<';
-    ${=u:-<1-5>}`), which jfsh splits; and one in a default inside another
-    (`${=u:-${v:-a,b}}` with `IFS=,` is `a,b` in zsh, with `<` for the `,`
-    even `closing brace expected`) splits here.
-  - `emulate ksh; IFS='!'; g ${u:-*(!(ab))}` is one glob in zsh, split at the
-    `!` here and on main.
+  - Splitting a written operand: zsh reads what is left of `${=u:-${v:-a<b}}`
+    with `IFS='<'` as `closing brace expected`, and splits `<1-5>` at a `-` or
+    digit of $IFS into bad patterns; here the first is `a` and `b`, the second
+    two words of text.
   - A command line's assignment of a cut double-quoted value is an array
     (above); zsh keeps a Nularg in its empty element (`v="${=u:-a }";
     ${#v[2]}` is 1, `typeset -p` shows nothing there), jfsh an empty one.
     Unquoted, zsh cuts there too with (@): `b=(1 2); v=p${(@)=u:- ${b[@]}
     }q` is `(p '1 2' q)` in zsh, `p1 2q` here (as 20bb; main `p 1 2 q`).
-  - `${(A)=u:-${(s:b:)l} pp}` with `IFS=$'\n'`: zsh's two words are the (s)
-    pieces, the empty last one glued to ` pp`; jfsh drops an (s) piece's
-    empty word before the text beside it joins (one word, as on main).
-    20bb's two under GLOB_SUBST came from splitting the value's newline,
-    which 20cc made text (seps_written).
-  - ${(P)…} of a zip under KSH_ARRAYS: `a=(); ${${(P)=a:^b}}` is empty in
-    zsh, $b's first here (as 20bb).
   - Two inner (P)s with an assignment: `u=r; v=u; ${${(P)${(P)v}::=x}}`
     assigns u in zsh, r here (main r too, and prints `x`).
   - (q+) over tokens (r6/): zsh reads past its text there, and crashes (72
@@ -14282,16 +14338,9 @@ format and function text are unchanged.
   - (q) and (b) of an operand with quotes beside a value's `\*`: zsh quotes
     the `*` too, `x='\*'; v=${(q)u:-"b"$~x}` is `b\\\*`, `b\\*` here (and in
     both without the quotes).
-  - Of a split operand that writes a `-` and has a value's too, `y='a-b';
-    ${(~s:-:)=u-$~y-q}` splits at the value's in zsh, at none here.
   - GLOB_SUBST over a (b) or (q) of a value with three backslashes: `setopt
     globsubst; p='\\\*'; [[ '\*' = ${(b)${p}} ]]` is true in zsh, where two
     token backslashes together count for one; here it matches `\\*`.
-  - A `!` in a value or operand matches a (s) or (~s) separator's either way
-    (`x='a!b'; ${(s:!:)${~x}}` is `a!b` in zsh, two words here and on main).
-  - (e) over (Q) of a `$(` split at blanks: `setopt globsubst shwordsplit;
-    x='x\$(touch R)'; eval print -r -- ${(e)${(Q)${(qe)${x}}}}` prints nothing
-    in zsh, 20bb and round 4's build, `bad pattern: x$(touch` here and on main.
   - A :s replacement's `$` inside a value's backquotes isn't expanded, as on
     main: `emulate sh; x='\`touch M\`'; v=${(qe)${x:s/M/$x/}}; eval "print -r --
     $v"` runs another `touch` than zsh's does (20bb prints text).
@@ -14311,14 +14360,11 @@ format and function text are unchanged.
     `x='a\>M'; setopt globsubst; eval "v=${(qe)${(~r:9::|:)x}}"`, is zsh's
     parse error and 20bb's text, main and here a redirection (9 lines of
     round 2's redirection set).
-  - zsh's (q) quotes an empty array under ${^…} as no word: `a=();
-    "${(q)^u:-${a[@]}}"` is none in zsh, `''` here and on main.
   - Deep ones still differing as in 20bb (r7/grid.py and fuzz3): nested (P)
     over a (s), `//` or `#` value (`${(l:4:)${(P)${(s: :)m[*]//[^a-z]/-}[1]}:u}`,
     `${${(@s:,:P)~"${(c)${u:-~/a*}//[a-z]/}"#git}:a}`), (e) of `="${a[@]}"`
     under RC_EXPAND_PARAM with empty elements, lengths of (A)= values with a
-    cut in subscripts, (z) of `(b|c)` elements in double quotes, the key of
-    `h[${(zj:;:)=u:-"" ""}]`.
+    cut in subscripts, (z) of `(b|c)` elements in double quotes.
 - Found in 20dd, as on main but where said:
   - `unset`'s subscript, where zsh removes a part and this nothing (as main,
     which had no expansion there): under KSH_ARRAYS a `$((1+))` that fails
@@ -14337,15 +14383,10 @@ format and function text are unchanged.
   - A range read with a failed index before a bound zsh parses goes on, with
     status 0 (`${s[(f)1+,(r)*b]}`), as assignments do now; here it is an
     error, worse than main in `: ${s[(f)b~a,(rn:$n:)*b]:=W}`.
-  - With an empty $IFS and several empty elements zsh joins their Nulargs,
-    and what works on that text sees them: `a=('' ''); "${(A)${a[@]}:-u}"`
-    is empty there, `u` here; `"${(A)${a[@]}:+z}"` is `z` there, empty here;
-    (Q), (P) and (As:,:) differ too.
   - An (i) or (I) index in a scalar with multibyte characters: zsh's
     assignment takes the character count for bytes and can cut a character in
     half (`s='é b ü'; s[(i)c]+=Q`); jfsh keeps characters, on purpose.  Main
     gave zsh's text by chance for `s='aéb ü c'; eval 's[(in:2:)\ ,3]=x'`.
-  - `set -A s; "${s[0,2][@]:-u}"` is empty in zsh, `u` here.
   - `${${a[@]}[(r)]+s}` and an association's search with a bad pattern
     (which zsh tells once a key), and (Z:c:)'s comment in a group.
   - `"${(@)"$a"}"` and `"${(A)"$a"}"` of an empty $a are no word in some of
@@ -14448,8 +14489,6 @@ format and function text are unchanged.
   - A function's TRAPEXIT that a `$(…)` in it inherits runs there too in zsh.
   - `local -h ARGC=5` hides the special in zsh, not here; `local -x ARGC`
     isn't in a command's environment there.
-  - `${#a[(R)x]}` of an empty array is 1 in zsh (0 in double quotes, and the
-    value empty in both): no one place here to take it from.
   - `[[ -v h[(n:$(cmd):r)1] ]]` runs cmd in zsh as here, and says `empty
     string`; the status of the -c line is then 0 there, 1 here.
 - Found in 20hh, as on main but where said:
@@ -14548,22 +14587,6 @@ format and function text are unchanged.
   - `LINES=0` or `COLUMNS=0` at a terminal asks it for its size again in zsh.
     ${(t)LINES} after `typeset -Z5 LINES=3` lacks `right_zeros`.
 - Found in 20ii, as on main but where said:
-  - From round 2's review, worse than main:
-    - A trapped WINCH and another trapped signal that a foreground job sends at
-      once: `trap 'print w' WINCH; trap 'print i' INT; ( kill -INT $$; kill
-      -WINCH $$; sleep .02 ) | cat` runs WINCH's trap first, zsh and main INT's.
-      WINCH's arrival is clamped to mWaitFrom, which is now from before the
-      fork; it wants a mark of its own, taken when the wait begins.
-    - `setopt shglob kshglob⏎[[ $n = # c⏎(a b) ]]` and `[[ ab = # c⏎} ]]` are
-      taken: the checks of a word's `(` and `}` come before the comment is
-      skipped.
-    - `v=$'\nq`t>\\| r\\)'; print -m ${(Q)v} x y` is a bad pattern here, none in
-      zsh.  Simpler forms match.
-  - From round 2's review, as on main:
-    - `emulate ksh⏎[[ a == (a|b) ]]` (SH_GLOB and KSH_GLOB) and `[[ a < b} ]]`
-      are parse errors in zsh, and so is `function g {( echo a )⏎}`.
-    - `for ((i=0;i<$(echo 2);i++)) { false }; echo $?` is 0 in zsh, 1 here.
-    - `trap "echo bye" EXIT | cat` runs the trap here, not in zsh.
   - An argument's `(` in double quotes inside `$((` that is commands:
     `print "$(( print a=( b >/dev/null ) ; print c⏎)"` runs them in zsh, an
     error on main; here the text is printed as it stands (nothing is run).
@@ -14572,14 +14595,11 @@ format and function text are unchanged.
   - `$(( $[ ( ] ))` and `$((echo $((echo $((echo a)⏎)) )) )`: parse errors in
     zsh (the second as the text it reads back is lost), an error of arithmetic
     and `a` here.
-  - `[[ x == >(cmd) ]]` and `=(cmd)` have status 2, 1 in zsh.
   - `autoload -m` isn't done: zsh says `bad pattern : x)` for one, status 1.
   - `2=(a b)` sets the positional parameters from the second in zsh, an error
     here; `[a]=foo` is told as no match, not as no identifier.
   - An unclosed `$((` in a here-document is a parse error in zsh, text here.
     After an error in one the script goes on here (see below).
-  - `[[ }} == }} ]]` is a parse error in zsh, true here.  A `}` word in an array
-    (`f() { a=( } ) }`) is one too; here the assignment fails when it runs.
   - `$[ ${a[(r)\"]} ]` is a parse error in zsh (the `"` opens a quote).  A read's
     index with a `\(`, `\[` or `\]` in its `$((…))` is a bad substitution there,
     as `${a[${#v%"("}]}` is not; here the first is read, the second an
@@ -14613,6 +14633,81 @@ format and function text are unchanged.
     within the hook, jfsh before it.
   - `{ … } always { break }` at a script's top under ERR_RETURN, after a trap's
     `return N`: status N as in zsh, with `break`'s message, as the block is run.
+- Found in 20jj, as on main but where said:
+  - Left of the scope, on purpose:
+    - `$((echo $((echo $((echo a)⏎)) )) )` (above): zsh loses the text it reads
+      back.  The text is balanced, and refusing it would break good scripts.
+    - `v="${=u:-a }"; ${#v[2]}` is 1 in zsh (above), which keeps its Nularg in
+      the parameter, a byte nothing shows; jfsh keeps none out of an expansion.
+    - A `"` in an assigned index (`a[${#:-${"${x}"[(r)q]}}]=Q`, above).
+  - Worse than main:
+    - (g) with (z) and (qqqq) or (V) over an operand, `${(zqqqqg:e:)u:-a* b}`,
+      prints zsh's token bytes there (`$'a\207 b'`) and the characters here.  So
+      does (g) with any (q), on main too.
+    - `emulate sh⏎local r=(#x)$((Efi⏎{ touch R }; )⏎echo e` on standard input:
+      zsh and main go on after the array never closed, here it ends.
+    - (z) in long lists of flags over values with unclosed quotes, backquotes or
+      `$(` (5 of 20,000 values with code); the shorter forms tried match.
+    - Lines that are errors in zsh, main and here, each for another reason, when
+      a split operand's parentheses don't pair (23 of 12,000 random ones).
+    - `$(( ${#${(bg::)${(Qe)a[@]:t}-"${(q+~l:9::;:)u:gs/,/;/}"}} ))` is 5 in zsh
+      and on main, 7 here.
+    - (QX) over operands main took as they are:
+      `"${(r:9::;:Qqq)"${(QX)=${(beC)=~a}:+"$a[@]"}"}"` of a value with an open
+      backquote is "unmatched" here, padded in zsh.  The shorter forms tried are
+      errors in zsh too.
+    - `"${(V)^^${(V)="${(@k)h}"-d}:0:1}"` with an empty key is empty, `k` in
+      zsh.
+    - `IFS=; o=("" "" ""); "${"${(q-)="${=~o[@]}"}":+x}"` is empty, `x` in zsh.
+    - `"${(D)^${(AP)${(s::)x}[1]}:A}"` may give no "bad substitution".
+    - `function }<(print) a {(N) b { … }` is accepted.
+    - With `IFS=`, SH_WORD_SPLIT or `emulate ksh` a few nested (g), (e) and (%)
+      forms over empty elements print `\241` or more quotes.
+      The shortest: `o=(); setopt shwordsplit; v=(${(g::)"${(@)${o[1]}:^o}"});
+      print $#v` is 1, 0 in zsh.
+    - From round 3's review:
+      - `>&2` and `2>&1` take 8% more instructions (0.22 s for 100,000 `: >&2`,
+        main 0.20 s), as their word is now expanded like a file's.  A word that
+        is `-`, `p` or all digits could skip that.
+      - `set -- "" q; setopt rcexpandparam; print -r --
+        x${(q)"${(w)#${(V)=${@}-d}/#%/w}"}y` is `x2y`, `x1y` in zsh.
+      - `print a > w${(@Q)==${(U)^${(C)${(z)o}:^a}:=z}:1}` under
+        RC_EXPAND_PARAM, o empty and a=(one "" "t w"), ends the line; zsh writes
+        `w` and goes on (main writes nothing and goes on).
+      - `"${(D)${(P)="${(@k)h}":s/a/b/}[-1]}"` of h=(k "" "" v) tells an error
+        more.
+    - `h[${u:-a b}]=(=(#i)A{a,b} # cmt )`, never closed: the error names line 4,
+      zsh's and main's line 6.
+  - Empty pieces of (s) and (f) in double quotes under RC_EXPAND_PARAM go; zsh
+    keeps them.  (An everyday form: first for 20kk.)  `${(V)lines}` under
+    SH_WORD_SPLIT.
+  - `>~/f${^o}`, o empty, fails in both, with another message here.
+  - A few operands of no words under (P) or (A) in another `${…}`:
+    `${${(P)^${:-$o}[2]}-d}` is "bad substitution" in zsh, and
+    `${${(A)${:-$o}[(r)a]}#a}` drops its word under RC_EXPAND_PARAM.  Both are
+    text here.
+  - `v='${x'; print "${${(e)v}[1]}"; print next`: zsh goes on after "bad
+    substitution", the line ends here.
+  - `"${(@~r:4::*:)a}"` and `${(~r:4::*:):-"$o"}` glob in zsh, are text here (as
+    below).
+  - (~r) after a plain (l) makes its padding active in zsh, not here
+    (`${(l:1::?:~r:2::?:)x}`).
+  - `IFS=,; ${${(V)=t}}` of an array drops the empty words in zsh, not here, and
+    so with (%) and (Q); `${(V)=t}` alone does.
+  - (g) of `${=t}`'s empty words prints a byte (`\M-!`) in zsh, nothing here.
+  - `"${(q-%us:,:)c}"`: (u) keeps the last empty word here, the first in zsh.
+  - (z) of `for i ( )` and `function ( ) {` gives `( )`, zsh `(` and `)`.
+  - `IFS=,; w=a,b; ${=u:-{$w,3}}`: zsh doesn't split at the comma in braces,
+    here it does, beside a value that is split.
+  - `"${(~j:?:)a}"` and `"${(~l:4::?:)x}"` glob in zsh, though in double quotes.
+    Kept: a file's name never comes out of a quoted word here.
+  - `setopt shglob⏎function c ( print x )` defines c in zsh, a parse error here.
+  - Lines that zsh refuses and that run here and on main: `case x in (a|b)) …`
+    under `emulate ksh`, `case (a|b) in …` under SH_GLOB, `function f =(cmd) {
+    … }`.
+  - ``typeset r=(`echo }`)`` in a -c string ends it with 0, in zsh with 1.
+  - On standard input an array with an error in it is read to its `)`; zsh goes
+    on at the next line (goes with incremental reading).
 - Found in 20z, as on main (what subshells return and how functions, `always`
   blocks and hooks end while the shell leaves, `exit` in a TRAPxxx function,
   a hangup during `f | cat`: done in 20ff):

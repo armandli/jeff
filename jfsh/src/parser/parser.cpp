@@ -515,6 +515,13 @@ bool Parser::cond_error(str msg) {
   return false;
 }
 
+// The error at a token: its text up to a newline, cut at 20 bytes (zsh's yyerror).
+static str near_message(strv text) {
+  s::size_t n = s::min({text.find('\n'), text.size(), s::size_t{20}});
+  if (n == 0) return "parse error";
+  return "parse error near `" + str(text.substr(0, n)) + (n == 20 ? "...'" : "'");
+}
+
 bool Parser::error_near(const LexToken& tok) {
   // A process substitution whose commands don't parse (`[[ -n <(fi) ]]`):
   // their error and the word's, as procsubst_error.
@@ -532,12 +539,7 @@ bool Parser::error_near(const LexToken& tok) {
     mError = ShellError{ErrorKind::ParseError, "unmatched " + tok.text, tok.line};
     return false;
   }
-  // The token's text up to a newline, cut at 20 bytes (zsh's yyerror).
-  auto near = [&](strv text) {
-    s::size_t n = s::min({text.find('\n'), text.size(), s::size_t{20}});
-    if (n == 0) return error("parse error");
-    error("parse error near `" + str(text.substr(0, n)) + (n == 20 ? "...'" : "'"));
-  };
+  auto near = [&](strv text) { error(near_message(text)); };
   // At the end of the input zsh names the last token it read.
   if (tok.is_eof() and not mLex.last_text().empty()) near(mLex.last_text());
   else if (tok.is_eof())     error("parse error: unexpected end of input");
@@ -1028,16 +1030,49 @@ static bool runs_procsubst(strv value) {
   return false;
 }
 
+// Whether `text` may have a `}` that is a token, one that closes no `{` of its
+// word: true too where quotes or parentheses leave that to the lexer.  (A `${…}`
+// of plain characters, `"${b[@]}"`, has none; the lexer reads the text again.)
+static bool stray_brace(strv text) {
+  s::size_t last = text.rfind('}');
+  if (last == strv::npos) return false;
+  bool lexed = false;   // quotes or parentheses so far
+  int  depth = 0;
+  for (s::size_t i = 0; i <= last; ++i) {
+    char c = text[i];
+    if (c == '$' and text[i + 1] == '{') {
+      s::size_t e = text.find_first_of("{}\"'\\`(", i + 2);
+      if (e == strv::npos) return true;
+      if (text[e] == '}') i = e;
+      else                lexed = true;
+    } else if (c == '"' or c == '\'' or c == '\\' or c == '`' or c == '(') {
+      lexed = true;
+    } else if (c == ' ' or c == '\t' or c == '\n') {
+      depth = 0;
+    } else if (c == '{') {
+      if (lexed) return true;
+      ++depth;
+    } else if (c == '}') {
+      if (lexed or depth-- == 0) return true;
+    }
+  }
+  return false;
+}
+
 // An array's elements as zsh's par_nl_wordlist reads them: words (a
 // process substitution, `!` and `{` too) between newlines and `;`s; the
-// first other token (`;;`, `&`, `|`, a redirection), whose `parse error
+// first other token (`;;`, `&`, `|`, a `}`, a redirection), whose `parse error
 // near` it is, or nothing; its line counts from the value's first.  (The
 // expansion reads them so again, Expander::array_elements.)  Not inlined:
 // par_simple's frame is in the recursion of nested `$(…)`.
 [[gnu::noinline]] static opt<LexToken> array_value_error(strv value, const Lexer& outer) {
-  // (Only a separator or redirection character or a `()` can make one.)
-  if (value.find_first_of(";&|<>") == strv::npos and value.find("()") == strv::npos)
+  // (Only a separator or redirection character, a `()`, a `}` or, under SH_GLOB,
+  // a `{(` can make one.)
+  if (value.find_first_of(";&|<>") == strv::npos and value.find("()") == strv::npos
+      and not stray_brace(value)
+      and not (outer.option(OPT_SHGLOB) and value.find("{(") != strv::npos))
     return s::nullopt;
+  bool brace_word = outer.option(OPT_IGNOREBRACES) or outer.option(OPT_IGNORECLOSEBRACES);
   StringInputSource in{str(value)};
   Lexer lex{in};
   lex.set_options(outer.options());
@@ -1046,7 +1081,7 @@ static bool runs_procsubst(strv value) {
   for (LexToken tok; not (tok = lex.next_token()).is_eof();) {
     if (tok.is_newline() or tok.type == TokType::TK_SEMI or tok.type == TokType::TK_WORD
         or tok.type == TokType::TK_BANG or tok.type == TokType::TK_LBRACE
-        or tok.type >= TokType::TK_IF)
+        or tok.type >= TokType::TK_IF or (brace_word and tok.type == TokType::TK_RBRACE))
       continue;
     if (tok.type == TokType::TK_REDIR and is_procsubst(tok.text)) continue;
     // (Named as zsh's lexer has the token: no fd, `&!` as `&|`, `()`.)
@@ -1271,12 +1306,15 @@ bool Parser::par_simple() {
         // An array, or a process substitution in the value, needs a job
         // (zsh's par_simple).
         if ((flags & WC_ASSIGN_ARRAY) or runs_procsubst(value)) mCmplx = true;
-        if (flags & WC_ASSIGN_ARRAY) {
-          if (auto bad = array_value_error(value, mLex)) {
+        // (Also one never closed, whose words are read all the same.)
+        bool unclosed = not (flags & WC_ASSIGN_ARRAY) and value.starts_with('(')
+                    and mLex.word_error();
+        if ((flags & WC_ASSIGN_ARRAY) or unclosed) {
+          if (auto bad = array_value_error(strv(value).substr(unclosed), mLex)) {
             // (On its own line: from the word's, past `name=(`, as zsh's
             // lexer reads the elements.)
             strv lead = strv(tok.text).substr(0, len + (append ? 2 : 1) + 1);
-            error("parse error near `" + bad->text + "'");
+            error(near_message(bad->text));
             mError.code = tok.line + bad->line - 1
                         + static_cast<int>(s::count(lead.begin(), lead.end(), '\n'));
             // (In a short body's command, counted from the `()`.)
@@ -1955,17 +1993,21 @@ bool Parser::par_funcdef() {
   LeadRedirs lead = s::exchange(mLeadRedirs, {});
   ReadCmd cs{CS_FUNCDEF};
   mLex.consume();  // function
-  // `-T`, then `--`, before the names (zsh's par_funcdef).
   WordCode traced = 0;
-  if (at(TokType::TK_WORD) and mLex.peek().text == "-T") {
-    traced = WC_FUNCDEF_TRACED;
-    mLex.consume();
-  }
-  if (at(TokType::TK_WORD) and mLex.peek().text == "--") mLex.consume();
   vec<str> names;
-  while (at_word() and not at(TokType::TK_LBRACE)) {
-    names.push_back(mLex.peek().text);
-    mLex.consume();
+  {
+    // Out of command position `{(` starts a word.
+    LexScope args{mLex, LEX_ARGPAREN};
+    // `-T`, then `--`, before the names (zsh's par_funcdef).
+    if (at(TokType::TK_WORD) and mLex.peek().text == "-T") {
+      traced = WC_FUNCDEF_TRACED;
+      mLex.consume();
+    }
+    if (at(TokType::TK_WORD) and mLex.peek().text == "--") mLex.consume();
+    while (at_word() and not at(TokType::TK_LBRACE)) {
+      names.push_back(mLex.peek().text);
+      mLex.consume();
+    }
   }
   if (names.empty()) {
     // `function { … }`, `function () { … }`: anonymous, the redirections
@@ -2062,7 +2104,9 @@ bool Parser::par_function_body_inner(bool keyword, bool anon, const LeadRedirs* 
   // After `function` a short body is a list of one sublist or none,
   // under SHORT_LOOPS (zsh's par_funcdef); after `()` it is one command,
   // so a `&&` or `|` after it is the definition's (par_simple's par_cmd).
-  if (keyword and not mLex.option(OPT_SHORTLOOPS)) return error_near(mLex.peek());
+  // (An empty one no `&` can follow.)
+  if (keyword and (not mLex.option(OPT_SHORTLOOPS) or at(TokType::TK_AMP)))
+    return error_near(mLex.peek());
   if (not keyword) {
     // A token no command starts with (`f() ! true`): body_error.
     const LexToken& t = mLex.peek();
@@ -2278,6 +2322,13 @@ static bool is_cond_binary_op(strv op) noexcept {
 // par_cond_triple for three and par_cond_multi for more.  A two-character
 // `-x` as the second word ends the primary (`[[ -n -a ]]`).
 bool Parser::par_cond_primary() {
+  if (at(TokType::TK_RBRACE) and not at_close_brace_word()) {   // (a word alone: `[[ } ]]`)
+    mLex.consume();
+    skip_newlines();
+    emit(make_wc_cmd(WC_COND, WC_COND_STR, 1));
+    emit_str("}");
+    return true;
+  }
   if (not at_cond_word() or mLex.peek().text == "<" or mLex.peek().text == ">")
     return error_near(mLex.peek());
   str w1 = mLex.peek().text;
@@ -2359,23 +2410,27 @@ bool Parser::par_cond_primary() {
   str w3;
   if (is_cond_pattern_op(w2)) {
     auto pat = mLex.read_cond_pattern();
-    // Under SH_GLOB (without KSH_GLOB) a `(` is no part of a pattern: the
-    // condition's own at its start, else the end of the word (zsh's gettok).
-    if (pat and mLex.option(OPT_SHGLOB) and not mLex.option(OPT_KSH_GLOB)) {
+    // Under SH_GLOB a `(` is no part of a pattern: the condition's own at its
+    // start, else (without KSH_GLOB) the end of the word (zsh's gettok).
+    if (pat and mLex.option(OPT_SHGLOB)) {
       if (auto at = unquoted_paren(*pat); at == 0) {
         return cond_error("parse error: condition expected: " + w1);
-      } else if (at != str::npos) {
+      } else if (at != str::npos and not mLex.option(OPT_KSH_GLOB)) {
         error("parse error near `('");
         return false;
       }
     }
-    if (not pat or *pat == "]]") {
-      if (pat) mLex.unread({TokType::TK_WORD, *pat, mLex.line()});
+    // (A `}` alone is a token.)
+    bool brace = pat and *pat == "}" and not mLex.option(OPT_IGNOREBRACES)
+             and not mLex.option(OPT_IGNORECLOSEBRACES);
+    if (not pat or *pat == "]]" or brace) {
+      if (pat) mLex.unread({brace ? TokType::TK_RBRACE : TokType::TK_WORD, *pat, mLex.line()});
       if (at(TokType::TK_EOF)) return error_near(mLex.peek());
       return two(s::move(w1), s::move(w2));
     }
     w3 = s::move(*pat);
-  } else if (at(TokType::TK_LPAREN) and w2 != "<" and w2 != ">") {
+  } else if (at(TokType::TK_LPAREN) and w2 != "<" and w2 != ">"
+             and not mLex.option(OPT_SHGLOB)) {
     // An arithmetic operand in parentheses: [[ $n -gt ((x + 4)) ]].
     mLex.consume();
     auto pat = mLex.read_cond_pattern("(");
