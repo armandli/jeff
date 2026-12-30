@@ -81,8 +81,8 @@ opt<str> find_sourced(const str& name, bool cwd_first, ExecContext& ctx) {
 int source_common(vec<str>& args, ExecContext& ctx, bool cwd_first) {
   strv cmd = args[0];
   if (args.size() < 2) return builtin_error(cmd, "not enough arguments");
-  // Under POSIX_BUILTINS a missing file is zsh's zerrnam, which makes
-  // the shell exit (unless after `command`), else just a warning.
+  // Under POSIX_BUILTINS a missing file is zsh's zerrnam, which ends the
+  // line, and the shell where `.` is special, else just a warning.
   auto path = find_sourced(args[1], cwd_first, ctx);
   // zsh's bin_dot names $0 after the file (FUNCTION_ARGZERO) before it
   // opens it, so a script's message names the file.
@@ -94,7 +94,7 @@ int source_common(vec<str>& args, ExecContext& ctx, bool cwd_first) {
   };
   if (not path) {
     named_error("no such file or directory: " + args[1]);
-    ctx.special_error = ctx.opts.get(OPT_POSIXBUILTINS);
+    if (ctx.opts.get(OPT_POSIXBUILTINS)) ctx.aborting = true;
     return 127;
   }
   vec<str> rest(args.begin() + 2, args.end());
@@ -105,7 +105,7 @@ int source_common(vec<str>& args, ExecContext& ctx, bool cwd_first) {
     if (why.size() > 1 and not s::isupper(static_cast<unsigned char>(why[1])))
       why[0] = static_cast<char>(s::tolower(static_cast<unsigned char>(why[0])));
     named_error(why + ": " + args[1]);
-    ctx.special_error = ctx.opts.get(OPT_POSIXBUILTINS);
+    if (ctx.opts.get(OPT_POSIXBUILTINS)) ctx.aborting = true;
     return 127;
   }
   return rc;
@@ -588,7 +588,7 @@ int builtin_autoload(vec<str>& args, ExecContext& ctx) {
         if (on.find(flag) != str::npos) fn->second->trace |= bit;
         if (off.find(flag) != str::npos) fn->second->trace &= static_cast<s::uint8_t>(~bit);
       }
-      return true;
+      return not o.has_plus('X');   // (nothing to load: zsh's eval_autoload)
     };
     for (s::size_t i = o.next; i < args.size() and not ctx.aborting; ++i) {
       auto pat = CompiledPattern::compile(args[i]);
@@ -627,7 +627,10 @@ int builtin_autoload(vec<str>& args, ExecContext& ctx) {
       path = name;
       name = name.substr(slash + 1);
     }
-    if (ctx.functions.contains(name)) continue;
+    if (ctx.functions.contains(name)) {
+      if (o.has_plus('X')) rc = 1;   // (nothing to load: zsh's eval_autoload)
+      continue;
+    }
     if (not path.empty()) ctx.function_files[name] = path;
     if (not mark_autoload(name, false) or not resolve(name)) rc = 1;
     if (ctx.aborting) break;

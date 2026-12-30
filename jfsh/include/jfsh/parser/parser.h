@@ -34,6 +34,9 @@ struct Parser {
   // editor may give several at once), and those they need to be complete,
   // for which reading asks (InputSource::asks_more()).
   Result<ProgRef> parse_input();
+  // After an error in it: the first word of the command is one already, so
+  // that zsh's lexer went no further.
+  bool failed_at_first() const noexcept;
   bool at_eof() { return mLex.peek().is_eof(); }
 
   // Aliases to expand while parsing; none when null.
@@ -112,6 +115,7 @@ protected:
   bool par_anon_function(bool keyword, WordCode traced = 0, BodyOutcome* outcome = nullptr);
   bool split_open_brace();
   bool eat_open_brace();
+  str  expand_array_aliases(str value);
   void split_array_span(strv text, s::size_t open);
   void split_for_cond_span(strv text);
   // Redirections parsed before a named function's definition (`>f
@@ -275,6 +279,7 @@ private:
   // zsh's cmplx: what was parsed since the enclosing sublist began has a
   // command word, a redirection, a subshell, select, `|`, `!` or `&`.
   bool             mCmplx = false;
+  bool             mArray = false;   // an array was read, a word that is several
   // Inside a `time`'s pipeline another `time` is a word (zsh's
   // inpartime): `time time` runs the time command.
   bool             mInTime = false;
@@ -296,7 +301,7 @@ private:
 // `)` that ends them, as the lexer found it (they are parsed: a case
 // pattern's `)` or a comment's doesn't end them); npos when they don't
 // parse.
-s::size_t cmdsubst_close(strv text);
+s::size_t cmdsubst_close(strv text, bool uncommented);
 
 // A here-document's delimiter as the end line is matched: `raw` (the word
 // after `<<`) without its quotes; `quoted` says whether it had any, which

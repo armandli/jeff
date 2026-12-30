@@ -72,6 +72,7 @@ constexpr s::size_t   FDHEAD_WORDS   = 6;   // start len npats strs hlen flags
 constexpr s::size_t   BODY_HEAD_WORDS = 5;
 constexpr WordCode    BODY_REDIR_BODY = 1;
 constexpr WordCode    BODY_SH_GLOB    = 2;
+constexpr WordCode    BODY_UNCOMMENTED = 4;
 // Compound commands nested deeper than this in a file's program are
 // refused (a damaged file mustn't run the verifier out of stack); jfsh
 // itself runs out of stack from a source nested some 4000 deep.  zcompile
@@ -300,7 +301,8 @@ opt<ZwcHeader> load_zwc_header(const str& path, strv nam) {
 //   the strings' bytes, padded with NULs to a word
 //
 // flags: BODY_REDIR_BODY (the body is `{ … } redirs`), BODY_SH_GLOB (parsed
-// under SH_GLOB: CompiledProgram::sh_glob).  The checksum is
+// under SH_GLOB: CompiledProgram::sh_glob), BODY_UNCOMMENTED (parsed without
+// comments: CompiledProgram::uncommented).  The checksum is
 // FNV-1a over the whole with its own word 0.  The description's `strs`
 // is the offset of the strings' bytes.
 // ---------------------------------------------------------------------------
@@ -544,7 +546,8 @@ vec<char> serialize_program(const CompiledProgram& prog) {
   put_word(out, nwords);
   put_word(out, static_cast<WordCode>(prog.strs.size()));
   put_word(out, prog.line_base);
-  put_word(out, (prog.redir_body ? BODY_REDIR_BODY : 0) | (prog.sh_glob ? BODY_SH_GLOB : 0));
+  put_word(out, (prog.redir_body ? BODY_REDIR_BODY : 0) | (prog.sh_glob ? BODY_SH_GLOB : 0)
+                    | (prog.uncommented ? BODY_UNCOMMENTED : 0));
   put_word(out, 0);
   for (WordCode w : prog.prog) put_word(out, w);
   for (s::size_t i = 0; i < prog.prog.size(); ++i)
@@ -565,7 +568,8 @@ ProgRef deserialize_program(const char* data, s::size_t len) {
   WordCode flags  = get_word(data + 3 * W);
   WordCode sum    = get_word(data + 4 * W);
   if (body_checksum(data, len) != sum) return nullptr;
-  if (nwords == 0 or (flags & ~(BODY_REDIR_BODY | BODY_SH_GLOB)) != 0) return nullptr;
+  if (nwords == 0 or (flags & ~(BODY_REDIR_BODY | BODY_SH_GLOB | BODY_UNCOMMENTED)) != 0)
+    return nullptr;
   s::uint64_t fixed = (BODY_HEAD_WORDS + 2 * s::uint64_t{nwords} + nstrs) * W;
   if (fixed > len) return nullptr;
   const char* p = data + BODY_HEAD_WORDS * W;
@@ -573,6 +577,7 @@ ProgRef deserialize_program(const char* data, s::size_t len) {
   prog->line_base  = get_word(data + 2 * W);
   prog->redir_body = (flags & BODY_REDIR_BODY) != 0;
   prog->sh_glob    = (flags & BODY_SH_GLOB) != 0;
+  prog->uncommented = (flags & BODY_UNCOMMENTED) != 0;
   prog->prog.resize(nwords);
   s::memcpy(prog->prog.data(), p, nwords * W);
   p += nwords * W;

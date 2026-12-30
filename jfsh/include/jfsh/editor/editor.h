@@ -175,6 +175,9 @@ struct Editor {
   // The line is read without ZLE (no terminal, or `+Z`): nothing is
   // drawn, and a trap sees no editor parameters.
   bool plain_read() const noexcept { return mPlainRead; }
+  // During such a read, of a continuation line: it ends as interrupted.
+  // False at the first line, which isn't.
+  bool drop_command() noexcept { return mDropped = mContinuation; }
   // Whether the shell's lines (not vared's) go through ZLE: the REPL says
   // so from the ZLE option before each read (zsh's inputline).
   void set_use_zle(bool on) noexcept { mUseZle = on; }
@@ -884,6 +887,7 @@ private:
   bool                     mTrashed       = false;  // trash() left the line
   bool                     mSpDone        = false;  // prompt_sp ran for the next line
   bool                     mPlainRead     = false;  // see plain_read()
+  bool                     mDropped       = false;  // see drop_command()
   bool                     mUseZle        = true;   // see set_use_zle()
   WakeFn                   mWake;
   func<int()>              mWakeFd;   // set_wake's descriptor

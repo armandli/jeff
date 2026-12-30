@@ -301,6 +301,7 @@ opt<str> Editor::run(str initial) {
   mInterrupted  = false;
   mEofIgnored   = false;
   mPlainEof     = false;
+  mDropped      = false;
   mSentBreak    = false;
   mEof          = false;
   mDone         = false;
@@ -392,6 +393,10 @@ opt<str> Editor::run(str initial) {
       line += c;
     }
     mPlainRead = false;
+    if (mDropped) {
+      mInterrupted = true;
+      return str{};
+    }
     if (not any) {
       // IGNORE_EOF: the read ends all the same; the shell counts the EOFs
       // and says why it stays (zsh's loop, for any interactive input).
@@ -459,8 +464,9 @@ opt<str> Editor::run(str initial) {
       mDone = true;
       break;
     }
-    // Ctrl-D (VEOF) on an empty line is EOF, whatever it is bound to.
-    if (seq == "\x04" and mBuf.text.empty() and not mVared) {
+    // Ctrl-D (VEOF) on an empty line is EOF, whatever it is bound to; not on a
+    // continuation line, where it runs its widget (zsh's zlecore, isfirstln).
+    if (seq == "\x04" and mBuf.text.empty() and not mVared and not mContinuation) {
       mKeys = seq;
       // IGNORE_EOF: the read ends all the same, with a message; the shell
       // counts the ignored EOFs (zsh's zleread and use_exit_printed).

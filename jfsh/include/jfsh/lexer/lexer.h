@@ -68,6 +68,22 @@ private:
 // its lexer's tokens.  In `text`, what comes after a `$(`, the index of its
 // `)` when it is one of them, else npos.
 s::size_t aliased_close(strv text) noexcept;
+// The words being expanded were read where a `#` starts no comment, in their
+// `$(…)`s neither: the running program's CompiledProgram::uncommented.
+inline bool WordsUncommented = false;
+// While it lasts, what is expanded is a value's text (`${(e)v}`, a prompt's, a
+// here-document's), read with comments; what Lexer::note_value adds for
+// aliased_close goes with it.
+struct ValueText {
+  ValueText() noexcept;
+  ~ValueText();
+  ValueText(const ValueText&) = delete;
+  ValueText& operator=(const ValueText&) = delete;
+
+private:
+  s::size_t mNoted;
+  bool      mUncommented;
+};
 // Counts the aliases the parser expands.
 inline s::uint64_t AliasesExpanded = 0;
 
@@ -372,6 +388,15 @@ struct Lexer {
 
   void set_alias_expansion(bool on) noexcept { mAliasExpand = on; }
   bool alias_expansion() const noexcept { return mAliasExpand; }
+  // Reads a value that is to be expanded (`${(e)v}`, a prompt's text), only so
+  // that aliased_close() knows where the `$(…)`s in it end while the ValueText
+  // there is lasts.
+  void note_value(strv text);
+  bool reads_value() const noexcept { return mValue; }
+  // Whether a `#` starts no comment in a `$(…)` or an array either (of the words
+  // outside them LEX_SKIPCOMMENTS says so).
+  void set_no_comments(bool on) noexcept { mNoComments = on; }
+  bool no_comments() const noexcept { return mNoComments; }
   // The aliases the parser expands, for the commands of a `$(…)`.
   void set_aliases(const AliasTable* aliases) noexcept { mAliases = aliases; }
   const AliasTable* aliases() const noexcept { return mAliases; }
@@ -470,6 +495,8 @@ struct Lexer {
   // The text of the last token consumed ("\n" for a newline), which zsh
   // names in a parse error at the end of the input; empty before any.
   const str& last_text() const noexcept { return mLastText; }
+  // How many tokens were read, but for those of aliases' texts.
+  int token_count() const noexcept { return mTokCount; }
 
 protected:
   LexToken read_token();
@@ -514,13 +541,16 @@ private:
   vec<HeredocSpec>     mHeredocQueue;
   vec<str>             mHeredocBodies;
   int                  mFuncLine = -1;
+  int                  mTokCount = 0;
   LexFlags             mFlags    = LEX_NORMAL;
   TokType              mConsumed      = TokType::TK_NULL;
   bool                 mTokAfterBlank = false;
   bool                 mHadHeredoc    = false;
   bool                 mHeredocBad    = false;   // (its error is mWordError)
-  bool                 mTokInAlias    = false;   // (spans) it began in alias text
+  bool                 mTokInAlias    = false;   // it began in alias text
   bool                 mAliasExpand   = true;
+  bool                 mNoComments    = false;
+  bool                 mValue         = false;   // see note_value
   bool                 mIncomplete    = false;
   char                 mUnclosed      = 0;       // a word's open quote, `(` or array (`=`)
   bool                 mByLine        = false;

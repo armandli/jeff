@@ -495,6 +495,9 @@ int main(int argc, char* argv[]) {
         if (not ctx.hard_error) s::fputc('\n', stderr);
         ed.forget_display();
         printed = true;
+        // (Without the line editor a command being read is dropped, once the
+        // line under way is in: zsh's inputline, its errflag.)
+        if (plain and ctx.aborting and ed.drop_command()) ctx.zle->trap_break = ctx.last_exit;
         ctx.aborting = ctx.abort_line = ctx.interrupt = ctx.intr_echoed = ctx.lookup_error = false;
         ctx.hard_error = ctx.hard_only = false;
         ctx.end_trap_abort();
@@ -646,8 +649,19 @@ int main(int argc, char* argv[]) {
       }
 
       str line = s::move(*line_opt);
-      // $LINENO counts the lines read, as zsh's lexer does.
-      int first_line = line_no++;
+      // VERBOSE: each line as it is read, before history expansion.
+      auto echo = [&](const str& text) {
+        if (not opts.get(jfsh::OPT_VERBOSE)) return;
+        s::fprintf(stderr, "%s\n", text.c_str());
+        s::fflush(stderr);
+      };
+      echo(line);
+      // $LINENO counts the lines read, as zsh's lexer does; the editor may give
+      // several at once.
+      auto count_lines = [&](const str& text) {
+        line_no += 1 + static_cast<int>(s::count(text.begin(), text.end(), '\n'));
+      };
+      int first_line = line_no;
       // zshaddhistory sees each line read (an empty one too) before it
       // goes into the history; a history it pushes with `fc -p` goes once
       // the line is in, unsaved (zsh's hend and pophiststack).
@@ -664,6 +678,7 @@ int main(int argc, char* argv[]) {
         return true;
       };
       if (line.empty()) {
+        ++line_no;
         (void)jfsh::add_history_hook(executor, "\n");
         if (not hook_dropped()) end_hist_hook();
         continue;
@@ -699,8 +714,8 @@ int main(int argc, char* argv[]) {
         expanded.print_only = expanded.print_only or r->print_only;
         return r->text;
       };
-      str raw = line;
       line = expand(line, {});
+      count_lines(line);
       // The line is parsed as it is read: where the parser needs another one
       // it asks for it at PS2, whose %_ shows what the lexer and parser are
       // inside (zsh's cmdstack), until there are no more.
@@ -723,10 +738,10 @@ int main(int argc, char* argv[]) {
           line.clear();
           return false;
         }
-        ++line_no;
-        (raw += '\n') += *more;
+        echo(*more);
         line += '\n';
         str next = expand(*more, line);
+        count_lines(next);
         if (hist_failed) return false;
         editor.add_prebuffer(next);
         line += next;
@@ -734,19 +749,15 @@ int main(int argc, char* argv[]) {
         return true;
       });
       jfsh::Result<jfsh::ProgRef> prog;
+      bool first_bad = false;
       if (not hist_failed) {
         auto* outer = s::exchange(jfsh::ReadCmdStack, &reading);
-        prog = executor.parse_input(input);
+        prog = executor.parse_input(input, first_bad);
         jfsh::ReadCmdStack = outer;
       }
       if (ctx.exiting and line.empty()) break;
       if (hist_failed) continue;
       if (line.empty()) continue;
-      // VERBOSE: the line as it was read, before history expansion.
-      if (opts.get(jfsh::OPT_VERBOSE)) {
-        s::fprintf(stderr, "%s\n", raw.c_str());
-        s::fflush(stderr);
-      }
 
       // An expanded line is shown before it runs; with HIST_VERIFY it
       // comes back to be edited instead, and :p only shows it (and keeps
@@ -771,9 +782,14 @@ int main(int argc, char* argv[]) {
       // SHARE_HISTORY) only with $SAVEHIST, as zsh's savehistfile.
       int hook = jfsh::add_history_hook(executor, line + "\n");
       if (hook_dropped()) continue;
+      // System 1 routing
+      auto decision = router.classify(line, prog.has_value());
       hist_opts = jfsh::history_options(ctx);
       str stored = history_text(line);
-      ctx.hist_line = history.add(stored, 0, hook);
+      // (A line whose first word is a parse error isn't kept: zsh's hend wants
+      // two words.)
+      bool kept = not first_bad or decision.is_agent();
+      ctx.hist_line = kept ? history.add(stored, 0, hook) : 0;
       // (zsh's hend sees the program.)
       if (prog and hist_opts.no_functions and ctx.hist_line and defines_function(**prog))
         history.make_transient(ctx.hist_line);
@@ -783,9 +799,6 @@ int main(int argc, char* argv[]) {
         (void)history.save(hist_opts.histfile, jfsh::HistSave::Incremental);
       end_hist_hook();
       s::time_t started = s::time(nullptr);
-
-      // System 1 routing
-      auto decision = router.classify(line, prog.has_value());
 
       if (decision.is_agent()) {
         auto result = agent->handle(line,

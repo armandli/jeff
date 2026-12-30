@@ -376,6 +376,9 @@ struct CompiledProgram {
   // write in a `${…}` is text, whatever the option is when they are
   // expanded (zsh's lexer makes no token of it).
   bool             sh_glob = false;
+  // Its text was parsed where a `#` starts no comment (a prompt without
+  // INTERACTIVE_COMMENTS): the `$(…)`s in its words are read again so.
+  bool             uncommented = false;
   // Loaded from its file for the call about to run it: that call runs it
   // in zsh's "loadautofunc" context ($ZSH_EVAL_CONTEXT).
   bool             fresh_autoload = false;

@@ -559,7 +559,7 @@ static s::size_t count_close(strv w, s::size_t open, bool dq) {
     if (known and (known->data != w.data() or known->size != w.size())) known = nullptr;
     if (known and known->hides < 0) known->hides = may_hide_close(w);
     if (i >= w.size() or ((not known or known->hides) and may_hide_close(inner))) {
-      if (s::size_t e = cmdsubst_close(w.substr(open + 1)); e != strv::npos)
+      if (s::size_t e = cmdsubst_close(w.substr(open + 1), WordsUncommented); e != strv::npos)
         return open + 1 + e;
     }
   }
@@ -2803,7 +2803,8 @@ struct Scan {
     i = j + 1;
     // Its text is parsed here, as zsh's getoutput does: an error in it
     // ends the expansion (`` `echo "a` ``).
-    auto prog = ex.exec().parse_string(src, static_cast<int>(ctx().lineno));
+    auto prog = ex.exec().parse_string(src, static_cast<int>(ctx().lineno),
+                                       WordsUncommented);
     if (not prog) {
       ex.exec().report_parse_error(prog.error());
       return s::unexpected(subst_error("parse error in command substitution"));
@@ -2885,7 +2886,8 @@ struct Scan {
   // expansion (`echo $(if)`), though the lexer read it whole.
   Result<void> command_output(strv src, bool dq, ProgRef prog = nullptr) {
     if (not prog) {
-      auto parsed = ex.exec().parse_string(src, static_cast<int>(ctx().lineno));
+      auto parsed = ex.exec().parse_string(src, static_cast<int>(ctx().lineno),
+                                           WordsUncommented);
       if (not parsed) {
         ex.exec().report_parse_error(parsed.error());
         return s::unexpected(subst_error("parse error in command substitution"));
@@ -2950,7 +2952,8 @@ struct Scan {
       return opt<str>{};
     ProgRef prog = given;
     if (not prog) {
-      auto parsed = ex.exec().parse_string(src, static_cast<int>(ctx().lineno));
+      auto parsed = ex.exec().parse_string(src, static_cast<int>(ctx().lineno),
+                                           WordsUncommented);
       if (not parsed) return opt<str>{};   // the subshell reports it
       prog = *parsed;
     }
@@ -3020,7 +3023,7 @@ struct Scan {
       ctx().cmdstack.push_back(static_cast<char>(CS_CMDSUBST));
       int line = static_cast<int>(ctx().lineno);
       ex.exec().exit_child(prog ? ex.exec().exec_parsed(*prog, true)
-                                : ex.exec().exec_string(src, false, line, false, true));
+                                : ex.exec().exec_string(src, false, line, WordsUncommented, true));
     }
     ::close(pfd[1]);
     str out;
@@ -8793,8 +8796,8 @@ struct Scan {
               else               e = *len >= n - b ? n : b + *len;
               if (e < b) {
                 if (len and *len < 0)
-                  return s::unexpected(subst_error("substring expression: "
-                      + s::to_string(e - zero) + " < " + s::to_string(b - zero)));
+                  return s::unexpected(subst_error("substring expression: " + s::to_string(e - zero)
+                      + " < " + s::to_string((*off < 0 ? b : *off) - zero)));
                 e = b;
               }
               return {};
@@ -9810,7 +9813,13 @@ struct Scan {
     // tokens, unquoted (not an operand under GLOB_SUBST alone), they are
     // made of what its (e) left, a backslash before another a token too: no
     // backslash goes (keep_escapes).  Elsewhere the (e) takes one of each two.
-    if (fl.reeval) v.hide_nuls();
+    opt<ValueText> value;
+    if (fl.reeval) {
+      value.emplace();
+      v.hide_nuls();
+      if (not v.array) ex.exec().note_aliases_in(v.scalar);
+      else for (const auto& w : v.arr) ex.exec().note_aliases_in(w);
+    }
     if (fl.reeval and glob != 0 and not dq) each(v, keep_escapes);
     // zsh drops empty split words by what they were before (e).
     if (fl.reeval and v.array)
@@ -9890,6 +9899,7 @@ struct Scan {
       });
       if (err) return s::unexpected(*err);
     }
+    value.reset();
 
     v.hide_nuls();
     // (e), (V), (Q) and (%) rewrite an empty element's word: zsh then
@@ -10383,7 +10393,8 @@ struct Scan {
             ++j;
           } else if (c == '$' and j + 2 < text.size() and text[j + 1] == '('
                      and text[j + 2] != '(') {
-            if (s::size_t e = cmdsubst_close(text.substr(j + 2)); e != strv::npos) j += 2 + e;
+            s::size_t e = cmdsubst_close(text.substr(j + 2), WordsUncommented);
+            if (e != strv::npos) j += 2 + e;
             else ++depth;
           } else if (c == '(') {
             ++depth;
@@ -12390,7 +12401,9 @@ Result<vec<str>> Expander::array_elements(strv src, vec<KeyedWord>* keyed) {
   StringInputSource in{str(src)};
   Lexer lex{in};
   // Elements are arguments: `(` starts a glob group word, a=( (a|b)1 ).
-  lex.push_state(static_cast<LexFlags>(LEX_SKIPCOMMENTS | LEX_ARGPAREN | LEX_STORED));
+  // (Comments went as the array was read; a `#` left is a word's.)
+  lex.push_state(static_cast<LexFlags>(LEX_ARGPAREN | LEX_STORED));
+  lex.set_no_comments(WordsUncommented);
   // (Of the options only this one is the parser's still to know: `a}` one word.)
   opt<OptionState> braces;
   if (mCtx.opts.get(OPT_IGNOREBRACES)) {
@@ -12488,6 +12501,7 @@ static bool open_backquote(strv t) {
 
 Result<str> Expander::heredoc(strv body) {
   if (open_backquote(body)) return s::unexpected(subst_error("parse error"));
+  ValueText text;
   Scan scan{*this, Mode::Heredoc};
   scan.singsub = true;
   if (auto r = scan.scan(body); not r) return s::unexpected(r.error());

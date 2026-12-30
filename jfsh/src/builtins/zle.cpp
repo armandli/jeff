@@ -65,6 +65,7 @@
 #include <jfsh/exec/spell.h>
 #include <jfsh/exec/subst.h>
 #include <jfsh/history/history.h>
+#include <jfsh/lexer/lexer.h>
 #include <jfsh/prompt/prompt.h>
 
 namespace jfsh {
@@ -366,6 +367,7 @@ void install_zle_hooks(Executor& ex) {
     bool hard_only = s::exchange(ctx.hard_only, false);
     Expander expander{ex, ctx};
     bool sh_glob = s::exchange(ctx.prog_sh_glob, ctx.opts.get(OPT_SHGLOB));   // (lexed now)
+    ValueText text;
     auto r = expander.words(vec<str>{word});
     ctx.prog_sh_glob = sh_glob;
     ctx.opts.assign(OPT_NULLGLOB, nullglob);
