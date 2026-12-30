@@ -410,8 +410,14 @@ int builtin_set(vec<str>& args, ExecContext& ctx) {
     }
     // zsh's setaparam fails as an assignment does: no builtin's name, and
     // the command line ends, but bin_set still returns 0.
-    if (auto r = ctx.params.set_array(*array_name, s::move(rest)); not r)
-      ctx.assign_failed(r.error());
+    // (`set -A 2 …`: positional parameters.)
+    bool digits = not array_name->empty()
+              and array_name->find_first_not_of("0123456789") == str::npos;
+    Assignment a;
+    if (digits) a.elements = s::move(rest);
+    auto r = digits ? set_array_value(ctx, *array_name, a)
+                    : ctx.params.set_array(*array_name, s::move(rest));
+    if (not r) ctx.assign_failed(r.error());
     return 0;
   }
   ctx.positional = s::move(rest);

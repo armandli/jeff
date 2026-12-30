@@ -572,6 +572,40 @@ int builtin_autoload(vec<str>& args, ExecContext& ctx) {
     return true;
   };
   int rc = 0;
+  // -m: the functions there are that match, changed as the flags say, or
+  // printed when there are none (zsh's bin_functions).
+  if (o.has('m') or o.has_plus('m')) {
+    vec<str> all;
+    for (const auto& [n, _] : ctx.functions) all.push_back(n);
+    for (const auto& [n, _] : ctx.autoloads)
+      if (not ctx.functions.contains(n)) all.push_back(n);
+    s::erase_if(all, [&](const str& n) { return ctx.disabled_functions.contains(n); });
+    s::sort(all.begin(), all.end());
+    auto change = [&](const str& n) {
+      auto fn = ctx.functions.find(n);
+      if (fn == ctx.functions.end()) return mark_autoload(n, false) and resolve(n);
+      for (auto [flag, bit] : {s::pair{'t', FN_TRACED}, {'T', FN_TRACED_LOCAL}}) {
+        if (on.find(flag) != str::npos) fn->second->trace |= bit;
+        if (off.find(flag) != str::npos) fn->second->trace &= static_cast<s::uint8_t>(~bit);
+      }
+      return true;
+    };
+    for (s::size_t i = o.next; i < args.size() and not ctx.aborting; ++i) {
+      auto pat = CompiledPattern::compile(args[i]);
+      if (bad_match_pattern(args[0], pat, args[i])) rc = 1;
+      for (const auto& n : all) {
+        if (pat.bad() or not pat.matches(n)) continue;
+        auto fn = ctx.functions.find(n);
+        if (not on.empty() or not off.empty() or o.has_plus('X')) {
+          if (not change(n)) rc = 1;
+        } else {
+          s::printf("%s\n", (fn == ctx.functions.end() ? autoload_stub(ctx, n)
+                                                       : function_text(n, *fn->second)).c_str());
+        }
+      }
+    }
+    return rc;
+  }
   for (s::size_t i = o.next; i < args.size(); ++i) {
     str name = args[i];
     if (o.has('w') or o.has_plus('w')) {
@@ -617,11 +651,12 @@ int builtin_functions(vec<str>& args, ExecContext& ctx) {
                         and (a2[i][0] == '-' or a2[i][0] == '+') and a2[i] != "--"; ++i)
     if (a2[i].find('M') != str::npos) return functions_math(a2, ctx);
   if (not parse_options(a2, "cmukzUtTW", "x", o, true)) return 1;
+  bool matching = o.has('m') or o.has_plus('m');
   // -c old new: a copy of function `old` (loaded first if it is marked
   // for autoloading) named `new` (zsh 5.9's bin_functions); +c too (its
   // OPT_ISSET).
   if (o.has('c') or o.has_plus('c')) {
-    if (o.has('m') or o.arg('x')) return builtin_error(a2[0], "invalid option(s)");
+    if (matching or o.arg('x')) return builtin_error(a2[0], "invalid option(s)");
     if (a2.size() - o.next != 2) return builtin_error(a2[0], "-c: requires two arguments");
     const str& from = a2[o.next];
     if (not ctx.functions.contains(from)) {
@@ -679,8 +714,8 @@ int builtin_functions(vec<str>& args, ExecContext& ctx) {
   // flags given.
   if (o.has('u') or o.has('U')) {
     vec<str> al{"autoload"};
-    for (char c : strv("Ukz"))
-      if (o.has(c)) al.push_back(str("-") + c);
+    for (char c : strv("Ukzm"))
+      if (c == 'm' ? matching : o.has(c)) al.push_back(str("-") + c);
     al.insert(al.end(), a2.begin() + static_cast<s::ptrdiff_t>(o.next), a2.end());
     return builtin_autoload(al, ctx);
   }
@@ -734,14 +769,11 @@ int builtin_functions(vec<str>& args, ExecContext& ctx) {
       int rc = 0;
       for (const auto& r : requested) {
         bool any = false;
-        if (o.has('m')) {
+        if (matching) {
           auto pat = CompiledPattern::compile(r);
-          bad_match_pattern(args[0], pat, r);
+          any = not bad_match_pattern(args[0], pat, r);   // (none is no error)
           for (const auto& n : all)
-            if (pat.matches(n)) {
-              set_trace(n);
-              any = true;
-            }
+            if (pat.matches(n)) set_trace(n);
         } else if (s::binary_search(all.begin(), all.end(), r)) {
           set_trace(r);
           any = true;
@@ -767,13 +799,11 @@ int builtin_functions(vec<str>& args, ExecContext& ctx) {
   }
   int rc = 0;
   for (const auto& r : requested) {
-    if (o.has('m')) {
+    if (matching) {
       auto pat = CompiledPattern::compile(r);
-      bad_match_pattern(args[0], pat, r);
-      bool any = false;
+      if (bad_match_pattern(args[0], pat, r)) rc = 1;
       for (const auto& n : all)
-        if (pat.matches(n)) { print(n); any = true; }
-      if (not any) rc = 1;
+        if (pat.matches(n)) print(n);
       continue;
     }
     if (s::binary_search(all.begin(), all.end(), r)) print(r);

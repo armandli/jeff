@@ -574,7 +574,7 @@ bool Arith::resolve(Entry& e, bool write) {
     fail(write ? "not an identifier: " + str(e.lval) : str("invalid subscript"));
     return false;
   }
-  if (failed() and not write) forget();
+  if (failed()) forget();
   sub = e.lval.substr(name.size() + 1, end - name.size() - 1);
   if (not special and sub.find('(') != strv::npos) {
     s::size_t comma = subscript_comma_at(sub);
@@ -1743,10 +1743,12 @@ MathNum Arith::mathevall(int pc) {
   if (failed() or sp < 0) return MathNum::of(s::int64_t{0});
   Entry& e = stack.v[0];
   if (e.unset) {
+    // (Read after zsh looks at the error: one in its subscript leaves the
+    // value of the search, which `let` and `[[ ]]` go on with.)
     e.val = getmathparam(e);
     e.unset = false;
   }
-  return failed() ? MathNum{} : e.val;
+  return e.val;
 }
 
 MathNum Arith::matheval() {

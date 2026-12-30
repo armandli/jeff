@@ -604,6 +604,7 @@ struct Assignment {
   // an arithmetic error told before it.
   bool     subscript_special = false;
   bool     subscript_hi_special = false;
+  bool     subscript_key_special = false;   // ... all of it, an association's key
   // `unset "name[sub]"`: a subscript that is an error assigns nothing.
   bool     unset = false;
   bool     append = false;   // `name+=value`
@@ -994,6 +995,10 @@ protected:
   int exec_sublist(ExecState& es, ExecFlags);
   int exec_left_chain(ExecState& es, WordCode& type, int rc, ExecFlags, bool negated);
   int exec_pline  (ExecState& es, ExecFlags);
+  // One timed, or under $REPORTTIME.
+  int  exec_reported_pline(ExecState& es, ExecFlags, bool timed);
+  void hold_slot();
+  void release_slot() noexcept;
   // exec_pline's work, without `time` and $REPORTTIME.
   int exec_pline_stages(ExecState& es, ExecFlags);
   // `coproc pipeline`: the pipeline in the background on new coprocess
@@ -1054,7 +1059,7 @@ protected:
     return not mCtx.signals.traps().any_trapped() and not mInExitFunction
        and mCtx.flock_fds.empty();
   }
-  int exec_funcdef (ExecState& es, WordCode head);
+  int exec_funcdef (ExecState& es, WordCode head, bool simple);
   int exec_cond    (ExecState& es, WordCode head);
   int exec_cond_node(ExecState& es, WordCode head);
   int exec_cond_leaf(ExecState& es, WordCode head);

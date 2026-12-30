@@ -401,6 +401,7 @@ struct Lexer {
   // the line the body starts on (par_funcdef sets lineno to 0); -1 outside.
   int  func_line() const noexcept { return mFuncLine; }
   void set_func_line(int line) noexcept { mFuncLine = line; }
+  opt<s::size_t> plain_command(strv t, s::size_t i) const;
   // The text of the last token consumed ("\n" for a newline), which zsh
   // names in a parse error at the end of the input; empty before any.
   const str& last_text() const noexcept { return mLastText; }
@@ -415,6 +416,7 @@ protected:
   LexToken read_heredoc_delimiter();
   LexToken newline_token();
   void     read_heredoc_bodies();
+  bool     heredoc_unclosed(strv body);
   bool     is_keyword(strv s) const noexcept;
   // An assignment can be read where the lexer is: not as an argument, in a
   // condition or as a pattern.
@@ -449,6 +451,7 @@ private:
   TokType              mConsumed      = TokType::TK_NULL;
   bool                 mTokAfterBlank = false;
   bool                 mHadHeredoc    = false;
+  bool                 mHeredocBad    = false;   // (its error is mWordError)
   bool                 mTokInAlias    = false;   // (spans) it began in alias text
   bool                 mAliasExpand   = true;
   bool                 mIncomplete    = false;

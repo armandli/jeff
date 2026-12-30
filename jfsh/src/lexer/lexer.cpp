@@ -39,9 +39,11 @@
 #include <utility>
 #include <vector>
 
+#include <jfsh/core/alias_table.h>
 #include <jfsh/core/aliases.h>
 #include <jfsh/core/stack.h>
 #include <jfsh/core/utf8.h>
+#include <jfsh/lexer/input.h>
 
 namespace jfsh {
 
@@ -705,6 +707,8 @@ static bool slurp_dquote(LexInput& src, str& text) {
         ReadCmd sub{subst_state(n)};
         if (not slurp_nested(src, text, static_cast<char>(n), close_of(n), false, n == '{'))
           return false;
+      } else if (n == '$') {   // (`$$(` opens nothing)
+        text += '$';
       } else {
         src.unget(n);
       }
@@ -794,6 +798,8 @@ static bool slurp_nested_at(LexInput& src, str& text, char open,
         text += '{';
         ++depth;
         braces.push(CS_BRACEPAR);
+      } else if (n == '$' and dq) {   // (`$$(` opens nothing)
+        text += '$';
       } else if (n == '\'' and not dq) {
         // $'…', where `\'` doesn't end it.
         text += '\'';
@@ -978,7 +984,10 @@ static bool is_assignment_prefix(strv w, bool wide) noexcept {
   // `name[sub]=`: one element or a slice.
   if (not w.empty() and w.back() == ']')
     if (auto lb = w.find('['); lb != strv::npos and lb > 0) w = w.substr(0, lb);
-  if (w.empty() or s::isdigit(static_cast<unsigned char>(w[0]))) return false;
+  if (w.empty()) return false;
+  // (`2=(…)`: positional parameters.)
+  if (s::isdigit(static_cast<unsigned char>(w[0])))
+    return w.find_first_not_of("0123456789") == strv::npos;
   return ident_end(w, 0, wide) == w.size();
 }
 
@@ -1156,6 +1165,7 @@ protected:
       ++i;
       return single(true);
     }
+    if (in_dquote and next('$')) ++i;   // (`$$(` opens nothing)
     if (not in_dquote and next('"')) {
       ++i;
       return dquote();
@@ -1443,14 +1453,140 @@ void Lexer::read_heredoc_bodies() {
       line.clear();
       line_start = true;
     }
+    if (spec.expand and not mHeredocBad and not (mFlags & LEX_ACTIVE))
+      mHeredocBad = heredoc_unclosed(body);
     mHeredocBodies.push_back(s::move(body));
   }
   mHeredocQueue.clear();
 }
 
+// The place after the `)` of a `$(` whose text starts at t[i], where it is a
+// command of plain words, none a reserved word or an alias, which always parses.
+opt<s::size_t> Lexer::plain_command(strv t, s::size_t i) const {
+  if (mAliases and not mAliases->suffix.empty()) return s::nullopt;
+  auto name_char = [](char c) { return c == '_' or s::isalnum(static_cast<unsigned char>(c)); };
+  s::size_t word = i;
+  for (s::size_t k = i; k < t.size(); ++k) {
+    char c = t[k];
+    if (c == ' ' or c == ')') {
+      if (k > word) {
+        strv w = t.substr(word, k - word);
+        if (is_keyword(w) or (mAliases and mAliases->regular.contains(str(w)))) return s::nullopt;
+      }
+      word = k + 1;
+      if (c == ')') return word;
+    } else if (not (c == '$' and k + 1 < t.size() and name_char(t[k + 1]))
+               and not name_char(c) and strv("-./,:%+@").find(c) == strv::npos) {
+      return s::nullopt;
+    }
+  }
+  return s::nullopt;
+}
+
+namespace {
+
+// Reads a here-document's text as zsh's parsestr does, by dquote_parse, to
+// find a `$(`, `$((`, `$[` or backquote never closed.
+struct HeredocText {
+  // The text to its end, or in quotes in a `${…}` to the `"` that ends them.
+  bool closed(bool quoted) {
+    int  braces = 0;
+    bool tick   = false;
+    while (i < t.size()) {
+      switch (t[i++]) {
+        case '\\':
+          // (Any other character is read as it would be without it.)
+          if (i < t.size() and (strv("$\\`\n").find(t[i]) != strv::npos
+                                or (t[i] == '}' and braces > 0 and not tick)
+                                or (t[i] == '"' and quoted)))
+            ++i;
+
+        break; case '`':
+          tick = not tick;
+
+        break; case '}':
+          if (braces > 0 and not tick) --braces;
+
+        break; case '"':
+          if (tick) break;
+          if (braces == 0) {
+            if (quoted) return true;
+          } else if (stack_low() or not closed(true)) {
+            return false;
+          }
+
+        break; case '$':
+          if (tick or i == t.size()) break;
+          if (t[i] == '{') ++braces;
+          // (`$$` is the process's number, whatever comes after it.)
+          if (t[i] == '{' or t[i] == '$') ++i;
+          else if ((t[i] == '(' or t[i] == '[') and not substitution(t[i++])) return false;
+
+        break; default:
+          break;   // any other character is text
+      }
+    }
+    return not quoted and not tick;
+  }
+
+  // One after its `$(` or `$[`, read as in a word.
+  bool substitution(char open) {
+    if (open == '(')
+      if (auto end = lex.plain_command(t, i)) {
+        i = *end;
+        return true;
+      }
+    if (not raw) raw.emplace(str(t));
+    raw->seek(i);
+    LexInput src{*raw};
+    str text;
+    bool ok = open == '(' ? read_dollar_paren(src, text, true) : read_math(src, text, ']') == 0;
+    i = src.pos();
+    return ok and not lex.word_error();
+  }
+
+  Lexer&                 lex;
+  strv                   t;
+  s::size_t              i = 0;
+  opt<StringInputSource> raw;
+};
+
+}  // namespace
+
+// Whether a `$(…)`, `$((…))`, `$[…]` or backquote in a here-document's text
+// isn't closed, or has commands that don't parse: zsh reads the text as in
+// double quotes (gethere's parsestr), and the line is a parse error.  So is a
+// `"` never closed in a `${…}`.  (The `${…}` it leaves to the expansion.)
+bool Lexer::heredoc_unclosed(strv body) {
+  if (body.find('`') == strv::npos and body.find("$(") == strv::npos
+      and body.find("$[") == strv::npos
+      and (body.find("${") == strv::npos or body.find('"') == strv::npos))
+    return false;
+  // (Reading a `$(…)` notes its error as the line's word's.)
+  auto word = s::exchange(mWordError, s::nullopt);
+  bool failed = mCmdsubstFailed, noted = mCmdsubstNoted, nested = mNestedFailed;
+  auto* seen = s::exchange(MathCommandsSeen, nullptr);
+  bool closed = HeredocText{*this, body, 0, s::nullopt}.closed(false);
+  MathCommandsSeen = seen;
+  if (closed) {
+    mWordError = s::move(word);
+    return false;
+  }
+  // (What the commands' own error said comes first.)
+  str error;
+  if (mWordError) error = mWordError->message.substr(0, mWordError->message.rfind('\n') + 1);
+  mWordError = ShellError{ErrorKind::ParseError, error + "parse error",
+                          mSrc.line() - s::max(mFuncLine, 0)};
+  mCmdsubstFailed = failed;
+  mCmdsubstNoted  = noted;
+  mNestedFailed   = nested;
+  return true;
+}
+
 LexToken Lexer::newline_token() {
   int ln = mSrc.line();
   if (not mHeredocQueue.empty()) read_heredoc_bodies();
+  if (s::exchange(mHeredocBad, false)) return {TokType::TK_LEXERR, {}, ln};
   return {TokType::TK_NEWLINE, "\n", ln};
 }
 
@@ -1566,13 +1702,9 @@ LexToken Lexer::read_token_raw() {
         return read_word(c);
       }
       case '(': {
-        // Under SH_GLOB (without KSH_GLOB) no pattern starts with a group:
-        // a case pattern's `(` is the arm's own (zsh's gettokstr).
-        bool sh_glob = option(OPT_SHGLOB) and not option(OPT_KSH_GLOB);
-        bool group = (mFlags & LEX_CASEPAT) and not sh_glob;
-        // Under SH_GLOB an argument can't start with a group (zsh's
-        // gettok returns INPAR).
-        if ((mFlags & LEX_ARGPAREN) and not option(OPT_SHGLOB)) group = true;
+        // Under SH_GLOB no pattern or argument starts with a group (zsh's
+        // gettok returns INPAR): a case pattern's `(` is the arm's own.
+        bool group = (mFlags & (LEX_CASEPAT | LEX_ARGPAREN)) and not option(OPT_SHGLOB);
         // (Blanks and newlines may come first; `()` is INOUTPAR anywhere.)
         if (group and not next_is(mSrc, ')')) return read_word(mSrc.next_char(), "(", 1);
         int n = mSrc.next_char();
@@ -2002,6 +2134,12 @@ LexToken Lexer::read_word(int first_char, str prefix, int parens) {
                        : not slurp_nested(mSrc, text, static_cast<char>(n), close_of(n), false,
                                           in_double and n == '{', rc))
             mIncomplete = mUnclosed = true;
+          all_digits_so_far = false;
+          c = mSrc.next_char();
+          continue;
+        }
+        if (n == '$' and in_double) {   // (`"$$("` opens nothing)
+          text += "$$";
           all_digits_so_far = false;
           c = mSrc.next_char();
           continue;
