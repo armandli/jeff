@@ -318,9 +318,6 @@ struct ExecContext {
   // under POSIX_TRAPS, nor ERR_RETURN, which end just the trap.  Cleared
   // before each trap's command.
   bool return_forced = false;
-  // A special builtin's error that is fatal under POSIX_BUILTINS without
-  // ending the command line otherwise (`.` of a missing file).
-  bool special_error = false;
   // The builtin running took a signal itself: `kill` sent one to the
   // shell, or `wait` was cut short by one.
   bool signal_in_builtin = false;
@@ -758,9 +755,14 @@ struct Executor {
   }
   // Parses `src` as exec_string would, without running it.
   Result<ProgRef> parse_string(strv src, int first_line = 1, bool shell_input = false);
+  // Before a value's text is expanded (`${(e)v}`, a prompt under PROMPT_SUBST):
+  // a `$(…)` in it ends where it does with the aliases there are, while the
+  // caller's ValueText lasts.
+  void note_aliases_in(strv text);
   // Reads an interactive shell's next command from `in`, whose text is what
-  // the editor gave, asking for the lines it needs.
-  Result<ProgRef> parse_input(StringInputSource& in);
+  // the editor gave, asking for the lines it needs.  `first_bad`: its first
+  // token is an error.
+  Result<ProgRef> parse_input(StringInputSource& in, bool& first_bad);
   // Runs the lines of a script; of one that asks for its lines (standard
   // input) only the next command, and the status is $? where it had none.
   int             exec_lines(StringInputSource& in, bool shell_input);

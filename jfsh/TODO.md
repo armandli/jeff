@@ -10609,9 +10609,8 @@ whole: their 11 entries off the list (D06 #34 passed already).  Tests
 - Found in 20l: a `$(…)` that doesn't parse over several lines has its
   commands' error named by its own line in zsh (`echo $(|||) x` on line
   2 of 3: `:2:` then `:3:`), by the line the input ended on in jfsh (one
-  `ShellError` has one line).  In an interactive shell without
-  INTERACTIVE_COMMENTS a `#` in `$(…)` is a word in zsh, a comment in
-  jfsh (as on main).  zsh reads `$((…))` as arithmetic first, where a
+  `ShellError` has one line).  (A `#` in `$(…)` without INTERACTIVE_COMMENTS
+  at a prompt: done in 20mm.)  zsh reads `$((…))` as arithmetic first, where a
   `"` or `'` is a character (`$(( ##" ))` is 34), and as a command
   substitution when that fails (cmd_or_math); jfsh's lexer reads its
   quotes as quotes (`bad pattern`) and takes `$((` as arithmetic when the
@@ -14331,7 +14330,66 @@ expectation went: `if |` needs more lines, as in zsh
   from standard input.  Startup, loops and arrays: 0 to 2% less, `$(…)`
   within 1%.
 
-**Left after 20ll**
+**Phase 20mm — done** (branch `jfsh-m20mm-prompt-errors`): failing redirections
+under sh and ksh, and what was left at the prompt.  `make test-jfsh` runs 2,766
+tests, 16 of them these.  One fails, as on main:
+Modules.StrftimeTextMustFitZshsBuffer.  Tests `PromptErrorsM20mm.*` in
+`tests/prompt_errors_m20mm_test.cpp`, each script as a file, a -c string and
+standard input, eight at a pty, expected values from zsh.  One old expectation
+went: Ctrl-D on an empty line at PS2 ends no command (LinesAskedForAtPS2).
+- Under POSIX_BUILTINS an error of a redirection or an assignment ends the shell
+  only for a special builtin that execcmd_exec's first look at the words found,
+  before any expansion: `: <nosuch` and `exec <nosuch` do; `<nosuch` alone, whose
+  `:` or `cat` comes from $NULLCMD, and `e=; $e : <nosuch` don't.  So `if
+  <nosuch`, `<nosuch || …`, and one in a function, a subshell or `eval` go on.
+- A forked stage that `.` of no file ends has the status 127 (`emulate sh; echo x
+  | . /nosuch`), as it leaves before zsh's rule for errors.
+- Global aliases are expanded in an array's elements (`alias -g two="2 3";
+  a=(x two)`): the array's text is made again from its words, only where there is
+  a global alias (Parser::expand_array_aliases).
+- `autoload +X`, also with -m, of a function that is defined has status 1.
+  `${@:5:-1}` names the offset as it was given (`-1 < 4`).  `[[ a⏎if` names `if`.
+- At a prompt:
+  - A `#` starts no comment in a `$(…)`, a backquote or an array without
+    INTERACTIVE_COMMENTS (`x=$(print a # b)` is `a # b`).  The program says that it
+    was read so (CompiledProgram::uncommented, as its sh_glob), and so do the
+    functions in it, their copies and a `.zwc`: what expands its words reads the
+    `$(…)`s in them the same way (WordsUncommented).
+  - `r`, `fc -s` and `fc -e -` read the line they run as an input line, without
+    comments too.
+  - VERBOSE shows each line as it is read; $LINENO counts the lines of a paste and
+    of a history entry; a command whose first word is a parse error isn't kept in
+    the history (zsh's hend wants two words).
+  - Ctrl-D on an empty line at PS2 runs its widget, with IGNORE_EOF or without.
+    Without the line editor it ends the command, as before.
+  - Without the line editor a Ctrl-C at PS2 drops the command, once the line under
+    way is read, with status 130.
+- A `$(…)` whose `case` comes from an alias, in the text of `${(e)v}` or of a prompt
+  under PROMPT_SUBST: the text is read once with the aliases there are before it is
+  expanded (Lexer::note_value), only where there are aliases and a `$(`.  What it
+  notes goes when the value is expanded (ValueText).
+- After review round 1: whether a `$(…)` was read without comments was kept by its
+  text, for the whole shell, so that typing `y=$(print a # b)` changed what a
+  function of a sourced file with the same text ran; it is the program's now.  The
+  values' notes were kept as long as the shell: 10,000 of 5 KB each took 73 MB,
+  now 20.  `r` and `fc -s` had comments.
+- Compared with zsh.  "Worse" is a script that main matches and this doesn't, by
+  output or status; main's matches in brackets.
+  - sh and ksh scripts with redirections that fail, in all the places above, with
+    traps, `set -e`, sourced files and `exec`, as files, -c strings and standard
+    input (12,000): 11,923 match (8,988), none worse; with the messages 11,684.
+  - arrays with global aliases (2,000): 1,885 (1,595), none; 5 of 4,000 from
+    other seeds were, each an alias with a comment (Found in 20mm).
+  - the probes of each item (621 runs): 599 (405), none.
+  - 648 sessions at a prompt, half without the line editor: 551 (249), none; 700
+    random ones with comments, pastes, errors and history: 698 (55), none.
+  - 20ll's and 20kk's generators (4,800): 4,563 (4,562), none; `zsh -n` and `-nv` of
+    501 system scripts (1,002): 995, as on main.
+- Time, against main: startup, loops of builtins, arrays, `$(…)`, `${(e)v}` and
+  54,000 lines of functions within about 1% (minimum of 7 to 60 runs).  40,000 arrays in
+  a shell with a global alias cost 15% more (0.178 s, main 0.155).
+
+**Left after 20mm**
 - The skip list has no `M20:` entry left.  V01zmodload (`harness:`), the
   platform and self-skipping entries stay, and D03's `zsh-fails:` one.
 - 20m's Left list, above, but for the error line of a short `name()` body
@@ -14827,25 +14885,65 @@ expectation went: `if |` needs more lines, as in zsh
   - `"${(~j:?:)a}"` and `"${(~l:4::?:)x}"` glob in zsh, though in double quotes.
     Kept: a file's name never comes out of a quoted word here.
   - ``typeset r=(`echo }`)`` in a -c string ends it with 0, in zsh with 1.
-- Found in 20ll, as on main but where said:
-  - Left of `$(…)` whose `case` comes from an alias, where the text is a value's
-    and zsh lexes it with the aliases there are: `${(e)v}`, and a prompt's under
-    PROMPT_SUBST.  A function loaded from a `.zwc` in another shell has no record
-    of its ends.  The same text read again in double quotes without the alias
-    (`unalias c1; print "$(c1 x) print hit;; esac)"`) keeps the end it had.  The
-    records are kept as long as the shell.
+- Found in 20mm, as on main but where said:
+  - Under POSIX_BUILTINS `command -p` of a special builtin says `command not
+    found`; zsh runs it.  Without it `command -p . /nosuch` has status 126, 127 in
+    zsh.
+  - `exec` with redirections alone has the status of the last `$(…)` in zsh
+    (`x=$(false); :; exec 2>&1` gives 1), 0 here.  Kept.
+  - `exit 4 >out` with an EXIT trap: the trap writes to `out` in zsh, to the
+    shell's own output here.
+  - `f() { … } >>/no/such; f 2>&1`: the function's own redirection fails before the
+    call's are made in zsh, so its message goes to the shell's stderr; here to the
+    call's.
+  - A DEBUG trap runs once more here around a function whose lone redirection fails
+    under SH_NULLCMD.
+  - A global alias in an array whose text is `)` ends it in zsh; one with a comment
+    takes the `)` in zsh, and here only the elements after it (worse than main,
+    which expanded none).  `autoload +Xm nosuch` on standard input names line 1 in
+    zsh.
+  - After `() )` $LINENO is one or two less in zsh, whose par_simple doesn't put
+    its lineno back for a short body.  Not copied.
+  - After Ctrl-C at PS2 zsh keeps the lines read in the history, jfsh doesn't.
+    Without the line editor zsh loses the line typed after a Ctrl-C at PS1 too.
+  - Global aliases aren't expanded in the words of a `for`: `alias -g ...=../..; for d
+    in ...; do print $d; done` prints `...`, `../..` in zsh.  The natural next step
+    after arrays.
+  - A global alias that opens a quote in an array (`alias -g q="'"; a=(x q)`) gives
+    two elements; zsh says `unmatched '`.
+  - A function whose own redirection fails under `set -e` ends the shell without its
+    EXIT trap (`trap 'print bye $?' EXIT; set -e; f() { x=1; } 2>/no/such; f`: zsh
+    prints `bye 1`).
+  - Ctrl-D on an empty line at PS2 inside an open quote or after a `\` lists all
+    commands (or asks whether to, taking the next key), where zsh has nothing to
+    list: completion doesn't see the lines read before.
+  - A script's function or an autoloaded one that runs from a prompt has no comment
+    in its `$(…)` in zsh (`x=$(print a # b⏎)` is `a # b` there), nor has one defined
+    under INTERACTIVE_COMMENTS once that is off, `eval` at a prompt, or the `$(…)` of
+    an (e) value there.  Here each reads them as when it was parsed, or as text.
+  - At a prompt: `[[ ]]` goes on to the next line in zsh; `&!` alone is named `&|`
+    there; a paste of empty lines goes into its history.
+  - Also at a prompt, from round 2's review: a `$(…)` in a here-document's text reads
+    `#` as a comment, not in zsh; `h[$(print k # x)]=v` and `x[$(print 1 # )]=3` are
+    `not an identifier` in zsh, here the first assigns and the second is an error of
+    arithmetic (main asks for more lines); a `kill -INT` from outside at PS2 in the
+    line editor drops the command in zsh, with status 130, not here; $LINENO in a
+    loop that `r` runs again counts from 1.
+  - `v='$(print a'; "${(e)v}"` of an unclosed `$(` is `"` in zsh, empty here; one
+    whose `case` from an alias isn't closed ends the line here, not in zsh.
+- Found in 20ll, as on main but where said (`$(…)` with an alias's `case` in
+  `${(e)v}` and prompts, VERBOSE, Ctrl-C at PS2, `fi` and `#` at a prompt, `[[ a⏎if`,
+  `() )`, `. /nosuch` in a pipeline and `<nosuch` alone under `emulate sh`: done in
+  20mm or under it):
+  - `$(…)` whose `case` comes from an alias: a function loaded from a `.zwc` in
+    another shell has no record of its ends.  The same text read again in double
+    quotes without the alias (`unalias c1; print "$(c1 x) print hit;; esac)"`)
+    keeps the end it had.  The records of what the shell reads (not of values: 20mm)
+    are kept as long as the shell.
   - `print $(case x in (x) print a;; E1`, E1 a global alias of `esac)`, is an error
     in both, but ends a script on standard input in zsh only.
   - `a[$(c1 x) print 3;; esac)]=v` says `not an identifier`, zsh `assignment to
     invalid subscript range`.
-  - VERBOSE at a prompt shows a command's lines when it is whole, zsh each as it
-    is read.  (The loop could now do so too.)
-  - Without the line editor (`+Z`) a Ctrl-C at PS2 loses the next line but the
-    command stays open; zsh drops it.
-  - The first line `fi` at a prompt goes into the history here, not in zsh.
-  - `[[ a⏎` on standard input: zsh's lexer goes on as in the condition, so
-    `if [[ ! -f b ]]` after it is an error near `!`, here near `then`.
-  - After `() )` on standard input zsh's $LINENO is one or two less.
   - A backslash at the very end of a script (`fi \` with no newline) is a word
     here, dropped or named `\` in zsh.
   - Under -n: `exec`, `builtin nosuch` and pipelines with assignments give other
@@ -14857,17 +14955,13 @@ expectation went: `if |` needs more lines, as in zsh
   - Arrays with an error on standard input that are worse than main: `a=(((` under
     SH_GLOB, zsh's `((`, and a `()` before a `"` that is open at the line's end.
     The end of the text is taken elsewhere, so the script goes on or doesn't.
-  - `emulate sh; … | . /nosuch` has status 1 here, 127 in zsh.
-  - `emulate sh⏎<nosuch⏎print after`: a redirection of its own that fails ends the
-    script here, not in zsh.
-  - At a prompt a `#` in a `$(…)` starts a comment here also without
-    INTERACTIVE_COMMENTS (`print $(print # )`).
   - The message for a word open after a `$(…)` with an odd quote in a comment names
     the word, where zsh has `unmatched '`; for an array open after a `$(case …)`
     its last blank-separated piece.
 - Found in 20kk, as on main but where said (reading, `x=((a))` under SH_GLOB,
   `"${${(P)m[$k]}:-d}"` under NO_UNSET, and an error in a pipeline's last stage
-  under `emulate sh; set -e`: done in 20ll):
+  under `emulate sh; set -e`: done in 20ll; `autoload +Xm f` and `${@:5:-1}`: done
+  in 20mm):
   - Left of the scope:
     - `unset` with an error in the subscript removes a part in zsh, nothing here
       (see Found in 20dd).  Kept: a wrong index should not take data away.
@@ -14915,7 +15009,6 @@ expectation went: `if |` needs more lines, as in zsh
   - `time x=1` assigns nothing in zsh, except on line 2 of a script, where
     `time [k]=v` is an error too: it takes the line's number for something
     else.  Here x is assigned, as on main, and `time [k]=v` says nothing.
-  - `autoload +Xm f` of a function that is defined has status 1 in zsh.
   - (#) of a number past 0x7fffffff writes other bytes.
   - Worse than main, all but the last with a (P) in another or under NO_UNSET:
     `"${(P)${(P)@%/}[1][1]}"` of no arguments, `${${(P)${(Po)h[zz]-r}:-name}
@@ -14934,8 +15027,6 @@ expectation went: `if |` needs more lines, as in zsh
     with 1 here, 0 on main; zsh goes on to the next command.
   - The EXIT trap a `${x:?m}` runs in `export w=${x:?m} >out` writes to the
     shell's own output here, as on main; in zsh to `out`, still redirected.
-  - `${@:5:-1}` of two arguments says `1 < 2`, zsh `1 < 4`: an offset past the
-    end is told cut to the length, of every array, as on main.
   - An array's `[0]` that a nested (P) names is set in zsh, also with `+`, but
     not here.
   - `${(P)${(P)n}[(i)x]}` whose search gives 0 is $0 here and on main, and has

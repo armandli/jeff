@@ -193,8 +193,10 @@ int Executor::exec(const CompiledProgram& prog, bool exiting) {
   es.prog = &prog;
   es.pc   = 0;
   bool outer = s::exchange(mCtx.prog_sh_glob, prog.sh_glob);
+  bool uncommented = s::exchange(WordsUncommented, prog.uncommented);
   int rc = exec_list(es, exiting ? EF_EXITING : EF_NONE);
   mCtx.prog_sh_glob = outer;
+  WordsUncommented = uncommented;
   return rc;
 }
 
@@ -204,8 +206,9 @@ int Executor::exec(const CompiledProgram& prog, bool exiting) {
 // || strin`).  The lexer and parser read the options as they go.
 static void set_comments(Lexer& lex, const OptionState& opts, bool shell_input) {
   lex.set_options(&opts);
-  if (not shell_input or not opts.interactive() or opts.get(OPT_INTERACTIVECOMMENTS))
-    lex.push_state(LEX_SKIPCOMMENTS);
+  bool comments = not shell_input or not opts.interactive() or opts.get(OPT_INTERACTIVECOMMENTS);
+  if (comments) lex.push_state(LEX_SKIPCOMMENTS);
+  lex.set_no_comments(not comments);
 }
 
 Result<ProgRef> Executor::parse_string(strv src, int first_line, bool shell_input) {
@@ -217,12 +220,25 @@ Result<ProgRef> Executor::parse_string(strv src, int first_line, bool shell_inpu
   return parser.parse();
 }
 
-Result<ProgRef> Executor::parse_input(StringInputSource& in) {
+void Executor::note_aliases_in(strv text) {
+  if (mCtx.aliases.regular.empty() or not mCtx.opts.get(OPT_ALIASES)
+      or text.find("$(") == strv::npos)
+    return;
+  StringInputSource in{str{}};
+  Lexer lex{in};
+  lex.set_options(&mCtx.opts);
+  lex.set_aliases(&mCtx.aliases);
+  lex.note_value(text);
+}
+
+Result<ProgRef> Executor::parse_input(StringInputSource& in, bool& first_bad) {
   Lexer lex{in};
   set_comments(lex, mCtx.opts, true);
   Parser parser{lex};
   if (mCtx.opts.get(OPT_ALIASES)) parser.set_aliases(&mCtx.aliases);
-  return parser.parse_input();
+  auto prog = parser.parse_input();
+  first_bad = not prog and parser.failed_at_first();
+  return prog;
 }
 
 // Each line of the message (an error inside a command substitution, then
@@ -399,6 +415,7 @@ static ProgRef extract_body(const CompiledProgram& prog, s::size_t begin,
                             s::size_t end) {
   auto body = s::make_shared<CompiledProgram>();
   body->sh_glob = prog.sh_glob;
+  body->uncommented = prog.uncommented;
   for (s::size_t pc = begin; pc < end; ++pc) {
     WordCode w = prog.prog[pc];
     if (wc_code(w) == WC_STRING) {
@@ -1042,6 +1059,11 @@ int Executor::exec_simple_command(vec<str>&         args,
   }
   using Only = Precommands::Only;
   Only  only        = pc.only;
+  // The builtin was named among the words as written, not where an earlier
+  // word gave nothing or kept a token, nor by redirections alone ($NULLCMD,
+  // `:`): only then are its errors a special builtin's (zsh's
+  // execcmd_exec takes cflags from the first look at the words only).
+  bool  named       = not args.empty() and pc.first < info.options_to;
   bool  prefixed    = pc.prefixed;
   bool  bare_prefix = pc.bare_prefix;
   bool  replace     = pc.replace;
@@ -1314,7 +1336,7 @@ int Executor::exec_simple_command(vec<str>&         args,
   }
 
   auto posix_fatal = [&] {
-    (void)exec_failed(not fn_body and defp and posix_special(*defp)
+    (void)exec_failed(named and not fn_body and defp and posix_special(*defp)
                       and not via_command);
   };
   // What a line that ran this command had traced so far goes first (zsh's
@@ -1481,9 +1503,10 @@ int Executor::exec_simple_command(vec<str>&         args,
         // `kill -INT $$`: no ^C was echoed, so no newline is owed.
         if (own) mCtx.intr_echoed = false;
       }
-      bool special_error = s::exchange(mCtx.special_error, false);
       bool erred = mCtx.aborting and not was_aborting and not mCtx.interrupt;
-      if (special_error or erred) posix_fatal();
+      // (A forked child leaves with the builtin's status, 127 for `.` of no
+      // file: zsh's _realexit comes before `done`.)
+      if (erred and not forked_self) posix_fatal();
       // After `command` (POSIX_BUILTINS) the builtin's error doesn't end
       // the line (zsh's execcmd_exec clears ERRFLAG_ERROR), a hard one
       // (`${x?}`) aside.
@@ -2644,7 +2667,10 @@ int Executor::exec_pline_stages(ExecState& es, ExecFlags flags) {
       mCtx.cmdstack.append(i, static_cast<char>(CS_PIPE));
       ExecState se{es.prog, stages[i].start};
       mStageChild = not async;
-      mForkedSimple = stages[i].simple;
+      // (Where the shell is done after the pipeline, its last stage isn't
+      // forked in zsh, last1 == 1.)
+      bool in_shell = i + 1 == n and not async and flags & EF_EXITING;
+      mForkedSimple = stages[i].simple and not in_shell;
       bool def = wc_code(es.prog->prog[stages[i].start]) == WC_FUNCDEF;
       int  rc  = exec_cmd(se, stage_flags);
       // (An error that ends the stage gives its status, as one that ends a list.)
@@ -9024,6 +9050,8 @@ PromptHooks Executor::prompt_hooks() {
   h.subst = [this](strv text) -> str {
     // zsh's promptexpand: a text that doesn't parse isn't substituted
     // (its backquotes lose their backslashes).
+    ValueText value;
+    note_aliases_in(text);
     if (unclosed_subst(text)) {
       zwarn("parse error");
       str out;

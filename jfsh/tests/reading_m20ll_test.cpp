@@ -1083,7 +1083,7 @@ TEST(ReadingM20ll, ArrayErrorsAfterACaseAtAPrompt) {
   EXPECT_TRUE(sh.expect("2<>\r\n")) << sh.out;
 }
 
-// Lines asked for at PS2: what they are inside, Ctrl-C and Ctrl-D there,
+// Lines asked for at PS2: what they are inside, Ctrl-C and an error there,
 // history expansion, preexec's text and the history's, $LINENO.
 TEST(ReadingM20ll, LinesAskedForAtPS2) {
   Pty sh("/nonexistent/jfsh-test-zdotdir", "-f");
@@ -1098,7 +1098,7 @@ TEST(ReadingM20ll, LinesAskedForAtPS2) {
   EXPECT_TRUE(sh.expect("c-2\r\n")) << sh.out;
   sh.line("f() {");
   ASSERT_TRUE(sh.expect("function> ")) << sh.out;
-  sh.send("\x04");
+  sh.line("echo >");
   EXPECT_TRUE(sh.expect("jfsh: parse error near `\\n'\r\n")) << sh.out;
   sh.line("preexec() { print -r -- \"1<$1> 3<$3>\" }");
   ASSERT_TRUE(sh.expect("% ")) << sh.out;

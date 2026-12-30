@@ -304,34 +304,57 @@ static vec<str>& aliased_cmdsubsts() {
   return texts;
 }
 
-s::size_t aliased_close(strv text) noexcept {
-  for (const auto& t : aliased_cmdsubsts())
+// Those of values, while a ValueText lasts.
+static vec<str>& value_cmdsubsts() {
+  static vec<str> texts;
+  return texts;
+}
+
+ValueText::ValueText() noexcept
+  : mNoted{value_cmdsubsts().size()}, mUncommented{s::exchange(WordsUncommented, false)} {}
+
+ValueText::~ValueText() {
+  value_cmdsubsts().resize(mNoted);
+  WordsUncommented = mUncommented;
+}
+
+static s::size_t close_in(const vec<str>& texts, strv text) noexcept {
+  for (const auto& t : texts)
     if (text.starts_with(t)) return t.size() - 1;
   return strv::npos;
+}
+
+s::size_t aliased_close(strv text) noexcept {
+  s::size_t close = close_in(aliased_cmdsubsts(), text);
+  return close == strv::npos ? close_in(value_cmdsubsts(), text) : close;
 }
 
 // Keeps `body`, a `$(…)`'s text past the `$(` whose commands have aliases,
 // if without them it ends elsewhere or doesn't parse.
 static void note_aliased(strv body, const Lexer& outer) {
-  if (aliased_close(body) == body.size() - 1) return;
+  auto& texts = outer.reads_value() ? value_cmdsubsts() : aliased_cmdsubsts();
+  if (close_in(texts, body) == body.size() - 1) return;
   LexSuspend suspended;
   CmdsubstRecording = true;   // (put back by it)
   StringInputSource in{str(body)};
   Lexer plain{in};
   plain.set_options(outer.options());
+  plain.set_no_comments(outer.no_comments());
   str unread;
   ShellError error;
   bool nested = false;
-  if (CmdsubstParserHook(plain, in, true, unread, error, nested) != Lexer::Cmdsubst::PARSED
+  if (CmdsubstParserHook(plain, in, not outer.no_comments(), unread, error, nested)
+        != Lexer::Cmdsubst::PARSED
       or in.pos() - unread.size() != body.size())
-    aliased_cmdsubsts().emplace_back(body);
+    texts.emplace_back(body);
 }
 
 // The same `$(…)` in a word read again: its text and `)`, appended, or
 // nothing read.
 static bool read_aliased(LexInput& src, str& text) {
   s::size_t longest = 0;
-  for (const auto& t : aliased_cmdsubsts()) longest = s::max(longest, t.size());
+  for (const auto* texts : {&aliased_cmdsubsts(), &value_cmdsubsts()})
+    for (const auto& t : *texts) longest = s::max(longest, t.size());
   str ahead;
   for (int c; ahead.size() < longest and (c = src.next_char()) != -1;)
     ahead += static_cast<char>(c);
@@ -354,6 +377,7 @@ static bool read_aliased(LexInput& src, str& text) {
 // added to one string however deep the nesting.
 static bool read_cmdsubst(LexInput& src, str& text, bool comments) {
   ReadCmd cs{CS_CMDSUBST};
+  if (CurrentLexer and CurrentLexer->no_comments()) comments = false;
   if (not CmdsubstParserHook or not CurrentLexer or stack_low())
     return slurp_nested(src, text, '(', ')', comments);
   s::size_t start = text.size();
@@ -1688,7 +1712,10 @@ bool Lexer::heredoc_unclosed(strv body) {
   auto word = s::exchange(mWordError, s::nullopt);
   bool failed = mCmdsubstFailed, noted = mCmdsubstNoted, nested = mNestedFailed;
   auto* seen = s::exchange(MathCommandsSeen, nullptr);
+  // (Comments are read in it at a prompt too.)
+  bool no_comments = s::exchange(mNoComments, false);
   bool closed = HeredocText{*this, body, 0, s::nullopt}.closed(false);
+  mNoComments = no_comments;
   MathCommandsSeen = seen;
   if (closed) {
     mWordError = s::move(word);
@@ -1703,6 +1730,12 @@ bool Lexer::heredoc_unclosed(strv body) {
   mCmdsubstNoted  = noted;
   mNestedFailed   = nested;
   return true;
+}
+
+void Lexer::note_value(strv text) {
+  ActiveLexer active{this};
+  mValue = true;
+  (void)HeredocText{*this, text, 0, s::nullopt}.closed(false);
 }
 
 // Where the `${…}` whose text starts at text[i] ends, of flags, plain characters,
@@ -1787,7 +1820,9 @@ opt<LexToken> Lexer::array_error(strv value) const {
   Lexer lex{in};
   lex.set_options(options());
   lex.set_aliases(mAliases);
-  lex.push_state(static_cast<LexFlags>(LEX_SKIPCOMMENTS | LEX_ARGPAREN));
+  lex.push_state(mNoComments ? LEX_ARGPAREN
+                             : static_cast<LexFlags>(LEX_SKIPCOMMENTS | LEX_ARGPAREN));
+  lex.mNoComments = mNoComments;
   for (LexToken tok; not (tok = lex.next_token()).is_eof();) {
     if (tok.is_newline() or tok.type == TokType::TK_SEMI or tok.type == TokType::TK_WORD
         or tok.type == TokType::TK_BANG or tok.type == TokType::TK_LBRACE
@@ -1819,8 +1854,10 @@ LexToken Lexer::read_token() {
   mIncomplete = mIncomplete or was_incomplete;
   // A token from an alias's text adds no word to the line (zsh's ihwend
   // drops a word that put nothing in chline).
-  if (mSpans and not tok.is_eof() and not mTokInAlias)
-    mSpans->emplace_back(mTokBegin, mSrc.pos());
+  if (not tok.is_eof() and not mTokInAlias) {
+    ++mTokCount;
+    if (mSpans) mSpans->emplace_back(mTokBegin, mSrc.pos());
+  }
   tok.aliases           = s::move(mTokAliases);
   tok.after_alias_blank = mTokAfterBlank;
   return tok;
@@ -1830,10 +1867,8 @@ LexToken Lexer::read_token_raw() {
   for (;;) {
     int c = mSrc.next_char();
     if (c == -1) return {TokType::TK_EOF, {}, mSrc.line()};
-    if (mSpans) {
-      mTokBegin   = mSrc.pos() - 1;
-      mTokInAlias = mSrc.in_alias();
-    }
+    mTokInAlias = mSrc.in_alias();
+    if (mSpans) mTokBegin = mSrc.pos() - 1;
     if (c == '#' and (mFlags & LEX_SKIPCOMMENTS)) {
       while ((c = mSrc.next_char()) != -1 and c != '\n') {}
       if (c == '\n') return newline_token();
@@ -2303,7 +2338,8 @@ LexToken Lexer::read_word(int first_char, str prefix, int parens) {
             mSrc.unget(c);
           }
           ReadCmd cs{CS_ARRAY};
-          if (stack_low() or not slurp_nested_at(mSrc, text, '(', ')', true, false, rc, 1, true))
+          if (stack_low() or not slurp_nested_at(mSrc, text, '(', ')', not mNoComments, false, rc,
+                                              1, true))
             note_unclosed('=');
           // Its `)` ends the word whatever follows (`a=(x)b=y`): zsh's
           // ENVARRAY and OUTPAR.

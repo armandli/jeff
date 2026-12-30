@@ -58,6 +58,7 @@ static s::pair<int, str> split_redir_token(const str& text);
 Result<ProgRef> Parser::parse() {
   auto prog = s::make_shared<CompiledProgram>();
   prog->sh_glob = mLex.option(OPT_SHGLOB);
+  prog->uncommented = mLex.no_comments();
   mProg  = prog.get();
   mError = {};
   mIncomplete = false;
@@ -129,6 +130,7 @@ Lexer::Cmdsubst parse_cmdsubst(const Lexer& outer, InputSource& src, bool commen
   lex.set_options(outer.options());
   lex.set_alias_expansion(outer.alias_expansion());
   if (comments) lex.push_state(LEX_SKIPCOMMENTS);
+  lex.set_no_comments(outer.no_comments());
   Parser parser{lex};
   parser.set_aliases(outer.aliases());
   auto r = parser.parse_cmdsubst();
@@ -159,28 +161,32 @@ struct LexScope {
 
 }  // namespace
 
-s::size_t cmdsubst_close(strv text) {
+s::size_t cmdsubst_close(strv text, bool uncommented) {
   if (s::size_t close = aliased_close(text); close != strv::npos) return close;
   // The same text is looked at again each time its word is expanded (a
   // loop's): the last few answers are kept.
   struct Known {
     str       text;
     s::size_t close;
+    bool      uncommented;
   };
   static constexpr s::size_t KEPT = 8;
   thread_local vec<Known> known;
   thread_local s::size_t next = 0;
   for (const auto& k : known)
-    if (k.text == text) return k.close;
+    if (k.uncommented == uncommented and k.text == text) return k.close;
   StringInputSource in{str(text)};
   Lexer lex{in};
-  lex.push_state(LEX_SKIPCOMMENTS);
+  if (uncommented) lex.set_no_comments(true);
+  else             lex.push_state(LEX_SKIPCOMMENTS);
   Parser parser{lex};
   s::size_t close = parser.parse_cmdsubst() == Lexer::Cmdsubst::PARSED ? lex.pos() - 1 : strv::npos;
-  if (known.size() < KEPT) known.push_back({str(text), close});
-  else known[next++ % KEPT] = {str(text), close};
+  if (known.size() < KEPT) known.push_back({str(text), close, uncommented});
+  else known[next++ % KEPT] = {str(text), close, uncommented};
   return close;
 }
+
+bool Parser::failed_at_first() const noexcept { return mLex.token_count() <= 1 and not mArray; }
 
 Result<ProgRef> Parser::parse_input() {
   mAllLines = true;
@@ -194,6 +200,7 @@ bool Parser::at_last_line() { return mAllLines and at(TokType::TK_NEWLINE) and m
 Result<ProgRef> Parser::parse_line() {
   auto prog = s::make_shared<CompiledProgram>();
   prog->sh_glob = mLex.option(OPT_SHGLOB);
+  prog->uncommented = mLex.no_comments();
   mProg  = prog.get();
   mError = {};
   mIncomplete = false;
@@ -995,12 +1002,45 @@ static bool runs_procsubst(strv value) {
   return false;
 }
 
+// An array's elements with the global aliases in them expanded, as zsh's lexer
+// does while par_nl_wordlist reads them; `value` as it is without any.  (Not
+// inlined, as Lexer::array_error.)
+[[gnu::noinline]] str Parser::expand_array_aliases(str value) {
+  if (not mAliases or not mLex.alias_expansion() or value.empty()
+      or s::none_of(mAliases->regular.begin(), mAliases->regular.end(),
+                    [](const auto& a) { return a.second.global; }))
+    return value;
+  StringInputSource in{value};
+  Lexer lex{in};
+  lex.set_options(mLex.options());
+  lex.set_aliases(mAliases);
+  // (Its own comments are gone from it; an alias's may have one.)
+  lex.push_state(mLex.no_comments() ? LEX_ARGPAREN
+                                    : static_cast<LexFlags>(LEX_SKIPCOMMENTS | LEX_ARGPAREN));
+  lex.set_no_comments(mLex.no_comments());
+  Parser parser{lex};
+  parser.set_aliases(mAliases);
+  str  out;
+  bool any = false;
+  while (not lex.peek().is_eof()) {
+    if (parser.expand_alias(false, lex.peek().after_alias_blank)) {
+      any = true;
+      continue;
+    }
+    out += lex.peek().text;
+    if (not lex.peek().inout) out += ' ';   // (`()` is one token)
+    lex.consume();
+  }
+  return any ? s::move(out) : s::move(value);
+}
+
 // The tokens' spans of `text` from the lexer alone (array elements).
-static vec<s::pair<s::size_t, s::size_t>> lexed_spans(strv text) {
+static vec<s::pair<s::size_t, s::size_t>> lexed_spans(strv text, bool uncommented) {
   vec<s::pair<s::size_t, s::size_t>> spans;
   StringInputSource in{str(text)};
   Lexer lex{in};
   lex.push_state(LEX_STORED);
+  lex.set_no_comments(uncommented);
   lex.record_spans(&spans);
   while (not lex.next_token().is_eof()) {}
   return spans;
@@ -1016,7 +1056,7 @@ void Parser::split_array_span(strv text, s::size_t open) {
   // (Only a word read as written, not one an alias or a joined line made.)
   if (end - begin != text.size() or text.size() < open + 1) return;
   spans->back() = {begin, begin + open};
-  for (auto [b, e] : lexed_spans(text.substr(open, text.size() - open - 1)))
+  for (auto [b, e] : lexed_spans(text.substr(open, text.size() - open - 1), mLex.no_comments()))
     spans->emplace_back(begin + open + b, begin + open + e);
   spans->emplace_back(end - 1, end);
 }
@@ -1024,10 +1064,10 @@ void Parser::split_array_span(strv text, s::size_t open) {
 // At a `$(` in `text` (not `$((`): moves `i` to the `)` that ends it, its
 // commands parsed as the lexer read them (a case pattern's `;;` and `)`
 // are inside), and says so.
-static bool skip_cmdsubst(strv text, s::size_t& i) {
+static bool skip_cmdsubst(strv text, s::size_t& i, bool uncommented) {
   if (text[i] != '$' or i + 2 >= text.size() or text[i + 1] != '(' or text[i + 2] == '(')
     return false;
-  s::size_t e = cmdsubst_close(text.substr(i + 2));
+  s::size_t e = cmdsubst_close(text.substr(i + 2), uncommented);
   if (e == strv::npos) return false;
   i += 2 + e;
   return true;
@@ -1036,10 +1076,10 @@ static bool skip_cmdsubst(strv text, s::size_t& i) {
 // Where the part of a `for (( a; b; c ))` that starts at `i` ends: at its `;`
 // outside parentheses and `${…}`, as zsh's dquote_parse reads it, or the end;
 // npos for an error, a bracket with no other in a "…" in a `${…}`.
-static s::size_t for_part_end(strv text, s::size_t i) {
+static s::size_t for_part_end(strv text, s::size_t i, bool uncommented) {
   int depth = 0, braces = 0;
   for (; i < text.size(); ++i) {
-    if (skip_cmdsubst(text, i)) continue;
+    if (skip_cmdsubst(text, i, uncommented)) continue;
     char c = text[i], n = i + 1 < text.size() ? text[i + 1] : 0;
     if ((c == '\\' and n and strv("$\\`;}").find(n) != strv::npos) or (c == '$' and n == '{')) {
       if (n == '{') ++braces;
@@ -1049,7 +1089,7 @@ static s::size_t for_part_end(strv text, s::size_t i) {
       if (c != '"') continue;
       int open[2]{};   // the parentheses and brackets
       while (++i < text.size() and text[i] != '"') {
-        if (skip_cmdsubst(text, i)) continue;
+        if (skip_cmdsubst(text, i, uncommented)) continue;
         c = text[i];
         if (c == '\\' and strv("$\\`\"").find(text.substr(i + 1, 1)) != strv::npos) ++i;
         int& pairs = open[c == '[' or c == ']'];
@@ -1078,7 +1118,7 @@ void Parser::split_for_cond_span(strv text) {
   spans->back() = {begin, begin + 2};
   s::size_t at = begin + 2;
   for (s::size_t start = 0;;) {
-    s::size_t i = s::min(for_part_end(text, start), text.size());
+    s::size_t i = s::min(for_part_end(text, start, mLex.no_comments()), text.size());
     strv part = text.substr(start, i - start);
     s::size_t lead = part.find_first_not_of(" \t\n");
     if (i == text.size()) {
@@ -1213,8 +1253,10 @@ bool Parser::par_simple() {
         bool unclosed = not (flags & WC_ASSIGN_ARRAY) and value.starts_with('(')
                     and mLex.word_error();
         if ((flags & WC_ASSIGN_ARRAY) or unclosed) {
+          mArray = true;
           // (`x=(()`: the `)` taken for the array's isn't its.)
           if (not unclosed and mLex.word_error()) value += ')';
+          if (not unclosed) value = expand_array_aliases(s::move(value));
           if (auto bad = mLex.array_error(strv(value).substr(unclosed))) {
             // (Named as zsh's lexer has the token: no fd, `&!` as `&|`, `()`.)
             if (bad->type == TokType::TK_REDIR) bad->text = split_redir_token(bad->text).second;
@@ -1583,9 +1625,9 @@ bool Parser::par_foreach() {
 }
 
 // Splits the text of `for (( init; cond; step ))` at its top-level `;`s.
-static bool split_for_cond(strv text, vec<str>& out) {
+static bool split_for_cond(strv text, vec<str>& out, bool uncommented) {
   for (s::size_t start = 0; start <= text.size();) {
-    s::size_t end = for_part_end(text, start);
+    s::size_t end = for_part_end(text, start, uncommented);
     if (end == strv::npos) return false;
     out.emplace_back(text.substr(start, end - start));
     start = end + 1;
@@ -1610,7 +1652,7 @@ bool Parser::par_for() {
     if (not text) return error_near(mLex.peek());
     split_for_cond_span(*text);
     vec<str> parts;
-    if (not split_for_cond(*text, parts)) {
+    if (not split_for_cond(*text, parts, mLex.no_comments())) {
       error("parse error near `((" + *text + "))'");
       return false;
     }
@@ -1630,13 +1672,13 @@ bool Parser::par_for() {
 // the alternatives inside, blanks around them dropped; null unless the
 // parentheses enclose the whole word.  (zsh keeps it as one pattern: a `|`
 // in a `${…}`, a command substitution or a bracket expression is that's.)
-static opt<vec<str>> unparen_case_pattern(strv w) {
+static opt<vec<str>> unparen_case_pattern(strv w, bool uncommented) {
   vec<str> out;
   str cur;
   int depth = 0, braces = 0;   // the `{` open from a `${` on
   for (s::size_t i = 1; i + 1 < w.size(); ++i) {
     char c = w[i];
-    if (s::size_t from = i; skip_cmdsubst(w, i)) {
+    if (s::size_t from = i; skip_cmdsubst(w, i, uncommented)) {
       cur += w.substr(from, i - from + 1);
       continue;
     }
@@ -1750,7 +1792,7 @@ bool Parser::par_case() {
       };
       if (patterns.empty() and w.size() >= 2 and w[0] == '(' and w.back() == ')'
           and command_ahead()) {
-        auto inner = unparen_case_pattern(w);
+        auto inner = unparen_case_pattern(w, mLex.no_comments());
         if (not inner) return error_near(mLex.peek());
         patterns = s::move(*inner);
         closed = true;
@@ -2316,10 +2358,11 @@ bool Parser::par_cond_primary() {
       return two(s::move(w1), s::move(w2));
     if (not dash(w1)) {
       // zsh names the operator it wanted with three words, the first
-      // word with more.
+      // word with more (a `!` is none there).
       mLex.consume();
       skip_newlines();
-      return cond_error("condition expected: " + (at_cond_operand() ? w1 : w2));
+      bool more = at_cond_operand() and not at(TokType::TK_BANG);
+      return cond_error("condition expected: " + (more ? w1 : w2));
     }
     vec<str> args{s::move(w2)};
     while (at_cond_operand() or at(TokType::TK_LPAREN))
@@ -2456,6 +2499,7 @@ opt<vec<s::pair<s::size_t, s::size_t>>> word_spans(strv text, bool comments,
   StringInputSource in{str(text)};
   Lexer lex{in};
   if (comments) lex.push_state(LEX_SKIPCOMMENTS);
+  else          lex.set_no_comments(true);
   lex.record_spans(&spans);
   // Parsed as the shell parses the line, with its aliases, so here-documents
   // and array assignments are read as zsh's lexer reads them.

@@ -96,7 +96,7 @@ int run_again(strv cmd, str text, ExecContext& ctx) {
     ctx.history->add(HistoryManager::hend_text(
         text, o.reduce_blanks ? word_spans(text, comments, aliases) : s::nullopt, o));
   }
-  return ctx.executor->exec_string(text);
+  return ctx.executor->exec_string(text, false, 1, /*shell_input=*/true);
 }
 
 // fc -p [-a] [file [histsize [savehist]]]: zsh's bin_fc -p and
