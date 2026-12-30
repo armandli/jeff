@@ -135,6 +135,7 @@ struct Editor {
 
   // The lines of an unfinished command read so far ($PREBUFFER).
   void set_prebuffer(str text) { mPrebuffer = s::move(text); }
+  void add_prebuffer(strv line) { (mPrebuffer += line) += '\n'; }
 
   void suspend() { if (mRawModeActive) exit_raw_mode(); }
   // After a widget function ran a command (a pipeline, `$(…)`): the job

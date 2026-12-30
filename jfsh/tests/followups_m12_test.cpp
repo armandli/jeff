@@ -18,6 +18,7 @@
 #include <iterator>
 
 #include <gtest/gtest.h>
+#include <more_input.h>
 
 #include <jfsh/parser/parser.h>
 #include <shell_fixture.h>
@@ -196,9 +197,9 @@ TEST(FollowupsM12, InputEndingInsideAWordIsAnError) {
   EXPECT_EQ(s.out, "1\n");
   EXPECT_EQ(s.err, "jfsh:3: unmatched \"\n");
   // The line editor still reads more for such a line.
-  EXPECT_TRUE(is_incomplete("echo \"abc"));
-  EXPECT_TRUE(is_incomplete("echo `abc"));
-  EXPECT_TRUE(is_incomplete("echo ${a"));
+  EXPECT_TRUE(test::is_incomplete("echo \"abc"));
+  EXPECT_TRUE(test::is_incomplete("echo `abc"));
+  EXPECT_TRUE(test::is_incomplete("echo ${a"));
 }
 
 // An autoloaded file that doesn't parse: zsh names the function and the

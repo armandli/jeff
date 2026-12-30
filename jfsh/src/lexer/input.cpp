@@ -2,17 +2,30 @@
 
 #include <cstdio>
 
+#include <algorithm>
 #include <string>
 
 #include <jfsh/core/aliases.h>
 
 namespace jfsh {
 
+bool StringInputSource::more() {
+  if (not asks_more()) return false;
+  if (mOnMore(mSrc) and mPos < mSrc.size()) return true;
+  mEnded = true;
+  return false;
+}
+
+void StringInputSource::forget_read() {
+  mLine += static_cast<int>(s::count(mSrc.begin() + static_cast<s::ptrdiff_t>(mPos), mSrc.end(),
+                                     '\n'));
+  mSrc.clear();
+  mPos = mSeen = 0;
+  mStopped = false;
+}
+
 int StringInputSource::next_char() {
-  if (mPos >= mSrc.size()) {
-    if (mOnEnd) mOnEnd();
-    return -1;
-  }
+  if (mPos >= mSrc.size() and not more()) return -1;
   if (mOnLine and mPos >= mSeen) {
     s::size_t nl = mSrc.find('\n', mPos);
     mSeen = nl == str::npos ? mSrc.size() : nl + 1;

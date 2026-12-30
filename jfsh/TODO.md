@@ -10730,13 +10730,8 @@ in `tests/grammar_xtrace_m20m_test.cpp`.
 - 20l's leftovers, above, but for `() ! { … }` and `() coproc { … }`
   and command_not_found_handler's `$1` (done in 20m), and xtrace in the
   rest of 20a's Left list.
-- From 20l's review: a `$(…)` whose `case` comes from an alias is cut at
-  the case pattern's `)` at expansion (`alias zq_c='case'; eval 'echo
-  $(zq_c a in a) echo g;; esac)'` gives zsh `g`, jfsh a parse error and
-  the rest printed): find_close and cmdsubst_close look at the text
-  without aliases.  zsh's word keeps the lexer's tokens, which mark the
-  `)`; jfsh would have to record each `$(…)`'s end when the word is
-  read.  A subscript holding `$(case …)` is read as zsh's
+- From 20l's review (a `$(…)` whose `case` comes from an alias: done in 20ll):
+  A subscript holding `$(case …)` is read as zsh's
   parse_subscript reads it, counting parentheses, only where jfsh's
   find_close does (not checked further).
 - A `<(…)`, `>(…)` or `=(…)` that doesn't parse when run is zsh's `parse
@@ -14261,12 +14256,87 @@ changed.
   5,000 of one `$(…)` +2%, one of 20,000 +12%, 2 MB of text with one `$(…)`
   +7%, 2 MB of plain text +0.7%.
 
-**Left after 20kk**
+**Phase 20ll — done** (branch `jfsh-m20ll-reading`): reading.  `make test-jfsh`
+runs 2,750 tests: 2,663 of `jfsh_tests`, 15 of them these, 64 files of zsh's own
+tests (`jfsh_ztst`) and 23 of `jfsh_compat_tests`.  One fails, as on main:
+Modules.StrftimeTextMustFitZshsBuffer.  Tests `ReadingM20ll.*` in
+`tests/reading_m20ll_test.cpp`, each script as a file, a -c string and standard
+input where they apply, some at a pty, expected values from zsh.  One old
+expectation went: `if |` needs more lines, as in zsh
+(CmdStackSaysWhetherTheInputIsComplete).
+- The parser asks for the lines a command needs, as zsh's inputline:
+  `StringInputSource::on_more` is called where the text runs out, by the prompt's
+  loop (at PS2, whose `%_` is the reading's own cmdstack) and by the one of
+  standard input.  A command is parsed once (`Parser::parse_input`,
+  `Executor::exec_lines`), so is_incomplete and incomplete_cmd_stack are gone
+  (tests: `tests/more_input.h`).  A widget or trap that runs at PS2 lexes on its
+  own (LexSuspend).
+- The prompt's line has its newline: `echo >` and `while false; do echo >` are
+  errors near `\n`, `case a in⏎a|⏎` is one at once.
+- An array on standard input or at a prompt goes no further than the line that
+  has an error in it (Lexer::array_error), and the next line is read on its own.
+  Under SH_GLOB a `(` in an array is an error (`x=((a))`, `x=(a (b))`).  The parts
+  of a `for ((…))` read quotes as zsh does (`for (( i=${v%\"}; …`).
+- A `$(…)` whose end an alias had a part in (`alias c1='case x in'; x=$(c1 x)
+  print hit;; esac)`): the lexer keeps the texts of those only
+  (`aliased_close`), and what looks for the end again asks there first.  Nothing
+  is put in the word; a shell with none of them pays one test.  It holds in
+  functions after an `unalias` and in their text, `eval`, nested `$(…)`, quotes,
+  arrays, `${…}`, `$((…))`, here-documents and xtrace.
+- After review round 1: an array's error in a `$(…)` that is in another ends a
+  script on standard input, as it did on main (InputSource::stopped); a prompt's
+  line whose history expansion fails counts in $LINENO; `setopt noaliases` in a
+  script is in force where the next line starts; an array is not lexed again from
+  its line's start for each quote (one line of 8,000 groups and quotes 0.13 s, as
+  main), nor a group open over lines.
+- After review round 2: a word the lexer left open is an error whatever a second
+  scan of its text says (Lexer::note_unclosed).  The scan took a `)` or quote in a
+  `$(…)`'s commands (`case x in x)`, `# it's`, a here-document) for an end, so a
+  broken array after one was assigned as text, and at a file's end `a=( $(case x
+  in x) print f;; esac)⏎ b` or `print $(print # it's⏎)'abc` ran (also on main).
+  An array's error is found at a backslash-newline too.
+- The value a nested (P) names counts as set under NO_UNSET
+  (`"${${(P)m[$k]}:-d}"`).  An error that ends a pipeline's last stage gives the
+  stage its status (`emulate sh; set -e; readonly R=1; echo x | R=3`).
+- `zsh -n` of standard input goes on after an error, so the status of a command
+  not run shows: 0 for assignments, empty words and a compound command alone.
+- Compared with zsh.  "Worse" is a script that main matches and this doesn't, by
+  output or status; main's matches in brackets.
+  - pieces of 2,137 real scripts, most broken in one to three places, on standard
+    input with `-n` (10,000): 9,825 match (9,448), none worse.  With `-v`, which
+    shows when each line is read (16,000): 15,784 (4,579), none worse.
+  - commands of several lines, errors and commands that read the lines after them
+    (`read`, `cat`, `exec`), from files and pipes (9,000): 8,632 (8,162), none.
+  - random arrays with errors, open over lines and in `$(…)`s (8,000): 7,619
+    (6,792), 11 worse, contrived (Found in 20ll).
+  - arrays as scripts have them, over lines, with `case`, comments and
+    here-documents in their `$(…)`s, half with an error (8,000): 7,963 (7,457), 3
+    worse, all by `<nosuch` under `emulate sh` or `ksh` (Found in 20ll).
+  - 134 sessions at a prompt: 121 (109), none; 81 more of arrays, `$(…)`s and
+    editing, with and without the line editor: 70 (43), none.
+  - forms of a nested (P) under NO_UNSET (9,318): 7,593 (6,963), the others by a
+    message mostly; errors in a pipeline's last stage, in functions, subshells
+    and under options (12,150): 12,008 (11,665).  None is worse but where the
+    stage before got a SIGPIPE in one run and not in the other.
+  - 20kk's generators, all on standard input (42,934): 40,499 match by output
+    and status (40,428); as a file, a string and standard input in turn (19,456):
+    18,120 (18,094).  None is worse.
+  - `zsh -n` of the 2,137 files, as files and on standard input: 2,132 the same,
+    as on main; none newly refused.
+  - An ASan and UBSan build ran the above in part (some 25,000 runs): no report.
+- Time.  Reading one command of 4,000 lines from standard input: a here-document
+  0.024 s (main 0.79), a function 0.030 (12.8), an array 0.027 (1.9); of 8,000,
+  0.028, 0.043 and 0.035.  At a prompt the last lines of 1,000 cost what the
+  first do.  54,000 lines of functions: 0.070 s from a file, as main, 0.116 (0.358)
+  from standard input.  Startup, loops and arrays: 0 to 2% less, `$(…)`
+  within 1%.
+
+**Left after 20ll**
 - The skip list has no `M20:` entry left.  V01zmodload (`harness:`), the
   platform and self-skipping entries stay, and D03's `zsh-fails:` one.
 - 20m's Left list, above, but for the error line of a short `name()` body
-  and `if true⏎then⏎ |⏎fi` (done in 20x); its `$(…)` whose `case` comes
-  from an alias stays (see Found in 20x).
+  and `if true⏎then⏎ |⏎fi` (done in 20x) and its `$(…)` whose `case` comes
+  from an alias (done in 20ll).
 - 20o's Left list, above, but for the parser's cmdstack (PS2's `%_`) and
   `;#` or a here-document holding `)` in a nested `$((` that is commands
   (done in 20x); the 25% cost of parsing `$((`-dense scripts is explained
@@ -14401,29 +14471,9 @@ changed.
       overflows and it reads nothing, status 1; jfsh reads, status 0.
 - Found in 20x, as on main (a script's status after a later line's parse
   error: done in 20z; the lines of errors in `$(…)`, `f ( )`, `nocorrect ()`, `a=(x
-  (y;z))` and the condition's and alias's: 20ii):
-  - A `$(…)` whose `case` comes from an alias (20m's Left) is still cut
-    at the case pattern's `)` when expanded.  jfsh keeps a word as its
-    text and the expansion finds each `$(…)`'s end again (find_close,
-    cmdsubst_close, array_elements) without aliases; zsh's word keeps the
-    lexer's Outpar token.  Recording the ends as the lexer reads the word
-    needs data beside the wordcode's strings, carried through function
-    text, subscripts and array elements (a redesign); parsing with the
-    aliases in force at expansion would scan each `$(…)` run for alias
-    names and still be wrong after an `unalias`.
-  - Each line read interactively parses the whole command buffered so
-    far again (as main's is_incomplete did): quadratic in a long command,
-    a 4000-line here-document 0.76 s where zsh's lexer, reading on, takes
-    0.02 s.  Parsing only the new line would need the lexer's and
-    parser's state kept between lines.
-  - An interactive line is parsed without its newline, so an error at
-    its end names the last token where zsh's names `\n` (`echo >`,
-    `{a}>`, `while false; do echo >` near `>`), and `case a in⏎a|⏎` asks
-    for more (PS2, `%_` `case`) where zsh's lexer gives `parse error near
-    `\n'` at once; `echo a (⏎` reads on in both but gives `parse error
-    near `\n'` where zsh's is `bad pattern: (⏎…`.  Parsing (and running)
-    the line with its newline touches the history text, $LINENO and every
-    caller of the loop's parse.
+  (y;z))` and the condition's and alias's: 20ii; `$(…)` whose `case` comes from
+  an alias, the command parsed again for each line, the prompt's line without
+  its newline: 20ll):
   - A short `f() ((` at the end of a script: zsh's error names the line within
     the body (1), jfsh the file's.
   - Contrived error lines with no main baseline: `d0() { :; }⏎d1() {
@@ -14705,7 +14755,8 @@ changed.
     it is left as text.
   - `LINES=0` or `COLUMNS=0` at a terminal asks it for its size again in zsh.
     ${(t)LINES} after `typeset -Z5 LINES=3` lacks `right_zeros`.
-- Found in 20ii, as on main but where said:
+- Found in 20ii, as on main but where said (an array left open on standard
+  input: done in 20ll):
   - An argument's `(` in double quotes inside `$((` that is commands:
     `print "$(( print a=( b >/dev/null ) ; print c⏎)"` runs them in zsh, an
     error on main; here the text is printed as it stands (nothing is run).
@@ -14731,11 +14782,6 @@ changed.
   - A script on standard input ends after an error in a `$(…)` that is in
     another, as in zsh, but zsh goes on after a few of them (a comment before
     the inner `)`, a `$((` that is commands).
-  - On standard input an array left open is read to the end of the input before
-    an error in it is told: under SH_GLOB `h=(#*); print⏎x.@(⏎print y⏎` ends
-    there, where zsh stops at the `(` and runs the last line.  Worse than main,
-    which took the `#*)` for an element.  An error in a `for ((…))` whose text
-    has an open `"` likewise (`for (( i=${v%\"}; …`; main ran that).
   - A trapped signal with an untrapped HUP while `wait` waits for a job, or from
     a background job or the first stage of `( … ) | { … }`, sometimes runs the
     trap before the shell ends (in 16% of the runs, main 96%; zsh in few).  In a script
@@ -14743,7 +14789,8 @@ changed.
     within the hook, jfsh before it.
   - `{ … } always { break }` at a script's top under ERR_RETURN, after a trap's
     `return N`: status N as in zsh, with `break`'s message, as the block is run.
-- Found in 20jj, as on main but where said:
+- Found in 20jj, as on main but where said (arrays with an error on standard
+  input: done in 20ll):
   - Left of the scope, on purpose:
     - `$((echo $((echo $((echo a)⏎)) )) )` (above): zsh loses the text it reads
       back.  The text is balanced, and refusing it would break good scripts.
@@ -14754,8 +14801,6 @@ changed.
     - (g) with (z) and (qqqq) or (V) over an operand, `${(zqqqqg:e:)u:-a* b}`,
       prints zsh's token bytes there (`$'a\207 b'`) and the characters here.  So
       does (g) with any (q), on main too.
-    - `emulate sh⏎local r=(#x)$((Efi⏎{ touch R }; )⏎echo e` on standard input:
-      zsh and main go on after the array never closed, here it ends.
     - (z) in long lists of flags over values with unclosed quotes, backquotes or
       `$(` (5 of 20,000 values with code); the shorter forms tried match.
     - Lines that are errors in zsh, main and here, each for another reason, when
@@ -14782,11 +14827,47 @@ changed.
   - `"${(~j:?:)a}"` and `"${(~l:4::?:)x}"` glob in zsh, though in double quotes.
     Kept: a file's name never comes out of a quoted word here.
   - ``typeset r=(`echo }`)`` in a -c string ends it with 0, in zsh with 1.
-  - On standard input an array with an error in it is read to its `)`; zsh goes
-    on at the next line (goes with incremental reading).
-- Found in 20kk, as on main but where said (20ll is to take reading: the
-  interactive line parsed without its newline, incremental parsing, an array
-  with an error on standard input, `$(…)` whose `case` comes from an alias):
+- Found in 20ll, as on main but where said:
+  - Left of `$(…)` whose `case` comes from an alias, where the text is a value's
+    and zsh lexes it with the aliases there are: `${(e)v}`, and a prompt's under
+    PROMPT_SUBST.  A function loaded from a `.zwc` in another shell has no record
+    of its ends.  The same text read again in double quotes without the alias
+    (`unalias c1; print "$(c1 x) print hit;; esac)"`) keeps the end it had.  The
+    records are kept as long as the shell.
+  - `print $(case x in (x) print a;; E1`, E1 a global alias of `esac)`, is an error
+    in both, but ends a script on standard input in zsh only.
+  - `a[$(c1 x) print 3;; esac)]=v` says `not an identifier`, zsh `assignment to
+    invalid subscript range`.
+  - VERBOSE at a prompt shows a command's lines when it is whole, zsh each as it
+    is read.  (The loop could now do so too.)
+  - Without the line editor (`+Z`) a Ctrl-C at PS2 loses the next line but the
+    command stays open; zsh drops it.
+  - The first line `fi` at a prompt goes into the history here, not in zsh.
+  - `[[ a⏎` on standard input: zsh's lexer goes on as in the condition, so
+    `if [[ ! -f b ]]` after it is an error near `!`, here near `then`.
+  - After `() )` on standard input zsh's $LINENO is one or two less.
+  - A backslash at the very end of a script (`fi \` with no newline) is a word
+    here, dropped or named `\` in zsh.
+  - Under -n: `exec`, `builtin nosuch` and pipelines with assignments give other
+    statuses.  (A few broken scripts are worse than main by it, 2 of 20,000.)
+  - An error in a `$(…)` that is in another, `print $(print $(a=(&& $x)))`: other
+    messages.  On standard input it ends the script, as on main; zsh goes on where
+    the next line closes them all (`x=$(print $(a=(1 ;; 2⏎3)))`) and after some
+    others.
+  - Arrays with an error on standard input that are worse than main: `a=(((` under
+    SH_GLOB, zsh's `((`, and a `()` before a `"` that is open at the line's end.
+    The end of the text is taken elsewhere, so the script goes on or doesn't.
+  - `emulate sh; … | . /nosuch` has status 1 here, 127 in zsh.
+  - `emulate sh⏎<nosuch⏎print after`: a redirection of its own that fails ends the
+    script here, not in zsh.
+  - At a prompt a `#` in a `$(…)` starts a comment here also without
+    INTERACTIVE_COMMENTS (`print $(print # )`).
+  - The message for a word open after a `$(…)` with an odd quote in a comment names
+    the word, where zsh has `unmatched '`; for an array open after a `$(case …)`
+    its last blank-separated piece.
+- Found in 20kk, as on main but where said (reading, `x=((a))` under SH_GLOB,
+  `"${${(P)m[$k]}:-d}"` under NO_UNSET, and an error in a pipeline's last stage
+  under `emulate sh; set -e`: done in 20ll):
   - Left of the scope:
     - `unset` with an error in the subscript removes a part in zsh, nothing here
       (see Found in 20dd).  Kept: a wrong index should not take data away.
@@ -14814,7 +14895,6 @@ changed.
   - (z) of `for ( ) x`, `function f { (a b) }` and `for i for (a b)`.
   - `x=$(cat <<E⏎$((1 +⏎E⏎)`: the second message is a line off.
   - `print x | { read -t -1 x }`: zsh takes `-1` for a name.
-  - Under SH_GLOB `x=((a))` and `x=(a (b))` are accepted, in zsh a parse error.
   - After an invalid index (`${x[(i)a,1][1]}`) the line ends here, and zsh goes
     on.
   - `${(P)n[1][2]}` applies both subscripts to the name; zsh reads the name
@@ -14856,19 +14936,14 @@ changed.
     shell's own output here, as on main; in zsh to `out`, still redirected.
   - `${@:5:-1}` of two arguments says `1 < 2`, zsh `1 < 4`: an offset past the
     end is told cut to the length, of every array, as on main.
-  - `set -u; typeset -A m; k=x; print "${${(P)m[$k]}:-d}"` prints d in zsh; here
-    and on main the line ends with `m[$k]: parameter not set`.  A real script
-    could do this: for 20ll.  (zsh's inner (P) takes the value for set, as with
-    `+` above: no_element_set.)  An array's `[0]` is set to it too, also with
-    `+`, but not here.
+  - An array's `[0]` that a nested (P) names is set in zsh, also with `+`, but
+    not here.
   - `${(P)${(P)n}[(i)x]}` whose search gives 0 is $0 here and on main, and has
     no value in zsh, so its `:?` ends the shell there.
   - `a[${${v[1][}[1]}]=Q` or `h[${${name[}[1]}]=q`, an error in an assignment's
     own subscript, ends the line in zsh and on main.  Here it is a word: where a
     failed glob stays text (NO_NOMATCH, `emulate sh`) a command `a[]=Q` that
     isn't found, and under NULL_GLOB nothing, and the line goes on.
-  - `function f >(:) h ( x=((a))` under SH_GLOB on standard input: the error is
-    told a line later than in zsh and on main, and the next line is lost.
   - A function whose body is only `time f`, calling itself, gets 1,727 deep,
     1,756 on main; other recursions get deeper than on main.
   - From round 7's review, as on main:
@@ -14876,8 +14951,6 @@ changed.
       stage has status 0 in zsh, 1 here, so a ZERR trap runs here only.
       (Worse than main: under POSIX_BUILTINS a failing `typeset` or `export`
       in that trap now ends the shell.)
-    - `emulate sh; set -e; readonly R=1; echo x | R=3; echo "p $?"` ends the
-      shell with 1 in zsh; here it prints `p 0` and goes on.
     - `emulate sh; typeset -T MYPATH mypath; typeset -U mypath; mypath=(/a /b
       /a); MYPATH+=:/c:/b` leaves `:/c:/b` in zsh, `/a:/b:/c:/b` here.
 - Found in 20z, as on main (what subshells return and how functions, `always`

@@ -9,6 +9,7 @@
 #include <string_view>
 
 #include <gtest/gtest.h>
+#include <more_input.h>
 
 #include <jfsh/core/aliases.h>
 #include <jfsh/exec/executor.h>
@@ -18,6 +19,7 @@
 namespace jfsh {
 namespace {
 
+using test::is_incomplete;
 using test::Shell;
 using test::TempDir;
 

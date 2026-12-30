@@ -62,6 +62,7 @@ enum ExecFlags : s::uint32_t {
 struct Executor;
 struct HistoryManager;
 struct Zle;
+struct StringInputSource;
 struct CompletionEngine;
 struct CompState;
 
@@ -746,7 +747,7 @@ struct Executor {
   static void close_shell_input(int fd);
   static void keep_shell_fd(int fd);
   // A `return` ended the outermost string (a script's top level); cleared
-  // when read.  Lets a script read from standard input a chunk at a time
+  // when read.  Lets a script read from standard input a line at a time
   // stop there.
   bool take_top_return() noexcept { return s::exchange(mTopReturn, false); }
   // Called before each command a script or standard input runs at its top
@@ -757,6 +758,12 @@ struct Executor {
   }
   // Parses `src` as exec_string would, without running it.
   Result<ProgRef> parse_string(strv src, int first_line = 1, bool shell_input = false);
+  // Reads an interactive shell's next command from `in`, whose text is what
+  // the editor gave, asking for the lines it needs.
+  Result<ProgRef> parse_input(StringInputSource& in);
+  // Runs the lines of a script; of one that asks for its lines (standard
+  // input) only the next command, and the status is $? where it had none.
+  int             exec_lines(StringInputSource& in, bool shell_input);
   void            report_parse_error(const ShellError& e);
   // Runs a program parsed by parse_string as exec_string runs its text.
   int exec_parsed(const CompiledProgram& prog, bool exiting = false);
@@ -1010,8 +1017,9 @@ protected:
   // A command under NO_EXEC: run nothing, but expand a simple command's
   // words and redirections (zsh's execcmd_exec), so that their errors are
   // found.  $? stays, but for a command substitution's status, 1 after an
-  // error and 0 for assignments alone.
-  int noexec_cmd(ExecState& es);
+  // error and 0 for assignments alone, words that were empty and, in a
+  // `simple` sublist, a compound command.
+  int noexec_cmd(ExecState& es, bool simple);
   // PRINT_EXIT_VALUE reading from stdin: a builtin's or a function's
   // failure `rc` run in the shell (`subshell_too`: in a subshell too) is
   // told, as zsh's execcmd_exec and execfuncdef do.
@@ -1399,6 +1407,8 @@ protected:
   // What exec_string does once the code has run: a top-level `return` and
   // an aborted line end the string.
   int end_string(int rc);
+  // Tells a parse error of what exec_string runs; its status.
+  int parse_failed(const ShellError& e, bool by_line);
   // A trap's command string, run as exec_string would run it.
   int run_trap_command(const Trap& trap);
   // The same as dotrapargs does it: whether a `return` of the string's own

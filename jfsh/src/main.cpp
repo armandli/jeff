@@ -33,6 +33,7 @@
 #include <jfsh/exec/invocation.h>
 #include <jfsh/exec/loop.h>
 #include <jfsh/history/history.h>
+#include <jfsh/lexer/input.h>
 #include <jfsh/lexer/lexer.h>
 #include <jfsh/modules/module.h>
 #include <jfsh/modules/newuser.h>
@@ -700,34 +701,43 @@ int main(int argc, char* argv[]) {
       };
       str raw = line;
       line = expand(line, {});
-      // Unfinished, with PS2's %_: what the lexer and parser are inside
-      // where the line ends (zsh's cmdstack as its lexer asks for more).
-      auto unfinished = [&] {
-        return jfsh::incomplete_cmd_stack(
-            line, comments, opts.get(jfsh::OPT_ALIASES) ? &ctx.aliases : nullptr, &opts);
-      };
-      for (opt<str> stack; not hist_failed and (stack = unfinished());) {
-        editor.set_prebuffer(line + "\n");
-        jfsh::CmdStackScope reading{ctx.cmdstack};
-        ctx.cmdstack = s::move(*stack);
+      // The line is parsed as it is read: where the parser needs another one
+      // it asks for it at PS2, whose %_ shows what the lexer and parser are
+      // inside (zsh's cmdstack), until there are no more.
+      jfsh::StringInputSource input{line + '\n', first_line};
+      str reading;
+      input.on_more([&](str& text) {
+        jfsh::LexSuspend suspended;
+        if (editor.prebuffer().empty()) editor.add_prebuffer(line);
+        jfsh::CmdStackScope constructs{ctx.cmdstack};
+        ctx.cmdstack = reading;
         auto more = editor.read_line(/*continuation=*/true);
         if (not more) {
           // $TMOUT ran out, or a hangup: the shell exits, the command
           // unread (zsh exits from the signal handler).
           if (ctx.exiting) line.clear();
-          break;
+          return false;
         }
         if (editor.interrupted()) {
           interrupted();
           line.clear();
-          break;
+          return false;
         }
-        raw += '\n';
-        raw += *more;
-        str next = expand(*more, line + "\n");
-        line += '\n';
-        line += next;
         ++line_no;
+        (raw += '\n') += *more;
+        line += '\n';
+        str next = expand(*more, line);
+        if (hist_failed) return false;
+        editor.add_prebuffer(next);
+        line += next;
+        (text += next) += '\n';
+        return true;
+      });
+      jfsh::Result<jfsh::ProgRef> prog;
+      if (not hist_failed) {
+        auto* outer = s::exchange(jfsh::ReadCmdStack, &reading);
+        prog = executor.parse_input(input);
+        jfsh::ReadCmdStack = outer;
       }
       if (ctx.exiting and line.empty()) break;
       if (hist_failed) continue;
@@ -764,8 +774,7 @@ int main(int argc, char* argv[]) {
       hist_opts = jfsh::history_options(ctx);
       str stored = history_text(line);
       ctx.hist_line = history.add(stored, 0, hook);
-      // Parsed now: zsh's hend sees the program (HIST_NO_FUNCTIONS).
-      auto prog = executor.parse_string(line, first_line, true);
+      // (zsh's hend sees the program.)
       if (prog and hist_opts.no_functions and ctx.hist_line and defines_function(**prog))
         history.make_transient(ctx.hist_line);
       bool inc_append = not hist_opts.histfile.empty() and hist_opts.savehist > 0
@@ -852,59 +861,44 @@ int main(int argc, char* argv[]) {
       if (int n = jfsh::hangup_jobs(ctx); n > 0)
         jfsh::zwarnf("warning: %d jobs SIGHUPed", n);
   } else {
-    // Lines are gathered until they make a whole command, so constructs
-    // spanning lines work.  As zsh's shingetline, fd 0 is read without
-    // buffering, so what the script runs (`read`, `cat`, `exec <f`) gets
-    // the lines after the current one: a file a block at a time, the rest
-    // given back with lseek, a pipe a byte at a time.
+    // The parser asks for the lines a command needs.  As zsh's shingetline,
+    // fd 0 is read without buffering, so what the script runs (`read`,
+    // `cat`, `exec <f`) gets the lines after the current one: a file a block
+    // at a time, the rest given back with lseek, a pipe a byte at a time.
     executor.set_top_command_hook(
         [&](const jfsh::CompiledProgram& prog) { jfsh::before_exec(executor, {}, prog); });
-    str pending;
-    int  line_no = 1;   // the first line of `pending`, for $LINENO
     bool seekable = ::lseek(STDIN_FILENO, 0, SEEK_CUR) >= 0;
-    auto get_line = [&](str& line) {
-      line.clear();
+    auto get_line = [&](str& text) {
+      s::size_t had = text.size();
       char b[4096];
       for (;;) {
         ssize_t n = ::read(STDIN_FILENO, b, seekable ? sizeof b : 1);
         if (n < 0 and errno == EINTR) continue;
-        if (n <= 0) return not line.empty();
+        if (n <= 0) return text.size() > had;
         auto len = static_cast<s::size_t>(n);
         if (const void* nl = s::memchr(b, '\n', len)) {
           s::size_t k = static_cast<s::size_t>(static_cast<const char*>(nl) - b) + 1;
-          line.append(b, k);
+          text.append(b, k);
           if (k < len) ::lseek(STDIN_FILENO, -static_cast<off_t>(len - k), SEEK_CUR);
           return true;
         }
-        line.append(b, len);
+        text.append(b, len);
       }
     };
-    auto run = [&] {
-      bool blank = pending.find_first_not_of(" \t\n") == str::npos;
-      // Read as a script is (by_line), with its rules: an alias defined on
-      // one line applies on the next, and a fatal error that leaves
-      // status 0 exits with 1.
-      (void)executor.take_top_return();   // not one a startup file left
-      if (not blank) ctx.last_exit = executor.exec_string(pending, true, line_no, true);
-      line_no += static_cast<int>(s::count(pending.begin(), pending.end(), '\n'));
-      pending.clear();
+    jfsh::StringInputSource input{{}};
+    input.on_more(get_line);
+    (void)executor.take_top_return();   // not one a startup file left
+    do {
+      // Read as a script is, with its rules: an alias defined on one line
+      // applies on the next, and a fatal error that leaves status 0 exits
+      // with 1.  After a parse error the next line is read (zsh's loop).
+      ctx.last_exit = executor.exec_lines(input, true);
+      input.forget_read();
       // Between commands $LINENO is where reading has got to, blank lines
       // included (an EXIT trap at the end sees the line after the last).
-      if (not (ctx.exiting and ctx.exit_now)) ctx.lineno = static_cast<s::uint32_t>(line_no);
+      if (not (ctx.exiting and ctx.exit_now)) ctx.lineno = static_cast<s::uint32_t>(input.line());
       // A `return` at the top ends the script, as it ends a file.
-      return not ctx.exiting and not executor.take_top_return();
-    };
-    bool more = true;
-    str line;
-    while (more and get_line(line)) {
-      pending += line;
-      if (pending.back() != '\n'
-          or jfsh::is_incomplete(pending, true,
-                                 opts.get(jfsh::OPT_ALIASES) ? &ctx.aliases : nullptr, &opts))
-        continue;
-      more = run();
-    }
-    if (more and not pending.empty()) run();
+    } while (not input.ended() and not ctx.exiting and not executor.take_top_return());
   }
 
   return finish(ctx.last_exit);

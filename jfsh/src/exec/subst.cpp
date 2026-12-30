@@ -497,6 +497,8 @@ s::size_t find_close(strv w, s::size_t open, bool dq) {
 // substitutions skipped, a `$(…)` whose text may hide a `)` parsed.
 static s::size_t count_close(strv w, s::size_t open, bool dq) {
   char o = w[open];
+  if (o == '(' and open > 0 and strv("$<>=").find(w[open - 1]) != strv::npos)
+    if (s::size_t e = aliased_close(w.substr(open + 1)); e != strv::npos) return open + 1 + e;
   char c = o == '(' ? ')' : o == '{' ? '}' : ']';
   bool singles = o != '[' and not (dq and o == '{');
   int depth = 1;
@@ -7877,9 +7879,10 @@ struct Scan {
     }
     return {};
   }
-  // Whether `name[…]`, of no such character or key, is set to an inner (P)'s
-  // `+`: zsh fetches its value without asking for VALFLAG_EMPTY, so that
-  // `${(P)h[none]+s}` names s.  (Not an array's, whose places past its end
+  // Whether `name[…]`, of no such character or key, is set to an inner (P):
+  // zsh fetches its value without asking for VALFLAG_EMPTY, so that
+  // `${(P)h[none]+s}` names s and `${${(P)h[none]}:-d}` is d under NO_UNSET
+  // too.  (Not an array's, whose places past its end
   // are unset there too.)
   [[gnu::noinline]] bool no_element_set(strv name, strv subs) {
     if (subs.empty()) return false;
@@ -8369,7 +8372,7 @@ struct Scan {
       }
       if (nested and v.array) v.join(ifs_first());   // (zsh's multsub without its array)
       res.param_name = true;
-      if (not v.set and t.substr(i).starts_with('+') and not nested
+      if (not v.set and not nested
           and no_element_set(name, t.substr(subscripts, i - subscripts)))
         v.set = true;
       // An assignment goes to the parameter the value names (zsh's idbeg),
@@ -12387,7 +12390,7 @@ Result<vec<str>> Expander::array_elements(strv src, vec<KeyedWord>* keyed) {
   StringInputSource in{str(src)};
   Lexer lex{in};
   // Elements are arguments: `(` starts a glob group word, a=( (a|b)1 ).
-  lex.push_state(static_cast<LexFlags>(LEX_SKIPCOMMENTS | LEX_ARGPAREN));
+  lex.push_state(static_cast<LexFlags>(LEX_SKIPCOMMENTS | LEX_ARGPAREN | LEX_STORED));
   // (Of the options only this one is the parser's still to know: `a}` one word.)
   opt<OptionState> braces;
   if (mCtx.opts.get(OPT_IGNOREBRACES)) {

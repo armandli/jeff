@@ -15,7 +15,7 @@ flowchart TB
   subgraph Input["Input & front end"]
     inputsrc["Input sources<br/>include/jfsh/lexer/input.h<br/>StringInputSource ·<br/>FileInputSource · LexInput"]
     lex["Lexer<br/>src/lexer/lexer.cpp<br/>heredoc capture, nested $(…),<br/>${…}, $((…)), $'…'"]
-    parse["Parser<br/>src/parser/parser.cpp<br/>parse_string / parse_line /<br/>is_incomplete"]
+    parse["Parser<br/>src/parser/parser.cpp<br/>parse_string / parse_line /<br/>parse_input"]
     wordcode["Wordcode IR<br/>include/jfsh/core/wordcode.h<br/>WC_LIST / SUBLIST / PIPE /<br/>SIMPLE / REDIR / COND / CURSH /<br/>TYPESET / WORDS / END<br/>text.cpp = disassemble +<br/>function decompile"]
   end
 

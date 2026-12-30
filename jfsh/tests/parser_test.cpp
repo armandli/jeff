@@ -2,6 +2,7 @@
 #include <string_view>
 
 #include <gtest/gtest.h>
+#include <more_input.h>
 
 #include <jfsh/core/aliases.h>
 #include <jfsh/lexer/input.h>
@@ -376,10 +377,10 @@ TEST(Parser, CondErrors) {
   EXPECT_EQ(listing("[[ a b ]]"), "error: parse error: condition expected: a");
   EXPECT_EQ(listing("[[ a == a|b ]]"), "error: parse error near `|'");
   EXPECT_EQ(listing("[[ ( a ]]"), "error: parse error near `]]'");
-  EXPECT_TRUE(is_incomplete("[[ a =="));
-  EXPECT_TRUE(is_incomplete("[[ a &&"));
-  EXPECT_TRUE(is_incomplete("[[ -n a"));
-  EXPECT_FALSE(is_incomplete("[[ -n a ]]"));
+  EXPECT_TRUE(test::is_incomplete("[[ a =="));
+  EXPECT_TRUE(test::is_incomplete("[[ a &&"));
+  EXPECT_TRUE(test::is_incomplete("[[ -n a"));
+  EXPECT_FALSE(test::is_incomplete("[[ -n a ]]"));
 }
 
 TEST(Parser, TypesetArgumentsAreAssignments) {
@@ -401,25 +402,25 @@ TEST(Parser, CompoundCommandErrors) {
 }
 
 TEST(Parser, IncompleteInputAsksForMore) {
-  EXPECT_TRUE(is_incomplete("if a; then"));
-  EXPECT_TRUE(is_incomplete("for x in a b\ndo"));
-  EXPECT_TRUE(is_incomplete("f() {"));
-  EXPECT_TRUE(is_incomplete("case x in"));
-  EXPECT_TRUE(is_incomplete("(( 1 +"));
-  EXPECT_TRUE(is_incomplete("echo 'open"));
-  EXPECT_TRUE(is_incomplete("cat <<E\nbody"));
-  EXPECT_TRUE(is_incomplete("a &&"));
-  EXPECT_FALSE(is_incomplete("if a; then b; fi"));
-  EXPECT_FALSE(is_incomplete("cat <<E\nbody\nE\n"));
-  EXPECT_FALSE(is_incomplete("echo )"));      // an error, not unfinished
-  EXPECT_FALSE(is_incomplete("echo # if"));
+  EXPECT_TRUE(test::is_incomplete("if a; then"));
+  EXPECT_TRUE(test::is_incomplete("for x in a b\ndo"));
+  EXPECT_TRUE(test::is_incomplete("f() {"));
+  EXPECT_TRUE(test::is_incomplete("case x in"));
+  EXPECT_TRUE(test::is_incomplete("(( 1 +"));
+  EXPECT_TRUE(test::is_incomplete("echo 'open"));
+  EXPECT_TRUE(test::is_incomplete("cat <<E\nbody"));
+  EXPECT_TRUE(test::is_incomplete("a &&"));
+  EXPECT_FALSE(test::is_incomplete("if a; then b; fi"));
+  EXPECT_FALSE(test::is_incomplete("cat <<E\nbody\nE\n"));
+  EXPECT_FALSE(test::is_incomplete("echo )"));      // an error, not unfinished
+  EXPECT_FALSE(test::is_incomplete("echo # if"));
   // A backslash-newline the input ends in, and an unclosed `name=(`.
-  EXPECT_TRUE(is_incomplete("echo a \\\n"));
-  EXPECT_TRUE(is_incomplete("echo ab\\\n"));
-  EXPECT_TRUE(is_incomplete("x=(\n"));
-  EXPECT_TRUE(is_incomplete("x=(a\nb"));
-  EXPECT_FALSE(is_incomplete("echo a \\\nb\n"));
-  EXPECT_FALSE(is_incomplete("x=(\na b\n)\n"));
+  EXPECT_TRUE(test::is_incomplete("echo a \\\n"));
+  EXPECT_TRUE(test::is_incomplete("echo ab\\\n"));
+  EXPECT_TRUE(test::is_incomplete("x=(\n"));
+  EXPECT_TRUE(test::is_incomplete("x=(a\nb"));
+  EXPECT_FALSE(test::is_incomplete("echo a \\\nb\n"));
+  EXPECT_FALSE(test::is_incomplete("x=(\na b\n)\n"));
 }
 
 // At the end of the input zsh's parse error names the last token read.

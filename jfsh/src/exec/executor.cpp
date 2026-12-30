@@ -217,6 +217,14 @@ Result<ProgRef> Executor::parse_string(strv src, int first_line, bool shell_inpu
   return parser.parse();
 }
 
+Result<ProgRef> Executor::parse_input(StringInputSource& in) {
+  Lexer lex{in};
+  set_comments(lex, mCtx.opts, true);
+  Parser parser{lex};
+  if (mCtx.opts.get(OPT_ALIASES)) parser.set_aliases(&mCtx.aliases);
+  return parser.parse_input();
+}
+
 // Each line of the message (an error inside a command substitution, then
 // the substitution's) has the prefix.
 void Executor::report_parse_error(const ShellError& e) {
@@ -230,27 +238,31 @@ void Executor::report_parse_error(const ShellError& e) {
   s::fputs(text.c_str(), stderr);
 }
 
-int Executor::exec_string(strv src, bool by_line, int first_line, bool shell_input,
-                          bool exiting) {
+int Executor::parse_failed(const ShellError& e, bool by_line) {
   // A script or standard input that a later line fails to parse in ends
   // with the status before it when that isn't 0 (zsh's main loop: "a fatal
   // error exits non-zero").
-  auto parse_failed = [&](const ShellError& e) {
-    report_parse_error(e);
-    mParseFailed = true;
-    mStatusBeforeParseError = mCtx.last_exit;
-    bool keep = by_line and mStringDepth == 1 and mCtx.last_exit != 0
-                and not mCtx.opts.interactive();
-    if (not keep) mCtx.last_exit = 1;
-    return mCtx.last_exit;
-  };
-  if (not by_line) {
-    auto prog = parse_string(src, first_line, shell_input);
-    if (not prog) return parse_failed(prog.error());
-    return exec_parsed(**prog, exiting);
+  report_parse_error(e);
+  mParseFailed = true;
+  mStatusBeforeParseError = mCtx.last_exit;
+  bool keep = by_line and mStringDepth == 1 and mCtx.last_exit != 0 and not mCtx.opts.interactive();
+  if (not keep) mCtx.last_exit = 1;
+  return mCtx.last_exit;
+}
+
+int Executor::exec_string(strv src, bool by_line, int first_line, bool shell_input,
+                          bool exiting) {
+  if (by_line) {
+    StringInputSource in{str(src), first_line};
+    return exec_lines(in, shell_input);
   }
+  auto prog = parse_string(src, first_line, shell_input);
+  if (not prog) return parse_failed(prog.error(), false);
+  return exec_parsed(**prog, exiting);
+}
+
+int Executor::exec_lines(StringInputSource& in, bool shell_input) {
   StringDepth depth{*this};
-  StringInputSource in{str(src), first_line};
   // VERBOSE: each line is shown as it is read (zsh's inputline).
   in.on_line([this](strv line) {
     if (not mCtx.opts.get(OPT_VERBOSE)) return;
@@ -261,12 +273,20 @@ int Executor::exec_string(strv src, bool by_line, int first_line, bool shell_inp
   lex.set_by_line();
   set_comments(lex, mCtx.opts, shell_input);
   Parser parser{lex};
-  int rc = 0;
-  for (;;) {
-    // A line may have turned ALIASES on or off for the next.
+  // Read line by line, one command is run, with no line after it asked for.
+  bool one = in.asks_more();
+  int rc = one ? mCtx.last_exit : 0;
+  auto set_aliases = [&] {
     parser.set_aliases(mCtx.opts.get(OPT_ALIASES) ? &mCtx.aliases : nullptr);
+  };
+  set_aliases();
+  for (;;) {
     auto prog = parser.parse_line();
-    if (not prog) return parse_failed(prog.error());
+    if (not prog) {
+      // (After an error in a `$(…)` in another zsh's lexer doesn't start again.)
+      if (lex.nested_cmdsubst_failed()) in.end();
+      return parse_failed(prog.error(), true);
+    }
     bool ran = (*prog)->prog.size() > 1;
     if (ran and mStringDepth == 1 and mTopCommandHook) {
       mTopCommandHook(**prog);
@@ -298,7 +318,9 @@ int Executor::exec_string(strv src, bool by_line, int first_line, bool shell_inp
       mCtx.exit_val = rc;
       mCtx.loop.real_exit = true;
     }
-    if (parser.at_eof() or interrupted()) break;
+    // The line may have turned ALIASES on or off for the next.
+    set_aliases();
+    if ((one ? lex.at_text_end() : parser.at_eof()) or interrupted()) break;
   }
   // A script that an error or a trap ended with status 0 (`kill` raising
   // a TRAPUSR1 that returned 1, `print -v 1x`) ends with 1; a -c string
@@ -2625,6 +2647,8 @@ int Executor::exec_pline_stages(ExecState& es, ExecFlags flags) {
       mForkedSimple = stages[i].simple;
       bool def = wc_code(es.prog->prog[stages[i].start]) == WC_FUNCDEF;
       int  rc  = exec_cmd(se, stage_flags);
+      // (An error that ends the stage gives its status, as one that ends a list.)
+      if (mCtx.aborting) mCtx.last_exit = rc;
       if (stages[i].simple or def) forget_exit_trap();
       exit_child(rc);
     }
@@ -2813,7 +2837,7 @@ int Executor::exec_cmd(ExecState& es, ExecFlags flags) {
     ProcSubstResources* res;
     ProcSubstResources* outer;
   } psubst_scope{this, &psubst, s::exchange(mPsubst, &psubst)};
-  if (not mCtx.opts.get(OPT_EXEC)) return noexec_cmd(es);
+  if (not mCtx.opts.get(OPT_EXEC)) return noexec_cmd(es, simple);
   // Redirections in front of a compound command belong to it; a simple
   // command goes on with an assignment or its words.
   s::size_t pc = es.pc;
@@ -2855,12 +2879,13 @@ int Executor::exec_cmd(ExecState& es, ExecFlags flags) {
   return rc;
 }
 
-int Executor::noexec_cmd(ExecState& es) {
+int Executor::noexec_cmd(ExecState& es, bool simple) {
   vec<Redirection> redirs;
   vec<str>         words;
+  bool             assigns = false;
   for (;;) {
     WordCode op = wc_code(es.peek());
-    if      (op == WC_ASSIGN) es.pc += 3;
+    if      (op == WC_ASSIGN) { es.pc += 3; assigns = true; }
     else if (op == WC_REDIR)  redirs.push_back(fetch_redir(es));
     else break;
   }
@@ -2880,7 +2905,8 @@ int Executor::noexec_cmd(ExecState& es) {
   } else {
     // A compound command doesn't run; its redirections are expanded.
     es.pc += wc_cmd_skip(head);
-    if (redirs.empty()) return mCtx.last_exit;
+    // (One that is all of a simple sublist gives 0: zsh's execsimple.)
+    if (redirs.empty()) return simple ? 0 : mCtx.last_exit;
   }
   // Assignments alone: zsh's execsimple, status 0.
   if (words.empty() and redirs.empty()) return 0;
@@ -2890,7 +2916,10 @@ int Executor::noexec_cmd(ExecState& es) {
     if (fatal) mCtx.aborting = mCtx.abort_line = true;
     return mCtx.last_exit = 1;
   }
-  // $? is left alone but by a command substitution.
+  // $? is left alone but by a command substitution, and where there is no
+  // command: assignments, or words that were all empty.
+  if (words.empty() and not compound and (assigns or (redirs.empty() and not subst_status)))
+    return 0;
   return subst_status ? mCtx.last_exit = *subst_status : mCtx.last_exit;
 }
 

@@ -21,22 +21,8 @@
 
 namespace jfsh {
 
-enum ParseFlags : s::uint32_t {
-  PARSE_NORMAL      = 0,
-  PARSE_INTERACTIVE = 1 << 0,
-  PARSE_SUBSHELL    = 1 << 1,
-  PARSE_FUNCDEF     = 1 << 2,
-  PARSE_COND        = 1 << 3,
-  PARSE_ARITH       = 1 << 4,
-  // The input may go on past its end (is_incomplete): a short loop or
-  // `function` body the end leaves empty waits for more, as zsh's lexer
-  // reads on.
-  PARSE_MORE        = 1 << 5,
-};
-
 struct Parser {
-  explicit Parser(Lexer& lex, ParseFlags flags = PARSE_NORMAL)
-    : mLex{lex}, mFlags{flags} {}
+  explicit Parser(Lexer& lex) : mLex{lex} {}
 
   Result<ProgRef> parse();
   Result<ProgRef> parse_string(strv src);
@@ -44,6 +30,10 @@ struct Parser {
   // input), so what it defines (aliases) is in force for the next line.
   // An empty program at the end of the input; `at_eof()` then says so.
   Result<ProgRef> parse_line();
+  // The same for an interactive shell: all of the lines there are (the
+  // editor may give several at once), and those they need to be complete,
+  // for which reading asks (InputSource::asks_more()).
+  Result<ProgRef> parse_input();
   bool at_eof() { return mLex.peek().is_eof(); }
 
   // Aliases to expand while parsing; none when null.
@@ -57,6 +47,7 @@ struct Parser {
 
   int  line()      const noexcept { return mLex.line(); }
   bool has_error() const noexcept { return not mError.message.empty(); }
+
   // The parse failed only because the input ended too early.
   bool incomplete() const noexcept { return mIncomplete; }
 
@@ -76,6 +67,8 @@ protected:
     mProg->line_map.resize(addr);
   }
 
+  // parse_input is at the newline of the last line there is.
+  bool at_last_line();
   bool par_list();
   bool par_list1();
   bool par_sublist();
@@ -257,9 +250,9 @@ protected:
 
 private:
   Lexer&           mLex;
-  ParseFlags       mFlags;
   bool             mIncomplete = false;
   bool             mLineMode = false;   // parse_line: stop at a newline
+  bool             mAllLines = false;   // parse_input: at the last one there is
   bool             mTooLarge = false;   // a skip too long for the wordcode
   // The command just parsed was null: a `nocorrect` with no command after
   // it, which zsh's par_simple returns as nothing (no code, no error), for
@@ -298,21 +291,6 @@ private:
   // `() …`.  (Read and cleared as soon as the compound is parsed.)
   bool             mEndsArgPos = false;
 };
-
-// True when `src` is the start of a program cut off too early: an open
-// `if`, loop, brace, quote or here-document.  An interactive shell then
-// reads more lines; `comments` says whether `#` starts a comment.  With
-// `aliases` (and the shell's `opts`) the line is read with them expanded,
-// as zsh's lexer reads it (`alias \{=echo` makes `{ x` complete).
-bool is_incomplete(strv src, bool comments = true, const AliasTable* aliases = nullptr,
-                   const OptionState* opts = nullptr);
-
-// is_incomplete's answer with zsh's cmdstack where its lexer asks for
-// more (CmdState bytes, innermost last), which PS2's %_ shows: nothing
-// when `src` is complete.  (Read with the newline that ends the line.)
-opt<str> incomplete_cmd_stack(strv src, bool comments = true,
-                              const AliasTable* aliases = nullptr,
-                              const OptionState* opts = nullptr);
 
 // In `text`, a `$(…)`'s commands with what follows them: the index of the
 // `)` that ends them, as the lexer found it (they are parsed: a case

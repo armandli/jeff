@@ -9,6 +9,7 @@
 #include <string>
 
 #include <gtest/gtest.h>
+#include <more_input.h>
 
 #include <jfsh/parser/parser.h>
 #include <shell_fixture.h>
@@ -16,6 +17,7 @@
 namespace jfsh {
 namespace {
 
+using test::is_incomplete;
 using test::Shell;
 
 void expect(strv script, strv out, strv err = "", int rc = 0) {
