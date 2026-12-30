@@ -28,19 +28,35 @@ struct StringInputSource : InputSource {
   // already passed to on_line() are not passed again.
   void seek(s::size_t to) noexcept { mPos = to; }
 
+  // Where the text ends reading asks `fn` for more of it, a line to add, as
+  // zsh's inputline does; false when there is none, which isn't asked again.
+  // Between two commands forget_read() drops the text read and what is left
+  // of the last line (an error's), and reading may ask for more again if a
+  // stop() ended it.
+  void on_more(func<bool(str&)> fn) { mOnMore = s::move(fn); }
+  bool asks_more() const noexcept override { return mOnMore and not mEnded and not mStopped; }
+  bool at_text_end() const noexcept override { return mPos >= mSrc.size(); }
+  void stop() noexcept override { mStopped = true; }
+  bool stopped() const noexcept override { return mStopped; }
+  void end() noexcept { mEnded = true; }
+  bool ended() const noexcept { return mEnded and at_text_end(); }
+  void forget_read();
+
   // Calls `fn` with each line (and its newline) as reading first reaches
   // it, as zsh's inputline echoes input under VERBOSE.
   void on_line(func<void(strv)> fn) { mOnLine = s::move(fn); }
-  // Calls `fn` each time reading reaches the end of the text.
-  void on_end(func<void()> fn) { mOnEnd = s::move(fn); }
 
 private:
+  bool more();
+
   str               mSrc;
   func<void(strv)>  mOnLine;
-  func<void()>      mOnEnd;
+  func<bool(str&)>  mOnMore;
   s::size_t         mPos;
   s::size_t         mSeen = 0;   // where the lines passed to mOnLine end
   int               mLine;
+  bool              mEnded   = false;   // on_more's `fn` had no more
+  bool              mStopped = false;
 };
 
 struct FileInputSource : InputSource {

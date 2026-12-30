@@ -15,6 +15,7 @@
 #include <string>
 
 #include <gtest/gtest.h>
+#include <more_input.h>
 
 #include <jfsh/core/aliases.h>
 #include <jfsh/core/alias_table.h>
@@ -26,6 +27,7 @@
 namespace jfsh {
 namespace {
 
+using test::is_incomplete;
 using test::Shell;
 
 void expect(strv script, strv out, strv err = "", int rc = 0) {
@@ -292,9 +294,9 @@ TEST(AliasM20f, IncompleteWithAliases) {
   aliases.regular["{"] = AliasDef{"echo", false};
   aliases.regular["i"] = AliasDef{"if true; then", false};
   EXPECT_TRUE(is_incomplete("{ begin"));
-  EXPECT_FALSE(is_incomplete("{ begin", true, &aliases));
+  EXPECT_FALSE(is_incomplete("{ begin", &aliases));
   EXPECT_FALSE(is_incomplete("i"));
-  EXPECT_TRUE(is_incomplete("i", true, &aliases));
+  EXPECT_TRUE(is_incomplete("i", &aliases));
 }
 
 // A line the shell parsed (with its aliases) is the heuristic's shell.

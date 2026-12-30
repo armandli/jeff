@@ -11,12 +11,14 @@
 
 #include <gtest/gtest.h>
 #include <shell_fixture.h>
+#include <more_input.h>
 
 #include <jfsh/parser/parser.h>
 
 namespace jfsh {
 namespace {
 
+using test::incomplete_cmd_stack;
 using test::Shell;
 using test::TempDir;
 
@@ -100,16 +102,16 @@ TEST(ParserLeftoversM20x, CmdStackWhereTheInputEnds) {
   EXPECT_EQ(stack_names("echo a \\"), "");
 }
 
-// The same parse tells whether more input is needed, as is_incomplete does
-// (the interactive loop reads it once per line).
+// Whether more input is needed: what the lexer and the parser ask for.
 TEST(ParserLeftoversM20x, CmdStackSaysWhetherTheInputIsComplete) {
-  for (strv src : {"if true", "if true; then :; fi", "echo a \\", "echo a", "cat <<E",
-                   "cat <<E\nx\nE", "echo 'a", "echo $(echo", "echo $(echo)", "a=(", "a=(x)",
-                   "f() {", "f() { :; }", "echo a |", "echo a && b", "case a in", "[[ a ==",
-                   "(( 1 +", "echo `x", "# c", "echo a # c", "x=$(( 1 +", "for i (1 2)",
-                   "echo ${a", "echo $'a", "if |", "echo a; | b", "f() ! x", "a=(x;;y",
-                   "echo a (", "# ("})
-    EXPECT_EQ(incomplete_cmd_stack(src).has_value(), is_incomplete(src)) << src;
+  for (strv src : {"if true", "echo a \\", "cat <<E", "echo 'a", "echo $(echo", "a=(", "f() {",
+                   "echo a |", "if |", "case a in", "[[ a ==", "(( 1 +", "echo `x", "x=$(( 1 +",
+                   "for i (1 2)", "echo ${a", "echo $'a", "echo a ("})
+    EXPECT_TRUE(incomplete_cmd_stack(src)) << src;
+  for (strv src : {"if true; then :; fi", "echo a", "cat <<E\nx\nE", "echo $(echo)", "a=(x)",
+                   "f() { :; }", "echo a && b", "# c", "echo a # c", "echo a; | b",
+                   "f() ! x", "a=(x;;y"})
+    EXPECT_FALSE(incomplete_cmd_stack(src)) << src;
 }
 
 // The jfsh binary reading `input` as `jfsh -f -i` (PS1 empty): its

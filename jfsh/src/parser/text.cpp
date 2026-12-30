@@ -315,12 +315,25 @@ struct Reader {
       else if (quote and c == quote) quote = 0;
       else if (quote) continue;
       else if (c == '\'' or c == '"' or c == '`') quote = c;
+      // (A `)` in a `$(…)` may not be its end: a case pattern's.)
+      else if (c == '(' and depth == 0 and i > 0 and s::strchr("$<>=", raw[i - 1])
+               and raw.substr(i + 1, 1) != "(" and commands(raw, i, out)) continue;
       else if ((c == '(' or c == '{' or c == '[')
                and (depth > 0 or (i > 0 and s::strchr(c == '[' ? "$" : "$<>=", raw[i - 1]))))
         ++depth;
       else if (depth > 0 and (c == ')' or c == '}' or c == ']')) --depth;
     }
     return out;
+  }
+
+  // The commands of a `$(…)` and its `)`, from the `(` at raw[i], added to
+  // `out`, `i` on the `)`; false for ones that don't parse.
+  static bool commands(strv raw, s::size_t& i, str& out) {
+    s::size_t close = cmdsubst_close(raw.substr(i + 1));
+    if (close == strv::npos) return false;
+    out += raw.substr(i + 1, close + 1);
+    i += 1 + close;
+    return true;
   }
 
   // The condition of `[[ … ]]`, with parentheses where zsh's text.c puts

@@ -20,10 +20,11 @@
 namespace jfsh {
 
 struct AliasTable;
+struct Lexer;
 
 // zsh's cmdstack as the text is read, for PS2's %_: the constructs the
 // lexer and the parser are inside (CmdState bytes, innermost last), kept
-// only while this is set (incomplete_cmd_stack), as they push to zsh's.
+// only while this is set (a prompt's reading), as they push to zsh's.
 // (Not thread_local, which costs 1-2% of parsing as each word reads it:
 // jfsh parses on one thread.)
 inline str* ReadCmdStack = nullptr;
@@ -58,6 +59,33 @@ struct ReadCmd {
 private:
   static constexpr s::uint32_t NONE = ~s::uint32_t{0};
   s::uint32_t mSize;
+};
+
+// A word is kept as its text, and what expands it finds the end of each
+// `$(…)` in it again.  Where an alias had a part in that end (`alias
+// c1='case x in'; print $(c1 x) print hit;; esac)`) the text alone gives
+// another, so the lexer keeps the texts of those `$(…)`; zsh's words keep
+// its lexer's tokens.  In `text`, what comes after a `$(`, the index of its
+// `)` when it is one of them, else npos.
+s::size_t aliased_close(strv text) noexcept;
+// Counts the aliases the parser expands.
+inline s::uint64_t AliasesExpanded = 0;
+
+// While reading waits for its next line, what runs then (a widget, a trap)
+// lexes on its own: this puts the state of the reading that is under way
+// aside, and back when it goes.
+struct LexSuspend {
+  LexSuspend() noexcept;
+  ~LexSuspend();
+  LexSuspend(const LexSuspend&) = delete;
+  LexSuspend& operator=(const LexSuspend&) = delete;
+
+private:
+  str*   mCmdStack;
+  Lexer* mLexer;
+  void*  mMathCommands;
+  bool   mRecording;
+  bool   mReadAhead;
 };
 
 enum class TokType : s::uint16_t {
@@ -117,6 +145,14 @@ struct LexToken {
   bool is_eof()     const noexcept { return type == TokType::TK_EOF; }
 };
 
+// `<(…)`, `>(…)` or `=(…)`: process substitution, which the lexer returns
+// as a redirection token holding the whole command.
+inline bool is_procsubst(strv text) noexcept {
+  return text.size() >= 2 and text.back() == ')'
+     and (text.starts_with("<(") or text.starts_with(">(")
+          or text.starts_with("=("));
+}
+
 enum LexFlags : s::uint32_t {
   LEX_NORMAL       = 0,
   LEX_SKIPCOMMENTS = 1 << 0,
@@ -135,6 +171,11 @@ enum LexFlags : s::uint32_t {
   // An argument that is an assignment (typeset's), where `x=(…)` is an
   // array and `x==(…)` a process substitution, as before the command word.
   LEX_ASSIGNARG    = 1 << 7,
+  // After `for`: a `((` starts its parts.
+  LEX_FORPARTS     = 1 << 8,
+  // The text is that of words the shell read before: a `$(…)` in it ends
+  // where it did then (aliased_close).
+  LEX_STORED       = 1 << 9,
 };
 
 struct InputSource {
@@ -145,6 +186,14 @@ struct InputSource {
   // How far into its text reading has got (for word spans); 0 when the
   // source can't say.
   virtual s::size_t pos() const noexcept { return 0; }
+  // It is read line by line: past the text there is, reading asks for the
+  // next line (not after stop(), nor once there was none).
+  virtual bool asks_more() const noexcept { return false; }
+  // All of the text there is so far has been read.
+  virtual bool at_text_end() const noexcept { return false; }
+  // Reading ends with the text there is (zsh's lexstop, after an error).
+  virtual void stop() noexcept {}
+  virtual bool stopped() const noexcept { return false; }
   // What reading from it reads from now: a LexInput with nothing pushed
   // back passes reading to its own source, so a lexer nested in another
   // (a `$(…)`'s) needn't go through each one in between.
@@ -161,6 +210,14 @@ struct LexInput : InputSource {
   void unget(int c) override;
   // (Text pushed back is on the lines it was read from.)
   int  line() const noexcept override { return mRaw.line() - mUnreadLines; }
+  bool asks_more() const noexcept override { return mRaw.asks_more(); }
+  bool at_text_end() const noexcept override {
+    for (const auto& p : mPushed)
+      if (p.pos < p.text.size()) return false;
+    return mRaw.at_text_end();
+  }
+  void stop() noexcept override { mRaw.stop(); }
+  bool stopped() const noexcept override { return mRaw.stopped(); }
   // The source's position less what was read ahead and pushed back but
   // not read again (alias text has no position of its own).
   s::size_t pos() const noexcept override;
@@ -287,6 +344,11 @@ struct Lexer {
   }
   LexFlags state() const noexcept { return mFlags; }
 
+  // All of the input there is has been read as tokens (the one peeked is
+  // the last): the next one needs another line.
+  bool at_text_end() const noexcept { return mSrc.at_text_end(); }
+  bool stopped() const noexcept { return mSrc.stopped(); }
+
   // Puts a token back so the next peek or next_token returns it; nothing
   // may be peeked already.
   void unread(LexToken tok) { mPeeked = s::move(tok); }
@@ -402,6 +464,9 @@ struct Lexer {
   int  func_line() const noexcept { return mFuncLine; }
   void set_func_line(int line) noexcept { mFuncLine = line; }
   opt<s::size_t> plain_command(strv t, s::size_t i) const;
+  // Of the elements of an array, `value`, the first token that can't be
+  // one, on its line of the value: a parse error.
+  opt<LexToken> array_error(strv value) const;
   // The text of the last token consumed ("\n" for a newline), which zsh
   // names in a parse error at the end of the input; empty before any.
   const str& last_text() const noexcept { return mLastText; }
@@ -424,6 +489,8 @@ protected:
     return not (mFlags & (LEX_ARGPAREN | LEX_COND | LEX_CASEPAT)) or (mFlags & LEX_ASSIGNARG);
   }
   void     note_word_error(strv text);
+  // The input ended in a word's quote, `$(`, `<(`, `${` … (`(`) or array (`=`).
+  void     note_unclosed(char what) noexcept { mIncomplete = true; mUnclosed = what; }
 
 private:
   struct HeredocSpec {
@@ -455,7 +522,7 @@ private:
   bool                 mTokInAlias    = false;   // (spans) it began in alias text
   bool                 mAliasExpand   = true;
   bool                 mIncomplete    = false;
-  bool                 mUnclosed      = false;   // in a word's `$(`, `$((`, `$[` or `${`
+  char                 mUnclosed      = 0;       // a word's open quote, `(` or array (`=`)
   bool                 mByLine        = false;
   bool                 mCondFd        = false;   // in [[ ]], a digit ends at the next `<` or `>`
   bool                 mArithEnds     = false;   // the input ends in the last `((`

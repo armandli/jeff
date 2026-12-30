@@ -91,6 +91,7 @@ Result<ProgRef> Parser::parse() {
 Lexer::Cmdsubst Parser::parse_cmdsubst() {
   auto prog = s::make_shared<CompiledProgram>();
   mProg = prog.get();
+  bool stopped = mLex.stopped();   // by an error before this one
   bool listed = par_list();
   bool ok = listed and at(TokType::TK_RPAREN) and not mLex.word_error() and not mTooLarge;
   mProg = nullptr;
@@ -112,7 +113,9 @@ Lexer::Cmdsubst Parser::parse_cmdsubst() {
     } else if (listed or mError.message.empty()) {
       mError = mLex.word_error() ? *mLex.word_error() : ShellError{};
     }
-    return failed ? Lexer::Cmdsubst::BAD : Lexer::Cmdsubst::ENDED;
+    // (An array's error ends the reading there too.)
+    return failed or (mLex.stopped() and not stopped) ? Lexer::Cmdsubst::BAD
+                                                      : Lexer::Cmdsubst::ENDED;
   }
   if (mError.message.empty()) error_near(mLex.peek());
   return Lexer::Cmdsubst::BAD;
@@ -157,6 +160,7 @@ struct LexScope {
 }  // namespace
 
 s::size_t cmdsubst_close(strv text) {
+  if (s::size_t close = aliased_close(text); close != strv::npos) return close;
   // The same text is looked at again each time its word is expanded (a
   // loop's): the last few answers are kept.
   struct Known {
@@ -178,6 +182,15 @@ s::size_t cmdsubst_close(strv text) {
   return close;
 }
 
+Result<ProgRef> Parser::parse_input() {
+  mAllLines = true;
+  auto prog = parse_line();
+  mAllLines = false;
+  return prog;
+}
+
+bool Parser::at_last_line() { return mAllLines and at(TokType::TK_NEWLINE) and mLex.at_text_end(); }
+
 Result<ProgRef> Parser::parse_line() {
   auto prog = s::make_shared<CompiledProgram>();
   prog->sh_glob = mLex.option(OPT_SHGLOB);
@@ -191,8 +204,8 @@ Result<ProgRef> Parser::parse_line() {
   mLineMode = true;
   mTooLarge = false;
   // A line of only `;` is an empty command, as in zsh.
-  while (eat(TokType::TK_NEWLINE) or eat(TokType::TK_SEMI)) {}
-  bool ok = at(TokType::TK_EOF) or par_list1();
+  while (not at_last_line() and (eat(TokType::TK_NEWLINE) or eat(TokType::TK_SEMI))) {}
+  bool ok = at(TokType::TK_EOF) or at_last_line() or par_list1();
   mLineMode = false;
   if (ok and ((not at(TokType::TK_EOF) and not at(TokType::TK_NEWLINE)) or mLex.word_error()))
     ok = error_near(mLex.peek());
@@ -296,6 +309,7 @@ bool Parser::expand_alias(bool cmdpos, bool after_blank) {
   } else {
     return false;
   }
+  ++AliasesExpanded;
   auto names = s::make_shared<vec<str>>(tok.aliases ? *tok.aliases : vec<str>{});
   names->push_back(s::move(key));
   // (A word expanded after an alias ending in a space passes that on to
@@ -308,58 +322,12 @@ bool Parser::expand_alias(bool cmdpos, bool after_blank) {
   return true;
 }
 
-bool is_incomplete(strv src, bool comments, const AliasTable* aliases,
-                   const OptionState* opts) {
-  StringInputSource in{str(src)};
-  Lexer lex{in};
-  if (opts) lex.set_options(opts);
-  if (comments) lex.push_state(LEX_SKIPCOMMENTS);
-  Parser parser{lex, PARSE_MORE};
-  parser.set_aliases(aliases);
-  auto prog = parser.parse();
-  return lex.incomplete() or lex.nested_cmdsubst_failed() or (not prog and parser.incomplete());
-}
-
-opt<str> incomplete_cmd_stack(strv src, bool comments, const AliasTable* aliases,
-                              const OptionState* opts) {
-  // One parse: whether `text` needs more, and the stack as it is where
-  // the input first runs out.  Nothing when it is complete.
-  auto read = [&](str text, bool& failed) -> opt<str> {
-    str stack;
-    StringInputSource in{s::move(text)};
-    opt<str> at_end;
-    in.on_end([&] {
-      if (not at_end) at_end = stack;
-    });
-    Lexer lex{in};
-    if (opts) lex.set_options(opts);
-    if (comments) lex.push_state(LEX_SKIPCOMMENTS);
-    Parser parser{lex, PARSE_MORE};
-    parser.set_aliases(aliases);
-    struct Kept {
-      str* saved;
-      ~Kept() { ReadCmdStack = saved; }
-    } kept{s::exchange(ReadCmdStack, &stack)};
-    auto prog = parser.parse();
-    failed = not prog;
-    if (not lex.incomplete() and (prog or not parser.incomplete())) return s::nullopt;
-    return at_end.value_or(str{});
-  };
-  // With the newline that ends the line, past which zsh's lexer asks for
-  // more; a line that then doesn't parse is read as is_incomplete reads
-  // it (`echo a (` goes on, as zsh's lexer reads a `(` on).
-  bool failed = false;
-  if (auto stack = read(str(src) + '\n', failed)) return stack;
-  if (not failed) return s::nullopt;
-  return read(str(src), failed);
-}
-
 Result<ProgRef> Parser::parse_string(strv src) {
   StringInputSource in{str(src)};
   Lexer lex{in};
   lex.set_options(mLex.options());
   lex.push_state(LEX_SKIPCOMMENTS);
-  Parser p{lex, mFlags};
+  Parser p{lex};
   return p.parse();
 }
 
@@ -401,14 +369,6 @@ bool Parser::at_word() const noexcept {
 bool Parser::expect(TokType t) {
   if (eat(t)) return true;
   return error_near(mLex.peek());
-}
-
-// `<(…)`, `>(…)` or `=(…)`: process substitution, which the lexer returns
-// as a redirection token holding the whole command.
-static bool is_procsubst(strv text) noexcept {
-  return text.size() >= 2 and text.back() == ')'
-     and (text.starts_with("<(") or text.starts_with(">(")
-          or text.starts_with("=("));
 }
 
 bool Parser::at_list_word() const noexcept {
@@ -580,8 +540,10 @@ void Parser::emit_words(vec<str> words) {
 // list := WC_LIST(flags, skip) sublist, repeated for each `;`, `&` or
 // newline-separated element.
 bool Parser::par_list1() {
-  // parse_line stops at a newline outside any construct.
+  // parse_line stops at a newline outside any construct, parse_input at the
+  // last there is.
   bool top = mLineMode;
+  auto line_end = [&] { return top and (mAllLines ? at_last_line() : at(TokType::TK_NEWLINE)); };
   mLineMode = false;
   opt<s::size_t> prev;   // the list element before this one
   for (;;) {
@@ -605,7 +567,7 @@ bool Parser::par_list1() {
     }
     WordCode flags = 0;
     bool     more  = false;
-    if (top and at(TokType::TK_NEWLINE)) {
+    if (line_end()) {
       patch(head, make_wc_list(flags | WC_LIST_END, words_after(head)));
       return true;
     }
@@ -617,11 +579,11 @@ bool Parser::par_list1() {
       mLex.consume();
       // `cmd & ;` and `a; ; b` are allowed, as in zsh: an empty command.
       while (eat(TokType::TK_SEMI)) {}
-      if (top and at(TokType::TK_NEWLINE)) {
+      while (not line_end() and (eat(TokType::TK_NEWLINE) or eat(TokType::TK_SEMI))) {}
+      if (line_end()) {
         patch(head, make_wc_list(flags | WC_LIST_END, words_after(head)));
         return true;
       }
-      while (eat(TokType::TK_NEWLINE) or eat(TokType::TK_SEMI)) {}
       // In command position an alias may make the closing word (`}`, `fi`).
       while (expand_alias(true)) {}
       more = not at_list_stop();
@@ -733,13 +695,12 @@ bool Parser::par_sublist() {
     mLex.consume();
     // zsh's par_sublist skips separators after `&&` and `||` (`false && ;
     // echo b` is `false && echo b`), and the end of the list there leaves
-    // the rest out (`(echo a &&)`, `$(true ||)`); at the end of the input
-    // more may come.
+    // the rest out (`(echo a &&)`, `$(true ||)`).
     while (eat(TokType::TK_NEWLINE) or eat(TokType::TK_SEMI)) {}
     while (expand_alias(true)) {}
     // (So does a token no command starts with, which zsh's par_sublist2
     // leaves to what encloses the list: `if a; then b && || c; fi`.)
-    if (at_list_stop() and not (at(TokType::TK_EOF) and (mFlags & PARSE_MORE))) {
+    if (at_list_stop()) {
       patch(head, make_wc_sublist((flags & ~WC_SUBLIST_TYPE) | WC_SUBLIST_END, skip));
       return true;
     }
@@ -1034,109 +995,12 @@ static bool runs_procsubst(strv value) {
   return false;
 }
 
-// Where the `${…}` whose text starts at text[i] ends, of flags, plain characters,
-// nested `${…}` and quotes that hold whole ones: npos where only the lexer can say.
-static s::size_t plain_brace_end(strv text, s::size_t i) noexcept {
-  int depth = 1, quoted = 0;   // quoted: the depth the open `"` is at
-  for (; i < text.size(); ++i) {
-    char c = text[i];
-    if (c == '}') {
-      if (depth == quoted) return strv::npos;
-      if (--depth == 0) return i;
-    } else if (c == '$' and i + 1 < text.size() and text[i + 1] == '{') {
-      ++depth;
-      ++i;
-    } else if (c == '"') {
-      if (quoted != 0 and quoted != depth) return strv::npos;
-      quoted = quoted == 0 ? depth : 0;
-    } else if (c == '{' or c == '\'' or c == '\\' or c == '`'
-               or (c == '$' and i + 1 < text.size() and text[i + 1] == '(')) {
-      return strv::npos;
-    }
-  }
-  return strv::npos;
-}
-
-// Whether `text` may have a `}` that is a token, one that closes no `{` of its
-// word: true too where quotes or parentheses leave that to the lexer, which reads
-// the text again.
-static bool stray_brace(strv text) {
-  s::size_t last = text.rfind('}');
-  if (last == strv::npos) return false;
-  int  depth = 0;
-  bool quoted = false;   // in "…"
-  bool group = false;    // a `(` so far
-  for (s::size_t i = 0; i <= last; ++i) {
-    char c = text[i], n = i + 1 < text.size() ? text[i + 1] : '\0';
-    if (c == '$' and n == '{') {
-      i = plain_brace_end(text, i + 2);
-      if (i == strv::npos) return true;
-    } else if (c == '`' or (c == '$' and (n == '(' or n == '\''))) {
-      return true;
-    } else if (c == '\\') {
-      ++i;
-    } else if (c == '"') {
-      quoted = not quoted;
-    } else if (quoted) {
-      continue;
-    } else if (c == '\'') {
-      i = text.find('\'', i + 1);
-      if (i == strv::npos) return true;
-    } else if (c == '(') {
-      group = true;
-    } else if (c == '#' and (i == 0 or strv(" \t\n;").find(text[i - 1]) != strv::npos)) {
-      return true;   // (a comment)
-    } else if (c == ' ' or c == '\t' or c == '\n') {
-      depth = 0;
-    } else if (c == '{') {
-      if (group) return true;
-      ++depth;
-    } else if (c == '}') {
-      if (group or depth-- == 0) return true;
-    }
-  }
-  return false;
-}
-
-// An array's elements as zsh's par_nl_wordlist reads them: words (a
-// process substitution, `!` and `{` too) between newlines and `;`s; the
-// first other token (`;;`, `&`, `|`, a `}`, a redirection), whose `parse error
-// near` it is, or nothing; its line counts from the value's first.  (The
-// expansion reads them so again, Expander::array_elements.)  Not inlined:
-// par_simple's frame is in the recursion of nested `$(…)`.
-[[gnu::noinline]] static opt<LexToken> array_value_error(strv value, const Lexer& outer) {
-  // (Only a separator or redirection character, a `()`, a `}` or, under SH_GLOB,
-  // a `{(` can make one.)
-  if (value.find_first_of(";&|<>") == strv::npos and value.find("()") == strv::npos
-      and not stray_brace(value)
-      and not (outer.option(OPT_SHGLOB) and value.find("{(") != strv::npos))
-    return s::nullopt;
-  bool brace_word = outer.option(OPT_IGNOREBRACES) or outer.option(OPT_IGNORECLOSEBRACES);
-  StringInputSource in{str(value)};
-  Lexer lex{in};
-  lex.set_options(outer.options());
-  lex.set_aliases(outer.aliases());
-  lex.push_state(static_cast<LexFlags>(LEX_SKIPCOMMENTS | LEX_ARGPAREN));
-  for (LexToken tok; not (tok = lex.next_token()).is_eof();) {
-    if (tok.is_newline() or tok.type == TokType::TK_SEMI or tok.type == TokType::TK_WORD
-        or tok.type == TokType::TK_BANG or tok.type == TokType::TK_LBRACE
-        or tok.type >= TokType::TK_IF or (brace_word and tok.type == TokType::TK_RBRACE))
-      continue;
-    if (tok.type == TokType::TK_REDIR and is_procsubst(tok.text)) continue;
-    // (Named as zsh's lexer has the token: no fd, `&!` as `&|`, `()`.)
-    if (tok.type == TokType::TK_REDIR) tok.text = split_redir_token(tok.text).second;
-    else if (tok.text == "&!") tok.text = "&|";
-    else if (tok.type == TokType::TK_LPAREN and tok.inout) tok.text = "()";
-    return tok;
-  }
-  return s::nullopt;
-}
-
 // The tokens' spans of `text` from the lexer alone (array elements).
 static vec<s::pair<s::size_t, s::size_t>> lexed_spans(strv text) {
   vec<s::pair<s::size_t, s::size_t>> spans;
   StringInputSource in{str(text)};
   Lexer lex{in};
+  lex.push_state(LEX_STORED);
   lex.record_spans(&spans);
   while (not lex.next_token().is_eof()) {}
   return spans;
@@ -1349,7 +1213,13 @@ bool Parser::par_simple() {
         bool unclosed = not (flags & WC_ASSIGN_ARRAY) and value.starts_with('(')
                     and mLex.word_error();
         if ((flags & WC_ASSIGN_ARRAY) or unclosed) {
-          if (auto bad = array_value_error(strv(value).substr(unclosed), mLex)) {
+          // (`x=(()`: the `)` taken for the array's isn't its.)
+          if (not unclosed and mLex.word_error()) value += ')';
+          if (auto bad = mLex.array_error(strv(value).substr(unclosed))) {
+            // (Named as zsh's lexer has the token: no fd, `&!` as `&|`, `()`.)
+            if (bad->type == TokType::TK_REDIR) bad->text = split_redir_token(bad->text).second;
+            else if (bad->text == "&!") bad->text = "&|";
+            else if (bad->type == TokType::TK_LPAREN and bad->inout) bad->text = "()";
             // (On its own line: from the word's, past `name=(`, as zsh's
             // lexer reads the elements.)
             strv lead = strv(tok.text).substr(0, len + (append ? 2 : 1) + 1);
@@ -1581,7 +1451,6 @@ bool Parser::at_command_end() const noexcept {
 // i in a b` at the end of the input is a loop with an empty body).
 bool Parser::par_sublist_body() {
   if (at_command_end()) {
-    if (at(TokType::TK_EOF) and (mFlags & PARSE_MORE)) return error_near(mLex.peek());
     emit(make_wc(WC_END, 0));
     return true;
   }
@@ -1731,6 +1600,10 @@ static bool split_for_cond(strv text, vec<str>& out) {
 bool Parser::par_for() {
   ReadCmd cs{CS_FOR};
   mLex.consume();  // for
+  {
+    LexScope parts{mLex, LEX_FORPARTS};
+    (void)mLex.peek();
+  }
   if (at(TokType::TK_DLPAREN)) {
     mLex.consume();
     auto text = mLex.read_arith(/*for_parts=*/true);
