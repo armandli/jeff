@@ -1442,7 +1442,7 @@ int typeset_common(vec<str>& args, ExecContext& ctx, strv implied) {
     attrs.posix_list = cmd == "export" ? 'x' : 'r';
 
   if (attrs.functions) {
-    vec<str> fargs{"functions"};
+    vec<str> fargs{str(cmd)};
     if (attrs.names_only) fargs.emplace_back("+");
     if (attrs.pattern) fargs.emplace_back("-m");
     // typeset -fu / -fU: autoload (-u and -U are their letters here).

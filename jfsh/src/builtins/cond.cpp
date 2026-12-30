@@ -209,10 +209,32 @@ static int array_slice_set(Executor& exec, ExecContext& ctx, strv name, strv sub
   Expander ex{exec, ctx};
   s::int64_t start = 0, end = 0;
   s::size_t comma = subscript_comma(sub);
+  auto within = [&] {
+    if (start == 0 and end == 0) {
+      if (not ctx.opts.get(OPT_KSH_ZERO_SUBSCRIPT)) return 1;
+      end = 1;
+    }
+    return status(end != 0 and n >= (end < 0 ? -end : end));
+  };
+  // A range with flags on a bound: the places getindex finds.  A search on
+  // either makes it an extracted value, whose end issetvar takes for a count.
+  auto ranged = [&] {
+    auto e = subscript_element(ctx, name, sub, false);
+    if (e.error) {
+      zwarn(*e.error);
+      return 2;
+    }
+    start = e.range.start;
+    end = e.range.end;
+    strv hi = sub.substr(comma + 1);
+    bool search = search_flag(sub, nullptr) or search_flag(hi, nullptr);
+    return search ? status(end > 1) : within();
+  };
   if (sub[0] == '(') {
     str as_index;
     char kind = search_flag(sub, &as_index);
-    if (not kind or comma != strv::npos) return -1;
+    if (comma != strv::npos) return ranged();
+    if (not kind) return -1;
     // The index counted from 1, 0 or one past the end for none, as zsh's
     // getarg gives it (KSH_ARRAYS set aside meanwhile).
     ctx.opts.unset(OPT_KSH_ARRAYS);
@@ -229,8 +251,7 @@ static int array_slice_set(Executor& exec, ExecContext& ctx, strv name, strv sub
     start = idx > 0 ? idx - 1 : idx;
     end = idx;
   } else {
-    // A second bound with flags of its own (`a[2,(i)3]`): left to ${+…}.
-    if (comma != strv::npos and sub.substr(comma + 1).starts_with('(')) return -1;
+    if (comma != strv::npos and sub.substr(comma + 1).starts_with('(')) return ranged();
     auto b = subscript_bound(ex, ctx, sub.substr(0, comma));
     if (not b) return 2;
     end = *b;
@@ -248,11 +269,7 @@ static int array_slice_set(Executor& exec, ExecContext& ctx, strv name, strv sub
     else start = *b > 0 ? *b - 1 : *b;
     if (ksh and end >= 0) ++end;
   }
-  if (start == 0 and end == 0) {
-    if (not ctx.opts.get(OPT_KSH_ZERO_SUBSCRIPT)) return 1;
-    end = 1;
-  }
-  return status(end != 0 and n >= (end < 0 ? -end : end));
+  return within();
 }
 
 // `who` is "test: " or "[: " for those builtins (zsh's zwarnnam), empty

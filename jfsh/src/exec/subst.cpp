@@ -152,6 +152,8 @@ s::size_t dquote_end(strv w, s::size_t q) {
       for (++i; i < w.size() and w[i] != '`'; ++i)
         if (w[i] == '\\') ++i;
       if (i >= w.size()) return strv::npos;
+    } else if (ch == '$' and i + 1 < w.size() and w[i + 1] == '$') {
+      ++i;   // (`$$(` opens nothing)
     } else if (ch == '$' and i + 1 < w.size() and (w[i + 1] == '(' or w[i + 1] == '{')) {
       // ${…} stays in the double quotes; $(…) starts afresh.
       auto e = find_close(w, i + 1, w[i + 1] == '{');
@@ -525,6 +527,8 @@ static s::size_t count_close(strv w, s::size_t open, bool dq) {
     } else if (ch == '`') {
       for (++i; i < w.size() and w[i] != '`'; ++i)
         if (w[i] == '\\') ++i;
+    } else if (dq and o == '{' and ch == '$' and i + 1 < w.size() and w[i + 1] == '$') {
+      ++i;   // (`$$(` opens nothing)
     } else if (ch == '$' and i + 1 < w.size()
                and (w[i + 1] == '(' or w[i + 1] == '{')
                and (w[i + 1] != o or (dq and o == '{') or o == '(')) {
@@ -952,11 +956,14 @@ struct Field {
   // keeps a quoted empty string as a word (`${=t:+a "" b}`).  Only the
   // scanner sets it; slices and joins leave it out.
   vec<s::size_t> qmarks;
+  // ... and the first quote of any kind but $'…' (zsh's inull characters).
+  s::size_t null_at = str::npos;
   // Where escape_bare() put a backslash: text, but none of the pattern
   // the word is (as_pattern(), has_unlit_glob()).  In order.
   vec<s::size_t> added;
 
   void put(char c, bool l) { text += c; lit.push_back(l); }
+  void null_here() { null_at = s::min(null_at, text.size()); }
   // The text of an expansion: even where it may glob, its braces and
   // commas are never brace syntax, and under SH_GLOB (`sh_glob`) ( ) | and
   // < are no pattern characters (zsh's shtokenize), nor are its `$` and
@@ -2229,6 +2236,9 @@ struct Scan {
   // ${…} a name as it does without the quotes; and it has.
   bool names_asked : 1 = false;
   bool name_given : 1 = false;
+  // The ${…} read last, one that failed too, had such a (P): what is around it
+  // then has a name, if one of no text.
+  bool names_param : 1 = false;
   // Scanning a word as written (not the inside of ${…}): an unquoted
   // `<(…)` / `>(…)`, or `=(…)` at its start, is a process substitution.
   bool top : 1 = false;
@@ -2540,6 +2550,7 @@ struct Scan {
           if (i + 1 < w.size()) {
             char e = w[i + 1];
             if (raw_active and (e == '$' or e == '`')) cur().escaped_dollar = true;
+            cur().null_here();
             if (e != '\n') put(e, not raw_active or (e == '\\' and cur().escaped_dollar));
             i += 2;
           } else {
@@ -2555,6 +2566,7 @@ struct Scan {
           if (e == strv::npos) { put(c, true); ++i; continue; }
           mark_quoted();
           cur().qmarks.push_back(cur().text.size());
+          cur().null_here();
           put(w.substr(i + 1, e - i - 1), true);
           i = e + 1;
           continue;
@@ -2567,6 +2579,7 @@ struct Scan {
           dq_lone = dq_other = false;
           mark_quoted();
           cur().qmarks.push_back(cur().text.size());
+          cur().null_here();
           dq = true;
           ++i;
           continue;
@@ -2678,13 +2691,25 @@ struct Scan {
           and ((c == '-' and not in_ifs(c))
                or (open != 0 and in_ifs(c)
                    and strv(FieldSeps::OPERAND_TOKENS).find(c) == strv::npos)
-               or (c == ',' and nested_operand and braces <= 0
-                   and not opts().get(OPT_IGNOREBRACES))))
+               or (c == ',' and not opts().get(OPT_IGNOREBRACES)
+                   and (braces <= 0 ? nested_operand : in_ifs(c) and brace_cut_off()))))
         text = true;
       put(c, dq or text);
       ++i;
     }
     return {};
+  }
+
+  // Whether no brace is open in this word: a value split since cut it off
+  // from the one the text is in (`${=u:-{$w,3}}`).
+  // (A `}` whose brace was cut off closes no later one: `}{$w,3}`.)
+  [[gnu::noinline]] bool brace_cut_off() {
+    const Field& f = cur();
+    int open = 0;
+    for (s::size_t k = 0; k < f.text.size(); ++k)
+      if (not f.lit[k] and f.text[k] == '{') ++open;
+      else if (not f.lit[k] and f.text[k] == '}' and open > 0) --open;
+    return open == 0;
   }
 
   // (scan()'s rarer cases, out of line: scan's frame is one each nested
@@ -3283,27 +3308,66 @@ struct Scan {
   inline static const str NO_BRACE    = "closing brace expected";
   inline static const str UNMATCHED   = "unmatched ";
 
-  // Whether `e`, of a nested ${…} with `rest` after it, is (X)'s and a subscript
-  // follows: working that out clears zsh's errflag, so only the message is left.
-  static bool error_cleared(const ShellError& e, strv rest) {
-    strv m = e.message;
-    if (not rest.starts_with('[')
-        or not (m == PARSE_ERROR or m == NO_BRACE or m.starts_with(UNMATCHED)))
+  // Whether zsh forgets `e`, an error of a nested ${…} or $(…), as a subscript
+  // or the offset of `:1` follows (`rest`): parsing that clears its errflag
+  // (parse_subscript), so only the message is left, and what follows is of
+  // nothing.  Not a `${x:?…}`'s, nor an interrupt.  (`unset`: the
+  // outer ${…} then isn't set, as after a (P)'s or a name's own index, which
+  // ends the line under NO_UNSET before an offset is read.)  A `:?` right
+  // after it (or `?`, with `asks`) finds nothing and ends the shell as ever.
+  bool error_cleared(const ShellError& e, strv rest, bool unset = false, bool asks = false) {
+    if ((rest.starts_with(":?") or (asks and rest.starts_with('?'))) and can_forget(e)
+        and opts().get(OPT_EXEC)) {
+      end_shell();
       return false;
-    zwarn(e);
+    }
+    bool parsed = rest.starts_with('[') ? not rest.starts_with("[]")
+                : not (unset and not opts().get(OPT_UNSET)) and offset_follows(rest);
+    return parsed and tell_forgotten(e);
+  }
+  // Whether `rest` is the `:1` of `${x:1}`, neither an operator nor a modifier
+  // (zsh's check_colon_subscript).
+  static bool offset_follows(strv rest) {
+    return rest.size() > 1 and rest[0] == ':'
+       and not s::isalpha(static_cast<unsigned char>(rest[1]))
+       and strv("&:-+=?#|*^/}").find(rest[1]) == strv::npos;
+  }
+  // `${x:?…}` ends the shell.  One that isn't interactive exits at once, as
+  // zsh's does: `always` blocks don't run.  (zsh's zexit: in a function its
+  // EXIT trap runs, the shell's doesn't.)
+  void end_shell() {
+    ctx().hard_error = true;
+    ctx().hard_only  = false;
+    if (not opts().interactive()) ex.exec().exit_at_once(1);
+  }
+  // Whether `e` is an error paramsubst goes on after.
+  bool can_forget(const ShellError& e) {
+    // (zsh globs once the word is done: no glob's failure is forgotten.)
+    return not ctx().hard_error and e.kind != ErrorKind::SignalInterrupt
+       and e.kind != ErrorKind::Lasting and not stack_low();
+  }
+  // Tells `e`, an error zsh then forgets; false for one that it doesn't.
+  bool tell_forgotten(const ShellError& e) {
+    if (not can_forget(e)) return false;
+    if (not e.message.empty()) zwarn(e);
     return true;
   }
 
   // A nested ${…} zsh gave up on without a message (its noerrs, as (#)
   // on bad arithmetic): the outer one goes on with an empty value; only
-  // at the top does the word end there (cut()).  So it does after a (QX)'s
-  // message where a subscript follows (error_cleared).
-  [[gnu::noinline]] static void nested_or_empty(Result<ParamResult>& r, strv rest) {
-    if (r or r.error().kind != ErrorKind::BadSubstitution
-        or not (r.error().message.empty() or error_cleared(r.error(), rest)))
+  // at the top does the word end there (cut()).  So it does after any other
+  // error where a subscript follows (error_cleared).  After a (P)'s the outer
+  // one is of no name, so not set: NO_UNSET still ends the line.  (A `?` is
+  // then read as that name; it asks for the value an outer (P) finds none for.)
+  [[gnu::noinline]] void nested_or_empty(Result<ParamResult>& r, strv rest, bool named) {
+    if (r) return;
+    bool quiet = r.error().kind == ErrorKind::BadSubstitution and r.error().message.empty();
+    if (not quiet and not error_cleared(r.error(), rest, named or names_param,
+                                        named and not names_param))
       return;
     r = ParamResult{};
     r->v.set = true;
+    r->param_name = names_param;
   }
 
   str option_letters() { return opts().letters(); }
@@ -3326,6 +3390,11 @@ struct Scan {
     v.make_scalar(s::move(value));
   }
 
+  // Whether `name` is the array of the positional parameters.
+  bool is_positional_array(strv name) {
+    return name == "@" or name == "*" or (name == "argv" and ctx().zsh_params);
+  }
+
   Value get_param(strv name, const ParamFlags& fl) {
     Value v;
     auto scalar = [&](str s) { v.set = true; v.make_scalar(s::move(s)); };
@@ -3345,7 +3414,7 @@ struct Scan {
       scalar(p ? p->get().scalar() : c.arg0);
       return v;
     }
-    if (name == "@" or name == "*" or (name == "argv" and zsh_params)) {
+    if (is_positional_array(name)) {
       // (`unset argv` leaves $argv unset, and empty, until it is
       // assigned; $@ goes on.)
       auto argv = name == "argv" ? c.params.lookup_raw(name) : s::nullopt;
@@ -3600,9 +3669,15 @@ struct Scan {
       v.nul_elems = {true};
       return v;
     }
-    if (v.no_word and not r.split and not v.array and v.scalar.empty()) {
+    if (v.no_word and (v.array ? v.arr.empty() and not dq : v.scalar.empty())) {
       // Unquoted, one of none: what the outer ${…} does then, a subscript, a
       // `:+` or a modifier, is what it does to any.
+      v.make_array({});
+      v.unquoted_words = v.array_forced = false;
+      return v;
+    }
+    if (v.array_forced and not dq and not v.array and v.scalar.empty() and not v.has_nul()) {
+      // So is an array of one empty word, which zsh's prefork drops.
       v.make_array({});
       v.unquoted_words = v.array_forced = false;
       return v;
@@ -4065,9 +4140,13 @@ struct Scan {
     v.array_forced = sub.list_landed and not words.empty()
                  and not (words.back().text.empty() and words.back().empty_at);
     // (Now, before a join or a cut puts a value's backslash elsewhere.)
+    // (After a quoted string its token backslashes are text: remnulargs.)
     if (not dq)
-      for (auto& w : words)
+      for (auto& w : words) {
         if (not w.settled) w.settle(0, opts().get(OPT_SHGLOB));
+        for (s::size_t k = w.null_at; (k = w.text.find('\\', k)) != str::npos; ++k)
+          w.lit[k] = true;
+      }
     v.bare_tokens = sub.bare_tokens_seen;
     v.live_sep = sub.live_sep_seen;
     auto nul = [](const Field& f) { return f.quoted and f.text.empty(); };
@@ -4329,13 +4408,17 @@ struct Scan {
     return i < 0 ? n + i + 1 : i;
   }
 
+  // The first error of a subscript's numbers (read_bound).
+  using BoundError = opt<ShellError>;
+
   // ${a[i]} or ${h[key]} on an ordinary array or association: the one
   // element, read in place rather than from a copy of the whole value.
   // Null when the subscript is not a single index or key.  `key_only`: (k)
   // without (v).  (Inlined for its use on every `$x`, though indirect() has
   // another.)
   [[gnu::always_inline]]
-  opt<Result<Value>> element_in_place(strv name, bool key_only, strv t, s::size_t i) {
+  opt<Result<Value>> element_in_place(strv name, bool key_only, strv t, s::size_t i,
+                                      BoundError* left = nullptr) {
     if (i >= t.size() or t[i] != '[') return s::nullopt;
     auto p = ctx().params.lookup(name);
     if (not p or not p->get().is_set() or not (p->get().is_array() or p->get().is_hash()))
@@ -4362,7 +4445,11 @@ struct Scan {
       return Result<Value>(s::move(v));
     }
     auto idx = index(sub);
-    if (not idx) return Result<Value>(s::unexpected(idx.error()));
+    if (not idx) {
+      if (not left) return Result<Value>(s::unexpected(idx.error()));
+      *left = s::move(idx.error());
+      idx = 0;
+    }
     auto q = ctx().params.lookup(name);
     if (not q or not q->get().is_array()) return Result<Value>(s::move(v));
     const auto& arr = q->get().array_ref();
@@ -4436,13 +4523,34 @@ struct Scan {
     bool     bad_sep = false;
   };
 
+  // What a subscript's bounds are read with: an error, after which numbers are
+  // 0 unread, as zsh's getarg goes on under errflag, until a text comes that is
+  // one zsh parses (parsed_bound): that forgets it, once told.  (Under zero_math
+  // an index's is held instead: held_index_error.)
+  //
+  // The value is that of the numbers read as 0, which counts where zsh forgets
+  // the error after it (error_cleared): a caller that may gives `left` for it.
+  static Result<void> bounds_read(BoundError& error, BoundError* left) {
+    if (not error) return {};
+    if (not left) return s::unexpected(s::move(*error));
+    *left = s::move(error);
+    return {};
+  }
+  bool bound_failed(const BoundError& error) {
+    return error.has_value() or (zero_math and ex.held_index_error());
+  }
+  void forget_error(BoundError& error, strv expr) {
+    if (not bound_failed(error) or not parsed_bound(expr)) return;
+    auto& held = ex.held_index_error();
+    if (not tell_forgotten(held ? *held : *error)) return;
+    held.reset();
+    error.reset();
+  }
+
   // (n:…:)'s or (b:…:)'s number: its text as written, a `$` in it $$ (zsh's
-  // getarg evaluates it unexpanded).  An error is told and the number 0 when
-  // `expr`, the bound after it, is one zsh parses (parsed_bound), which
-  // forgets the error; `told` then, and the next number is 0 unread.  (Else
-  // it is held as an index's: zsh's getarg goes on, 0.)
-  Result<s::int64_t> flag_number(const str& e, strv expr, bool& told) {
-    if (told or (zero_math and ex.held_index_error())) return 0;
+  // getarg evaluates it unexpanded).
+  s::int64_t flag_number(const str& e, BoundError& error) {
+    if (bound_failed(error)) return 0;
     // (None is an error, as zsh's mathevalarg has it.)
     bool blank = e.find_first_not_of(" \t\n") == str::npos;
     auto n = not blank ? math(e, nullptr, false)
@@ -4450,47 +4558,49 @@ struct Scan {
                  e.empty() ? "bad math expression: empty string"
                            : "bad math expression: operand expected at end of string")));
     if (n) return n->as_int();
-    if (parsed_bound(expr)) {
-      zwarn(n.error());
-      told = true;
-      return 0;
-    }
-    if (not zero_math) return s::unexpected(n.error());
-    ex.held_index_error() = s::make_unique<ShellError>(s::move(n.error()));
+    if (zero_math) ex.held_index_error() = s::make_unique<ShellError>(s::move(n.error()));
+    else           error = s::move(n.error());
+    return 0;
+  }
+  // Those of flags that search for nothing, which zsh's getarg reads too.
+  void unused_numbers(const SubscriptFlags& f, BoundError& error) {
+    if (f.nth) (void)flag_number(*f.nth, error);
+    if (f.begin) (void)flag_number(*f.begin, error);
+  }
+  // An index: index(), 0 for an error.
+  s::int64_t bound_index(strv expr, BoundError& error) {
+    if (bound_failed(error)) return 0;
+    auto n = index(expr);
+    if (n) return *n;
+    error = s::move(n.error());
     return 0;
   }
 
-  // A bound's text after its flags `f`, null for none.
-  Result<SubscriptBound> read_bound(strv expr, const SubscriptFlags* f) {
+  // A bound's text after its flags `f`, null for none.  `scalar`: of a text's
+  // characters, whose search finds nothing under an error.
+  SubscriptBound read_bound(strv expr, const SubscriptFlags* f, BoundError& error, bool scalar) {
     SubscriptBound b;
     if (f) {
-      if (f->bad_sep) return s::unexpected(subst_error("character not in range"));
+      if (f->bad_sep and not bound_failed(error)) error = subst_error("character not in range");
       b.sep   = f->sep;
       b.words = f->words;
       b.find  = f->kind != 0;
+      if (b.find) {
+        b.search.kind  = f->kind;
+        b.search.exact = f->exact;
+      }
+      // (Read without a search too.)
+      if (f->nth) b.search.nth = flag_number(*f->nth, error);
+      if (f->begin) b.search.begin = flag_number(*f->begin, error);
     }
+    forget_error(error, expr);
     if (not b.find) {
-      auto n = index(expr);
-      if (not n) return s::unexpected(n.error());
-      b.index = *n;
+      b.index = bound_index(expr, error);
       return b;
     }
-    b.search.kind  = f->kind;
-    b.search.exact = f->exact;
-    bool told = false;
-    if (f->nth) {
-      auto n = flag_number(*f->nth, expr, told);
-      if (not n) return s::unexpected(n.error());
-      b.search.nth = *n;
-    }
-    if (f->begin) {
-      auto n = flag_number(*f->begin, expr, told);
-      if (not n) return s::unexpected(n.error());
-      b.search.begin = *n;
-    }
-    auto sp = subscript_pattern(expr);
-    if (not sp) return s::unexpected(sp.error());
-    b.text = s::move(f->exact ? sp->first : sp->second);
+    if (auto sp = subscript_pattern(expr); sp) b.text = s::move(f->exact ? sp->first : sp->second);
+    else if (not bound_failed(error))          error = s::move(sp.error());
+    b.search.none = scalar and not b.words and bound_failed(error);
     return b;
   }
 
@@ -4528,11 +4638,11 @@ struct Scan {
   // A subscript with a search or a word's number for a bound of a range, or
   // for a scalar's place (`${s[(w)2]}`, `${s[(i)x]}`), as zsh's getindex:
   // `lo_flags` are the first bound's, `sub` what follows them.
-  Result<void> bound_subscript(Value& v, strv sub, const SubscriptFlags* lo_flags, strv name) {
+  Result<void> bound_subscript(Value& v, strv sub, const SubscriptFlags* lo_flags, strv name,
+                               BoundError* left, BoundError error = {}) {
     s::size_t comma = subscript_comma_at(sub);
     // (An array has no words to count: a flag without a search changes nothing.)
-    auto lo = read_bound(sub.substr(0, comma), lo_flags);
-    if (not lo) return s::unexpected(lo.error());
+    SubscriptBound lo = read_bound(sub.substr(0, comma), lo_flags, error, not v.array);
     opt<SubscriptBound> hi;
     if (comma != strv::npos) {
       strv text = sub.substr(comma + 1);
@@ -4541,11 +4651,10 @@ struct Scan {
       text.remove_prefix(e);
       // (After another comma zsh's getindex takes no subscript.)
       s::size_t end = subscript_comma_at(text);
-      auto h = read_bound(text.substr(0, end), flags ? &*flags : nullptr);
-      if (not h) return s::unexpected(h.error());
-      if (end != strv::npos) return s::unexpected(subst_error("bad substitution"));
-      hi = s::move(*h);
+      hi = read_bound(text.substr(0, end), flags ? &*flags : nullptr, error, not v.array);
+      if (end != strv::npos and not error) return s::unexpected(subst_error("bad substitution"));
     }
+    if (auto r = bounds_read(error, left); not r) return r;
     if (not v.set) return {};
     vec<str> marked;
     bool nul = not v.array and v.has_nul();   // (a Nularg is a character)
@@ -4561,7 +4670,7 @@ struct Scan {
       text   = marked.front();
     }
     auto range = subscript_range(v.array ? &with_nuls(v, marked) : nullptr,
-                                 nul ? strv(&NUL_WORD, 1) : text, *lo,
+                                 nul ? strv(&NUL_WORD, 1) : text, lo,
                                  hi ? &*hi : nullptr, opts(),
                                  opts().extended_glob() or eglob,
                                  ifs());
@@ -4602,9 +4711,11 @@ struct Scan {
     return {};
   }
 
+  // `no_flags`: `sub` had its flags taken off, whose numbers left `error`.
   Result<void> apply_subscript(Value& v, strv sub, strv name,
                                bool& all, bool keys = false, bool values = false,
-                               bool no_flags = false) {
+                               BoundError* left = nullptr, bool no_flags = false,
+                               BoundError error = {}) {
     // A subscript whose parentheses don't pair, quoted or not, is none
     // zsh's parse_subscript reads (`${a[(]}`, `${a[")"]}`).
     if (not parens_pair(sub)) return s::unexpected(subst_error("invalid subscript"));
@@ -4621,7 +4732,7 @@ struct Scan {
       if (e == strv::npos) return s::unexpected(subst_error("bad subscript"));
       SubscriptFlags f{sub.substr(1, e - 1)};
       if (comma == strv::npos or not f.valid or (f.words and not f.kind))
-        return subscript_flags(v, f, sub.substr(e + 1), name, keys, values, sub);
+        return subscript_flags(v, f, sub.substr(e + 1), name, left, keys, values, sub);
     }
     // Associative arrays are indexed by key.
     if (auto p = ctx().params.lookup(name); p and p->get().is_hash()) {
@@ -4635,6 +4746,8 @@ struct Scan {
           return {};
         }
       }
+      forget_error(error, sub);
+      if (auto r = bounds_read(error, left); not r) return r;
       auto key = subscript_key(sub);
       if (not key) return s::unexpected(key.error());
       auto q = ctx().params.lookup(name);
@@ -4659,54 +4772,62 @@ struct Scan {
       // Nor can (k) of an array, which gives an index too: its second
       // bound is never read.
       if (v.array and keys and not values and not name.empty()) {
-        if (not (lo_flags and lo_flags->kind))
-          if (auto r = index(sub.substr(lo_len, comma - lo_len)); not r)
-            return s::unexpected(r.error());
-        return s::unexpected(subst_error("invalid subscript"));
+        // (The first one's index is the value left.)
+        zero_math = false;
+        auto r = apply_subscript(v, sub.substr(0, comma), name, all, keys, values, left, no_flags,
+                                 s::move(error));
+        if (not r or (left and *left)) return r;
+        error = subst_error("invalid subscript");
+        return bounds_read(error, left);
       }
       auto counts = [&](const opt<SubscriptFlags>& f) {
         return f and (f->kind or (f->words and not v.array));
       };
       if (counts(lo_flags) or counts(hi_flags))
-        return bound_subscript(v, sub.substr(lo_len), lo_flags ? &*lo_flags : nullptr, name);
+        return bound_subscript(v, sub.substr(lo_len), lo_flags ? &*lo_flags : nullptr, name,
+                               left, s::move(error));
     }
-    // (Other flags change nothing.)
-    auto bound = [&](strv text) -> Result<s::int64_t> {
+    // (Other flags change nothing, but their numbers are read.)
+    auto bound = [&](strv text) {
       s::size_t flags_len = 0;
-      if (not no_flags or text.data() != sub.data()) (void)bound_flags(text, flags_len);
-      return index(text.substr(flags_len));
+      if (not no_flags or text.data() != sub.data())
+        if (auto f = bound_flags(text, flags_len)) unused_numbers(*f, error);
+      text.remove_prefix(flags_len);
+      forget_error(error, text);
+      return bound_index(text, error);
     };
-    auto lo = bound(sub.substr(0, comma));
-    if (not lo) return s::unexpected(lo.error());
+    s::int64_t lo = bound(sub.substr(0, comma));
     opt<s::int64_t> hi;
     if (comma != strv::npos) {
       strv text = sub.substr(comma + 1);
       auto extra = subscript_comma_at(text);
-      auto h = bound(text.substr(0, extra));
-      if (not h) return s::unexpected(h.error());
+      hi = bound(text.substr(0, extra));
       // (After another comma zsh's getindex takes no subscript, which goes
-      // unsaid after an index's error: zero_math.)
-      if (extra != strv::npos and not ex.held_index_error())
+      // unsaid after an index's error.)
+      if (extra != strv::npos and not bound_failed(error))
         return s::unexpected(subst_error("bad substitution"));
-      hi = *h;
     }
+    if (auto r = bounds_read(error, left); not r) return r;
     bool ksh  = opts().get(OPT_KSH_ARRAYS);
-    if (not v.array and not ksh and *lo == 0 and hi and *hi == 0
-        and opts().get(OPT_KSH_ZERO_SUBSCRIPT))
+    // (KSH_ZERO_SUBSCRIPT counts an end of 0 only where the start is 0 too.)
+    if (not ksh and lo == 0 and hi and *hi == 0 and opts().get(OPT_KSH_ZERO_SUBSCRIPT))
       hi = 1;
     auto norm = [&](s::int64_t i, s::int64_t n) { return norm_index(i, n); };
+    auto norm_end = [&](s::int64_t n) { return *hi == 0 and not ksh ? 0 : norm(*hi, n); };
     // `[0]` or `[0,0]` of a parameter selects nothing, unset (zsh's
     // getindex flags it VALFLAG_EMPTY), unless KSH_ARRAYS or
     // KSH_ZERO_SUBSCRIPT count it; a later subscript's is set.
-    if (*lo == 0 and (not hi or *hi == 0) and not ksh and not name.empty()
-        and not opts().get(OPT_KSH_ZERO_SUBSCRIPT) and not (keys and not values)) {
+    if (lo == 0 and (not hi or *hi == 0) and not ksh and not name.empty()
+        and not opts().get(OPT_KSH_ZERO_SUBSCRIPT)
+        and not (v.array and keys and not values)) {
       if (v.array and v.arr.empty()) {
         below_none(v);
         return {};
       }
       if (v.array and hi) v.make_array({});
       else                v.make_scalar("");
-      v.set = false;
+      // ($1's is set, as $1 is: zsh has it for a place of an array.)
+      if (name[0] < '1' or name[0] > '9') v.set = false;
       return {};
     }
     if (v.array) {
@@ -4714,30 +4835,39 @@ struct Scan {
       // (k) alone on an array parameter: the index (zsh's getindex).
       if (keys and not values and not name.empty()) {
         v.set = true;
-        v.make_scalar(s::to_string(key_index(*lo, n)));
+        v.make_scalar(s::to_string(key_index(lo, n)));
         return {};
       }
-      s::int64_t a = norm(*lo, n);
+      s::int64_t a = norm(lo, n);
       if (not hi) {
         auto at = static_cast<s::size_t>(a - 1);
-        if (a >= 1 and a <= n) v.take_elements(at, at + 1, true);
-        else if (*lo == 0 and a == 0 and n == 0 and not ksh) below_none(v);
-        else                   { v.make_scalar(""); v.set = false; }
+        if (a >= 1 and a <= n) {
+          v.take_elements(at, at + 1, true);
+        } else if (lo == 0 and a == 0 and not ksh and (n == 0 or name.empty())) {
+          // (A later subscript's is an array still, of none, and as set as it was.)
+          bool set = v.set and name.empty();
+          if (n == 0 or not v.set) below_none(v);
+          else                     v.make_array({});
+          v.set = set;
+        } else {
+          v.make_scalar("");
+          v.set = false;
+        }
         return {};
       }
       // A range starting before the array, or past its end and more than
       // one long, is one empty element (zsh's getarrvalue: nular).
-      if (ksh or *lo != 0 or *hi != 0) {
-        s::int64_t start = not ksh and *lo == 0 ? 0 : a - 1, end = norm(*hi, n);
+      if (ksh or lo != 0 or *hi != 0) {
+        s::int64_t start = not ksh and lo == 0 ? 0 : a - 1, end = norm_end(n);
         if (end > start and (start < 0 or (start >= n and end - start - 1 >= 1))) {
           v.make_array({str{}});
           return {};
         }
       }
-      s::int64_t b = s::min(norm(*hi, n), n);
+      s::int64_t b = s::min(norm_end(n), n);
       // A start before the first element selects nothing, unlike on a
       // scalar, where it is clamped.
-      if (a < 1 and (*lo < 0 or ksh)) b = 0;
+      if (a < 1 and (lo < 0 or ksh)) b = 0;
       a = s::max<s::int64_t>(a, 1);
       s::int64_t from = s::min(a - 1, n);
       v.take_elements(static_cast<s::size_t>(from), static_cast<s::size_t>(s::max(from, b)), false);
@@ -4747,9 +4877,8 @@ struct Scan {
     s::int64_t n = static_cast<s::int64_t>(cs.size());
     // (A Nularg is a character.)
     if (v.has_nul()) n = 1;
-    s::int64_t a = norm(*lo, n);
-    // (KSH_ZERO_SUBSCRIPT counts an end of 0 only where the start is 0 too.)
-    s::int64_t b = not hi ? a : *hi == 0 and not ksh ? 0 : norm(*hi, n);
+    s::int64_t a = norm(lo, n);
+    s::int64_t b = hi ? norm_end(n) : a;
     a = s::max<s::int64_t>(a, 1);
     b = s::min(b, n);
     if (a > b) {
@@ -4821,38 +4950,44 @@ struct Scan {
 
   // ${a[(flags)expr]}: `whole` is the subscript with its flags.
   Result<void> subscript_flags(Value& v, const SubscriptFlags& f, strv expr, strv name,
+                               BoundError* left,
                                bool want_keys = false, bool want_values = false, strv whole = {}) {
     bool all = false;
     // The whole subscript, flags and all, is then an ordinary one.
-    if (not f.valid) return apply_subscript(v, whole, name, all, want_keys, want_values, true);
+    if (not f.valid)
+      return apply_subscript(v, whole, name, all, want_keys, want_values, left, true);
     if (f.bad_sep) return s::unexpected(subst_error("character not in range"));
     char kind = f.kind;
     bool exact = f.exact;
     // Without a search the flags (but w, s and f on a scalar) change
     // nothing: an ordinary subscript.
     if (not kind) {
-      if (f.words and not v.array) return bound_subscript(v, expr, &f, name);
-      return apply_subscript(v, expr, name, all, want_keys, want_values, true);
+      if (f.words and not v.array) return bound_subscript(v, expr, &f, name, left);
+      BoundError error;
+      unused_numbers(f, error);
+      return apply_subscript(v, expr, name, all, want_keys, want_values, left, true,
+                             s::move(error));
     }
     // A parameter that isn't set finds nothing, not even an index (zsh's
     // getvalue gives no value to search).
-    if (not v.set) return {};
+    // (One an empty name gave is an empty text, whose numbers are read.)
+    if (not v.set) {
+      BoundError unset;
+      if (name.empty()) {
+        unused_numbers(f, unset);
+        forget_error(unset, expr);
+      }
+      return bounds_read(unset, left);
+    }
     auto hash = name.empty() ? s::nullopt : ctx().params.lookup(name);
     bool is_hash = hash and hash->get().is_hash();
-    if (not is_hash and not v.array) return bound_subscript(v, expr, &f, name);
-    s::int64_t nth = 1;
-    bool told = false;
-    if (f.nth) {
-      auto n = flag_number(*f.nth, expr, told);
-      if (not n) return s::unexpected(n.error());
-      nth = *n;
-    }
+    if (not is_hash and not v.array) return bound_subscript(v, expr, &f, name, left);
+    BoundError error;
+    s::int64_t nth = f.nth ? flag_number(*f.nth, error) : 1;
     opt<s::int64_t> begin;
-    if (f.begin) {
-      auto b = flag_number(*f.begin, expr, told);
-      if (not b) return s::unexpected(b.error());
-      begin = *b;
-    }
+    if (f.begin) begin = flag_number(*f.begin, error);
+    forget_error(error, expr);
+    if (auto r = bounds_read(error, left); not r) return r;
     bool keys_match = is_hash and (kind == 'k' or kind == 'K');
     auto sp = subscript_pattern(expr, keys_match);
     if (not sp) return s::unexpected(sp.error());
@@ -6081,24 +6216,32 @@ struct Scan {
     v.words = s::move(words);
   }
 
-  // (l:n:) or (r:n:) on words with marks: the text keeps its end, or its
-  // start, and its marks there (both: it is text).  `live`: a (~l)'s or
-  // (~r)'s padding is active.
+  // (l:n:) and (r:n:) on words with marks: the text keeps its end or its
+  // start (its first half its end and its second its start, for both), and
+  // its marks there.  A (~l)'s or (~r)'s padding is active.
   template <typename F>
-  [[gnu::noinline]] void pad_words(Value& v, bool left, bool right, bool live, F pad) {
-    bool sh_glob = opts().get(OPT_SHGLOB);
+  [[gnu::noinline]] void pad_words(Value& v, opt<s::size_t> wl, opt<s::size_t> wr,
+                                   const ParamFlags& fl, F pad) {
+    bool sh_glob = opts().get(OPT_SHGLOB), mb = opts().multibyte();
     vec<Field> words;
     for (const auto& w : v.words) {
       str y = pad(w.text, words.size());
-      s::size_t nx = w.text.size(), ny = y.size();
+      // `nl` of the text's bytes are padded on the left, to `yl`.
+      s::size_t nx = w.text.size(), ny = y.size(), nl = wl ? nx : 0, yl = wl ? ny : 0;
+      if (wl and wr) {
+        Chars cs{w.text, mb};
+        str half = cs.sub(0, cs.size() / 2);
+        nl = half.size();
+        yl = pad_word(half, *wl, fl.pad_l, true, mb).size();
+      }
       Field f;
       f.quoted  = w.quoted;
       f.settled = w.settled;
       for (s::size_t q = 0; q < ny; ++q) {
-        s::size_t k = not left ? q : q + nx >= ny ? q + nx - ny : nx;
-        if (left and right) f.put(y[q], true);
-        else if (k < nx)    f.put(y[q], w.lit[k]);
-        else                f.put(strv(y).substr(q, 1), not live, sh_glob);
+        bool        left = q < yl;
+        s::size_t   k = not left ? nl + (q - yl) : q + nl >= yl ? q + nl - yl : nx;
+        if (k < nx) f.put(y[q], w.lit[k]);
+        else        f.put(strv(y).substr(q, 1), not (left ? fl.pad_l : fl.pad_r).tok, sh_glob);
       }
       words.push_back(s::move(f));
     }
@@ -6386,8 +6529,8 @@ struct Scan {
   }
 
   // Where the subscripts from t[i] on end (what follows is the operator).
-  static s::size_t subscripts_end(strv t, s::size_t i) {
-    while (i < t.size() and t[i] == '[') {
+  static s::size_t subscripts_end(strv t, s::size_t i, int most = INT_MAX) {
+    for (; most > 0 and i < t.size() and t[i] == '['; --most) {
       s::size_t e = find_close(t, i);
       if (e == strv::npos) break;
       i = e + 1;
@@ -7080,10 +7223,11 @@ struct Scan {
     // At the top of the `=` operand of a result that is to be split, zsh
     // (PREFORK_SINGLE) also skips (s) and (f).
     param_name = names_asked;
+    names_param = false;
     auto r = param_value(t, dq, mode != Mode::Word or no_eq_split);
     param_name = false;
+    if (r ? r->param_name : names_param) name_given = true;
     if (not r) return s::unexpected(r.error());
-    if (r->param_name) name_given = true;
     const Value& v = r->v;
     if (dq) {
       bool lone = v.lone_element and not v.has_nul()
@@ -7401,7 +7545,7 @@ struct Scan {
   // frame each nested ${…} costs.
   [[gnu::noinline]] Result<bool> read_name(strv ref, strv& t, s::size_t i, s::size_t e,
                                            str& rebuilt, s::size_t& name_end,
-                                           bool& absent_name, bool& name_ended) {
+                                           bool& absent_name) {
     // No name: nothing is set (zsh's fetchvalue finds none).  A `$` or
     // backquote in a subscript there would run code from a value: none
     // is set, as with ${(P)n} (indirect()).
@@ -7462,7 +7606,6 @@ struct Scan {
       // its subscripts, ends the substitution, the rest and all
       // (zsh's paramsubst stops there); elsewhere it is text.
       bool ended = op < ref.size() and ref[op] == '}';
-      name_ended = op < ref.size();
       strv kept = absent ? strv(ref).substr(op) : strv(ref);
       if (ended) kept = absent ? strv{} : strv(ref).substr(0, op);
       str text = name_as_text(kept, absent ? 0 : op);
@@ -7534,14 +7677,6 @@ struct Scan {
     }
   }
 
-  // Drops the empty words between the first and the last.
-  static void erase_middle_empties(vec<str>& words) {
-    if (words.size() <= 2) return;
-    words.erase(s::remove_if(words.begin() + 1, words.end() - 1,
-                             [](const str& w) { return w.empty(); }),
-                words.end() - 1);
-  }
-
   // ${(P)${…}[k]}: `v`, the inner value, becomes the parameter it names
   // (`label` that name).  The subscript then goes with the value, not the
   // parameter: an association's is one of its values as an array's (zsh
@@ -7575,6 +7710,7 @@ struct Scan {
     ParamFlags fl;
     Value      v;
     str        rebuilt;               // ${${(P)n}[k]} read as ${name[k]}
+    str        inner_name;            // the name an inner (P) gave
     s::size_t  i        = 0;          // how far the text is read
     s::size_t  name_end = 0;          // … where n's value ends in it
     s::uint8_t glob     = 0;          // see ParamResult
@@ -7590,8 +7726,8 @@ struct Scan {
     bool subject_nested = false;      // the value is a nested ${…}'s
     bool subject_glob   = false;      // … whose text GLOB_SUBST made active
     bool absent_name    = false;      // the inner (P) named no parameter jfsh can have
-    bool name_ended     = false;      // … with text after its subscripts
     bool empty_list     = false;      // a (P) dropped for a list of no words
+    bool no_name        = false;      // of no name (an inner (P) gave none): not set
   };
 
   // The (flags) at t[i] into `fl`, `i` past them.  Out of line, so that
@@ -7641,16 +7777,18 @@ struct Scan {
     // ${${(P)n}[k]}: the inner (P) gives a name, which the subscript
     // goes with; so does the outer (k) (`${(k)${(P)n}}` gives the
     // named association's keys, _subscript's), and what follows works on
-    // the parameter named: `${${(P):-x}:t}`.  (An outer (P) takes the value.)
-    param_name = not h.fl.indirect or (e < t.size() and t[e] == '[') or h.fl.keys;
+    // the parameter named: `${${(P):-x}:t}`.  (An outer (P) that is asked
+    // for no name itself takes the value.)
+    param_name = not h.fl.indirect or h.name_mode or (e < t.size() and t[e] == '[') or h.fl.keys;
     split_unquoted = dq;
     // Nested it is no longer the one word of an assignment, [[ ]] or case,
     // nor an operand's own level: it splits as an argument's (zsh's multsub
     // with PREFORK_SUBEXP alone).
     OwnLevel level{*this};
+    names_param = false;
     auto r = param_value(inner.substr(2, inner.size() - 3), dq);
     level.restore();
-    nested_or_empty(r, t.substr(e));
+    nested_or_empty(r, t.substr(e), h.fl.indirect);
     param_name = split_unquoted = false;
     flag_ctx = outer;
     if (not r) return s::unexpected(r.error());
@@ -7727,10 +7865,30 @@ struct Scan {
       return s::unexpected(subst_error("parameter name reference used with array"));
     str ref = v.array ? (v.arr.empty() ? str{} : v.arr[0]) : v.scalar;
     v = Value{};
-    auto rb = read_name(ref, t, h.i, e, h.rebuilt, h.name_end, h.absent_name, h.name_ended);
+    // (A name of no text: zsh reads on, `${${(P)e}-d}` as `${-d}`.)
+    if (ref.empty() and e < t.size() and strv("-#?").find(t[e]) != strv::npos) ref = t[e++];
+    auto rb = read_name(ref, t, h.i, e, h.rebuilt, h.name_end, h.absent_name);
     if (not rb) return s::unexpected(rb.error());
-    if (*rb) h.nested = false;
+    if (*rb) {
+      h.nested = false;
+      h.inner_name = s::move(ref);
+    } else {
+      h.no_name = ref.empty();   // (not one with code in it, which isn't read)
+    }
     return {};
+  }
+  // Whether `name[…]`, of no such character or key, is set to an inner (P)'s
+  // `+`: zsh fetches its value without asking for VALFLAG_EMPTY, so that
+  // `${(P)h[none]+s}` names s.  (Not an array's, whose places past its end
+  // are unset there too.)
+  [[gnu::noinline]] bool no_element_set(strv name, strv subs) {
+    if (subs.empty()) return false;
+    if (subs.starts_with("[("))
+      if (auto e = find_close(subs, 1);
+          e != strv::npos and SubscriptFlags{subs.substr(2, e - 2)}.kind)
+        return false;
+    auto p = ctx().params.lookup(name);
+    return p and p->get().is_set() and not p->get().is_array();
   }
   // `v`'s text as words, its pattern characters active, and its `~` and
   // `=cmd` expanded (zsh's multsub does that at this level).
@@ -7785,11 +7943,16 @@ struct Scan {
     if (inner.ends_with('"')) inner.remove_suffix(1);
     Scan sub{ex, Mode::Word};
     sub.brace_dq = true;
-    sub.names_asked = not h.fl.indirect or (e < t.size() and t[e] == '[') or h.fl.keys;
+    sub.names_asked = not h.fl.indirect or h.name_mode or (e < t.size() and t[e] == '[')
+                   or h.fl.keys;
     if (auto r = sub.scan(inner, true); not r) {
-      if (not error_cleared(r.error(), t.substr(e))) return r;
+      // (In a subscript zsh has such a string as a bad substitution.)
+      if (mode == Mode::Subscript
+          or not error_cleared(r.error(), t.substr(e), h.fl.indirect or sub.name_given,
+                               h.fl.indirect and not sub.name_given))
+        return r;
       h.v.set = true;
-      return {};
+      return sub.name_given ? named_subject(t, e, dq, h) : Result<void>{};
     }
     quoted_words(sub.fields, sub.list_landed, h.v);
     if (sub.name_given) return named_subject(t, e, dq, h);
@@ -7853,11 +8016,15 @@ struct Scan {
     } else if (i < t.size() and t[i] == '(') {
       if (auto r = read_flags(t, i, fl); not r) return s::unexpected(r.error());
     }
-    struct EglobScope {
-      ~EglobScope() { flag = saved; }
-      bool& flag;
-      bool  saved;
-    } eglob_scope{eglob, eglob};
+    struct AtEnd {
+      ~AtEnd() {
+        sc.eglob = eglob;
+        sc.names_param = h.name_mode and h.fl.indirect;
+      }
+      Scan&      sc;
+      ParamHead& h;
+      bool       eglob;
+    } at_end{*this, h, eglob};
     if (fl.eglob) eglob = true;
     // (!): the name's named reference is read and assigned itself.
     opt<ParamTable::NoRefs> no_refs;
@@ -7925,16 +8092,29 @@ struct Scan {
       strv inner = t.substr(i, e - i);
       // (Each kind out of line: only its own locals are on the stack while
       // the inner text is expanded.)
-      auto r = inner.size() > 2 and inner[0] == '$' and inner[1] == '{'
-                   ? brace_subject(t, e, dq, h)
-               : inner[0] == '"' ? quoted_subject(t, e, dq, h)
-                                 : command_subject(inner, dq, v);
+      bool braces = inner.size() > 2 and inner[0] == '$' and inner[1] == '{';
+      bool command = not braces and inner[0] != '"';
+      auto r = braces ? brace_subject(t, e, dq, h)
+             : command ? command_subject(inner, dq, v)
+                       : quoted_subject(t, e, dq, h);
+      if (not r and command and error_cleared(r.error(), t.substr(e))) {
+        v.set = true;
+        r = {};
+      }
       if (not r) return s::unexpected(r.error());
       if (nested) i = e;
       // ${(P)${…}} and ${(tP)${…}} are resolved once the subscripts are
       // applied, by indirect() below.
     }
     return param_rest(t, dq, single, h);
+  }
+
+  // KSH_ARRAYS: the array `v` as its first element, unset when it has none.
+  static void ksh_first(Value& v) {
+    bool none = v.arr.empty();
+    str first = none ? str{} : v.arr[0];
+    v.make_scalar(s::move(first));
+    if (none) v.set = false;
   }
 
   // param_value_at() after the subject: subscripts, operators, modifiers
@@ -7952,7 +8132,7 @@ struct Scan {
     bool name_mode = h.name_mode, nested_split = h.nested_split, partial = h.partial;
     bool length = h.length, plus = h.plus, subject_nested = h.subject_nested;
     bool subject_glob = h.subject_glob;
-    bool absent_name = h.absent_name, name_ended = h.name_ended;
+    bool absent_name = h.absent_name;
     s::size_t name_end = h.name_end;
     ParamResult res;
     res.keep_separate = h.empty_list;
@@ -7972,6 +8152,28 @@ struct Scan {
       if (not maybe_assign) return false;
       if (ops_at == strv::npos) ops_at = subscripts_end(t, k);
       return assign_op(t.substr(ops_at));
+    };
+    // Whether that comes right after the subscript at t[k]: another subscript
+    // would forget a bad index of this one.
+    auto assigns_here = [&](s::size_t k) {
+      return assigns_next(k) and subscripts_end(t, k, 1) == ops_at;
+    };
+    // Whether `rest` has subscripts zsh applies to the value of the name (P)
+    // found, not to the name as here: a bad index then ends the line, or the
+    // shell where a `?` comes after them.
+    auto misread = [&](const Value& found, strv rest, ShellError& e) {
+      if (not fl.indirect or nested or not rest.starts_with('[')
+          or not found.set or (found.array ? found.arr.empty() : found.scalar.empty()))
+        return false;
+      strv op = rest.substr(subscripts_end(rest, 0));
+      if (can_forget(e) and (op.starts_with('?') or op.starts_with(":?"))) end_shell();
+      e.kind = ErrorKind::Lasting;
+      return true;
+    };
+    // Whether it is `?`, which still ends the shell after a bad index.
+    auto asks = [&](s::size_t k) {
+      return assigns_here(k)
+         and t.substr(ops_at).starts_with(t[ops_at] == ':' ? ":?" : "?");
     };
     if (not nested) {
       s::size_t s = i;
@@ -7995,17 +8197,18 @@ struct Scan {
         return s::unexpected(subst_error("invalid subscript"));
       invalid_sub = false;
       ZeroMathScope zero_scope{*this};
-      zero_math = i < t.size() and t[i] == '[' and rebuilt.empty() and not fl.indirect
-                  and not fl.type and assigns_next(i)
-                  and assignable(name, fl.array_assign);
+      zero_math = i < t.size() and t[i] == '['
+                  and (asks(i) or (rebuilt.empty() and not fl.indirect and not fl.type
+                                   and assigns_here(i) and assignable(name, fl.array_assign)));
       if (fl.indirect) {
         ParamFlags as_name;
         as_name.as_name = true;
         v = get_param(name, as_name);
         // An unset name gives none: zsh reads on for one (its second
         // fetchvalue), which takes a `-`, `#` or `?` after it ($-, $#, $?;
-        // the value stays unset), and works on the name itself.
-        unset_name = not v.set and not fl.type
+        // the value stays unset), and works on the name itself.  (Not for a
+        // name another (P) inside gave.)
+        unset_name = not v.set and not fl.type and (rebuilt.empty() or not name_mode)
                  and (i >= t.size() or t[i] != '[') and not name.empty()
                  and ident_end(name, 0, opts().wide_idents()) == name.size()
                  and not s::isdigit(static_cast<unsigned char>(name[0]));
@@ -8028,17 +8231,16 @@ struct Scan {
         // `${h[key]}` reads that key only, not the whole table.
         if (not *ev) return s::unexpected(ev->error());
         v = s::move(**ev);
-      } else if (auto el = element_in_place(name, fl.keys and not fl.values and not fl.indirect,
-                                            t, i)) {
-        // A bad index of an inner (P)'s name is told, and nothing set
-        // (as in the subscripts below).
-        if (not *el and not rebuilt.empty() and not name_ended
-            and el->error().message.starts_with("bad math expression")) {
-          zwarn(el->error());
-          *el = Value{};
+      } else if (BoundError left; auto el = element_in_place(
+                     name, fl.keys and not fl.values and not fl.indirect, t, i, &left)) {
+        // (A key's error leaves nothing, a bad index 0.)
+        if (not *el) left = el->error();
+        v = *el ? s::move(**el) : Value{};
+        if (left) {
+          strv rest = t.substr(subscripts_end(t, i, 1));
+          if (misread(v, rest, *left) or not error_cleared(*left, rest, not v.set, not v.set))
+            return s::unexpected(s::move(*left));
         }
-        if (not *el) return s::unexpected(el->error());
-        v = s::move(**el);
         subscripted = true;
       } else {
         v = get_param(name, fl);
@@ -8076,10 +8278,7 @@ struct Scan {
     if (opts().get(OPT_KSH_ARRAYS) and not nested and v.array and not fl.indirect
         and not fl.array_assign
         and name != "@" and name != "*" and (i >= t.size() or t[i] != '[')) {
-      bool none = v.arr.empty();   // (unset, as above)
-      str first = none ? str{} : v.arr[0];
-      v.make_scalar(s::move(first));
-      if (none) v.set = false;
+      ksh_first(v);
     }
     // A name the inner (P) gave is none zsh's messages show.
     bool unnamed = not rebuilt.empty();
@@ -8115,51 +8314,73 @@ struct Scan {
                       and assigns_next(i)
                       and assignable(name, fl.array_assign);
       ZeroMathScope zero_scope{*this};
-      zero_math = assigned and not (i != subscripts and v.array and t[ops_at] == '=');
+      zero_math = asks(i)
+               or (assigned and e + 1 == ops_at
+                   and not (i != subscripts and v.array and t[ops_at] == '='));
       assigned = assigned and i == subscripts;
       strv sub = t.substr(i + 1, e - i - 1);
       // Under (P) a (k) or (v) is the named parameter's (zsh fetches it
       // with them), not the subscript's: `${(Pv)h[(i)g*]}` is $git.
       bool own = not nested and not fl.indirect;
       // ((t)'s text is no parameter: `${(t)h[1]}` is its first character.)
+      BoundError left;
+      bool was_array = v.array;
       auto r = apply_subscript(v, sub, nested or fl.type or i != subscripts ? "" : name, all,
-                               fl.keys and own, fl.values and own);
+                               fl.keys and own, fl.values and own, &left);
       if (r and take_math_error()) fetch_told = true;
       if (not r) {
-        // zsh tells a bad index of an inner (P)'s name and goes on with
-        // nothing (not when the name has text after its subscripts).
-        bool inner = unnamed and not name_ended
-                     and r.error().message.starts_with("bad math expression");
-        if (inner) {
-          zwarn(r.error());
-        } else if (assigned and assigns_after(t.substr(ops_at))) {
+        if (assigned and assigns_after(t.substr(ops_at))) {
           zwarn(r.error());
           fetch_told = true;
-        } else {
+        } else if (invalid_sub or not parens_pair(sub)) {
+          // (Where parentheses don't pair zsh reads nothing after it.)
           return s::unexpected(r.error());
+        } else {
+          left = s::move(r.error());
         }
         v = Value{};
       }
-      if (nested) v.set = true;   // (as the nested value itself)
+      if (left) {
+        bool unset = h.no_name or (not nested and not v.set);
+        // (A `?` finds a value: only the line ends.)
+        strv rest = t.substr(e + 1);
+        bool finds = v.set and (v.array or not v.scalar.empty())
+                     and (rest.starts_with('?') or rest.starts_with(":?"));
+        if (finds or misread(v, rest, *left)
+            or not error_cleared(*left, rest, unset, unset))
+          return s::unexpected(s::move(*left));
+      }
+      // (Of an array, the nested value too: vunset in zsh's paramsubst.)
+      if (nested and was_array and not v.array and not v.set) h.no_name = true;
+      if (h.no_name) v = Value{};
+      else if (nested) v.set = true;   // (as the nested value itself)
       if (all) res.keep_separate = true;
       i = e + 1;
     }
-    if (unnamed) label.clear();
+    // (But where this one has a (P) too, and no subscript.)
+    if (unnamed or h.no_name) label = fl.indirect and i == subscripts ? h.inner_name : str{};
     if (fl.indirect and name_mode) {
       // The value is the name the outer ${…} reads (KSH_ARRAYS: an array
       // named alone its first element's).
       if (opts().get(OPT_KSH_ARRAYS) and not nested and v.array and i == subscripts
-          and name != "@" and name != "*")
-        v.make_scalar(v.arr.empty() ? str{} : str(v.arr[0]));
+          and name != "@" and name != "*") {
+        ksh_first(v);
+        if (fl.keys or fl.values) v.set = true;   // (a list, if of no words)
+      }
       if (nested and v.array) v.join(ifs_first());   // (zsh's multsub without its array)
       res.param_name = true;
+      if (not v.set and t.substr(i).starts_with('+') and not nested
+          and no_element_set(name, t.substr(subscripts, i - subscripts)))
+        v.set = true;
       // An assignment goes to the parameter the value names (zsh's idbeg),
       // and gives the outer one its value: `u=r; ${${(P)u::=x}}` sets r.
       strv more = t.substr(i);
       if (not unset_name and v.set
           and (more.starts_with('=') or more.starts_with(":=") or more.starts_with("::="))) {
+        // (With another (P) inside it goes to the one that names.)
         str joined = v.array ? join_words(v.arr, ifs_first()) : str{};   // (getstrvalue)
-        strv ref = v.array ? strv(joined) : strv(v.scalar);
+        strv ref = not nested and h.subject_nested ? strv(h.inner_name)
+                 : v.array ? strv(joined) : strv(v.scalar);
         name = str(ref.substr(0, indirect_name_end(ref, opts().wide_idents())));
         label = str(ref);
         names_target = true;
@@ -8208,8 +8429,7 @@ struct Scan {
                     or s::isdigit(static_cast<unsigned char>(name[0])));
     // NO_UNSET: special parameters are always set, except positional
     // parameters past the last.
-    bool nounset_error = not v.set and not opts().get(OPT_UNSET) and not nested
-                     and (not label.empty() or unnamed);
+    bool nounset_error = not v.set and not opts().get(OPT_UNSET) and (not nested or h.no_name);
 
     // Double-quoted joining happens before the operators.  `tokens`: in a
     // subscript a (~j) separator stays active after it, for a (q), (b) or :q
@@ -8325,7 +8545,7 @@ struct Scan {
               break; case '=':
                 // An inner (P)'s name may not be assigned to (zsh's "not an
                 // identifier", the name used up).
-                if ((empty_test or force_assign) and unnamed)
+                if ((empty_test or force_assign) and unnamed and not names_target)
                   return s::unexpected(subst_error("not an identifier: "));
                 // No assignment after an error told fetching the value:
                 // the line still ends.
@@ -8501,16 +8721,10 @@ struct Scan {
                   // zsh 5.9 prints the word as written: no expansion, no
                   // quote removal (`${x:?'boom'}` says `x: 'boom'`).
                   str msg = word.empty() ? str("parameter not set") : nice_text(word);
-                  ctx().hard_error = true;
-                  ctx().hard_only  = false;
                   // (After an error fetching the value, unsaid: zsh's
                   // errflag silences its zerr, not the exit.)
                   if (fetch_told) msg.clear();
-                  // A shell that isn't interactive exits at once, as zsh's
-                  // does: `always` blocks don't run.
-                  // (zsh's zexit: in a function its EXIT trap runs, the
-                  // shell's doesn't.)
-                  if (not opts().interactive()) ex.exec().exit_at_once(1);
+                  end_shell();
                   if (fetch_told) return s::unexpected(ShellError{ErrorKind::ExecError, {}});
                   return s::unexpected(subst_error(label + ": " + msg));
                 }
@@ -8568,6 +8782,7 @@ struct Scan {
             // [b, e) of n items.  n + x cannot overflow for n >= 0 and x < 0,
             // and b + len is only formed when it stays below n.
             s::int64_t b = 0, e = 0;
+            int zero = 0;   // $0 was put in front of an offset above it
             auto cut = [&](s::int64_t n) -> Result<void> {
               b = *off < 0 ? s::max<s::int64_t>(0, n + *off) : s::min(*off, n);
               if (not len)       e = n;
@@ -8576,14 +8791,20 @@ struct Scan {
               if (e < b) {
                 if (len and *len < 0)
                   return s::unexpected(subst_error("substring expression: "
-                      + s::to_string(e) + " < " + s::to_string(b)));
+                      + s::to_string(e - zero) + " < " + s::to_string(b - zero)));
                 e = b;
               }
               return {};
             };
-            // $@ and $* count $0 as offset 0, as zsh (and bash) do.
-            if (v.array and not nested and (name == "@" or name == "*"))
-              v.arr.insert(v.arr.begin(), get_param("0", ParamFlags{}).scalar);
+            // The positional parameters count $0 as offset 0, as in zsh (and
+            // bash), but not after a second subscript or from the end.
+            if (v.array and not nested and is_positional_array(name)
+                and subscripts_end(t, subscripts, 1) == i) {
+              auto n = static_cast<s::int64_t>(v.arr.size());
+              zero = *off > 0;
+              if (*off < 0) *off = s::max<s::int64_t>(0, n + *off);
+              else v.arr.insert(v.arr.begin(), get_param("0", ParamFlags{}).scalar);
+            }
             if (v.array) {
               if (auto r = cut(static_cast<s::int64_t>(v.arr.size())); not r)
                 return s::unexpected(r.error());
@@ -9046,7 +9267,9 @@ struct Scan {
     // newline in the value is no `;` then), every piece
     // kept until then (an empty one quoted is `''`).
     bool early_eq_split = not dq and eq_split
-                      and (fl.quote or fl.dirabbr or fl.split_words or reorders
+                      and (fl.quote or fl.dirabbr or fl.visible or fl.prompt or fl.unquote
+                           or fl.escapes_g
+                           or fl.upper or fl.lower or fl.capitalize or fl.split_words or reorders
                            or fl.pad_l.on or fl.pad_r.on or has_code(v) or v.nul_char != 0
                            // ((e) of a nested ${…}'s words works on them as
                            // they are: the inner one split them.)
@@ -9197,12 +9420,11 @@ struct Scan {
           out.resize(to);
           nuls.resize(to);
         }
-      } else if (dq and fl.split and not fl.at and out.size() > 2
+      } else if (dq and fl.split and not fl.at and not rc_expand and out.size() > 2
                  and not (ex.keep_empty() and (top or reeval_top))) {
-        // Those still empty once quoted and padded (zsh's paramsubst
-        // drops them last), here when the words keep their order.
-        if (reorders and not fl.split_words) erase_middle_empties(out);
-        else          middle_empties = true;
+        // Those still empty in the end, sorted, quoted and padded (zsh's paramsubst
+        // drops them last).
+        middle_empties = true;
       }
       // So does (q) of an early split that made no words (zsh quotes the
       // empty value it split; with $IFS empty nothing was joined).
@@ -9344,6 +9566,7 @@ struct Scan {
     if (rc_expand and not single and (not dq or fl.quote or fl.quote_pat or fl.dirabbr)
         and v.no_word and not v.array and v.scalar.empty()) {
       v.make_array({});
+      v.no_word = not dq;   // (still so to an outer ${…})
       res.keep_separate = true;
     }
     if (fl.quote and v.array and v.arr.empty() and not res.keep_separate and not rc_expand
@@ -9543,15 +9766,16 @@ struct Scan {
           v.words_from_value = v.unquoted_words = true;
         }
         if (nul_plain) v.nul_scalar = false;
-        if (not v.array and v.has_nul()) {
+        bool nul = not v.array and v.has_nul();
+        if (nul and not (v.live_sep and v.words_current())) {
           v.make_scalar(pad_nul());
           v.words.clear();
         } else {
           auto pad_one = [&](const str& s, s::size_t k) {
-            return v.array and v.nul_at(k) and not nul_plain ? pad_nul() : pad(s);
+            return nul or (v.array and v.nul_at(k) and not nul_plain) ? pad_nul() : pad(s);
           };
           if (v.words_current())
-            pad_words(v, bool(wl), bool(wr), wl ? fl.pad_l.tok : fl.pad_r.tok, pad_one);
+            pad_words(v, wl, wr, fl, pad_one);
           else if (not v.array)
             each(v, pad);
           else
@@ -9593,7 +9817,7 @@ struct Scan {
     auto left_as_text = [&](const str& e) -> Result<str> {
       if (e.find("$(") == str::npos) return e;
       if (opts().get(OPT_NULLGLOB)) return str{};
-      return s::unexpected(subst_error("no matches found: " + e));
+      return s::unexpected(ShellError{ErrorKind::Lasting, "no matches found: " + e});
     };
     bool reeval_marks = false;   // ... and v.words says what of it is tokens
     vec<str> reeval_list = fl.reeval and not dq and mode == Mode::Word ? v.list() : vec<str>{};
@@ -9671,10 +9895,14 @@ struct Scan {
       kept_empties.clear();
       // In double quotes, without (@), a separator's empty words in the
       // middle go then too.
-      if (dq and split_made and not fl.at and v.array and v.arr.size() > 2) {
+      // (Nested, those at the ends too; the copies of ${^…} hold the quotes.)
+      if (dq and split_made and not fl.at and v.array
+          and (nested_split ? v.arr.size() > 1 : not rc_expand and v.arr.size() > 2)) {
         vec<str> kept;
-        for (s::size_t k = 0; k < v.arr.size(); ++k)
-          if (k == 0 or k + 1 == v.arr.size() or not v.nul_at(k)) kept.push_back(s::move(v.arr[k]));
+        for (s::size_t k = 0; k < v.arr.size(); ++k) {
+          bool edge = not nested_split and (k == 0 or k + 1 == v.arr.size());
+          if (edge or not v.nul_at(k)) kept.push_back(s::move(v.arr[k]));
+        }
         v.arr = s::move(kept);
       }
       v.drop_nuls();
@@ -9786,8 +10014,7 @@ struct Scan {
       v.no_word = false;
     }
     v.one_piece = not list and not v.subst_code and v.array and v.arr.size() == 1;
-    v.array_forced = list and (forced_array or not v.array)
-                 and (v.array or not v.scalar.empty() or v.has_nul());
+    v.array_forced = list and (forced_array or not v.array);
     res.v     = s::move(v);
     res.split = eq_split;
     res.glob  = glob;
@@ -9961,8 +10188,8 @@ struct Scan {
     // In a `[[ … ]]`, and the word before; `repeat` starting a command,
     // its count to come.
     bool cond = false, repeat = false;
-    // A redirection before the command's words, then its target: the
-    // command is still to come (`> x (a)` gives `(` `a` `)`).
+    // A redirection before the command's words (or a `for`), then its
+    // target (its name): the command is still to come (`> x (a)` gives `(` `a` `)`).
     bool redir_target = false;
     str cond_prev;
     for (;;) {
@@ -10027,7 +10254,7 @@ struct Scan {
       bool starts = w == "if" or w == "then" or w == "else" or w == "elif" or w == "do"
                  or w == "while" or w == "until" or w == "!" or w == "time" or w == "fi"
                  or w == "done" or w == "esac" or w == "}" or w == "coproc"
-                 or w == "nocorrect";
+                 or w == "nocorrect" or w == "function" or w == "end";
       if (w == "(") paren_command = command;
       for_at = w != "for" ? FOR_NONE : command ? FOR_COMMAND : FOR_WORD;
       // (A command starts after the `]]` too: `[[ a ]] (c)`.)
@@ -10037,10 +10264,15 @@ struct Scan {
       cond_prev = w;
       // (After `repeat N` a command starts.)
       bool count = s::exchange(repeat, command and w == "repeat");
-      bool target = s::exchange(redir_target, command and tok.type == TokType::TK_REDIR
-                                              and w.find('(') == str::npos);
+      // (So does one after a loop's name, as after a redirection's target.)
+      bool target = s::exchange(redir_target,
+                                command and (w == "for" or w == "foreach" or w == "select"
+                                             or (tok.type == TokType::TK_REDIR
+                                                 and w.find('(') == str::npos)));
+      // (A redirection there leaves the name's place: `for >x (a b)`.)
       command = sep or count or cond_end
-             or (command and (assign or starts or target or redir_target));
+             or (command and not (target and redir_target)
+                 and (assign or starts or target or redir_target));
       // (z) has no comments: one the lexer dropped from a word (`$(a # b)`,
       // `local a=(1 # x)`) stays.
       if (not array and raw.find("$(") != strv::npos
@@ -11791,7 +12023,7 @@ Result<void> Expander::words_into(s::span<const str> words, vec<str>& out, bool 
   }
   if (bad_csh_glob == 1) {
     mGlobFailed = true;
-    return s::unexpected(ShellError{ErrorKind::BadPattern, "no match"});
+    return s::unexpected(ShellError{ErrorKind::Lasting, "no match"});
   }
   return {};
 }
@@ -11870,7 +12102,7 @@ str Expander::last_word(const vec<str>& out) const {
 Result<void> Expander::csh_list_end() {
   int bad = mCshList.value_or(0);
   mCshList.reset();
-  if (bad == 1) return s::unexpected(ShellError{ErrorKind::BadPattern, "no match"});
+  if (bad == 1) return s::unexpected(ShellError{ErrorKind::Lasting, "no match"});
   return {};
 }
 

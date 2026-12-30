@@ -463,6 +463,7 @@ s::size_t note_written_subscript(Assignment& a, strv written) {
   a.subscript_hi_flags = hi_flags > 0;
   a.subscript_special = parsed_bound(written.substr(flags_len, comma - flags_len));
   a.subscript_hi_special = parsed_bound(hi.substr(hi_flags));
+  a.subscript_key_special = parsed_bound(written.substr(flags_len));
   return flags_len;
 }
 
@@ -519,8 +520,8 @@ static Result<void> expand_assignment(Expander& ex, Assignment& a, bool glob_ass
   // preforks the value, assignsparam's getarg reads the subscript):
   // `a[$((1+))]=$(cmd)` runs cmd.  A name that is no identifier (`a[]`,
   // `a[(]`) is refused then.
-  // So is an empty one (`+=x`; zsh names an array's `+`).
-  bool bad = a.name.empty() or bad_subscript(a.name);
+  // So is an empty one (`+=x`; zsh names an array's `+`), `[k]=x` too.
+  bool bad = a.name.empty() or a.name.starts_with('[') or bad_subscript(a.name);
   if (typeset and not bad)
     if (auto sub = expand_subscript(ex, a, false, true); not sub) return sub;
   if (a.array) {
@@ -731,7 +732,9 @@ static int flush_stdout() noexcept {
 // redirections, not run through `command` (`special`), exits a shell that
 // isn't interactive, with 1 (zsh's execcmd_exec, its `fatal`).  Returns 1.
 int Executor::exec_failed(bool special) {
-  if (special and mCtx.opts.get(OPT_POSIXBUILTINS) and not mCtx.opts.interactive()) {
+  // (Not where a `${x:?…}` is ending it, as zsh's zexit, whose EXIT trap runs.)
+  if (special and mCtx.opts.get(OPT_POSIXBUILTINS) and not mCtx.opts.interactive()
+      and not mCtx.exiting) {
     // (zsh's exit(1) there: no EXIT trap, no zshexit.)
     real_exit(mCtx.last_exit = 1);
   }
@@ -950,6 +953,7 @@ int Executor::exec_simple_command(vec<str>&         args,
         // `if (!lastval) lastval = 1`, see mWordsFailed).
         mCtx.aborting = true;
         typeset_failed = ex.subst_status().value_or(mCtx.last_exit);
+        if (a.name.starts_with('[')) typeset_failed = 1;   // (no name)
         return false;
       }
       // A TRAPxxx that failed in a `$( … )`: typeset doesn't run, with
@@ -1348,13 +1352,18 @@ int Executor::exec_simple_command(vec<str>&         args,
       return rc;
     }
     if (auto stop = trap_stops()) return *stop;
-    if (not finish_typeset(trace_fd(saved))) return typeset_failed;
+    if (not finish_typeset(trace_fd(saved))) {
+      if (not saved.permanent) posix_fatal();
+      return typeset_failed;
+    }
     // As zsh: PS4 and the assignments, then PS4 again before the words.
     if (tracing)
       trace_text(traced, trace_fd(saved));
   } else if (typeset_args.empty()) {
     if (tracing) trace_text(traced, trace_fd(saved));
   } else if (not finish_typeset(trace_fd(saved))) {
+    // (Not in a forked child, whose status is as before.)
+    if (not saved.permanent) posix_fatal();
     return typeset_failed;
   }
   // A trap's `return` while typeset's assignments were expanded: in a
@@ -1642,6 +1651,8 @@ int Executor::exec_list(ExecState& es, ExecFlags flags) {
           // from 2.
           mOwnJob = true;
         }
+        // (A timed one's too: `time`, a command, is job 1.)
+        if (slf & WC_SUBLIST_TIMED) mOwnJob = true;
         bool simple = mForkedSimple or (lone and wc_code(es.prog->prog[es.pc + 2]) == WC_FUNCDEF);
         rc = exec_sublist(se, static_cast<ExecFlags>(
                                   EF_NOERRCHECK | EF_EXITING | (lone ? +EF_NOFORK : 0)));
@@ -2154,6 +2165,21 @@ int Executor::exec_left_chain(ExecState& es, WordCode& type, int rc, ExecFlags f
   }
 }
 
+// Takes the running pipeline's job slot (zsh's initjob in execpline), for its
+// job.  A simple sublist (an assignment, a function definition, an anonymous
+// function) runs as zsh's execsimple: with no job, and no slot of the
+// pipeline being run meanwhile (thisjob -1).
+[[gnu::noinline]] void Executor::hold_slot() {
+  mSlots.push_back(mSimpleSublist                ? mCtx.jobs.reserve_none()
+                   : s::exchange(mOwnJob, false) ? mCtx.jobs.reserve_own()
+                                                 : mCtx.jobs.reserve());
+}
+
+void Executor::release_slot() noexcept {
+  mCtx.jobs.release(mSlots.back());
+  mSlots.pop_back();
+}
+
 // Runs a pipeline.  As in zsh, every stage but the last is forked and the
 // last runs in the shell, its stdin the last pipe, so `echo x | read v`
 // sets v; an external command or subshell there forks into the
@@ -2162,32 +2188,47 @@ int Executor::exec_left_chain(ExecState& es, WordCode& type, int rc, ExecFlags f
 // last one.
 int Executor::exec_pline(ExecState& es, ExecFlags flags) {
   bool timed = s::exchange(mTimeNext, false);
-  struct Depth {
-    explicit Depth(int& count) : d(count) { ++d; }
-    ~Depth() { --d; }
-    Depth(const Depth&) = delete;
-    Depth& operator=(const Depth&) = delete;
-    int& d;
-  } depth{mPlineDepth};
-  // The pipeline's job slot (zsh's initjob in execpline), for its job.
-  struct Slot {
-    Executor& ex;
-    ~Slot() {
-      ex.mCtx.jobs.release(ex.mSlots.back());
-      ex.mSlots.pop_back();
+  // (A function calling itself has this frame each time: what it needn't hold
+  // is out of line.)
+  struct Running {
+    explicit Running(Executor& e) : ex{e} {
+      ++ex.mPlineDepth;
+      ex.hold_slot();
     }
-  } slot{*this};
-  // A simple sublist (an assignment, a function definition, an anonymous
-  // function) runs as zsh's execsimple: with no job, and no slot of the
-  // pipeline being run meanwhile (thisjob -1).
-  mSlots.push_back(mSimpleSublist                ? mCtx.jobs.reserve_none()
-                   : s::exchange(mOwnJob, false) ? mCtx.jobs.reserve_own()
-                                                 : mCtx.jobs.reserve());
+    ~Running() {
+      ex.release_slot();
+      --ex.mPlineDepth;
+    }
+    Running(const Running&) = delete;
+    Running& operator=(const Running&) = delete;
+
+    Executor& ex;
+  } running{*this};
   if (mPlineDepth == 1) {
     mTopProg  = es.prog;
     mTopPc    = es.pc;
     mTopTimed = timed;
   }
+  int rc = timed or reporting() ? exec_reported_pline(es, flags, timed)
+                                 : exec_pline_stages(es, flags);
+  // The shell fork_rest forked leaves once the top pipeline is done: with
+  // 0, as zsh's execpline _exits, unless it ran `exit`.
+  if (mRestChild and mPlineDepth == 1) {
+    s::fflush(nullptr);
+    _exit(mCtx.exiting ? mCtx.exit_val : 0);
+  }
+  return rc;
+}
+
+int Executor::exec_reported_pline(ExecState& es, ExecFlags flags, bool timed) {
+  // A second job slot: `time` is a command, in whose place zsh's exectime
+  // runs the pipeline.  (Not under job control, where the numbers of stopped
+  // jobs would move.)
+  struct Slot {
+    ~Slot() { if (ex) ex->release_slot(); }
+    Executor* ex;
+  } slot{timed and not job_control() ? this : nullptr};
+  if (slot.ex) mSlots.push_back(mCtx.jobs.reserve());
   int rc = 0;
   // What `time ( cmd ) 2>file` runs is traced to the stderr it had.
   TraceTo trace_to;
@@ -2199,8 +2240,6 @@ int Executor::exec_pline(ExecState& es, ExecFlags flags) {
     // `time` alone times the shell.
     es.fetch();
     print_shell_times(mCtx.params);
-  } else if (not (timed or reporting())) {
-    rc = exec_pline_stages(es, flags);
   } else {
     mJobTimings.push_back(JobTiming{{}, mPlineDepth, timed});
     rc = exec_pline_stages(es, flags);
@@ -2210,12 +2249,6 @@ int Executor::exec_pline(ExecState& es, ExecFlags flags) {
       mJobTimings.pop_back();
       report_job_times(t);
     }
-  }
-  // The shell fork_rest forked leaves once the top pipeline is done: with
-  // 0, as zsh's execpline _exits, unless it ran `exit`.
-  if (mRestChild and mPlineDepth == 1) {
-    s::fflush(nullptr);
-    _exit(mCtx.exiting ? mCtx.exit_val : 0);
   }
   return rc;
 }
@@ -2896,7 +2929,7 @@ int Executor::exec_compound(ExecState& es, ExecFlags flags, bool simple) {
       return loop_status(rc, take_broke_on_error());
     }
     case WC_SUBSH:    return exec_subsh(es, head, flags);
-    case WC_FUNCDEF:  return exec_funcdef(es, head);
+    case WC_FUNCDEF:  return exec_funcdef(es, head, simple);
     case WC_COND: {
       // A `[[ ]]` run meanwhile (a math function, a trap) has its own.
       bool outer = s::exchange(mCondNoJob, simple);
@@ -3694,7 +3727,7 @@ int Executor::exec_subsh(ExecState& es, WordCode head, ExecFlags flags) {
 // funcdef := WC_FUNCDEF(NAMED, skip) words(names) body: copies the body
 // out and stores it under each name.  WC_FUNCDEF(ANON, skip) body
 // words(args) calls the body at once with the args.
-int Executor::exec_funcdef(ExecState& es, WordCode head) {
+int Executor::exec_funcdef(ExecState& es, WordCode head, bool simple) {
   s::size_t end = es.pc + wc_cmd_skip(head);
   // The line the definition starts on is line 0 of the body's $LINENO.
   s::uint32_t def_line = es.pc > 0 and es.pc - 1 < es.prog->line_map.size()
@@ -3751,6 +3784,7 @@ int Executor::exec_funcdef(ExecState& es, WordCode head) {
   // defines `if`, `$n()` the value of $n.
   auto raw = fetch_words(es);
   Expander ex{*this, mCtx};
+  if (simple) ex.process_substitution_needs_job();
   auto names = ex.words(raw);
   if (not names) {
     zwarn(names.error());
@@ -5381,6 +5415,13 @@ static Result<vec<Redirection>> expand_redirection(Expander& ex, const OptionSta
     break; case REDIR_CLOSE: case REDIR_PROC_IN: case REDIR_PROC_OUT:
       out.push_back(s::move(r));
     break; default: {
+      // An fd's number, `-` or `p` (`2>&1`), which nothing expands in.
+      const str& t = r.target;
+      if (not t.empty() and (t == "-" or t == "p"
+                             or t.find_first_not_of("0123456789") == str::npos)) {
+        out.push_back(s::move(r));
+        break;
+      }
       // `< <(cmd)x`: the pipe zsh's getpipe can't make of it.
       if ((r.type == REDIR_READ or r.type == REDIR_WRITE or r.type == REDIR_CLOBBER
            or r.type == REDIR_READWRITE)
@@ -6155,7 +6196,8 @@ static Result<void> assign_hash_element(Param& p, const Assignment& a, const str
 // b.  A flag whose argument has no closing delimiter makes the whole
 // subscript the key itself (`(n2)x`).
 struct WrittenFlags {
-  str        sep, nth_expr, begin_expr;
+  str        sep;
+  opt<str>   nth_expr, begin_expr;
   strv       rest;           // the subscript after the flags
   char       kind  = 0;      // r R i I k K, or 0
   bool       exact = false;
@@ -6182,7 +6224,9 @@ static WrittenFlags written_flags(strv key) {
         f.literal = true;
         return f;
       }
-      (c == 'n' ? f.nth_expr : c == 'b' ? f.begin_expr : f.sep) = str(key.substr(i, end - i));
+      str text(key.substr(i, end - i));
+      if (c == 's') f.sep = s::move(text);
+      else          (c == 'n' ? f.nth_expr : f.begin_expr) = s::move(text);
       if (c == 's') f.sep_given = true;
       i = end + 1;
     } else if (strv("rRiIkK").find(c) != strv::npos) {
@@ -6329,8 +6373,8 @@ static bool has_written_flags(const Assignment& a, strv key) {
 // can't be assigned: "slice" when it finds one (or for R K I), else "set
 // associative array to scalar".  The pattern is the expanded text, never
 // expanded again.
-static Result<str> hash_flags_key(ExecContext& ctx, const Assignment& a, strv key) {
-  WrittenFlags f = written_flags(key);
+static Result<str> hash_flags_key(ExecContext& ctx, const Assignment& a, strv key,
+                                  const WrittenFlags& f) {
   if (f.literal) return str(key);
   if (not f.kind) return str(f.rest);
   bool match = f.kind == 'R' or f.kind == 'K' or f.kind == 'I';
@@ -6455,10 +6499,18 @@ struct BoundMath {
     if (b.find) {
       b.search.kind  = g->kind;
       b.search.exact = g->exact;
-      if (not g->nth_expr.empty()) b.search.nth = index(g->nth_expr);
-      if (not g->begin_expr.empty()) b.search.begin = index(g->begin_expr);
     }
+    if (g) numbers(*g, &b.search);
     return b;
+  }
+
+  // The numbers of flags, which zsh's getarg reads without a search too.
+  void numbers(const WrittenFlags& g, SubscriptSearch* q = nullptr) {
+    SubscriptSearch unused;
+    if (g.literal) return;
+    if (not q) q = &unused;
+    if (g.nth_expr) q->nth = index(*g.nth_expr);
+    if (g.begin_expr) q->begin = index(*g.begin_expr);
   }
 
   void read(SubscriptBound& b, strv text, bool scalar) {
@@ -6499,10 +6551,10 @@ SubscriptElement subscript_element(ExecContext& ctx, strv name, strv sub, bool w
       // (The flags' numbers are arithmetic as written: `(n:$(cmd):r)` is an
       // error, and runs nothing.)
       str search(sub);
-      if (not f.bad and not f.nth_expr.empty()) {
+      if (not f.bad and f.nth_expr) {
         BoundMath math{ctx, true};
         search = str("(") + f.kind + (f.exact ? "e" : "") + "n:"
-               + s::to_string(math.index(f.nth_expr)) + ":)" + str(f.rest);
+               + s::to_string(math.index(*f.nth_expr)) + ":)" + str(f.rest);
         if (parsed_bound(f.rest)) math.forget();
         if (math.error) {
           e.error = s::move(math.error);
@@ -6516,6 +6568,10 @@ SubscriptElement subscript_element(ExecContext& ctx, strv name, strv sub, bool w
       return e;
     }
     strv raw = sub.substr(flags_len);
+    BoundMath math{ctx, true};
+    math.numbers(f);
+    if (parsed_bound(raw)) math.forget();
+    e.error = s::move(math.error);
     Result<str> text;
     if (quotes_in_braces(raw)) {
       text = requoted_key(raw);
@@ -6617,7 +6673,9 @@ static Result<void> assign_element(ExecContext& ctx, const Assignment& a) {
   }
   const str& key = *a.subscript;
   // zsh's getkeystring fails the subscript: "character not in range".
-  if (has_written_flags(a, key) and written_flags(key).bad)
+  bool flagged = has_written_flags(a, key);
+  WrittenFlags flags = flagged ? written_flags(key) : WrittenFlags{};
+  if (flags.bad)
     return s::unexpected(ShellError{ErrorKind::ExecError, "character not in range"});
   auto failures = ctx.params.lookup_failures;
   auto raw = ctx.params.lookup_noget(a.name);
@@ -6630,10 +6688,16 @@ static Result<void> assign_element(ExecContext& ctx, const Assignment& a) {
       return s::unexpected(ShellError{ErrorKind::ExecError,
           a.name + ": attempt to set slice of associative array"});
     // Flags only as written (`h[(e)k]`), not from an expansion (`h[$k]`).
-    if (not has_written_flags(a, key)) return assign_hash_element(p, a, key);
-    auto stripped = hash_flags_key(ctx, a, key);
+    if (not flagged) return assign_hash_element(p, a, key);
+    auto stripped = hash_flags_key(ctx, a, key, flags);
     if (not stripped) return s::unexpected(stripped.error());
-    return assign_hash_element(p, a, *stripped);
+    BoundMath math{ctx};
+    math.numbers(flags);
+    if (a.subscript_key_special) math.forget();
+    auto r = assign_hash_element(p, a, *stripped);
+    // (An error told there ends the line once the key is assigned.)
+    if (r and math.told) return s::unexpected(ShellError{ErrorKind::ExecError, {}});
+    return r;
   }
   // (unset reads the subscript first: set_scalar and set_slice refuse it.)
   if (auto p = ctx.params.lookup(a.name); p and p->get().is_readonly() and not a.unset) {
@@ -6659,9 +6723,7 @@ static Result<void> assign_element(ExecContext& ctx, const Assignment& a) {
     // As zsh's getindex on a number: a search or a word flag (w f s)
     // leaves it alone; otherwise the index (after the flags, or all of a
     // malformed subscript) must not be 0.
-    bool flagged = has_written_flags(a, key);
-    WrittenFlags f;
-    if (flagged) f = written_flags(key);
+    const WrittenFlags& f = flags;
     bool plain = not flagged or f.literal;
     if (not plain and not f.kind and f.rest.find_first_not_of(" \t\n") == strv::npos)
       return s::unexpected(ShellError{ErrorKind::ExecError, "bad math expression: empty string"});
@@ -6725,6 +6787,16 @@ static Result<void> assign_element(ExecContext& ctx, const Assignment& a) {
       if (told) return zeroed(lo.as_int() != 0 or hi.as_int() != 0);
       if (ctx.lookup_failing()) return {};
       bool ksh = ctx.opts.get(OPT_KSH_ARRAYS);
+      // (Through `[0,0,…]` it is added, then told: zsh's getindex takes no
+      // subscript after another comma, but has marked it empty.)
+      if (a.append and a.subscript_commas and lo.as_int() == 0 and hi.as_int() == 0
+          and not zero_ok) {
+        Assignment sum = a;
+        sum.subscript.reset();
+        if (auto r = set_all(sum); not r) return r;
+        return s::unexpected(ShellError{ErrorKind::ExecError,
+            a.name + ": assignment to invalid subscript range"});
+      }
       whole_range = a.subscript_commas
                  or (hi.as_int() == -1
                      and (lo.as_int() == 0 or (lo.as_int() == 1 and not ksh)));
@@ -6746,13 +6818,13 @@ static Result<void> assign_element(ExecContext& ctx, const Assignment& a) {
       SubscriptSearch q{.kind = f.kind, .exact = f.exact, .none = search.none,
                         .whole = search.whole};
       // Its (n:N:) and (b:N:), read with the flags (zsh's getarg).
-      if (not f.nth_expr.empty()) {
-        auto nth = eval(f.nth_expr);
+      if (f.nth_expr) {
+        auto nth = eval(*f.nth_expr);
         if (not nth) return s::unexpected(nth.error());
         q.nth = nth->as_int();
       }
-      if (not f.begin_expr.empty()) {
-        auto beg = eval(f.begin_expr);
+      if (f.begin_expr) {
+        auto beg = eval(*f.begin_expr);
         if (not beg) return s::unexpected(beg.error());
         q.begin = beg->as_int();
       }
@@ -6929,8 +7001,11 @@ static Result<void> assign_element(ExecContext& ctx, const Assignment& a) {
     // Only a comma written in the subscript makes a range (`a[2,3]=x`).
     // A bound left out (`a[2,]=x`, `a[$e,2]=x`) is mathevalarg's empty
     // string.
+    math.numbers(f);
+    if (a.subscript_special) math.forget();
     first = last = math.index(lo_text);
     if (hi_text) {
+      math.numbers(g);
       if (a.subscript_hi_special) math.forget();
       // (After another comma zsh's getindex takes no subscript.)
       bool whole = a.subscript_commas;
@@ -7005,7 +7080,31 @@ bool refuses_array(ExecContext& ctx, strv name) {
   return zsh_special_param(p ? &p->get() : nullptr, name);
 }
 
+// `2=(a b)`: the words in the place of $2, or after it with `+=`, as a
+// slice of $argv (zsh's argvparam).
+static void set_positional_array(ExecContext& ctx, s::size_t n, const Assignment& a) {
+  auto& argv = ctx.positional;
+  if (argv.size() < n - 1 + a.append) argv.resize(n - 1 + a.append);
+  auto at = argv.begin() + static_cast<s::ptrdiff_t>(n - 1 + a.append);
+  if (not a.append and at != argv.end()) at = argv.erase(at);
+  argv.insert(at, a.elements.begin(), a.elements.end());
+}
+
 Result<void> set_array_value(ExecContext& ctx, strv name, const Assignment& a) {
+  if (not name.empty() and name.find_first_not_of("0123456789") == strv::npos)
+    if (s::size_t n = s::strtoul(str(name).c_str(), nullptr, 10); n > 0) {
+      // (keyed_elements' limit.)
+      if (n >= s::size_t{1} << 28)
+        return s::unexpected(ShellError{ErrorKind::ExecError, "array too large"});
+      Assignment words = a;
+      if (not a.keyed.empty()) {
+        auto elements = keyed_elements(ctx, a, {});
+        if (not elements) return s::unexpected(elements.error());
+        words.elements = s::move(*elements);
+      }
+      set_positional_array(ctx, n, words);
+      return {};
+    }
   if (refuses_array(ctx, name))
     return s::unexpected(ShellError{ErrorKind::ExecError,
         str(name) + ": attempt to assign array value to non-array"});
@@ -7060,6 +7159,10 @@ static Result<void> assign_one(ExecContext& ctx, const Assignment& a) {
   // A named reference to a positional parameter sets that one.
   if (auto r = ctx.params.lookup_ref(a.name); r and r->get().is_nameref()) {
     if (auto t = ctx.params.assign_target(a.name); t.positional()) {
+      // (An array only by its own name.)
+      if (a.array)
+        return s::unexpected(ShellError{ErrorKind::ExecError,
+            t.name + ": attempt to assign array value to non-array"});
       Assignment to = a;
       to.name = t.name;
       return assign_one(ctx, to);
@@ -7067,10 +7170,12 @@ static Result<void> assign_one(ExecContext& ctx, const Assignment& a) {
   }
   // `2=x` sets a positional parameter (`0=x` sets $0).
   if (not a.name.empty() and s::isdigit(static_cast<unsigned char>(a.name[0]))) {
+    s::size_t n = s::strtoul(a.name.c_str(), nullptr, 10);
+    if (a.array and not a.subscript and n > 0)
+      return set_array_value(ctx, a.name, a);
     if (a.array or a.subscript)
       return s::unexpected(ShellError{ErrorKind::ExecError,
                                       a.name + ": attempt to assign array value to non-array"});
-    s::size_t n = s::strtoul(a.name.c_str(), nullptr, 10);
     // ($0 itself is a parameter: read-only, or a local that hides it.)
     if (a.name == "0") return ctx.params.set_scalar(a.name, a.value, a.append);
     if (n == 0) {
@@ -7331,6 +7436,12 @@ Executor::AssignResult Executor::apply_assigns(vec<Assignment>& assigns, AssignT
         (void)mCtx.params.save_in_place(o->get());
     }
   for (auto& a : assigns) {
+    // (zsh makes no assignment that is all of a `time`'s command: this one's
+    // name is no error then.)
+    if (to == AssignTo::Shell and a.name.starts_with('[') and not a.array
+        and not mJobTimings.empty() and mJobTimings.back().timed
+        and mJobTimings.back().depth == mPlineDepth)
+      continue;
     ex.clear_subst_status();
     // The name, its subscript as written, comes before the value is expanded,
     // so what that traces is on the line after it (zsh's addvars).

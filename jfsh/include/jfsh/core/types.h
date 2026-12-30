@@ -40,6 +40,10 @@ enum class ErrorKind : s::uint8_t {
   SyntaxError,
   BadSubstitution,
   BadPattern,
+  // One that what is read after it doesn't forget: "no matches found", told once
+  // the word is done, and a bad index in a (P)'s name where further subscripts
+  // follow, which would read another value.
+  Lasting,
   // A process substitution where nothing can wait for it (zsh's "cannot be
   // used here", in a `[[ ]]` run as a simple sublist).
   ProcSubstNoJob,

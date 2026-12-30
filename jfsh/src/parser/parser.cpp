@@ -534,6 +534,10 @@ bool Parser::error_near(const LexToken& tok) {
     mError = *mLex.word_error();
     return false;
   }
+  if (tok.type == TokType::TK_LEXERR and tok.text.empty() and mLex.word_error()) {
+    mError = *mLex.word_error();   // (a here-document's: heredoc_unclosed)
+    return false;
+  }
   if (tok.type == TokType::TK_LEXERR) {
     // Named by the line the quote began on.
     mError = ShellError{ErrorKind::ParseError, "unmatched " + tok.text, tok.line};
@@ -955,7 +959,7 @@ void Parser::apply_redir_moves() {
 // `NAME=value` or `NAME+=value` with an unquoted identifier before the `=`
 // (with `wide` letters past ASCII too, OptionState::wide_idents()).
 // Returns the length of NAME, or npos when the word is not an assignment.
-// NAME is empty in `+=value`, which is an error when run.
+// NAME is empty in `+=value` and in `[key]=value`, an error when run.
 static s::size_t assignment_name_len(strv w, bool& append, bool wide) {
   append = w.starts_with("+=");
   if (append) return 0;
@@ -969,7 +973,7 @@ static s::size_t assignment_name_len(strv w, bool& append, bool wide) {
     return i < w.size() and w[i] == '=' ? i : strv::npos;
   }
   i = ident_end(w, 0, wide);
-  if (i == 0) return strv::npos;
+  if (i == 0 and w[0] != '[') return strv::npos;
   // `NAME[subscript]=value`: one element of an array or association.
   if (i < w.size() and w[i] == '[') {
     int depth = 0;
@@ -1030,30 +1034,65 @@ static bool runs_procsubst(strv value) {
   return false;
 }
 
+// Where the `${…}` whose text starts at text[i] ends, of flags, plain characters,
+// nested `${…}` and quotes that hold whole ones: npos where only the lexer can say.
+static s::size_t plain_brace_end(strv text, s::size_t i) noexcept {
+  int depth = 1, quoted = 0;   // quoted: the depth the open `"` is at
+  for (; i < text.size(); ++i) {
+    char c = text[i];
+    if (c == '}') {
+      if (depth == quoted) return strv::npos;
+      if (--depth == 0) return i;
+    } else if (c == '$' and i + 1 < text.size() and text[i + 1] == '{') {
+      ++depth;
+      ++i;
+    } else if (c == '"') {
+      if (quoted != 0 and quoted != depth) return strv::npos;
+      quoted = quoted == 0 ? depth : 0;
+    } else if (c == '{' or c == '\'' or c == '\\' or c == '`'
+               or (c == '$' and i + 1 < text.size() and text[i + 1] == '(')) {
+      return strv::npos;
+    }
+  }
+  return strv::npos;
+}
+
 // Whether `text` may have a `}` that is a token, one that closes no `{` of its
-// word: true too where quotes or parentheses leave that to the lexer.  (A `${…}`
-// of plain characters, `"${b[@]}"`, has none; the lexer reads the text again.)
+// word: true too where quotes or parentheses leave that to the lexer, which reads
+// the text again.
 static bool stray_brace(strv text) {
   s::size_t last = text.rfind('}');
   if (last == strv::npos) return false;
-  bool lexed = false;   // quotes or parentheses so far
   int  depth = 0;
+  bool quoted = false;   // in "…"
+  bool group = false;    // a `(` so far
   for (s::size_t i = 0; i <= last; ++i) {
-    char c = text[i];
-    if (c == '$' and text[i + 1] == '{') {
-      s::size_t e = text.find_first_of("{}\"'\\`(", i + 2);
-      if (e == strv::npos) return true;
-      if (text[e] == '}') i = e;
-      else                lexed = true;
-    } else if (c == '"' or c == '\'' or c == '\\' or c == '`' or c == '(') {
-      lexed = true;
+    char c = text[i], n = i + 1 < text.size() ? text[i + 1] : '\0';
+    if (c == '$' and n == '{') {
+      i = plain_brace_end(text, i + 2);
+      if (i == strv::npos) return true;
+    } else if (c == '`' or (c == '$' and (n == '(' or n == '\''))) {
+      return true;
+    } else if (c == '\\') {
+      ++i;
+    } else if (c == '"') {
+      quoted = not quoted;
+    } else if (quoted) {
+      continue;
+    } else if (c == '\'') {
+      i = text.find('\'', i + 1);
+      if (i == strv::npos) return true;
+    } else if (c == '(') {
+      group = true;
+    } else if (c == '#' and (i == 0 or strv(" \t\n;").find(text[i - 1]) != strv::npos)) {
+      return true;   // (a comment)
     } else if (c == ' ' or c == '\t' or c == '\n') {
       depth = 0;
     } else if (c == '{') {
-      if (lexed) return true;
+      if (group) return true;
       ++depth;
     } else if (c == '}') {
-      if (lexed or depth-- == 0) return true;
+      if (group or depth-- == 0) return true;
     }
   }
   return false;
@@ -1443,6 +1482,7 @@ bool Parser::par_if() {
   ReadCmd cs;
   for (;;) {
     TokType xtok = mLex.peek().type;
+    if (xtok == TokType::TK_LEXERR) return error_near(mLex.peek());
     cs.push(xtok == TokType::TK_IF ? CS_IF : CS_ELIF);
     if (xtok == TokType::TK_FI) {
       mLex.consume();
@@ -1804,6 +1844,7 @@ bool Parser::par_case() {
     // Under SH_GLOB a `((` there is arithmetic, as zsh's gettok makes it:
     // its text is what is wrong.
     if (at(TokType::TK_DLPAREN)) {
+      if (mLex.option(OPT_KSH_GLOB)) return error_near({TokType::TK_LPAREN, "(", mLex.peek().line});
       mLex.consume();
       auto text = mLex.read_arith();
       error("parse error near `" + (text ? *text : str("((")) + "'");
@@ -2004,19 +2045,24 @@ bool Parser::par_funcdef() {
       mLex.consume();
     }
     if (at(TokType::TK_WORD) and mLex.peek().text == "--") mLex.consume();
-    while (at_word() and not at(TokType::TK_LBRACE)) {
+    // (A process substitution too, refused when the names are expanded.)
+    while (at_list_word() and not at(TokType::TK_LBRACE)) {
       names.push_back(mLex.peek().text);
       mLex.consume();
     }
   }
+  // `()`; under SH_GLOB another `(` starts the body, a subshell.
+  auto parens = [&] {
+    if (not mLex.peek().inout and mLex.option(OPT_SHGLOB)) return true;
+    return not eat(TokType::TK_LPAREN) or expect(TokType::TK_RPAREN);
+  };
   if (names.empty()) {
     // `function { … }`, `function () { … }`: anonymous, the redirections
     // before it the call's.
     put_lead_redirs(lead);
-    if (eat(TokType::TK_LPAREN) and not expect(TokType::TK_RPAREN)) return false;
-    return par_anon_function(true, traced);
+    return parens() and par_anon_function(true, traced);
   }
-  if (eat(TokType::TK_LPAREN) and not expect(TokType::TK_RPAREN)) return false;
+  if (not parens()) return false;
   return par_funcdef_body(s::move(names), true, lead.code.empty() ? nullptr : &lead, traced);
 }
 

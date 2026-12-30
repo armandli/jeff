@@ -1375,7 +1375,7 @@ Result<vec<str>> glob_expand(
     if (opts.get(OPT_CSHNULLGLOB)) {
       if (hooks and hooks->bad_csh_glob) *hooks->bad_csh_glob |= 1;
     } else if (opts.nomatch()) {
-      return s::unexpected(ShellError{ErrorKind::BadPattern,
+      return s::unexpected(ShellError{ErrorKind::Lasting,
           "no matches found: " + shown});
     } else {
       m.push_back(shown);

@@ -394,7 +394,7 @@ int builtin_read(vec<str>& args, ExecContext& ctx) {
   modes.set(fd, silent, nchars.has_value() or query);
   s::fflush(nullptr);
   auto deadline = Clock::now() + s::chrono::duration_cast<Clock::duration>(
-                                     s::chrono::duration<double>(timeout < 0 ? 0 : timeout));
+                                     s::chrono::duration<double>(s::clamp(timeout, 0.0, 1e9)));
   // A regular file never blocks, so it needs no watching.
   bool trap_set = false;
   for (int sig = 1; sig <= MAX_SIG and not trap_set; ++sig)
