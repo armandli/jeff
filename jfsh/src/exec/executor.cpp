@@ -709,6 +709,14 @@ static bool is_shell_fd(int fd) {
      and it->second == s::pair{st.st_dev, st.st_ino};
 }
 
+// (What is there but isn't a command isn't found: zsh's search_defpath.)
+Result<str> Executor::find_default_command(const str& name) {
+  static const vec<str> dirs{"/usr/bin", "/bin", "/usr/sbin", "/sbin"};
+  auto path = search_path(name, dirs, nullptr);
+  if (path) return path;
+  return s::unexpected(ShellError{ErrorKind::FileNotFound, "command not found: " + name});
+}
+
 // Moves `fd` to a number ≥ 10, close-on-exec, out of the way of the fds
 // redirections and pipeline stages name.  Returns the new fd, or -1 (with
 // errno, and `fd` closed).
@@ -1154,17 +1162,14 @@ int Executor::exec_simple_command(vec<str>&         args,
     if (assigns.empty() and fd >= 0) trace_text(traced, fd);
     return true;
   };
+  opt<ShellError> missing;   // `exec`'s command isn't in the default path
   // `command -p`: the name is looked up in the system's default $PATH, but
   // under POSIX_BUILTINS a builtin runs as after `command` (zsh's
   // use_defpath is only for execute()).
   if (command_p and not args.empty() and args[0].find('/') == str::npos
       and (only == Only::External or replace or mCtx.disabled_builtins.contains(args[0])
            or not is_builtin(args[0]))) {
-    vec<str> dirs{"/usr/bin", "/bin", "/usr/sbin", "/sbin"};
-    auto path = search_path(args[0], dirs, nullptr);
-    // (What is there but isn't a command isn't found: zsh's search_defpath.)
-    if (not path)
-      path = s::unexpected(ShellError{ErrorKind::FileNotFound, "command not found: " + args[0]});
+    auto path = find_default_command(args[0]);
     if (mCtx.opts.get(OPT_RESTRICTED))
       path = s::unexpected(ShellError{ErrorKind::ExecError, args[0] + ": restricted"});
     if (not path and not replace) {
@@ -1173,17 +1178,9 @@ int Executor::exec_simple_command(vec<str>&         args,
       if (not finish_typeset(child_trace ? -1 : STDERR_FILENO)) return typeset_failed;
       return run_external(args, assigns, redirs, flags, child_trace, &path, &name);
     }
-    if (not path) {
-      // `exec command -p name`: the handler runs in the shell, which
-      // exits with its status (as exec_replace).
-      if (auto rc = run_not_found_handler(args, path.error(), &name)) {
-        s::fflush(nullptr);
-        ::_exit(*rc & 0xff);
-      }
-      zwarn(path.error());
-      return path.error().kind == ErrorKind::PermissionDenied ? 126 : 127;
-    }
-    args[0] = *path;
+    // (`exec command -p name`: exec_replace says so, and leaves the shell.)
+    if (path) args[0] = *path;
+    else      missing = s::move(path.error());
   }
 
   // With no command word (`exec` alone, or assignments) the redirections
@@ -1279,7 +1276,7 @@ int Executor::exec_simple_command(vec<str>&         args,
       return exec_failed(not via_command);
     if (not finish_typeset(child_trace ? -1 : trace_fd(saved))) return typeset_failed;
     int rc = exec_replace(args, s::move(assigns), name, clear_env, child_trace,
-                          trace_fd(saved));
+                          trace_fd(saved), missing ? &*missing : nullptr);
     saved.commit();
     return rc;
   }
@@ -4604,6 +4601,44 @@ int Executor::exec_always(ExecState& es, WordCode head, bool exiting) {
 // ---------------------------------------------------------------------------
 // SavedFds: RAII restore of fds overwritten by builtin redirections.
 // ---------------------------------------------------------------------------
+
+// Helpers that `restore` put off.  Only a forked child, or the shell once it
+// has become a last `( … )` itself, waits for them, as it ends (exit_child);
+// the shell never does, so it only counts them.
+static vec<Pid>  LateHelpers;
+static s::size_t LateCount   = 0;       // all put off so far
+static bool      EndsAsChild = false;   // leaves through exit_child
+
+static void put_off(Pid pid) {
+  ++LateCount;
+  if (EndsAsChild) LateHelpers.push_back(pid);
+}
+
+// The number the shell's fds stay below.
+static int fd_scan_end() noexcept {
+  long top = ::sysconf(_SC_OPEN_MAX);
+  return top < 0 or top > 4096 ? 4096 : static_cast<int>(top);
+}
+
+// The process's open fds (with the one that lists them); all numbers where
+// there is no /dev/fd.
+static vec<int> open_fds() {
+  vec<int> fds;
+  if (DIR* dir = ::opendir("/dev/fd")) {
+    while (const dirent* e = ::readdir(dir))
+      if (s::isdigit(static_cast<unsigned char>(e->d_name[0]))) fds.push_back(s::atoi(e->d_name));
+    ::closedir(dir);
+  }
+  if (fds.empty())
+    for (int fd = 0, top = fd_scan_end(); fd < top; ++fd) fds.push_back(fd);
+  return fds;
+}
+
+static void wait_helper(Pid pid) noexcept {
+  int status;
+  while (::waitpid(pid, &status, 0) < 0 and errno == EINTR) {}
+}
+
 bool SavedFds::save(int dst) {
   Signals.vacate(dst);
   for (const auto& e : entries) if (e.dst == dst) return true;
@@ -4648,13 +4683,42 @@ void SavedFds::restore() noexcept {
     }
   }
   entries.clear();
+  if (tees.empty()) return;
   // As zsh waits for its multio processes: the next command sees all the
-  // output in the files.
-  for (Pid pid : tees) {
-    int status;
-    while (::waitpid(pid, &status, 0) < 0 and errno == EINTR) {}
+  // output in the files.  A child that is done with its command (permanent;
+  // zsh's doesn't wait) puts it off for any other pipe it has too, as a
+  // helper can depend on that one (a coprocess's, `exec 5> >(…)`).  So can it
+  // on a helper put off while the command ran.
+  bool late = LateCount > late_before;
+  for (int fd : open_fds()) {
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 or not (S_ISFIFO(st.st_mode) or S_ISSOCK(st.st_mode))) continue;
+    if (permanent and fd > STDERR_FILENO and not Signals.is_self_pipe(fd)) late = true;
+    auto held = s::partition(tees.begin(), tees.end(), [&](const Helper& h) {
+      return h.ino != st.st_ino or h.dev != st.st_dev;
+    });
+    for (auto it = held; it != tees.end(); ++it) put_off(it->pid);
+    tees.erase(held, tees.end());
   }
+  for (const Helper& h : tees)
+    if (late) put_off(h.pid);
+    else      wait_helper(h.pid);
   tees.clear();
+}
+
+void SavedFds::add_helper(Pid pid, int pipe) {
+  struct stat st{};
+  (void)::fstat(pipe, &st);
+  if (tees.empty()) late_before = LateCount;
+  tees.push_back({st.st_ino, st.st_dev, pid});
+}
+
+// The last thing a forked child does: waits for the helpers `restore` left,
+// once no fd is open that could keep them from ending.
+static void wait_helpers() noexcept {
+  if (LateHelpers.empty()) return;
+  for (int fd = 0, top = fd_scan_end(); fd < top; ++fd) ::close(fd);
+  for (Pid pid : LateHelpers) wait_helper(pid);
 }
 
 // The fd a redirection operator applies to by default: 0 for those that
@@ -4746,7 +4810,7 @@ static void stdin_from_null() {
 // Fork a subshell that runs `src` with its stdout piped to a fresh fd.
 // Returns the read end for the parent to pass as /dev/fd/N.  On failure
 // returns -1.  Used for <(cmd).
-int Executor::procsubst_in(const CompiledProgram& prog, Pid* child) {
+int Executor::procsubst_in(const CompiledProgram& prog, Pid* child, const vec<int>& others) {
   ++mProcSubsts;
   int pfd[2];
   if (not pipe_high(pfd)) return -1;
@@ -4763,6 +4827,7 @@ int Executor::procsubst_in(const CompiledProgram& prog, Pid* child) {
       mCtx.signals.set_trap(SIGINT,  TrapAction::Ignore);
       mCtx.signals.set_trap(SIGQUIT, TrapAction::Ignore);
     }
+    for (int fd : others) ::close(fd);
     ::close(pfd[0]);
     ::dup2(pfd[1], 1);
     ::close(pfd[1]);
@@ -4778,7 +4843,7 @@ int Executor::procsubst_in(const CompiledProgram& prog, Pid* child) {
 
 // Fork a subshell that runs `src` with its stdin piped from a fresh fd.
 // Returns the write end for the parent to pass as /dev/fd/N.
-int Executor::procsubst_out(const CompiledProgram& prog, Pid* child) {
+int Executor::procsubst_out(const CompiledProgram& prog, Pid* child, const vec<int>& others) {
   ++mProcSubsts;
   int pfd[2];
   if (not pipe_high(pfd)) return -1;
@@ -4794,6 +4859,7 @@ int Executor::procsubst_out(const CompiledProgram& prog, Pid* child) {
       mCtx.signals.set_trap(SIGINT,  TrapAction::Ignore);
       mCtx.signals.set_trap(SIGQUIT, TrapAction::Ignore);
     }
+    for (int fd : others) ::close(fd);
     ::close(pfd[1]);
     ::dup2(pfd[0], 0);
     ::close(pfd[0]);
@@ -4841,9 +4907,7 @@ static pid_t spawn_multio(int pipe, const vec<int>& fds, bool input) {
   pid_t pid = ::fork();
   if (pid != 0) return pid;
   Signals.child_reset(ChildKind::Other);
-  long top = ::sysconf(_SC_OPEN_MAX);
-  if (top < 0 or top > 4096) top = 4096;
-  for (int fd = 0; fd < top; ++fd)
+  for (int fd = 0, top = fd_scan_end(); fd < top; ++fd)
     if (fd != pipe and s::find(fds.begin(), fds.end(), fd) == fds.end()) ::close(fd);
   char buf[4096];
   auto copy = [&](int from, auto&& write) {
@@ -4934,11 +4998,25 @@ bool Executor::apply_redirects(const vec<Redirection>& redirs,
     }
     // (A child done with this command doesn't wait for its cat, which reads
     // on: a coprocess's input, the pipe of a stage.)
-    if (not (input and (flags & EF_NOFORK))) saved.tees.push_back(pid);
+    if (not (input and (flags & EF_NOFORK))) saved.add_helper(pid, fd);
     return true;
   };
+  // The `>(…)` and `<(…)` of the redirections are all started before any is
+  // made (zsh's spawnpipes): in `>file > >(cmd)` cmd writes to the stdout
+  // from before them, not to the tee it reads from.
+  struct Spawned {
+    int  fd   = -1;
+    int  err  = 0;
+    Pid  pid  = -1;
+    bool read = true;   // its command parsed
+  };
+  vec<Spawned> spawned;
+  vec<int> spawned_pipes;
+  s::size_t next_spawned = 0;
   // A failed redirection drops the streams not yet handed to a tee.
   auto abandon = [&] {
+    for (; next_spawned < spawned.size(); ++next_spawned)
+      if (spawned[next_spawned].fd >= 0) ::close(spawned[next_spawned].fd);
     for (auto& [fd, m] : streams) {
       if (m.pipe >= 0) ::close(m.pipe);
       for (int o : m.fds) ::close(o);
@@ -5065,8 +5143,10 @@ bool Executor::apply_redirects(const vec<Redirection>& redirs,
   // `N>&M` and `N<&M`: M, which must not be one of the shell's own fds,
   // is duplicated onto N.
   // The shell's own fds (zsh's FDT_INTERNAL): those it moved high, the
-  // self-pipe, and its terminal.
+  // self-pipe, its terminal, and the pipes of `spawned` not yet placed.
   auto internal = [&](int fd) {
+    for (s::size_t i = next_spawned; i < spawned.size(); ++i)
+      if (spawned[i].fd == fd) return true;
     const auto& sig = mCtx.signals;
     return is_shell_fd(fd) or fd == sig.wake_fd() or fd == sig.self_pipe_write_fd()
         or fd == sig.tty_fd() or (mCtx.zle and fd == mCtx.zle->tty_out);
@@ -5122,6 +5202,32 @@ bool Executor::apply_redirects(const vec<Redirection>& redirs,
       return false;
     }
     return place(fd2, 2, true);
+  };
+
+  auto spawn = [&](const Redirection& r) {
+    Spawned p;
+    if (auto prog = parse_procsubst(r.target, true)) {
+      p.fd  = r.type == REDIR_PROC_IN ? procsubst_in(*prog, &p.pid, spawned_pipes)
+                                      : procsubst_out(*prog, &p.pid, spawned_pipes);
+      p.err = errno;
+      if (p.fd >= 0) spawned_pipes.push_back(p.fd);
+    } else {
+      p.read = false;
+    }
+    spawned.push_back(p);
+  };
+  // The next one, in its redirection's turn; none (told of) if it failed.
+  auto take_spawned = [&]() -> opt<Spawned> {
+    Spawned p = spawned[next_spawned++];
+    if (p.fd >= 0) return p;
+    if (not p.read) {
+      mCtx.aborting = mCtx.abort_line = true;
+      abandon();
+    } else {
+      errno = p.err;
+      report("process substitution");
+    }
+    return s::nullopt;
   };
 
   // `{name}>…`: a new fd of 10 or more, left open after the command, its
@@ -5249,13 +5355,9 @@ bool Executor::apply_redirects(const vec<Redirection>& redirs,
       // `{fd}< <(cmd)`: the pipe stays open after the command, and its
       // process isn't waited for.
       break; case REDIR_PROC_IN: case REDIR_PROC_OUT: {
-        auto prog = parse_procsubst(r.target, true);
-        if (not prog) {
-          mCtx.aborting = mCtx.abort_line = true;
-          return abandon();
-        }
-        fd = r.type == REDIR_PROC_IN ? procsubst_in(*prog) : procsubst_out(*prog);
-        if (fd < 0) return report("process substitution");
+        auto p = take_spawned();
+        if (not p) return false;
+        fd = p->fd;
       }
       break; default:
         zwarnf("redirection type %d not supported", static_cast<int>(r.type));
@@ -5375,17 +5477,10 @@ bool Executor::apply_redirects(const vec<Redirection>& redirs,
       // an auxiliary process of the job), unless `exec` keeps the
       // redirection: restore waits for it with the tees.
       break; case REDIR_PROC_IN: case REDIR_PROC_OUT: {
-        auto prog = parse_procsubst(r.target, true);
-        if (not prog) {
-          mCtx.aborting = mCtx.abort_line = true;
-          return abandon();
-        }
-        bool in = r.type == REDIR_PROC_IN;
-        Pid pid = -1;
-        int fd = in ? procsubst_in(*prog, &pid) : procsubst_out(*prog, &pid);
-        if (fd < 0) return report("process substitution");
-        saved.tees.push_back(pid);
-        return place(fd, dst, not in);
+        auto p = take_spawned();
+        if (not p) return false;
+        saved.add_helper(p->pid, p->fd);
+        return place(p->fd, dst, r.type == REDIR_PROC_OUT);
       }
 
       break; default:
@@ -5395,6 +5490,8 @@ bool Executor::apply_redirects(const vec<Redirection>& redirs,
     }
     return false;
   };
+  for (const auto& r : redirs)
+    if (r.type == REDIR_PROC_IN or r.type == REDIR_PROC_OUT) spawn(r);
   vec<Redirection> tail;   // as expand_command's
   for (const auto& r : redirs) {
     if (not r.expand_late) {
@@ -6123,6 +6220,9 @@ Executor::Precommands Executor::parse_precommands(const vec<str>& args, bool nog
       if (dash) pc.name.dash = true;
       at = i;
       pc.replace = true;
+      // (POSIX's exec takes no builtin, so no other modifier either: `exec
+      // command -p cmd` runs the program `command`.)
+      if (mCtx.opts.get(OPT_POSIXBUILTINS)) break;
       continue;
     }
     // `noglob` and `-` not after `command` either (but under
@@ -8443,7 +8543,7 @@ opt<int> Executor::run_not_found_handler(const vec<str>& args, const ShellError&
 
 int Executor::exec_replace(const vec<str>& args, vec<Assignment> assigns,
                            const ProgramName& name, bool clear_env, const str* traced,
-                           int trace_to) {
+                           int trace_to, const ShellError* missing) {
   bool scoped = not assigns.empty();
   // An assignment that fails stops the `exec`: a shell that isn't
   // interactive leaves (zsh's zexit after the error).
@@ -8477,7 +8577,7 @@ int Executor::exec_replace(const vec<str>& args, vec<Assignment> assigns,
     trace_text(*traced, trace_to);
   }
   ProgramName named = program_name(&name);
-  auto path = find_command(args[0]);
+  Result<str> path = missing ? s::unexpected(*missing) : find_command(args[0]);
   if (not path) {
     // command_not_found_handler runs in the shell, which then exits with
     // its status, without the EXIT trap (zsh's execute(), _realexit).
@@ -8873,6 +8973,8 @@ void Executor::enter_child(ChildKind kind, bool again, bool fake) {
   if (mCtx.zle and mCtx.zle->tty_out >= 0 and ::fcntl(mCtx.zle->tty_out, F_GETFD) < 0)
     mCtx.zle->tty_out = -1;
   if (not again) ++mCtx.zsh_subshell;
+  if (not again and not fake) LateHelpers.clear();   // the parent's
+  EndsAsChild = true;
   mCtx.fork_func_depth = mCtx.func_depth;
   // What `limit` set for the shell's commands (zsh's setlimits).
   if (not mCtx.child_limits.empty()) apply_child_limits(mCtx);
@@ -9004,6 +9106,7 @@ void Executor::exit_child(int rc) {
     rc = 0;
   }
   s::fflush(nullptr);
+  wait_helpers();
   _exit(rc);
 }
 

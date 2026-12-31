@@ -815,11 +815,62 @@ int builtin_functions(vec<str>& args, ExecContext& ctx) {
   return rc;
 }
 
+// enable/disable -a and -s: the aliases `names`, or a listing (zsh's
+// bin_enable with aliastab and sufaliastab).
+static int enable_aliases(const vec<str>& names, strv cmd, const OptParse& o, ExecContext& ctx,
+                          bool on) {
+  bool  suffix = o.has('s');
+  auto& table  = ctx.aliases;
+  vec<str> listed;   // the enabled, or disabled, ones
+  vec<str> all;
+  auto note = [&](const auto& map, bool list) {
+    for (const auto& [name, _] : map) {
+      all.push_back(name);
+      if (list) listed.push_back(name);
+    }
+  };
+  suffix ? note(table.suffix, on)          : note(table.regular, on);
+  suffix ? note(table.suffix_off, not on)  : note(table.off, not on);
+  if (names.empty()) {
+    s::sort(listed.begin(), listed.end());
+    for (const auto& n : listed) {
+      if (suffix) {
+        print_alias(n, (on ? table.suffix : table.suffix_off)[n], 's', false);
+      } else {
+        const AliasDef& def = (on ? table.regular : table.off)[n];
+        print_alias(n, def.text, def.global ? 'g' : 0, false);
+      }
+    }
+    return 0;
+  }
+  auto turn = [&](const str& n) {
+    return suffix ? table.enable_suffix(n, on) : table.enable(n, on);
+  };
+  int  rc = 0;
+  bool matched = false;
+  for (const auto& name : names) {
+    if (o.has('m')) {
+      auto pat = CompiledPattern::compile(name);
+      if (bad_match_pattern(cmd, pat, name)) {
+        rc = 1;
+        continue;
+      }
+      for (const auto& n : all)
+        if (pat.matches(n)) matched = turn(n) or matched;
+    } else if (not turn(name)) {
+      zwarnnamf(cmd, "no such hash table element: %s", name.c_str());
+      rc = 1;
+    }
+  }
+  return o.has('m') and not matched ? 1 : rc;
+}
+
 // enable/disable [-afmprs] [name …]: builtins (the default) and, with -f,
 // shell functions are skipped by command lookup while disabled; -m takes
 // patterns.  With no names, the disabled (enabled) ones are listed.
 // With -p, pattern characters (zsh's pat_enables), with -r reserved
-// words (listed sorted); aliases (-a, -s) can't be disabled yet.
+// words (listed sorted), with -s suffix aliases, with -a the others; of
+// several options the first of p, f, r, s and a counts, as in zsh.
 static int enable_common(vec<str>& args, ExecContext& ctx, bool on) {
   strv cmd = args[0];
   OptParse o;
@@ -857,7 +908,7 @@ static int enable_common(vec<str>& args, ExecContext& ctx, bool on) {
   }
   // -r: reserved words, read as plain words while disabled (zsh's
   // reswdtab).
-  if (o.has('r')) {
+  if (o.has('r') and not o.has('f')) {
     vec<strv> words(reserved_words().begin(), reserved_words().end());
     s::sort(words.begin(), words.end());
     if (names.empty()) {
@@ -890,10 +941,7 @@ static int enable_common(vec<str>& args, ExecContext& ctx, bool on) {
     // bin_enable.)
     return o.has('m') and not matched ? 1 : rc;
   }
-  if (o.has('a') or o.has('s')) {
-    if (on or names.empty()) return 0;
-    return builtin_error(cmd, "only builtins and functions can be disabled");
-  }
+  if ((o.has('a') or o.has('s')) and not o.has('f')) return enable_aliases(names, cmd, o, ctx, on);
   bool funcs = o.has('f');
   auto& set = funcs ? ctx.disabled_functions : ctx.disabled_builtins;
   vec<str> all;

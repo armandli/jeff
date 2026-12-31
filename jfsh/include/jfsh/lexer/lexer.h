@@ -6,6 +6,7 @@
 
 #include <cstdint>
 
+#include <algorithm>
 #include <optional>
 #include <bitset>
 #include <string>
@@ -169,6 +170,17 @@ inline bool is_procsubst(strv text) noexcept {
           or text.starts_with("=("));
 }
 
+// The operator of a redirection token without the fd or `{name}` in front of
+// it (`2>`, `{fd}>`), as zsh's lexer has it and its errors name it.
+inline strv redir_op(strv text) noexcept {
+  s::size_t from = 0;
+  if (text.starts_with('{'))
+    from = text.find('}') + 1;   // (0 for a lone `{`)
+  else
+    while (from < text.size() and text[from] >= '0' and text[from] <= '9') ++from;
+  return from < text.size() ? text.substr(from) : text;
+}
+
 // Reserved words are only reserved in command position; anywhere else
 // (`echo done`, `git log --until …`) they are ordinary words.
 inline bool is_reserved_word(TokType t) noexcept {
@@ -286,6 +298,10 @@ struct LexInput : InputSource {
   void set_blank_flag() noexcept { mBlankDone = true; }
   // The last character read came from an alias's text, not the source.
   bool in_alias() const noexcept { return mInAlias; }
+  // Such a text is being read: a word after it may be an alias candidate.
+  bool blank_end_ahead() const noexcept {
+    return s::any_of(mPushed.begin(), mPushed.end(), [](const Pushed& p) { return p.blank_end; });
+  }
 
 private:
   struct Pushed {
@@ -585,7 +601,6 @@ private:
   bool                 mIncomplete    = false;
   char                 mUnclosed      = 0;       // a word's open quote, `(` or array (`=`)
   bool                 mByLine        = false;
-  bool                 mCondFd        = false;   // in [[ ]], a digit ends at the next `<` or `>`
   bool                 mArithEnds     = false;   // the input ends in the last `((`
   bool                 mCmdsubstFailed = false;
   bool                 mCmdsubstNoted  = false;

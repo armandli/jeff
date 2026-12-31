@@ -273,6 +273,8 @@ int whence_common(vec<str>& args, ExecContext& ctx, WhenceOpts w, bool takes_x =
   return rc;
 }
 
+}  // namespace
+
 void print_alias(const str& name, const str& text, char kind, bool as_command) {
   if (as_command) {
     // A name with `=` can't be written back (zsh's printaliasnode warns
@@ -288,8 +290,6 @@ void print_alias(const str& name, const str& text, char kind, bool as_command) {
     s::printf("%s=%s\n", shell_quote(name).c_str(), shell_quote(text).c_str());
   }
 }
-
-}  // namespace
 
 int builtin_whence(vec<str>& args, ExecContext& ctx) { return whence_common(args, ctx, {}); }
 
@@ -325,7 +325,8 @@ int builtin_which(vec<str>& args, ExecContext& ctx) {
 }
 
 // `command -v name` / `command -V name` (the executor runs `command cmd`
-// itself, bypassing functions and builtins).
+// itself, bypassing functions and builtins).  With -p only a builtin or what
+// the default path has.
 int builtin_command(vec<str>& args, ExecContext& ctx) {
   OptParse o;
   if (not parse_options(args, "pvV", "", o)) return 1;
@@ -334,8 +335,22 @@ int builtin_command(vec<str>& args, ExecContext& ctx) {
   if (o.has('v') or o.has('V')) {
     WhenceOpts w;
     if (o.has('V')) w.style = Style::Verbose;
+    if (o.has('p')) w.kinds = K_BUILTIN;
     int rc = 0;
     for (const auto& n : rest) {
+      if (o.has('p')) {
+        if (ctx.executor->is_builtin(n) and not ctx.disabled_builtins.contains(n)) {
+          whence_one(n, w, ctx);
+        } else if (auto path = ctx.executor->find_default_command(n);
+                   path and n.find('/') == str::npos) {
+          if (w.style == Style::Verbose) s::printf("%s is ", n.c_str());
+          s::printf("%s\n", path->c_str());
+        } else {
+          if (w.style == Style::Verbose) s::printf("%s not found\n", n.c_str());
+          rc = 1;
+        }
+        continue;
+      }
       // `command -v` shows an alias as the command that defines it.
       if (w.style == Style::Plain)
         if (auto a = ctx.aliases.regular.find(n); a != ctx.aliases.regular.end()) {
@@ -590,7 +605,7 @@ int builtin_alias(vec<str>& args, ExecContext& ctx) {
     str name = a.substr(0, eq);
     if (eq != str::npos and not as_command) {
       str text = a.substr(eq + 1);
-      if (suffix) suffixes[name] = s::move(text);
+      if (suffix) ctx.aliases.set_suffix(name, s::move(text));
       else        ctx.aliases.set(name, AliasDef{s::move(text), global});
       continue;
     }
@@ -618,7 +633,7 @@ int builtin_unalias(vec<str>& args, ExecContext& ctx) {
   if (not parse_options(args, "amsr", "", o)) return 1;
   bool suffix = o.has('s');
   if (o.has('a')) {
-    if (suffix) ctx.aliases.suffix.clear();
+    if (suffix) ctx.aliases.clear_suffix();
     else        ctx.aliases.clear();
     return 0;
   }
@@ -631,11 +646,14 @@ int builtin_unalias(vec<str>& args, ExecContext& ctx) {
       auto pat = CompiledPattern::compile(name);
       if (bad_match_pattern(cmd, pat, name)) rc = 1;
       auto hit = [&](const auto& kv) { return pat.matches(kv.first); };
-      matched = (suffix ? s::erase_if(ctx.aliases.suffix, hit)
-                        : ctx.aliases.erase_if(hit)) != 0 or matched;
+      if (suffix)
+        matched = s::erase_if(ctx.aliases.suffix, hit)
+                + s::erase_if(ctx.aliases.suffix_off, hit) != 0 or matched;
+      else
+        matched = ctx.aliases.erase_if(hit) != 0 or matched;
       continue;
     }
-    bool erased = suffix ? ctx.aliases.suffix.erase(name) != 0 : ctx.aliases.erase(name);
+    bool erased = suffix ? ctx.aliases.erase_suffix(name) : ctx.aliases.erase(name);
     if (not erased) {
       builtin_error(cmd, "no such hash table element: " + name);
       rc = 1;

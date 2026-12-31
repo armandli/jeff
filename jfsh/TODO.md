@@ -3012,9 +3012,8 @@ each: 6 s, was 14.
   compiled in, so `module_path=()` doesn't stop `zmodload zsh/x` and a dlopen'd module
   has no features; zsh/rlimits has no `limit`/`unlimit`, zsh/compctl no `compcall`,
   zsh/watch no `WATCH`/`watch` (so zsh's marks for them aren't made); jfsh has no
-  disabled aliases, reserved words or pattern characters, nor named directories
-  (`$dis_aliases`, `$dis_galiases`, `$dis_saliases`, `$dis_reswords`, `$dis_patchars`
-  and `$nameddirs` are empty); `$jobdirs` is `$PWD` (jobs keep no directory);
+  named directories (`$nameddirs` is empty; disabled aliases, `$dis_reswords` and
+  `$dis_patchars`: done in 20oo); `$jobdirs` is `$PWD` (jobs keep no directory);
   `$userdirs`/`$usergroups` list every user and group, as zsh built with getpwent does
   (macOS's /bin/zsh lists none); hash-table order of `${(k)…}` (jfsh's are sorted;
   arrays such as `$reswords` follow zsh's order); PCRE2's error messages; a zstyle
@@ -10010,9 +10009,7 @@ D04parameter (226) passes whole: 24 fewer listed.  Tests
   zsh keeps `[1 2] [1:2]`; the mTieShadows LIFO pop stops early; main
   kept the pair).  Re-tying an already tied array to another scalar
   leaves the old scalar tied (`typeset -T X x=(1 2); typeset -T Y x`:
-  zsh unsets X; same on main).  `disable -a`/`-s` fail with "only
-  builtins and functions can be disabled", and `-am`/`-sm` return 0
-  where zsh returns 1 when nothing matches (same on main).
+  zsh unsets X; same on main).  (`disable -a` and `-s`: done in 20oo.)
 - Unsetting the array side of a local tie: zsh leaves the array a set,
   empty local (`f() { local X=a:b; typeset -T X x; unset x; typeset -p
   x; }` gives `typeset -a x=(  )`), jfsh an unset one.
@@ -14451,7 +14448,97 @@ comment says so.
   3.4% more, denser text up to about 9% (40,000 functions of one line: 3.3% here, 9%
   in the review); arrays no more.
 
-**Left after 20nn**
+**Phase 20oo — done** (branch `jfsh-m20oo-redirections-aliases`): pipeline
+stages that keep a copy of their output, redirections in `[[ ]]`, disabled aliases,
+regular aliases after what closes a command, and small ones.  `make test-jfsh`
+runs 2,794 tests, 11 of them these.  One fails, as on main:
+Modules.StrftimeTextMustFitZshsBuffer.  Tests `RedirectionsAliasesM20oo.*` in
+`tests/redirections_aliases_m20oo_test.cpp`, each script as a file, a -c string and
+standard input, one at a pty, expected values from zsh; where zsh waits for ever,
+jfsh's, in a test of its own.
+- `{ exec 5>&1; print a } >o2 | cat` waited for ever.  With MULTIOS a tee writes the
+  file and the pipe; the forked stage waited for it while its own fd 5 kept the
+  tee's input open.
+  - SavedFds::restore looks at the fds the process has open, and doesn't wait for a
+    helper (a tee, or the process of a `>(…)`) whose pipe is among them.  A forked child
+    waits for those as the last thing it does, once its fds are closed (exit_child,
+    wait_helpers); one that has any other pipe open puts them all off, as a helper may
+    depend on that.  The rest are waited for as before, so the next command finds the
+    files complete.
+  - In the shell itself (`{ exec 5>&1; … } >o2 >o3`, a function, the last stage of a
+    pipeline, `> >(cmd)`), zsh waits for ever too.  jfsh goes on, on purpose: fd 5 stays
+    usable, and the tee ends when it is closed.  What the tee has yet to write may then
+    be missing from the file for a moment.
+  - The `>(…)` and `<(…)` of a command's redirections are started before any of them is
+    made, as zsh's spawnpipes: `{ … } >o1 > >(cat) | cat` waited for ever, the `cat`
+    writing to the tee it read from, and in `>>x.log > >(sed …)` sed wrote into x.log.
+    Each closes the pipes of those before it, or a long-lived one (`f > >(sed …) {fd}<
+    <(tail -f …)`) would keep the others from ending; so `exec 3> >(…) 4> >(…); exec
+    3>&-` now ends the first at once, not on main.  Those in a command's words
+    (`cmd >(b) {fd}< <(sleep 60)`) stay open in them, as in zsh, which waits too.
+  - The shell itself never waits for the helpers it put off, and only counts them, for
+    a command around it that may depend on one; a forked child, or the shell once it is
+    a last `( … )`, keeps their pids until it ends.
+- In `[[ ]]` a redirection is its operator alone (`2>` is `>`), which compares strings
+  or is an error, as par_cond_2 sees it; no file is opened.  `[[ -n 2>/dev/null ]]` and
+  `[[ -f NE ]]`, NE an alias of a redirection, are conditions.  Parse errors name a
+  redirection without its fd everywhere.  `2<1-3>` is one word, a pattern, there and
+  elsewhere (`print 2<1-3>`).
+- `disable -a`, `-s`, `enable -a`, `-s`, with -m, and their listings; of several
+  options the first of p, f, r, s and a counts.  `$dis_aliases`, `$dis_galiases` and
+  `$dis_saliases` show and set them.  The alias table keeps disabled ones apart
+  (AliasTable::off, suffix_off), so whatever looks an alias up finds the others, and
+  its count of global ones leaves them out; defining one enables it, `unalias` takes
+  either.  `aliases=(…)` leaves the disabled ones, and `aliases=()` changes nothing, as
+  in zsh.
+- Regular aliases are expanded after `}`, `)`, `esac`, `]]`, `))`, a named function's
+  body, and each redirection after them, and for the `{` after `always` and `else`; not
+  after `fi`, `done`, an `else { }` or an anonymous function's `}`: the incmdpos zsh's
+  parser leaves (Parser::ends_cmd_pos).
+  So is the word after one that ends in a blank in an array (`alias s='a=( '`).
+- Under IGNORE_BRACES `{fd}>f` is a word and a redirection, and `{fd}`, `{a,b}`, `{}`
+  and `{print a}` are words where a command may start too.  `$dis_reswords` and
+  `$dis_patchars` have what `disable -r` and `-p` turned off, and `$reswords` and
+  `$patchars` the rest.  `exec command -p` of a missing command ends the shell; under
+  POSIX_BUILTINS `exec command …` runs the program `command`.  `command -pv` finds only
+  builtins and what the default path has.
+- At a prompt the lines read before a Ctrl-C at PS2 go into the history, and to
+  zshaddhistory, unless there isn't a whole word in them.
+- Two older tests changed to zsh's values: `2>d` in the lexer's [[ ]] state, and the
+  `sed` above (GlobalAliasesM20nn.AFunctionsRedirectionsWork).
+- Compared with zsh.  "Worse" is a script that main matches and this doesn't, by
+  output, messages or status; main's matches in brackets.  Two small fixes came after
+  these (a substitution's pipe not yet placed is the shell's own fd; `2>` looks for no
+  `<1-3>`).  The probes and 5,700 random runs of these kinds, run again, had none worse
+  but where zsh waits for ever.
+  - the phase's probes (204 runs): 201 (85); the 3 others are zsh waiting for ever.
+    Scripts for each item (1,098 runs, among them all the differences found): 984
+    (508).  Worse are 39 runs, all with zsh and main waiting for ever.
+  - random scripts, each as a file, a -c string and standard input: stages with
+    redirections and `exec` of copies (900): 900 (609), main waits for ever in 291;
+    redirections in `[[ ]]` and errors (2,100): 2,076 (1,879); disabled aliases (2,100):
+    2,070 (550); aliases after closers (2,100): 2,064 (1,450).  None worse.  Before the
+    last changes, more of them (14,200) had 9 worse: 4 fixed since, 4 the `+=` of Found
+    in 20oo, 1 naming another of two errors.
+  - random commands with several `>(…)`, `<(…)` and `{fd}<`, some that live on (5,200):
+    5,114 (4,679), 2 worse, zsh waiting for ever.
+  - 20nn's generators (12,400 runs) and probe files (3,936): 5 worse of the random
+    ones, 3 of them zsh waiting, 2 the order in which two processes write; 7 of the
+    files, 6 zsh waiting and 1 such an order.
+  - 538 sessions at a prompt, half without the line editor: 494 (478), none; 98 more
+    with Ctrl-C and Ctrl-Z: 80 (38), none.  `zsh -n` and `-nv` of 501 system scripts
+    (1,002): 996 (995), a few varying by the order of Tcl's `sdx` errors.
+  - An ASan and UBSan build made 7,972 runs: 8 reports, all of
+    functions named `print` that call themselves up to FUNCNEST, too deep for ASan's
+    stack.  72 runs didn't end, where zsh waits or loops for ever too.
+  - No fd is left open and no zombie after loops of each form.
+- Time, against main (CPU, minimum of 15 runs, and a review's own runs): startup, loops,
+  `[[ ]]`, redirections and pipes within 1%; parsing 30,000 functions (also with global
+  or regular aliases) or 40,000 arrays 1 to 2.1% more, and 30,000 lines of groups or
+  60,000 commands with two redirections 2.3 to 3.6%.  A command with MULTIOS or a
+  `>(…)` costs 2 to 3.3% more, the look at the open fds.
+
+**Left after 20oo**
 - The skip list has no `M20:` entry left.  V01zmodload (`harness:`), the
   platform and self-skipping entries stay, and D03's `zsh-fails:` one.
 - 20m's Left list, above, but for the error line of a short `name()` body
@@ -14947,7 +15034,41 @@ comment says so.
   - `"${(~j:?:)a}"` and `"${(~l:4::?:)x}"` glob in zsh, though in double quotes.
     Kept: a file's name never comes out of a quoted word here.
   - ``typeset r=(`echo }`)`` in a -c string ends it with 0, in zsh with 1.
-- Found in 20nn, as on main but where said:
+- Found in 20oo, as on main but where said:
+  - Where zsh waits for ever for a tee whose pipe the shell itself keeps, jfsh goes on
+    (above).  Kept.
+  - Under IGNORE_BRACES (so in sh) an unquoted `{` in the word of a `${…}` counts as an
+    opening one: `f() { x=${1#{}; echo $x; }; f '{q'` (zsh q) and `x=a{b}; echo ${x%{*}`
+    (a) are parse errors, and `setopt ignorebraces; x=1; echo ${x:-{}}` is 1 (`1}`).
+  - `{ trap 'print x' EXIT; print a } >o2 | cat`: the trap runs after the redirections
+    are gone (`write error: bad file descriptor`), in zsh before.
+  - `{ false } >o2 | cat` has status 1 in $pipestatus, and `f >o2 >o3 & wait $!` f's;
+    both 0 in zsh, though `{ exit 3 } >o2 | cat` has 3.
+  - An alias whose text begins with `;` where a command may start (`alias S=';'; print a;
+    S print b`) is a parse error, not in zsh.  After a `}` main has another error.
+  - `aliases+=(a 4)`, and `galiases`, `saliases` and the `dis_` ones: zsh drops all
+    aliases and adds none; here a is added.  Kept.
+  - `whence -a x nosuch` has status 1, in zsh 0 once anything was found.
+  - `command -pv foo` after `hash foo=/bar`: `command -v foo` finds nothing if /bar
+    isn't there.  `exec noglob cmd` under POSIX_BUILTINS runs cmd, zsh looks for a
+    program `noglob`.
+  - `repeat {fd}>x; do`: the error names `>`, in zsh `do`; an error at `((` after an
+    alias names it, in zsh the expression.
+  - `print q | exec 6>&1` in a script on standard input: zsh, whose shell runs a last
+    stage that is `exec` alone, then reads commands from the pipe; here it doesn't.
+    `exec 6>&1 <<<h | cat` prints h in zsh.
+  - `zsh -c` of `tee >(cat >o1) {fd}< <(sleep 60) | cat` ends; there, and as a file in
+    zsh too, the `>(…)` waits for the sleep, which holds its pipe.
+  - `emulate` doesn't turn on again the pattern characters `disable -p` turned off, as
+    zsh's does (in the function only, with -L).
+  - HIST_REDUCE_BLANKS leaves the lines of an interrupted command as they are.  A lone
+    `\` and an empty line go into the history, not in zsh; HIST_VERIFY shows a line with
+    `!` that isn't finished only once it is.
+- Found in 20nn, as on main but where said (`disable` and `enable` of aliases,
+  regular aliases after `}`, `)`, `esac`, `]]` and `))` and in arrays, redirections
+  in `[[ ]]`, their names in parse errors, `{fd}>f` under IGNORE_BRACES, `exec command
+  -p` and `command -pv`: done in 20oo; `() { … } args {fd}>o3` runs in zsh too, with
+  the word `{fd}` as an argument: also in 20oo):
   - TRAPxxx functions, hooks (`precmd() { … } >x`) and widgets run with the
     redirections they were defined with; zsh makes those of a command only.  Kept.
   - An `exit` with redirections (`exit 4 >out`, `{ …; exit } >log`, `f() { exit }
@@ -14969,46 +15090,30 @@ comment says so.
     stderr closed (`exec 2>&-; f 2>o`) the message goes to `o`, in zsh nowhere.
   - `functions -c g h` of a g that `autoload +X -k` loaded: `h: function not defined
     by file`.
-  - `disable -a`, `-s` and `enable -a`, `-s` aren't known (`only builtins and
-    functions can be disabled`).
-  - Regular aliases aren't expanded after `}`, `)`, `esac`, `]]` and `))`, which zsh
-    takes as a command's place (`alias A=always; { … } A { … }`).
-  - `{fd}>f` is taken under IGNORE_BRACES, so under sh and ksh; there zsh has the
-    word `{fd}`.
   - Two contrived ones that are worse than main: `alias -g n='(a|b)*'; repeat n`
     has no error, zsh's is near `(`; `[[ n != (n|m) ]]` with n an alias of `-f
     /etc/passwd` names another word.
-  - `command -pv if` finds the reserved word, nothing in zsh; `exec command -p` of a
-    builtin or of no command, and `command -p exec nosuch`, go on here, zsh leaves.
   - HIST_REDUCE_BLANKS drops a comment in an array over several lines in zsh.
   - `zsh -n` of a script with many errors: their order isn't always the same (Tcl's
     `sdx`, 1 run of 4 as zsh's), on main too.
   - An alias of several lines: an error after it names a line more or less, and in
     `for` (`for d in L`) $LINENO is another and an error's line 4 where zsh has 8.
-  - `[[ -n 2>/dev/null ]]` is a parse error; zsh takes the redirection for the
-    condition's own.  So is `[[ -f NE ]]`, NE a global alias of it, which main has
-    as a word.
-  - Parse errors name a redirection with its fd (`2>`, `2>&`), zsh without (`>`,
-    `>&`): in `for`, `case` and `repeat`, and for a second one after a `}`.
-  - `[[ x == NE ]]`, NE an alias of a redirection: `parse error near`, in zsh
-    `condition expected: x`.
-  - `alias s='a=( ' zz='1 2'; s zz )`: the word after the blank isn't expanded.
-  - `() { … } args {fd}>o3` runs; zsh doesn't run the body.
-  - `command -pv ls` finds the one in $path, zsh /bin/ls.
   - `zsh -n` of `h=(n 2 [n]=3)` tells of a bad subscript, jfsh doesn't.
 - Found in 20mm, as on main but where said (`command -p` of a special builtin,
   a function's own redirections that fail, and global aliases outside command lines
-  and arrays: done in 20nn; `exit 4 >out` with an EXIT trap: left, see there):
+  and arrays: done in 20nn; `exit 4 >out` with an EXIT trap: left, see there; the
+  history after Ctrl-C at PS2: done in 20oo):
   - `exec` with redirections alone has the status of the last `$(…)` in zsh
     (`x=$(false); :; exec 2>&1` gives 1), 0 here.  Kept.
   - `autoload +Xm nosuch` on standard input names line 1 in zsh.
   - After `() )` $LINENO is one or two less in zsh, whose par_simple doesn't put
     its lineno back for a short body.  Not copied.
-  - After Ctrl-C at PS2 zsh keeps the lines read in the history, jfsh doesn't.
-    Without the line editor zsh loses the line typed after a Ctrl-C at PS1 too.
-  - Ctrl-D on an empty line at PS2 inside an open quote or after a `\` lists all
-    commands (or asks whether to, taking the next key), where zsh has nothing to
-    list: completion doesn't see the lines read before.
+  - Without the line editor zsh loses the line typed after a Ctrl-C at PS1.
+  - Completion at PS2 doesn't see the lines read before.  Ctrl-D on an empty line in an
+    open quote lists all commands, where zsh has nothing to list; after `print a \` or
+    in an array it lists them where zsh lists files, and `b" ` after `print "a`
+    completes in a quote.  Left in 20oo: every caller of the completion's context would
+    need the text of those lines and the offsets into it.
   - A script's function or an autoloaded one that runs from a prompt has no comment
     in its `$(…)` in zsh (`x=$(print a # b⏎)` is `a # b` there), nor has one defined
     under INTERACTIVE_COMMENTS once that is off, `eval` at a prompt, or the `$(…)` of

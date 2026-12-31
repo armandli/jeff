@@ -37,6 +37,10 @@ int builtin_error(strv cmd, strv msg);
 // Whether the pattern `text` given to `cmd -m` is a bad one, which is told.
 bool bad_match_pattern(strv cmd, const CompiledPattern& pat, strv text);
 
+// Writes an alias as `alias` lists it, `name=text` quoted, or as the command
+// that defines it (zsh's printaliasnode); `kind`: 'g' global, 's' suffix.
+void print_alias(const str& name, const str& text, char kind, bool as_command);
+
 // zsh's getkeystring with GETKEYS_SEP: the backslash escapes of a (p)
 // subscript flag's separator (`(pws:\t:)`).  A \u or \U the locale has
 // no character for sets `*bad` and ends the text there.
