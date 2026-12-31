@@ -289,15 +289,14 @@ HashHandlers alias_handlers(ExecContext& c, bool global) {
       if (it == ctx->aliases.regular.end() or it->second.global != global) return s::nullopt;
       return it->second.text;
     },
-    [ctx, global](const str& k, str v) { ctx->aliases.regular[k] = AliasDef{s::move(v), global}; },
-    [ctx](const str& k) { ctx->aliases.regular.erase(k); },
+    [ctx, global](const str& k, str v) { ctx->aliases.set(k, AliasDef{s::move(v), global}); },
+    [ctx](const str& k) { ctx->aliases.erase(k); },
     // zsh's setaliases: the aliases of this kind go first, unless nothing
     // is assigned (`aliases=()` changes nothing).
     [ctx, global](Hash h) {
       if (h.empty()) return;
-      s::erase_if(ctx->aliases.regular,
-                  [global](const auto& e) { return e.second.global == global; });
-      for (auto& [k, v] : h) ctx->aliases.regular[k] = AliasDef{s::move(v), global};
+      ctx->aliases.erase_if([global](const auto& e) { return e.second.global == global; });
+      for (auto& [k, v] : h) ctx->aliases.set(k, AliasDef{s::move(v), global});
     },
   };
 }

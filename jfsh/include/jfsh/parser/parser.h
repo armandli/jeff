@@ -41,8 +41,8 @@ struct Parser {
 
   // Aliases to expand while parsing; none when null.
   void set_aliases(const AliasTable* aliases) noexcept {
-    mAliases = aliases;
     mLex.set_aliases(aliases);
+    mLex.set_expands(aliases != nullptr);
   }
   // The commands of a `$(…)`, up to the `)` that ends them (read, not
   // taken).
@@ -115,7 +115,6 @@ protected:
   bool par_anon_function(bool keyword, WordCode traced = 0, BodyOutcome* outcome = nullptr);
   bool split_open_brace();
   bool eat_open_brace();
-  str  expand_array_aliases(str value);
   void split_array_span(strv text, s::size_t open);
   void split_for_cond_span(strv text);
   // Redirections parsed before a named function's definition (`>f
@@ -204,12 +203,10 @@ protected:
   void apply_redir_moves();
   void emit_words(vec<str> words);
 
-  // When the next token is an alias that applies here (any alias in
-  // command position, a global one anywhere, a suffix alias for a command
-  // word ending in .ext), replaces it with the alias text and returns true.
-  // `after_blank`: the word follows an alias ending in a space, so any
-  // alias but a suffix one applies (zsh's inalmore).
-  bool expand_alias(bool cmdpos, bool after_blank = false);
+  // When the next token, in command position, is an alias, replaces it with
+  // the alias's text and returns true.  (Those that apply anywhere the lexer
+  // expands as it reads the token.)
+  bool expand_alias() { return mLex.expand_alias(true); }
 
   const LexToken& cur() { return mLex.peek(); }
   bool   eat(TokType t) {
@@ -264,7 +261,6 @@ private:
   bool             mNull = false;
   ShellError       mError;
   CompiledProgram* mProg = nullptr;
-  const AliasTable* mAliases = nullptr;
   // The function body being read (par_function_body_inner's own).
   BodyFrame*       mBody = nullptr;
   // par_simple's leading redirections for `>f function g { … }`, taken by

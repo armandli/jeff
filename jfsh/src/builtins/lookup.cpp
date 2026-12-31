@@ -591,7 +591,7 @@ int builtin_alias(vec<str>& args, ExecContext& ctx) {
     if (eq != str::npos and not as_command) {
       str text = a.substr(eq + 1);
       if (suffix) suffixes[name] = s::move(text);
-      else        regular[name] = AliasDef{s::move(text), global};
+      else        ctx.aliases.set(name, AliasDef{s::move(text), global});
       continue;
     }
     // `alias name`: show it, if it is of the kind asked for.
@@ -619,7 +619,7 @@ int builtin_unalias(vec<str>& args, ExecContext& ctx) {
   bool suffix = o.has('s');
   if (o.has('a')) {
     if (suffix) ctx.aliases.suffix.clear();
-    else        ctx.aliases.regular.clear();
+    else        ctx.aliases.clear();
     return 0;
   }
   if (o.next >= args.size()) return builtin_error(cmd, "not enough arguments");
@@ -632,10 +632,10 @@ int builtin_unalias(vec<str>& args, ExecContext& ctx) {
       if (bad_match_pattern(cmd, pat, name)) rc = 1;
       auto hit = [&](const auto& kv) { return pat.matches(kv.first); };
       matched = (suffix ? s::erase_if(ctx.aliases.suffix, hit)
-                        : s::erase_if(ctx.aliases.regular, hit)) != 0 or matched;
+                        : ctx.aliases.erase_if(hit)) != 0 or matched;
       continue;
     }
-    bool erased = suffix ? ctx.aliases.suffix.erase(name) : ctx.aliases.regular.erase(name);
+    bool erased = suffix ? ctx.aliases.suffix.erase(name) != 0 : ctx.aliases.erase(name);
     if (not erased) {
       builtin_error(cmd, "no such hash table element: " + name);
       rc = 1;

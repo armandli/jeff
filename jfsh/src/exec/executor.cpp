@@ -912,6 +912,7 @@ int Executor::exec_simple_command(vec<str>&         args,
   bool had_words = not args.empty();
   CommandInfo info;
   info.flags = flags;
+  info.globbing = globbing;
   bool expanded = expand_command(args, redirs, subst_status, fatal,
                                  typeset_args.empty() ? nullptr : &counts,
                                  had_words or assigns.empty(), noglob, not assigns.empty(),
@@ -1153,10 +1154,17 @@ int Executor::exec_simple_command(vec<str>&         args,
     if (assigns.empty() and fd >= 0) trace_text(traced, fd);
     return true;
   };
-  // `command -p`: the name is looked up in the system's default $PATH.
-  if (command_p and not args.empty() and args[0].find('/') == str::npos) {
+  // `command -p`: the name is looked up in the system's default $PATH, but
+  // under POSIX_BUILTINS a builtin runs as after `command` (zsh's
+  // use_defpath is only for execute()).
+  if (command_p and not args.empty() and args[0].find('/') == str::npos
+      and (only == Only::External or replace or mCtx.disabled_builtins.contains(args[0])
+           or not is_builtin(args[0]))) {
     vec<str> dirs{"/usr/bin", "/bin", "/usr/sbin", "/sbin"};
     auto path = search_path(args[0], dirs, nullptr);
+    // (What is there but isn't a command isn't found: zsh's search_defpath.)
+    if (not path)
+      path = s::unexpected(ShellError{ErrorKind::FileNotFound, "command not found: " + args[0]});
     if (mCtx.opts.get(OPT_RESTRICTED))
       path = s::unexpected(ShellError{ErrorKind::ExecError, args[0] + ": restricted"});
     if (not path and not replace) {
@@ -1429,7 +1437,7 @@ int Executor::exec_simple_command(vec<str>&         args,
       trace_to.close();
       xtrace_fd() = -1;
       free_command_slot();
-      rc = call_function(body, args);
+      rc = call_function(body, args, nullptr, nullptr, &saved);
     } else {
       mTrapReturned = false;
       mTrapAbort.reset();
@@ -2899,7 +2907,13 @@ int Executor::exec_cmd(ExecState& es, ExecFlags flags) {
   SavedFds saved;
   saved.permanent = flags & EF_NOFORK;   // (as above)
   s::fflush(nullptr);
-  if (not apply_redirects(redirs, saved, flags)) return 1;
+  bool own = mCaller and redir_body_at(*es.prog, es.pc);
+  if (not apply_redirects(redirs, saved,
+                          own ? static_cast<ExecFlags>(flags | EF_FUNCREDIRS) : flags)) {
+    // (The caller's failure: see call_function.)
+    if (own) mThisNoErrexit = mCaller->failed = true;
+    return 1;
+  }
   int rc = exec_compound(es, flags, simple);
   s::fflush(nullptr);
   return rc;
@@ -4933,16 +4947,25 @@ bool Executor::apply_redirects(const vec<Redirection>& redirs,
   };
   // What a redirection that can't be made says goes to the stderr the
   // command had before them (zsh's fixfds first).  (Not a forked command's,
-  // which has none to go back to: zsh says nothing there.)
-  auto shell_stderr = [&] {
-    int err = errno;
-    for (const auto& e : saved.entries)
-      if (e.dst == STDERR_FILENO and e.backup >= 0) ::dup2(e.backup, STDERR_FILENO);
-    errno = err;
+  // which has none to go back to: zsh says nothing there.)  A function's own
+  // are told of as by its caller, whose call's redirections go too.
+  auto tell = [&](const str& what) {
+    auto back = [](const SavedFds& from) {
+      for (const auto& e : from.entries)
+        if (e.dst == STDERR_FILENO and e.backup >= 0) ::dup2(e.backup, STDERR_FILENO);
+    };
+    back(saved);
+    if (not (flags & EF_FUNCREDIRS)) return zwarn(what);
+    if (mCaller->redirected) back(*mCaller->redirected);
+    ScriptNameScope named{mCtx, *mCaller->name};
+    auto lineno = s::exchange(mCtx.lineno, mCtx.funcstack.back().line);
+    --mCtx.func_depth;
+    zwarn(what);
+    ++mCtx.func_depth;
+    mCtx.lineno = lineno;
   };
   auto report = [&](const str& what) {
-    shell_stderr();
-    zwarnf("%s: %s", errno_text(errno).c_str(), what.c_str());
+    tell(errno_text(errno) + ": " + what);
     return abandon();
   };
   // Opening a fifo blocks until the other end is opened, and a signal
@@ -5056,8 +5079,7 @@ bool Executor::apply_redirects(const vec<Redirection>& redirs,
     errno = EBADF;
     int fd = user ? ::fcntl(src, F_DUPFD_CLOEXEC, 10) : -1;
     if (fd < 0) {
-      shell_stderr();
-      zwarnf("%d: %s", src, errno_text(errno).c_str());
+      tell(s::to_string(src) + ": " + errno_text(errno));
       return abandon();
     }
     return place(fd, dst, output);
@@ -5081,8 +5103,7 @@ bool Executor::apply_redirects(const vec<Redirection>& redirs,
     int fd  = src >= 0 ? ::fcntl(src, F_DUPFD_CLOEXEC, 10) : -1;
     if (fd < 0) {
       if (src < 0) errno = EBADF;
-      shell_stderr();
-      zwarnf("coprocess: %s", errno_text(errno).c_str());
+      tell(str("coprocess: ") + errno_text(errno));
     }
     return fd;
   };
@@ -5210,8 +5231,7 @@ bool Executor::apply_redirects(const vec<Redirection>& redirs,
         bool user = not internal(*src) and *src != mCtx.coproc_in and *src != mCtx.coproc_out;
         fd = user ? ::fcntl(*src, F_DUPFD, 10) : -1;
         if (fd < 0) {
-          shell_stderr();
-          zwarnf("%d: %s", *src, errno_text(errno).c_str());
+          tell(s::to_string(*src) + ": " + errno_text(errno));
           return abandon();
         }
       }
@@ -5792,6 +5812,8 @@ bool Executor::expand_command(vec<str>& args,
   // so they see the fd it puts in $name (`exec {fd}>f 2>&$fd`), as zsh
   // expands each as it applies it.
   bool late = false;
+  // (`noglob` is for the words; the caller puts GLOB back.)
+  if (noglob and info) mCtx.opts.assign(OPT_GLOB, info->globbing);
   for (auto& r : redirs) {
     if (late and r.type != REDIR_CLOSE and r.type != REDIR_PROC_IN and r.type != REDIR_PROC_OUT) {
       r.expand_late = true;
@@ -7648,7 +7670,8 @@ int Executor::call_builtin(strv name,
 int Executor::call_function(const ProgRef& body,
                             vec<str>& args,
                             bool* returned,
-                            const str* argzero) {
+                            const str* argzero,
+                            const SavedFds* redirected) {
   // $FUNCNEST is an integer parameter in zsh: its text is evaluated
   // (`FUNCNEST=abc` is 0).
   // (A function its text calls, in a `$(…)` too, goes by the default: it
@@ -7766,6 +7789,8 @@ int Executor::call_function(const ProgRef& body,
     load_context.emplace(mCtx, "loadautofunc");
     saved_source = s::exchange(mCtx.source_name, mCtx.funcstack.back().file);
   }
+  Caller caller{saved_script.empty() ? &saved_arg0 : &saved_script, redirected};
+  auto* outer_caller = s::exchange(mCaller, &caller);
   int rc = exec(*body);
   load_context.reset();
   if (saved_source) mCtx.source_name = s::move(*saved_source);
@@ -7801,6 +7826,10 @@ int Executor::call_function(const ProgRef& body,
       rc = mCtx.last_exit = 1;
     }
   }
+  mCaller = outer_caller;
+  // One of the redirections it was defined with failed: as zsh, which makes
+  // them before it enters the function, it is the call that has failed.
+  if (caller.failed) mThisNoErrexit = false;
   // An `exit` unwinding it: the function returns the builtin's 0, as zsh's
   // deferred exit (the logout files see it in $?).
   if (mCtx.exiting and not mCtx.exit_now) rc = 0;

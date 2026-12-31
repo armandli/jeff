@@ -75,8 +75,8 @@ bool ExecContext::stdout_still_failing() const {
 
 AliasTable default_aliases() {
   AliasTable t;
-  t.regular["run-help"]      = AliasDef{"man", false};
-  t.regular["which-command"] = AliasDef{"whence", false};
+  t.set("run-help", AliasDef{"man", false});
+  t.set("which-command", AliasDef{"whence", false});
   return t;
 }
 

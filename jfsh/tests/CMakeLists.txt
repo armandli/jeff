@@ -77,6 +77,7 @@ add_executable(jfsh_tests
   pieces_leftovers_m20kk_test.cpp
   reading_m20ll_test.cpp
   prompt_errors_m20mm_test.cpp
+  global_aliases_m20nn_test.cpp
   exit_paths_m20z_test.cpp
   signals_test.cpp
   startup_test.cpp
