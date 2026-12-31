@@ -584,6 +584,8 @@ int builtin_emulate(vec<str>& args, ExecContext& ctx) {
     if (opt_l) {
       ctx.opts.set_emulation(e);
       list_emulate_options(listed, opt_R);
+    } else {
+      ctx.pattern_disables = 0;   // (zsh's clearpatterndisables)
     }
     return 0;
   }
@@ -597,6 +599,8 @@ int builtin_emulate(vec<str>& args, ExecContext& ctx) {
   if (parsed->next < args.size())
     return builtin_error(nam, "unknown argument " + args[parsed->next]);
   const opt<str>& cmd = parsed->cmd;
+  // Every emulation starts without `disable -p`.
+  auto saved_disables = s::exchange(ctx.pattern_disables, 0);
   if (not cmd) {
     ctx.opts = s::move(new_opts);
     if (opt_L) {
@@ -606,7 +610,10 @@ int builtin_emulate(vec<str>& args, ExecContext& ctx) {
     }
     return 0;
   }
-  if (opt_L) return builtin_error(nam, "option -L incompatible with -c");
+  if (opt_L) {
+    ctx.pattern_disables = saved_disables;
+    return builtin_error(nam, "option -L incompatible with -c");
+  }
 
   // The command runs with the new options and, for the functions it
   // defines, the sticky emulation: the mode, -R and the options set here.
@@ -621,6 +628,7 @@ int builtin_emulate(vec<str>& args, ExecContext& ctx) {
   int rc = builtin_eval(eval_args, ctx);
   ctx.sticky = s::move(saved_sticky);
   ctx.opts   = s::move(saved_opts);
+  ctx.pattern_disables = saved_disables;
   return rc;
 }
 

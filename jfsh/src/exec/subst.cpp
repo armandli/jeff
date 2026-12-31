@@ -501,6 +501,8 @@ static s::size_t count_close(strv w, s::size_t open, bool dq) {
     if (s::size_t e = aliased_close(w.substr(open + 1)); e != strv::npos) return open + 1 + e;
   char c = o == '(' ? ')' : o == '{' ? '}' : ']';
   bool singles = o != '[' and not (dq and o == '{');
+  // Whether an `o` inside opens another.
+  bool pairs = o != '{' or (not dq and OperandBraces == BraceText::TOKEN);
   int depth = 1;
   s::size_t i = open + 1;
   // (Something never closed in it leaves it unclosed, but for a parsed
@@ -533,11 +535,11 @@ static s::size_t count_close(strv w, s::size_t open, bool dq) {
       ++i;   // (`$$(` opens nothing)
     } else if (ch == '$' and i + 1 < w.size()
                and (w[i + 1] == '(' or w[i + 1] == '{')
-               and (w[i + 1] != o or (dq and o == '{') or o == '(')) {
+               and (w[i + 1] != o or not pairs or o == '(')) {
       auto e = find_close(w, i + 1, w[i + 1] == '{' and dq and o == '{');
       if (e == strv::npos) break;
       i = e;
-    } else if (ch == o and not (dq and o == '{')) {
+    } else if (ch == o and pairs) {
       ++depth;
     } else if (ch == c and --depth == 0) {
       closed = true;
@@ -559,7 +561,8 @@ static s::size_t count_close(strv w, s::size_t open, bool dq) {
     if (known and (known->data != w.data() or known->size != w.size())) known = nullptr;
     if (known and known->hides < 0) known->hides = may_hide_close(w);
     if (i >= w.size() or ((not known or known->hides) and may_hide_close(inner))) {
-      if (s::size_t e = cmdsubst_close(w.substr(open + 1), WordsUncommented); e != strv::npos)
+      if (s::size_t e = cmdsubst_close(w.substr(open + 1), WordsUncommented,
+                                         OperandBraces == BraceText::IN_PROGRAM); e != strv::npos)
         return open + 1 + e;
     }
   }
@@ -1249,11 +1252,20 @@ s::size_t substitution_end(strv s, s::size_t k) {
 
 // Whether one of them isn't closed: zsh's (e) of that fails (its
 // subst_parse_str), making no word and running nothing.  (Not a `${`, which
-// the scan has as a `bad substitution`.)
-bool unclosed_substitution(const str& s) {
+// the scan has as a `bad substitution`.)  The braces in a `$(…)` pair as the
+// command's will, unless `ignore_braces`, the option now.
+bool unclosed_substitution(const str& s, bool ignore_braces) {
+  auto end_of = [&](s::size_t k) {
+    bool command = s[k] == '$' and k + 1 < s.size() and s[k + 1] == '(';
+    if (ignore_braces or not command) return substitution_end(s, k);
+    auto braces = s::exchange(OperandBraces, BraceText::TOKEN);
+    s::size_t e = substitution_end(s, k);
+    OperandBraces = braces;
+    return e;
+  };
   for (s::size_t k = 0; k < s.size(); ++k) {
     if (s[k] == '\\') ++k;
-    else if (s::size_t e = substitution_end(s, k); e < s.size()) k = e;
+    else if (s::size_t e = end_of(k); e < s.size()) k = e;
     else return s[k] == '`' or s[k + 1] != '{';
   }
   return false;
@@ -2178,7 +2190,7 @@ vec<s::pair<s::size_t, s::size_t>> written_words(strv w, strv seps = " \t\n", bo
     } else if (c == '$' and i + 1 < w.size() and (w[i + 1] == '(' or w[i + 1] == '{')) {
       ++depth;
       ++i;
-    } else if (depth > 0 and (c == '(' or c == '{')) {
+    } else if (depth > 0 and (c == '(' or (c == '{' and OperandBraces == BraceText::TOKEN))) {
       ++depth;
     } else if (depth > 0 and (c == ')' or c == '}')) {
       --depth;
@@ -2334,12 +2346,14 @@ struct Scan {
   void first_word() {
     if (fields.size() > 1) fields.resize(1);
   }
+  // Whether no `{…}` expands: it was read as text, or IGNORE_BRACES is on.
+  bool ignore_braces() { return OperandBraces != BraceText::TOKEN or opts().get(OPT_IGNOREBRACES); }
   bool glob_subst() { return not no_globsubst and opts().get(OPT_GLOBSUBST); }
   // What is text though FieldSeps::OPERAND_TOKENS has it: ( ) | where SH_GLOB
-  // was on as the program was parsed, { } under IGNORE_BRACES.
+  // was on as the program was parsed, { } where IGNORE_BRACES was.
   strv operand_text() {
     constexpr strv ALL = "{}()|";
-    bool sh = ctx().prog_sh_glob, braces = opts().get(OPT_IGNOREBRACES);
+    bool sh = ctx().prog_sh_glob, braces = ignore_braces();
     return ALL.substr(braces ? 0 : 2, (braces ? 2 : 0) + (sh ? 3 : 0));
   }
   // Whether a literal `c` of words GLOB_SUBST or ${~…} makes active stays
@@ -2693,7 +2707,7 @@ struct Scan {
           and ((c == '-' and not in_ifs(c))
                or (open != 0 and in_ifs(c)
                    and strv(FieldSeps::OPERAND_TOKENS).find(c) == strv::npos)
-               or (c == ',' and not opts().get(OPT_IGNOREBRACES)
+               or (c == ',' and not ignore_braces()
                    and (braces <= 0 ? nested_operand : in_ifs(c) and brace_cut_off()))))
         text = true;
       put(c, dq or text);
@@ -4039,7 +4053,7 @@ struct Scan {
     };
     if (s::none_of(fields.begin(), fields.end(), may_expand)) return false;
     vec<Field> expanded;
-    braces = braces and not opts().get(OPT_IGNOREBRACES);
+    braces = braces and not ignore_braces();
     for (auto& f : fields) {
       if (f.dropped or not braces) expanded.push_back(s::move(f));
       else brace_expand(s::move(f), opts().get(OPT_BRACECCL), opts().multibyte(), expanded);
@@ -4190,7 +4204,7 @@ struct Scan {
       v.words_from_value = false;
       // (Brace expansion leaves a `{` as text, in quotes too: `${` names
       // nothing then.)
-      if (dq and not opts().get(OPT_IGNOREBRACES))
+      if (dq and not ignore_braces())
         for (auto& w : v.words)
           for (s::size_t k = 0; k < w.text.size(); ++k)
             if (w.text[k] == '{') w.lit[k] = true;
@@ -9842,7 +9856,7 @@ struct Scan {
         // backquote not closed in it ends them (zsh's subst_parse_str
         // fails), and those before it stay text: nothing has run by then.
         auto open = s::find_if(reeval_list.begin(), reeval_list.end(), [&](const str& e) {
-          return unclosed_substitution(e)
+          return unclosed_substitution(e, opts().get(OPT_IGNOREBRACES))
               or (v.array and (e.find('`') != str::npos or e.find("$(") != str::npos)
                   and cuts_a_span(e, {}, true));
         });
@@ -9889,9 +9903,12 @@ struct Scan {
       opt<ShellError> err;
       bool failed = false;
       auto texts = v.list();   // (as above)
-      bool open = s::any_of(texts.begin(), texts.end(), unclosed_substitution);
+      auto unclosed = [&](const str& s) {
+        return unclosed_substitution(s, opts().get(OPT_IGNOREBRACES));
+      };
+      bool open = s::any_of(texts.begin(), texts.end(), unclosed);
       each(v, [&](const str& s) {
-        failed = failed or unclosed_substitution(s);
+        failed = failed or unclosed(s);
         if (failed) return str{};
         auto r = err ? Result<str>(s) : open ? left_as_text(s) : expand_scalar(s, Mode::Heredoc);
         if (not r) { err = r.error(); return s; }
@@ -10393,7 +10410,8 @@ struct Scan {
             ++j;
           } else if (c == '$' and j + 2 < text.size() and text[j + 1] == '('
                      and text[j + 2] != '(') {
-            s::size_t e = cmdsubst_close(text.substr(j + 2), WordsUncommented);
+            s::size_t e = cmdsubst_close(text.substr(j + 2), WordsUncommented,
+                                           OperandBraces == BraceText::IN_PROGRAM);
             if (e != strv::npos) j += 2 + e;
             else ++depth;
           } else if (c == '(') {
@@ -11696,7 +11714,8 @@ static s::size_t skip_close(strv w, s::size_t k) noexcept {
     } else if (c == '\'' and open != '[') {
       k = w.find('\'', k + 1);
       if (k == strv::npos) return k;
-    } else if (c == open) {
+    } else if (c == open and (open != '{' or depth == 0 or OperandBraces == BraceText::TOKEN
+                              or w[k - 1] == '$')) {
       ++depth;
     } else if (c == close and --depth == 0) {
       return k;
@@ -11905,7 +11924,8 @@ Result<void> Expander::words_into(s::span<const str> words, vec<str>& out, bool 
     vec<Field> fields;
     for (auto& f : word_fields) {
       if (f.dropped) continue;
-      if (opts.get(OPT_IGNOREBRACES)) fields.push_back(s::move(f));
+      if (OperandBraces != BraceText::TOKEN or opts.get(OPT_IGNOREBRACES))
+        fields.push_back(s::move(f));
       else brace_expand(s::move(f), opts.get(OPT_BRACECCL), opts.multibyte(), fields);
     }
     word_fields = s::move(fields);
@@ -12405,11 +12425,7 @@ Result<vec<str>> Expander::array_elements(strv src, vec<KeyedWord>* keyed) {
   lex.push_state(static_cast<LexFlags>(LEX_ARGPAREN | LEX_STORED));
   lex.set_no_comments(WordsUncommented);
   // (Of the options only this one is the parser's still to know: `a}` one word.)
-  opt<OptionState> braces;
-  if (mCtx.opts.get(OPT_IGNOREBRACES)) {
-    braces.emplace().set(OPT_IGNOREBRACES);
-    lex.set_options(&*braces);
-  }
+  if (OperandBraces == BraceText::IN_PROGRAM) lex.set_options(&braces_ignored());
   vec<str> raw;
   for (;;) {
     auto tok = lex.next_token();

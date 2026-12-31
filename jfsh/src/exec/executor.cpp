@@ -194,9 +194,12 @@ int Executor::exec(const CompiledProgram& prog, bool exiting) {
   es.pc   = 0;
   bool outer = s::exchange(mCtx.prog_sh_glob, prog.sh_glob);
   bool uncommented = s::exchange(WordsUncommented, prog.uncommented);
+  auto braces = s::exchange(OperandBraces, prog.literal_braces ? BraceText::IN_PROGRAM
+                                                        : BraceText::TOKEN);
   int rc = exec_list(es, exiting ? EF_EXITING : EF_NONE);
   mCtx.prog_sh_glob = outer;
   WordsUncommented = uncommented;
+  OperandBraces = braces;
   return rc;
 }
 
@@ -416,6 +419,7 @@ static ProgRef extract_body(const CompiledProgram& prog, s::size_t begin,
   auto body = s::make_shared<CompiledProgram>();
   body->sh_glob = prog.sh_glob;
   body->uncommented = prog.uncommented;
+  body->literal_braces = prog.literal_braces;
   for (s::size_t pc = begin; pc < end; ++pc) {
     WordCode w = prog.prog[pc];
     if (wc_code(w) == WC_STRING) {
@@ -472,7 +476,8 @@ static s::size_t written_comma(strv sub, s::size_t from) {
     if (escaped_bracket(sub, i)) {
       ++i;
     } else if (c == '(' or c == '['
-               or (c == '{' and (depth > 0 or (i > from and sub[i - 1] == '$')))) {
+               or (c == '{' and ((depth > 0 and OperandBraces == BraceText::TOKEN)
+                                or (i > from and sub[i - 1] == '$')))) {
       ++depth;
     } else if ((c == ')' or c == ']' or c == '}') and depth > 0) {
       --depth;
@@ -531,7 +536,8 @@ bool bad_subscript(strv name) {
         } else if (d == '"' or d == '`') {
           while (++i < raw.size() and raw[i] != d)
             if (raw[i] == '\\') ++i;
-        } else if (d == open) {
+        } else if (d == open and (d != '{' or OperandBraces == BraceText::TOKEN
+                                  or raw[i - 1] == '$')) {
           ++nest;
         } else if (d == close) {
           --nest;
@@ -590,6 +596,8 @@ static Result<void> expand_assignment(Expander& ex, Assignment& a, bool glob_ass
   if (typeset) return {};
   return expand_subscript(ex, a, true);
 }
+
+static bool EndsAsChild = false;   // the process leaves through exit_child
 
 static str errno_text(int err);
 static str trace_assign(const Assignment& a);
@@ -886,6 +894,7 @@ int Executor::exec_simple_command(vec<str>&         args,
         // -a takes the next word unless its value is in the same one.
         if (exec_option_takes_word(args[k])) ++k;
       }
+      if (mCtx.opts.get(OPT_POSIXBUILTINS)) break;   // (as parse_precommands)
     } else {
       break;
     }
@@ -2911,8 +2920,15 @@ int Executor::exec_cmd(ExecState& es, ExecFlags flags) {
     if (own) mThisNoErrexit = mCaller->failed = true;
     return 1;
   }
+  if (saved.permanent) saved.leave();
+  // An EXIT trap the last command of a subshell sets is run inside it, as in
+  // zsh's execlist.  (One set before it writes to where the subshell does, as
+  // in the shell itself: `trap 'cat log' EXIT; { …; exit 3 } >log`.)
+  const auto& traps = mCtx.signals.traps();
+  bool last = (flags & EF_EXITING) and EndsAsChild and not traps.trapped(SIGEXIT);
   int rc = exec_compound(es, flags, simple);
   s::fflush(nullptr);
+  if (last and traps.trapped(SIGEXIT)) saved.leave();
   return rc;
 }
 
@@ -4607,7 +4623,8 @@ int Executor::exec_always(ExecState& es, WordCode head, bool exiting) {
 // the shell never does, so it only counts them.
 static vec<Pid>  LateHelpers;
 static s::size_t LateCount   = 0;       // all put off so far
-static bool      EndsAsChild = false;   // leaves through exit_child
+// The redirections of the command a forked child is done with (SavedFds::leave).
+static SavedFds  ChildFds;
 
 static void put_off(Pid pid) {
   ++LateCount;
@@ -4656,6 +4673,18 @@ bool SavedFds::save(int dst) {
   note_shell_fd(backup);
   entries.push_back({dst, backup});
   return true;
+}
+
+void SavedFds::leave() noexcept {
+  if (ChildFds.tees.empty()) ChildFds.late_before = late_before;
+  // (Nothing more is put back then: the copies are closed too.)
+  for (const auto& e : entries) {
+    ChildFds.entries.push_back({e.dst, -1});
+    if (e.backup >= 0) ChildFds.entries.push_back({e.backup, -1});
+  }
+  ChildFds.tees.insert(ChildFds.tees.end(), tees.begin(), tees.end());
+  entries.clear();
+  tees.clear();
 }
 
 void SavedFds::commit() noexcept {
@@ -7838,6 +7867,7 @@ int Executor::call_function(const ProgRef& body,
   if (restore_sticky) {
     mCtx.sticky = body->sticky;
     mCtx.opts.apply_sticky(*body->sticky);
+    mCtx.pattern_disables = 0;
   }
   mCtx.opts.unset(OPT_PRINTEXITVALUE);
   // functions -t / -T (zsh's doshfunc): XTRACE on in a traced function;
@@ -8170,7 +8200,8 @@ static Result<str> search_path(strv name, const vec<str>& dirs, HashTable<str>* 
   for (const auto& dir : dirs) {
     str candidate = (dir.empty() or dir == ".") ? str(name) : dir + "/" + str(name);
     if (is_executable_file(candidate)) {
-      if (hash and dir[0] == '/') (*hash)[str(name)] = candidate;
+      // (What is hashed already stays, as `hash name=path`.)
+      if (hash and dir[0] == '/') hash->emplace(str(name), candidate);
       return candidate;
     }
     struct stat st{};
@@ -8942,9 +8973,8 @@ HashTable<str>& Executor::command_hash() {
   return mCmdHash;
 }
 
-void Executor::fill_command_hash(bool keep) {
+void Executor::fill_command_hash() {
   auto& hash = command_hash();
-  if (not keep) hash.clear();
   // The first directory in $PATH with a name wins, as for a search.
   for (const auto& dir : path_dirs(mCtx.params)) {
     if (dir.empty() or dir[0] != '/') continue;   // relative ones aren't hashed
@@ -8973,7 +9003,10 @@ void Executor::enter_child(ChildKind kind, bool again, bool fake) {
   if (mCtx.zle and mCtx.zle->tty_out >= 0 and ::fcntl(mCtx.zle->tty_out, F_GETFD) < 0)
     mCtx.zle->tty_out = -1;
   if (not again) ++mCtx.zsh_subshell;
-  if (not again and not fake) LateHelpers.clear();   // the parent's
+  if (not again and not fake) {   // the parent's
+    LateHelpers.clear();
+    ChildFds.commit();
+  }
   EndsAsChild = true;
   mCtx.fork_func_depth = mCtx.func_depth;
   // What `limit` set for the shell's commands (zsh's setlimits).
@@ -9106,6 +9139,8 @@ void Executor::exit_child(int rc) {
     rc = 0;
   }
   s::fflush(nullptr);
+  ChildFds.permanent = true;
+  ChildFds.restore();
   wait_helpers();
   _exit(rc);
 }

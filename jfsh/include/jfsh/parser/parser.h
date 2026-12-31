@@ -211,6 +211,9 @@ protected:
     mEndsCmdPos = cmdpos;
     while (cmdpos and expand_alias()) {}
   }
+  // The `{name}` of a `{name}>file` where it is a word, not a redirection's
+  // fd: the `>` is left to be read.
+  str take_fd_word();
   void apply_redir_moves();
   void emit_words(vec<str> words);
 
@@ -218,6 +221,14 @@ protected:
   // the alias's text and returns true.  (Those that apply anywhere the lexer
   // expands as it reads the token.)
   bool expand_alias() { return mLex.expand_alias(true); }
+
+  // Skips the separators where a command may start, expanding aliases there:
+  // an alias's text may begin with one (`alias S=';'; S print a`).
+  void skip_separators() {
+    do {
+      while (eat(TokType::TK_NEWLINE) or eat(TokType::TK_SEMI)) {}
+    } while (expand_alias());
+  }
 
   const LexToken& cur() { return mLex.peek(); }
   bool   eat(TokType t) {
@@ -310,7 +321,7 @@ private:
 // `)` that ends them, as the lexer found it (they are parsed: a case
 // pattern's `)` or a comment's doesn't end them); npos when they don't
 // parse.
-s::size_t cmdsubst_close(strv text, bool uncommented);
+s::size_t cmdsubst_close(strv text, bool uncommented, bool literal_braces);
 
 // A here-document's delimiter as the end line is matched: `raw` (the word
 // after `<<`) without its quotes; `quoted` says whether it had any, which

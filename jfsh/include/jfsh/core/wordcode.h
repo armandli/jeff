@@ -376,6 +376,9 @@ struct CompiledProgram {
   // write in a `${…}` is text, whatever the option is when they are
   // expanded (zsh's lexer makes no token of it).
   bool             sh_glob = false;
+  // IGNORE_BRACES was on then: a `{` out of quotes is text, and opens nothing
+  // in a `${…}`.
+  bool             literal_braces = false;
   // Its text was parsed where a `#` starts no comment (a prompt without
   // INTERACTIVE_COMMENTS): the `$(…)`s in its words are read again so.
   bool             uncommented = false;

@@ -118,6 +118,7 @@ struct WhenceOpts {
   Style style = Style::Plain;
   unsigned kinds = K_ALL;
   bool  all = false;          // -a
+  bool  informed = false;     // an earlier name was found
   bool  path_only = false;    // -p
   bool  func_body = false;    // -f, or -c/-v for functions in csh style
   bool  symlinks = false;     // -s / -S
@@ -125,7 +126,8 @@ struct WhenceOpts {
   str   indent = "\t";        // -x N: a function's indentation, N spaces
 };
 
-// Describes `name`; false when it is nothing at all.
+// Describes `name`; false when it is nothing at all.  (After one that was
+// found -a says nothing of it, as zsh's bin_whence.)
 bool whence_one(const str& name, const WhenceOpts& w, ExecContext& ctx) {
   bool found = false;
   // (`who`: the name -w gives, when not `name`.)
@@ -196,6 +198,20 @@ bool whence_one(const str& name, const WhenceOpts& w, ExecContext& ctx) {
     }
   }
   vec<str> paths;
+  if (w.kinds & K_COMMAND and not w.path_only) {
+    // `hash name=path`, the file there or not (zsh's HASHED): a path that
+    // no search of $path gives.
+    auto& hash = ctx.executor->command_hash();
+    if (auto h = hash.find(name); h != hash.end()) {
+      const str& path = h->second;
+      auto dirs = path_dirs(ctx.params);
+      if (s::none_of(dirs.begin(), dirs.end(),
+                     [&](const str& dir) { return path == dir + "/" + name; })) {
+        say(path, name + " is hashed to " + path, path, "hashed", name);
+        if (not w.all) return true;
+      }
+    }
+  }
   if (w.kinds & K_COMMAND) {
     if (w.all) paths = all_in_path(ctx, name);
     else if (auto p = ctx.executor->find_command(name); p and is_executable(*p))
@@ -206,6 +222,7 @@ bool whence_one(const str& name, const WhenceOpts& w, ExecContext& ctx) {
     if (w.symlinks) shown = p + link_suffix(p, w.link_steps);
     say(shown, name + " is " + shown, shown, "command", name);
   }
+  if (not found and w.all and w.informed and not name.starts_with('/')) return true;
   if (not found) {
     if (w.style == Style::Verbose or w.style == Style::Csh) s::printf("%s not found\n", name.c_str());
     else if (w.style == Style::Word) s::printf("%s: none\n", name.c_str());
@@ -240,7 +257,7 @@ int whence_common(vec<str>& args, ExecContext& ctx, WhenceOpts w, bool takes_x =
       // -m: patterns over each table in turn, as zsh's bin_whence:
       // aliases, reserved words, functions, builtins, then the commands.
       auto pat = CompiledPattern::compile(args[i]);
-      bad_match_pattern(args[0], pat, args[i]);
+      if (bad_match_pattern(args[0], pat, args[i])) rc = 1;
       bool any = false;
       auto scan = [&](unsigned kind, vec<str> names) {
         s::sort(names.begin(), names.end());
@@ -265,12 +282,16 @@ int whence_common(vec<str>& args, ExecContext& ctx, WhenceOpts w, bool takes_x =
       vec<str> names;
       for (const auto& [n, _] : ctx.executor->command_hash()) names.push_back(n);
       scan(K_COMMAND, s::move(names));
-      if (not any) rc = 1;
+      w.informed = w.informed or any;
       continue;
     }
-    if (not whence_one(args[i], w, ctx)) rc = 1;
+    bool found = whence_one(args[i], w, ctx);
+    // (-a without -v, -c or -w: 1 only when no name is found.)
+    if (not found and not (w.all and w.style == Style::Plain and not args[i].starts_with('/')))
+      rc = 1;
+    w.informed = w.informed or found;
   }
-  return rc;
+  return rc or not w.informed ? 1 : 0;
 }
 
 }  // namespace
@@ -514,6 +535,11 @@ int builtin_hash(vec<str>& args, ExecContext& ctx) {
         continue;
       }
       ctx.executor->command_hash()[a.substr(0, eq)] = a.substr(eq + 1);
+      continue;
+    }
+    // (A name in the table stays as it is, its file there or not.)
+    if (auto known = table.find(a); known != table.end()) {
+      if (o.has('v')) list([&](const str& n) { return n == a; });
       continue;
     }
     auto paths = all_in_path(ctx, a);

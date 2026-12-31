@@ -368,6 +368,7 @@ void install_zle_hooks(Executor& ex) {
     Expander expander{ex, ctx};
     bool sh_glob = s::exchange(ctx.prog_sh_glob, ctx.opts.get(OPT_SHGLOB));   // (lexed now)
     ValueText text;
+    OperandBraces = ctx.opts.get(OPT_IGNOREBRACES) ? BraceText::IN_PROGRAM : BraceText::TOKEN;
     auto r = expander.words(vec<str>{word});
     ctx.prog_sh_glob = sh_glob;
     ctx.opts.assign(OPT_NULLGLOB, nullglob);

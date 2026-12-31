@@ -67,8 +67,8 @@ bool is_name_char(char c) {
 
 // Where the `close` that ends what opened at `i` (just past the opening
 // `(`, `{` or backquote) is, quotes and nested pairs skipped; npos when it
-// isn't closed.
-s::size_t match_close(strv w, s::size_t i, char open, char close) {
+// isn't closed.  With `text` only a `${` opens another (IGNORE_BRACES).
+s::size_t match_close(strv w, s::size_t i, char open, char close, bool text = false) {
   int depth = 0;
   while (i < w.size()) {
     char c = w[i];
@@ -77,7 +77,7 @@ s::size_t match_close(strv w, s::size_t i, char open, char close) {
       continue;
     }
     if (c == close and depth == 0) return i;
-    if (open != close and c == open) {
+    if (open != close and c == open and (not text or w[i - 1] == '$')) {
       ++depth;
     } else if (open != close and c == close) {
       --depth;
@@ -261,7 +261,8 @@ void Scanner::inside(strv w, s::size_t at) {
       continue;
     }
     if (c == '$' and i + 1 < w.size() and (w[i + 1] == '{' or w[i + 1] == '[')) {
-      auto e = match_close(w, i + 2, w[i + 1], w[i + 1] == '{' ? '}' : ']');
+      auto e = match_close(w, i + 2, w[i + 1], w[i + 1] == '{' ? '}' : ']',
+                           w[i + 1] == '{' and option(OPT_IGNOREBRACES));
       if (e == strv::npos) return;
       i = e + 1;
       continue;
@@ -332,7 +333,8 @@ void Scanner::inside(strv w, s::size_t at) {
           continue;
         }
         if (d == '$' and j + 1 < w.size() and (w[j + 1] == '{' or w[j + 1] == '[')) {
-          auto e = match_close(w, j + 2, w[j + 1], w[j + 1] == '{' ? '}' : ']');
+          auto e = match_close(w, j + 2, w[j + 1], w[j + 1] == '{' ? '}' : ']',
+                               w[j + 1] == '{' and option(OPT_IGNOREBRACES));
           s::size_t end = e == strv::npos ? w.size() : e + 1;
           add(at + j, at + end, Syn::DollarDoubleQuotedArgument);
           j = end;
