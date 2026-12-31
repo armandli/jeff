@@ -250,11 +250,12 @@ struct ParamWord {
 
 // zsh's skipparens on `w` from `at`: -1 when w[at] isn't `open`, else the
 // depth left at the end (0: closed, `at` just after the close).
-int skip_parens(strv w, char open, char close, s::size_t& at) {
+// With `text` an `open` counts only after a `$` (a `{` under IGNORE_BRACES).
+int skip_parens(strv w, char open, char close, s::size_t& at, bool text = false) {
   if (at >= w.size() or w[at] != open) return -1;
   int level = 1;
   for (++at; at < w.size() and level; ++at) {
-    if (w[at] == open) ++level;
+    if (w[at] == open and (not text or w[at - 1] == '$')) ++level;
     else if (w[at] == close) --level;
   }
   return level;
@@ -3225,7 +3226,8 @@ bool Editor::try_expand(const str& fn, ExpandKind kind) {
         ++at;
         if (at < w.size() and w[at] == '{') {
           s::size_t t = at;
-          if (skip_parens(w, '{', '}', t) == 0 and t == offs) lst = Lst::Expand;
+          if (skip_parens(w, '{', '}', t, mOpts.get(OPT_IGNOREBRACES)) == 0 and t == offs)
+            lst = Lst::Expand;
           at = t;
         } else {
           while (at < w.size() and (w[at] == '^' or w[at] == '=' or w[at] == '~')) ++at;
@@ -3271,7 +3273,7 @@ bool Editor::try_expand(const str& fn, ExpandKind kind) {
         ++i;
         if (i < w.size() and w[i] == '{') {
           s::size_t t = i;
-          skip_parens(w, '{', '}', t);
+          skip_parens(w, '{', '}', t, mOpts.get(OPT_IGNOREBRACES));
           i = t;
         } else if (i < w.size() and (tok[i] == '$' or tok[i] == 'Q')) {
           ++i;

@@ -282,6 +282,15 @@ vec<strv> option_alias_names() {
   return out;
 }
 
+const OptionState& braces_ignored() noexcept {
+  static const OptionState options = [] {
+    OptionState o;
+    o.set(OPT_IGNOREBRACES);
+    return o;
+  }();
+  return options;
+}
+
 optref<const OptionInfo> OptionState::find(strv name, bool* negated) noexcept {
   // An option or an alias by its normalized name; `neg` when it means the
   // option off.

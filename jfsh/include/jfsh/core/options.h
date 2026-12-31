@@ -293,6 +293,10 @@ private:
   Emulation                 mEmulation = Emulation::ZSH;
 };
 
+// The options a shell starts with, and IGNORE_BRACES: what a lexer
+// needs that reads again words read under it.
+const OptionState& braces_ignored() noexcept;
+
 extern const OptionInfo OPTION_INFO[OPT_COUNT];
 
 // zsh's Emulation_options: what an `emulate MODE [options] -c cmd` runs

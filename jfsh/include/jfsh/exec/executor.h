@@ -649,7 +649,10 @@ struct SavedFds {
   SavedFds() = default;
   SavedFds(const SavedFds&)            = delete;
   SavedFds& operator=(const SavedFds&) = delete;
-  ~SavedFds() { restore(); }
+  ~SavedFds() {
+    if (permanent) leave();
+    else           restore();
+  }
 
   // Duplicate `dst` into a new high fd (CLOEXEC) if not already saved, so
   // the destructor can restore it with dup2.  If `dst` was closed, records
@@ -671,6 +674,9 @@ struct SavedFds {
   // the shell itself still has (`{ exec 5>&1; … } >a >b`), which would wait
   // for ever: a forked child does that as it ends (wait_helpers).
   void restore() noexcept;
+  // `permanent`: leaves that to the end of the forked child, whose EXIT trap and
+  // zshexit write to the redirections still (exit_child).
+  void leave() noexcept;
   // Keeps the redirections: forgets the saved fds instead of restoring them
   // (`exec >file`); the tees go on running.
   void commit() noexcept;
@@ -837,14 +843,14 @@ struct Executor {
   }
   // The command hash table (`hash`, `rehash`), checked against $PATH.
   HashTable<str>& command_hash();
-  // Fills the command hash with every executable in $PATH (`hash -r` is
-  // clear, `rehash` refills); with `keep`, what is hashed already stays.
-  void fill_command_hash(bool keep = false);
+  // Fills the command hash with every executable in $PATH; what is hashed
+  // already stays.
+  void fill_command_hash();
   // The command hash with every command in $PATH, filled when it isn't
   // already ($commands, as zsh's HASH_LIST_ALL).
   HashTable<str>& full_command_hash() {
     auto& hash = command_hash();
-    if (not mHashFull or hash.empty()) fill_command_hash(true);
+    if (not mHashFull or hash.empty()) fill_command_hash();
     return mCmdHash;
   }
   // `typeset_args` are the `name=value` arguments of typeset and its

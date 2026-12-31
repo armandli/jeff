@@ -14538,7 +14538,70 @@ jfsh's, in a test of its own.
   60,000 commands with two redirections 2.3 to 3.6%.  A command with MULTIOS or a
   `>(…)` costs 2 to 3.3% more, the look at the open fds.
 
-**Left after 20oo**
+**Phase 20pp — done** (branch `jfsh-m20pp-sh-scripts`): what sh scripts meet,
+`{` inside `${…}` and EXIT traps of redirected groups, then aliases that begin with a
+separator and small ones.  `make test-jfsh` runs 2,803 tests, 9 of them these
+(`ShScriptsM20pp.*` in `tests/sh_scripts_m20pp_test.cpp`, each script as a file, a -c
+string and standard input, expected values from zsh).  One fails, as on main:
+Modules.StrftimeTextMustFitZshsBuffer.
+- Under IGNORE_BRACES (so in sh, not ksh) an unquoted `{` in a `${…}` is text, as in
+  zsh's gettokstr: `${1#{}`, `${x%{*}`, and `${x:-{}}` is `{` and a `}`.
+  IGNORE_CLOSE_BRACES changes nothing there; in double quotes a `{` never pairs.
+  - The option counts as the text is read.  A program remembers it
+    (CompiledProgram::literal_braces, a flag of its own in a `.zwc`), and the expansion
+    goes by that (OperandBraces); a parameter's value (`(e)`, prompts) and an editor's
+    word go by their own rules.  Everything that looks for the end of a `${…}` in a
+    program takes the flag: lexer, `$(…)`, array and `case` words, subscripts.
+  - One change without the option: in the text of `${(e)v}` an unquoted `{` in a `${…}`
+    is text too, as in zsh (`y='a{b'; x='${y%{*}'; print ${(e)x}` was a bad
+    substitution), but not in its `$(…)`, which is a command's: a `${` left open there
+    gives nothing and the script goes on, as before.
+- The EXIT trap, TRAPEXIT or zshexit of a group, function or other compound command
+  that is a pipeline's stage or a job runs inside its redirections: `{ trap 'print x'
+  EXIT; print a } >o2 | cat` lost the x.  The forked child puts nothing back;
+  exit_child closes the redirections and waits for their tees after the trap
+  (SavedFds::leave).  So does the last command of a `( … )` or `$(…)` that sets the trap
+  itself.  `{ trap 'cat log' EXIT; print a } >log &` therefore reads what it writes for
+  ever, as in zsh, and as `( … ) >log &` did already; so does `( { trap 'cat log' EXIT;
+  print a } >log )`, which ended on main.  20nn's rule, that an `exit` in a redirected
+  group runs the trap outside it, stays for the shell itself, whose trap may well have
+  been set outside; these traps are the child's own, set inside the redirection.
+- An alias may begin with a separator wherever a command may start: `alias S=';'; print
+  a; S print b`, before `fi`, `done` and `}`, after `&&`, `|`, `!` and `time`
+  (Parser::skip_separators).  Errors name `&!` as `&|`.
+- `whence -a x nosuch` has status 0 once a name was found, and says nothing of nosuch.
+  `hash name=path` counts without such a file for `whence`, `which`, `type` and `command
+  -v`, and no search, `hash -f` or `hash name` takes its place.  Under POSIX_BUILTINS `exec
+  noglob cmd` looks for a program `noglob`.  `emulate` turns the pattern characters
+  `disable -p` turned off on again, with -L or -c for as long as that lasts, and so does
+  a function's sticky emulation.  The count of `repeat` may be `{name}` before a
+  redirection.
+- Parsing since 20oo: 1 to 2.4% more instructions than before it, about 300 a line
+  whatever the line has, in no single place; not taken back.
+- Compared with zsh; "worse" is what main matches and this doesn't, main's matches in
+  brackets.
+  - the phase's probes (123 runs): 112 (62); 47 ordinary scripts (141): 136 (136); 156
+    more in the idioms of configure, rc and install scripts, under `emulate sh` and `ksh`
+    and as `sh` and `ksh` (936): 928 (928), 6 of the others printing their pid.  Probes
+    of each item (951): 769 (389), 45 of the others for `[ a \< b ]`.  None worse.
+    (The random ones below ran before that was put back; none of them has it.  After the
+    review's last changes, one new seed of each: 2,326 (1,779) of 2,550, and 2,380
+    (2,367) of 2,400 of 20oo's, none worse; 720 runs under ASan, no report.)
+  - random `${…}` with braces and quotes in every context, options on and off (3,000):
+    2,908 (2,323), none worse; groups with redirections, traps and exits (2,100): 1,764
+    (1,463), 4 worse: one a race of SIGPIPE as often on main, three one script whose
+    trap main loses where zsh doesn't run it; aliases of separators (3,000): 2,898
+    (2,188), 1 worse by `time`'s figures.
+  - 20oo's generators (4,800): 4,762 (4,725), none; commands with several `>(…)` (400):
+    394 (394), none.  98 sessions at a prompt: 80 (80), none; 26 new ones: 26 (10).
+    `-n` of 1,589 system scripts as sh, ksh, zsh and under IGNORE_BRACES (6,356): 6,295,
+    the same as main's in all.
+  - An ASan and UBSan build made 2,086 runs: 1 report, a function calling itself up to
+    FUNCNEST, too deep for ASan's stack.  No fd left open, no zombie.
+- Time against main (CPU, minimum of 25): startup within 0.4%, parsing -0.9 to 1.3%, and
+  3.8% for 40,000 functions of one line, which take 0.6% more instructions.
+
+**Left after 20pp**
 - The skip list has no `M20:` entry left.  V01zmodload (`harness:`), the
   platform and self-skipping entries stay, and D03's `zsh-fails:` one.
 - 20m's Left list, above, but for the error line of a short `name()` body
@@ -15034,33 +15097,50 @@ jfsh's, in a test of its own.
   - `"${(~j:?:)a}"` and `"${(~l:4::?:)x}"` glob in zsh, though in double quotes.
     Kept: a file's name never comes out of a quoted word here.
   - ``typeset r=(`echo }`)`` in a -c string ends it with 0, in zsh with 1.
-- Found in 20oo, as on main but where said:
+- Found in 20pp, as on main but where said:
+  - `{ false } >o2 | cat` has status 1 in $pipestatus, and `f >o2 >o3 & wait $!` f's;
+    both 0 in zsh, though `{ exit 3 } >o2 | cat` has 3.  Kept: zsh's hides a failure.
+  - `[ a \< b ]` compares, in every emulation; in zsh always an error.  Kept (see M14).
+  - `while`, `until`, `repeat`, `for ((…))` and `select` as a stage or a job: zsh doesn't
+    run the EXIT trap set in them, nor any after a DEBUG trap; here it runs.  Kept, as no
+    cleanup is lost.
+  - A trap set before the redirected command of a `( … )`, or a new one in place of an
+    older (`( trap 'print x' EXIT; { exit 3 } >o2 )`, `{ trap …; { trap … } >o4 } >o2 |
+    cat`), writes to the subshell's output, in zsh to o2 or o4.  Left, as the `exit`
+    with redirections in Found in 20nn.  So does one of `( print a | { trap …; cat }
+    >o2 )`.
+  - In the shell itself, through `eval`, `exec eval` and a sourced file too, the trap
+    doesn't write to the group's redirections (`exec eval '{ trap "print x" EXIT; print
+    a; exit 2 } >o2 >o3'`), nor in a subshell where the group isn't the last command
+    (`( for i in 1 2; do { trap … } >o$i; done )`, `( { trap …; exit 1 } >o2 || : )`).
+  - `${(e)x}` of a value whose `$(…)` leaves a `${` open (`x='$(print ${y:-{a})'`) says
+    nothing, in zsh `closing brace expected`; in an operand there (`x='${y:-$(print
+    ${z:-{a})}'`) it ends the script, zsh goes on.
+  - `exec 6>&1 <<<h | cat` and `print q | exec 6>&1 | cat` print h and q in zsh, whose
+    stage of `exec` and redirections alone runs $NULLCMD.  Left: `exec 3>&1 | cat` would
+    read the terminal.
+  - A nested `${u:s/{/L/}` or `${…/…}` in a pattern operand is cut at its `/`: `closing
+    brace expected` in zsh, `bad substitution` here; `${${z%%x}'}'}` is k in zsh for z=k,
+    a bad substitution here; so are `${y/"${u/a/{a}x"/}` and `"${u//$(…)"${u//b/}"/…}"`.
+    An unclosed `x=${1#{} …` names the whole word, zsh `x`.  The text of `${(e)…}` of
+    `${y+k\{}` keeps the backslash in zsh, and a blank at the end of `${(e)=x}` a word.
+  - An alias whose text has a newline at a script's top ends the line there, so what
+    comes before it runs though the rest doesn't parse; zsh reads on.
+  - A parse error after an alias of several lines names a line more or less; `eval` in
+    an EXIT trap names `(eval)` in zsh; `f( { echo; }` under ksh names `(`, here `}`.
+- Found in 20oo, as on main but where said (`{` in a `${…}` under IGNORE_BRACES, the EXIT
+  trap of a redirected stage, aliases that begin with `;`, `whence -a`, `hash foo=/bar`,
+  `exec noglob`, `repeat {fd}>x`, and `emulate` with `disable -p`: done in 20pp;
+  `{ false } >o2 | cat` and `exec 6>&1 <<<h | cat`: see there):
   - Where zsh waits for ever for a tee whose pipe the shell itself keeps, jfsh goes on
     (above).  Kept.
-  - Under IGNORE_BRACES (so in sh) an unquoted `{` in the word of a `${…}` counts as an
-    opening one: `f() { x=${1#{}; echo $x; }; f '{q'` (zsh q) and `x=a{b}; echo ${x%{*}`
-    (a) are parse errors, and `setopt ignorebraces; x=1; echo ${x:-{}}` is 1 (`1}`).
-  - `{ trap 'print x' EXIT; print a } >o2 | cat`: the trap runs after the redirections
-    are gone (`write error: bad file descriptor`), in zsh before.
-  - `{ false } >o2 | cat` has status 1 in $pipestatus, and `f >o2 >o3 & wait $!` f's;
-    both 0 in zsh, though `{ exit 3 } >o2 | cat` has 3.
-  - An alias whose text begins with `;` where a command may start (`alias S=';'; print a;
-    S print b`) is a parse error, not in zsh.  After a `}` main has another error.
   - `aliases+=(a 4)`, and `galiases`, `saliases` and the `dis_` ones: zsh drops all
     aliases and adds none; here a is added.  Kept.
-  - `whence -a x nosuch` has status 1, in zsh 0 once anything was found.
-  - `command -pv foo` after `hash foo=/bar`: `command -v foo` finds nothing if /bar
-    isn't there.  `exec noglob cmd` under POSIX_BUILTINS runs cmd, zsh looks for a
-    program `noglob`.
-  - `repeat {fd}>x; do`: the error names `>`, in zsh `do`; an error at `((` after an
-    alias names it, in zsh the expression.
+  - An error at `((` after an alias names it, in zsh the expression.
   - `print q | exec 6>&1` in a script on standard input: zsh, whose shell runs a last
     stage that is `exec` alone, then reads commands from the pipe; here it doesn't.
-    `exec 6>&1 <<<h | cat` prints h in zsh.
   - `zsh -c` of `tee >(cat >o1) {fd}< <(sleep 60) | cat` ends; there, and as a file in
     zsh too, the `>(…)` waits for the sleep, which holds its pipe.
-  - `emulate` doesn't turn on again the pattern characters `disable -p` turned off, as
-    zsh's does (in the function only, with -L).
   - HIST_REDUCE_BLANKS leaves the lines of an interrupted command as they are.  A lone
     `\` and an empty line go into the history, not in zsh; HIST_VERIFY shows a line with
     `!` that isn't finished only once it is.

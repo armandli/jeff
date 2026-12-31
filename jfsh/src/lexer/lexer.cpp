@@ -311,11 +311,13 @@ static vec<str>& value_cmdsubsts() {
 }
 
 ValueText::ValueText() noexcept
-  : mNoted{value_cmdsubsts().size()}, mUncommented{s::exchange(WordsUncommented, false)} {}
+  : mNoted{value_cmdsubsts().size()}, mUncommented{s::exchange(WordsUncommented, false)},
+    mBraces{s::exchange(OperandBraces, s::max(OperandBraces, BraceText::IN_VALUE))} {}
 
 ValueText::~ValueText() {
   value_cmdsubsts().resize(mNoted);
   WordsUncommented = mUncommented;
+  OperandBraces = mBraces;
 }
 
 static s::size_t close_in(const vec<str>& texts, strv text) noexcept {
@@ -845,6 +847,9 @@ static bool slurp_nested_at(LexInput& src, str& text, char open,
                             char close, bool comments, bool dq, bool rc, int depth,
                             bool array) {
   ReadCmd braces;   // a `{` in `${…}` (zsh's CS_BRACE)
+  // (Under IGNORE_BRACES it is text out of quotes too.)
+  const bool pairs = open != '{'
+                  or not (dq or (CurrentLexer and CurrentLexer->option(OPT_IGNOREBRACES)));
   // Read line by line, an array goes no further than the line with an error:
   // it is looked for at a newline, and before a quote or substitution that
   // may go on over lines.  (Up to `checked`, where a word starts, there is
@@ -954,7 +959,7 @@ static bool slurp_nested_at(LexInput& src, str& text, char open,
       } else {
         src.unget(n);
       }
-    } else if (c == open and not (dq and open == '{')) {
+    } else if (c == open and pairs) {
       ++depth;
       if (open == '{') braces.push(CS_BRACE);
     } else if (c == close) {

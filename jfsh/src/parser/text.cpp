@@ -288,7 +288,7 @@ struct Reader {
     str      name  = next_str();
     str      value = next_str();
     str      op    = (f & WC_ASSIGN_APPEND) ? "+=" : "=";
-    if (f & WC_ASSIGN_ARRAY) return name + op + "(" + array_words(value, p.uncommented) + ")";
+    if (f & WC_ASSIGN_ARRAY) return name + op + "(" + array_words(value, p) + ")";
     return name + op + value;
   }
 
@@ -296,7 +296,7 @@ struct Reader {
   // none inside the parentheses (`x=( a  b )` is `x=(a b)`).  Quotes,
   // backquotes, `$( … )`, `${ … }`, `$[ … ]`, `<( … )`, `>( … )` and
   // `=( … )` are kept as they are.
-  static str array_words(strv raw, bool uncommented) {
+  static str array_words(strv raw, const CompiledProgram& prog) {
     str  out;
     char quote = 0;
     int  depth = 0;
@@ -317,8 +317,9 @@ struct Reader {
       else if (c == '\'' or c == '"' or c == '`') quote = c;
       // (A `)` in a `$(…)` may not be its end: a case pattern's.)
       else if (c == '(' and depth == 0 and i > 0 and s::strchr("$<>=", raw[i - 1])
-               and raw.substr(i + 1, 1) != "(" and commands(raw, i, out, uncommented)) continue;
-      else if ((c == '(' or c == '{' or c == '[')
+               and raw.substr(i + 1, 1) != "(" and commands(raw, i, out, prog)) continue;
+      else if ((c == '(' or c == '['
+                or (c == '{' and (not prog.literal_braces or (i > 0 and raw[i - 1] == '$'))))
                and (depth > 0 or (i > 0 and s::strchr(c == '[' ? "$" : "$<>=", raw[i - 1]))))
         ++depth;
       else if (depth > 0 and (c == ')' or c == '}' or c == ']')) --depth;
@@ -328,8 +329,8 @@ struct Reader {
 
   // The commands of a `$(…)` and its `)`, from the `(` at raw[i], added to
   // `out`, `i` on the `)`; false for ones that don't parse.
-  static bool commands(strv raw, s::size_t& i, str& out, bool uncommented) {
-    s::size_t close = cmdsubst_close(raw.substr(i + 1), uncommented);
+  static bool commands(strv raw, s::size_t& i, str& out, const CompiledProgram& prog) {
+    s::size_t close = cmdsubst_close(raw.substr(i + 1), prog.uncommented, prog.literal_braces);
     if (close == strv::npos) return false;
     out += raw.substr(i + 1, close + 1);
     i += 1 + close;

@@ -72,6 +72,11 @@ s::size_t aliased_close(strv text) noexcept;
 // The words being expanded were read where a `#` starts no comment, in their
 // `$(…)`s neither: the running program's CompiledProgram::uncommented.
 inline bool WordsUncommented = false;
+// What an unquoted `{` in a `${…}` of theirs is: a token, which takes a `}`, or
+// text, where the program was read under IGNORE_BRACES
+// (CompiledProgram::literal_braces) or in a value, whose `$(…)`s have braces.
+enum class BraceText : s::uint8_t { TOKEN, IN_VALUE, IN_PROGRAM };
+inline BraceText OperandBraces = BraceText::TOKEN;
 // While it lasts, what is expanded is a value's text (`${(e)v}`, a prompt's, a
 // here-document's), read with comments; what Lexer::note_value adds for
 // aliased_close goes with it.
@@ -84,6 +89,7 @@ struct ValueText {
 private:
   s::size_t mNoted;
   bool      mUncommented;
+  BraceText mBraces;
 };
 // Counts the aliases the parser expands.
 inline s::uint64_t AliasesExpanded = 0;

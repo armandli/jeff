@@ -79,6 +79,7 @@ add_executable(jfsh_tests
   prompt_errors_m20mm_test.cpp
   global_aliases_m20nn_test.cpp
   redirections_aliases_m20oo_test.cpp
+  sh_scripts_m20pp_test.cpp
   exit_paths_m20z_test.cpp
   signals_test.cpp
   startup_test.cpp
