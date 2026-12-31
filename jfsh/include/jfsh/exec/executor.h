@@ -8,6 +8,7 @@
 
 #include <cstdint>
 #include <ctime>
+#include <sys/types.h>
 #include <unistd.h>
 
 #include <array>
@@ -666,7 +667,9 @@ struct SavedFds {
   }
   // Puts the fds back (closes them, `permanent`), then waits for the
   // MULTIOS tees and process substitutions, which see the end of their
-  // input once the fds writing to them are closed.
+  // input once the fds writing to them are closed.  Not for one whose pipe
+  // the shell itself still has (`{ exec 5>&1; … } >a >b`), which would wait
+  // for ever: a forked child does that as it ends (wait_helpers).
   void restore() noexcept;
   // Keeps the redirections: forgets the saved fds instead of restoring them
   // (`exec >file`); the tees go on running.
@@ -675,8 +678,11 @@ struct SavedFds {
   struct Entry { int dst; int backup; };
   vec<Entry> entries;
   // MULTIOS helpers and `>(…)`/`<(…)` processes forked for these
-  // redirections.
-  vec<Pid>   tees;
+  // redirections, each with the pipe the command has of it (fstat's).
+  struct Helper { ino_t ino; dev_t dev; Pid pid; };
+  void add_helper(Pid pid, int pipe);
+  vec<Helper> tees;
+  s::size_t late_before = 0;   // how many were put off before these started
   bool permanent = false;
 };
 
@@ -862,6 +868,8 @@ struct Executor {
   // otherwise a $PATH search (cached while HASH_CMDS is set).  Fails with
   // FileNotFound (exit 127) or PermissionDenied (exit 126).
   Result<str> find_command(strv name);
+  // The same in the system's default path, `command -p`'s.
+  static Result<str> find_default_command(const str& name);
 
   // $TMOUT in seconds, 0 when unset or not positive.
   long tmout_seconds() const;
@@ -1230,8 +1238,12 @@ protected:
   // Process-substitution helpers.  <(cmd) → read-end fd; >(cmd) → write-end fd.
   // =(cmd) → path to a tmp file.  All fork a subshell internally to run
   // `prog`, the command parsed (parse_procsubst).
-  int procsubst_in (const CompiledProgram& prog, Pid* child = nullptr);
-  int procsubst_out(const CompiledProgram& prog, Pid* child = nullptr);
+  // (`others` are the pipes of the command's redirections started before it,
+  // which its child closes: held there, their processes wouldn't see the end.)
+  int procsubst_in (const CompiledProgram& prog, Pid* child = nullptr,
+                    const vec<int>& others = {});
+  int procsubst_out(const CompiledProgram& prog, Pid* child = nullptr,
+                    const vec<int>& others = {});
   str procsubst_eq (const CompiledProgram& prog);
   // What the process substitutions among a command's words left behind:
   // the fds behind their /dev/fd/N paths, kept open while the command
@@ -1409,10 +1421,11 @@ public:
 protected:
   // `exec cmd`: replaces the shell with `args`.  Returns only on failure,
   // with the status the shell then exits with.
-  // `traced` is as for run_external, printed to `trace_to`.
+  // `traced` is as for run_external, printed to `trace_to`; `missing`, when
+  // given, is why there is no such command.
   int  exec_replace(const vec<str>& args, vec<Assignment> assigns,
                     const ProgramName& name, bool clear_env, const str* traced,
-                    int trace_to);
+                    int trace_to, const ShellError* missing = nullptr);
   // What exec_string does once the code has run: a top-level `return` and
   // an aborted line end the string.
   int end_string(int rc);

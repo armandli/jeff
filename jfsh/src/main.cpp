@@ -721,6 +721,7 @@ int main(int argc, char* argv[]) {
       // inside (zsh's cmdstack), until there are no more.
       jfsh::StringInputSource input{line + '\n', first_line};
       str reading;
+      str dropped;   // the lines read before the interrupt key at PS2
       input.on_more([&](str& text) {
         jfsh::LexSuspend suspended;
         if (editor.prebuffer().empty()) editor.add_prebuffer(line);
@@ -735,7 +736,7 @@ int main(int argc, char* argv[]) {
         }
         if (editor.interrupted()) {
           interrupted();
-          line.clear();
+          dropped = s::exchange(line, {});
           return false;
         }
         echo(*more);
@@ -757,6 +758,15 @@ int main(int argc, char* argv[]) {
       }
       if (ctx.exiting and line.empty()) break;
       if (hist_failed) continue;
+      // What was read goes into the history, unless not even a word was
+      // whole (zsh's hend, where loop() comes to after the error).
+      if (not dropped.empty()) {
+        int hook = jfsh::add_history_hook(executor, dropped + "\n");
+        if (hook_dropped()) continue;
+        bool any_word = dropped.find_first_not_of(" \t\n\\") != str::npos;
+        if (any_word and not first_bad) history.add(history_text(dropped), 0, hook);
+        end_hist_hook();
+      }
       if (line.empty()) continue;
 
       // An expanded line is shown before it runs; with HIST_VERIFY it

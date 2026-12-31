@@ -42,9 +42,7 @@
 // Each parameter is a special whose value is made when it is read, from the
 // shell's own tables, so it is always the tables' state.  Those zsh lets
 // you assign ($functions, $aliases, $commands, $options, $dirstack …) change
-// the tables.  jfsh has no disabled aliases, reserved words or pattern
-// characters: $dis_aliases, $dis_galiases, $dis_saliases, $dis_reswords
-// and $dis_patchars are empty.
+// the tables.
 
 namespace jfsh {
 
@@ -93,8 +91,8 @@ unsigned zsh_hash(strv s) {
 }
 
 // zsh's reswds, in the order of its reserved word table (23 buckets, each
-// newest first).
-vec<str> reswords() {
+// newest first): the disabled ones, or the others.
+vec<str> reswords(bool disabled) {
   static const vec<str> words = [] {
     constexpr const char* RESWDS[] = {
       "!", "[[", "{", "}", "case", "coproc", "declare", "do", "done", "elif", "else", "end",
@@ -110,7 +108,19 @@ vec<str> reswords() {
     for (auto& b : buckets) out.insert(out.end(), b.begin(), b.end());
     return out;
   }();
-  return words;
+  vec<str> out;
+  for (const auto& w : words)
+    if (Lexer::reserved_word_disabled(w) == disabled) out.push_back(w);
+  return out;
+}
+
+// The pattern characters `disable -p` turned off, or the others.
+vec<str> patchars(const ExecContext& ctx, bool disabled) {
+  vec<str> out;
+  for (s::size_t k = 0; k < s::size(PATTERN_DISABLE_NAMES); ++k)
+    if (not PATTERN_DISABLE_NAMES[k].empty() and ((ctx.pattern_disables >> k) & 1u) == disabled)
+      out.emplace_back(PATTERN_DISABLE_NAMES[k]);
+  return out;
 }
 
 // A function's text as $functions gives it (zsh's getpermtext of the body
@@ -272,40 +282,64 @@ opt<str> option_value(const ExecContext& ctx, const str& name) {
   return ctx.opts.get(info->get().index) != negated ? "on" : "off";
 }
 
-// Aliases of one kind ($aliases, $galiases): name → text.
-Hash aliases_of(const ExecContext& ctx, bool global) {
-  Hash h;
-  for (const auto& [name, def] : ctx.aliases.regular)
-    if (def.global == global) h[name] = def.text;
-  return h;
-}
-
-HashHandlers alias_handlers(ExecContext& c, bool global) {
+// Aliases of one kind ($aliases, $galiases, $dis_aliases, $dis_galiases):
+// name → text.
+HashHandlers alias_handlers(ExecContext& c, bool global, bool disabled) {
   ExecContext* ctx = &c;
+  auto table = [ctx, disabled]() -> const HashTable<AliasDef>& {
+    return disabled ? ctx->aliases.off : ctx->aliases.regular;
+  };
   return {
-    [ctx, global] { return aliases_of(*ctx, global); },
-    [ctx, global](const str& k) -> opt<str> {
-      auto it = ctx->aliases.regular.find(k);
-      if (it == ctx->aliases.regular.end() or it->second.global != global) return s::nullopt;
+    [table, global] {
+      Hash h;
+      for (const auto& [name, def] : table())
+        if (def.global == global) h[name] = def.text;
+      return h;
+    },
+    [table, global](const str& k) -> opt<str> {
+      auto it = table().find(k);
+      if (it == table().end() or it->second.global != global) return s::nullopt;
       return it->second.text;
     },
-    [ctx, global](const str& k, str v) { ctx->aliases.set(k, AliasDef{s::move(v), global}); },
-    [ctx](const str& k) { ctx->aliases.erase(k); },
+    [ctx, global, disabled](const str& k, str v) {
+      ctx->aliases.set(k, AliasDef{s::move(v), global}, disabled);
+    },
+    // (Only what this parameter shows.)
+    [ctx, table, global](const str& k) {
+      if (auto it = table().find(k); it != table().end() and it->second.global == global)
+        ctx->aliases.erase(k);
+    },
     // zsh's setaliases: the aliases of this kind go first, unless nothing
     // is assigned (`aliases=()` changes nothing).
-    [ctx, global](Hash h) {
+    [ctx, global, disabled](Hash h) {
       if (h.empty()) return;
-      ctx->aliases.erase_if([global](const auto& e) { return e.second.global == global; });
-      for (auto& [k, v] : h) ctx->aliases.set(k, AliasDef{s::move(v), global});
+      ctx->aliases.erase_kind(global, disabled);
+      for (auto& [k, v] : h) ctx->aliases.set(k, AliasDef{s::move(v), global}, disabled);
     },
   };
 }
 
-// A table jfsh doesn't have ($dis_aliases): always empty, and what is
-// assigned goes nowhere.
-HashHandlers empty_handlers() {
-  return {[] { return Hash{}; }, [](const str&) -> opt<str> { return s::nullopt; },
-          [](const str&, str) {}, [](const str&) {}, [](Hash) {}};
+// $saliases and $dis_saliases, as alias_handlers.
+HashHandlers suffix_alias_handlers(ExecContext& c, bool disabled) {
+  ExecContext* ctx = &c;
+  auto table = [ctx, disabled]() -> HashTable<str>& {
+    return disabled ? ctx->aliases.suffix_off : ctx->aliases.suffix;
+  };
+  return {
+    [table] { return Hash(table().begin(), table().end()); },
+    [table](const str& k) -> opt<str> {
+      auto it = table().find(k);
+      if (it == table().end()) return s::nullopt;
+      return it->second;
+    },
+    [ctx, disabled](const str& k, str v) { ctx->aliases.set_suffix(k, s::move(v), disabled); },
+    [table](const str& k) { table().erase(k); },
+    [ctx, table, disabled](Hash h) {
+      if (h.empty()) return;
+      table().clear();
+      for (auto& [k, v] : h) ctx->aliases.set_suffix(k, s::move(v), disabled);
+    },
+  };
 }
 
 // $builtins and $dis_builtins: "defined", or "undefined" for a builtin of
@@ -394,7 +428,7 @@ void register_parameter_module(ModuleManager& mm) {
   mm.register_builtin_module("zsh/parameter", [](ModuleFeatures& out, ExecContext& ctx) {
     ExecContext* c = &ctx;
 
-    hash_special(ctx, out, "aliases", 0, alias_handlers(ctx, false));
+    hash_special(ctx, out, "aliases", 0, alias_handlers(ctx, false, false));
     hash_special(ctx, out, "builtins", READONLY, builtin_handlers(ctx, false));
 
     // $commands: the command hash, every command in $PATH in it (zsh's
@@ -419,14 +453,14 @@ void register_parameter_module(ModuleManager& mm) {
 
     array_special(ctx, out, "dirstack", 0, [c] { return c->dirstack; },
                   [c](vec<str> v) { c->dirstack = s::move(v); });
-    hash_special(ctx, out, "dis_aliases", 0, empty_handlers());
+    hash_special(ctx, out, "dis_aliases", 0, alias_handlers(ctx, false, true));
     hash_special(ctx, out, "dis_builtins", READONLY, builtin_handlers(ctx, true));
     hash_special(ctx, out, "dis_functions", 0, function_handlers(ctx, true));
     hash_special(ctx, out, "dis_functions_source", READONLY, function_source_handlers(ctx, true));
-    hash_special(ctx, out, "dis_galiases", 0, empty_handlers());
-    array_special(ctx, out, "dis_patchars", READONLY, [] { return vec<str>{}; });
-    array_special(ctx, out, "dis_reswords", READONLY, [] { return vec<str>{}; });
-    hash_special(ctx, out, "dis_saliases", 0, empty_handlers());
+    hash_special(ctx, out, "dis_galiases", 0, alias_handlers(ctx, true, true));
+    array_special(ctx, out, "dis_patchars", READONLY, [c] { return patchars(*c, true); });
+    array_special(ctx, out, "dis_reswords", READONLY, [] { return reswords(true); });
+    hash_special(ctx, out, "dis_saliases", 0, suffix_alias_handlers(ctx, true));
 
     // The function stack, innermost first.
     auto frames = [c](func<str(s::size_t)> each) {
@@ -456,7 +490,7 @@ void register_parameter_module(ModuleManager& mm) {
     array_special(ctx, out, "functrace", READONLY, [c, frames] {
       return frames([c](s::size_t i) { return c->funcstack[i].caller; });
     });
-    hash_special(ctx, out, "galiases", 0, alias_handlers(ctx, true));
+    hash_special(ctx, out, "galiases", 0, alias_handlers(ctx, true, false));
 
     // $history: event number → line; $historywords: the words, newest
     // first.
@@ -585,26 +619,9 @@ void register_parameter_module(ModuleManager& mm) {
       },
       {}, {}, {},
     });
-    array_special(ctx, out, "patchars", READONLY, [] {
-      return vec<str>{"|", "~", "(", "?", "*", "[", "<", "^", "#",
-                      "?(", "*(", "+(", "!(", "\\!(", "@("};
-    });
-    array_special(ctx, out, "reswords", READONLY, [] { return reswords(); });
-    hash_special(ctx, out, "saliases", 0, {
-      [c] { return Hash(c->aliases.suffix.begin(), c->aliases.suffix.end()); },
-      [c](const str& k) -> opt<str> {
-        auto it = c->aliases.suffix.find(k);
-        if (it == c->aliases.suffix.end()) return s::nullopt;
-        return it->second;
-      },
-      [c](const str& k, str v) { c->aliases.suffix[k] = s::move(v); },
-      [c](const str& k) { c->aliases.suffix.erase(k); },
-      [c](Hash h) {
-        if (h.empty()) return;
-        c->aliases.suffix.clear();
-        for (auto& [k, v] : h) c->aliases.suffix[k] = s::move(v);
-      },
-    });
+    array_special(ctx, out, "patchars", READONLY, [c] { return patchars(*c, false); });
+    array_special(ctx, out, "reswords", READONLY, [] { return reswords(false); });
+    hash_special(ctx, out, "saliases", 0, suffix_alias_handlers(ctx, false));
 
     // $userdirs: each user's home directory; $usergroups: each group's id.
     hash_special(ctx, out, "userdirs", READONLY, {

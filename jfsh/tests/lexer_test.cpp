@@ -140,10 +140,11 @@ TEST(Lexer, CondStateMakesComparisonsWords) {
   auto toks = lex_all("a < b > c ((x)) 2>d", LEX_COND);
   EXPECT_EQ(types(toks),
             (vec<TokType>{TK_WORD, TK_WORD, TK_WORD, TK_WORD, TK_WORD, TK_LPAREN,
-                                  TK_LPAREN, TK_WORD, TK_RPAREN, TK_RPAREN, TK_WORD,
-                                  TK_REDIR, TK_WORD}));
+                                  TK_LPAREN, TK_WORD, TK_RPAREN, TK_RPAREN,
+                                  TK_WORD, TK_WORD}));
   EXPECT_EQ(words(toks)[1], "<");
   EXPECT_EQ(words(toks)[3], ">");
+  EXPECT_EQ(words(toks)[10], ">");   // `2>` is its operator alone
   // Outside [[ ]] the same text is redirections.
   EXPECT_EQ(lex_all("a < b")[1].type, TK_REDIR);
 }

@@ -180,7 +180,7 @@ protected:
   bool par_body();
   // `do list done`, `{ list }`, `list end` for foreach (`csh`) or under
   // CSH_JUNKIE_LOOPS, or with SHORT_LOOPS a single sublist.
-  bool par_loop_body(bool repeat = false, bool csh = false);
+  bool par_loop_body(bool repeat = false, bool csh = false, bool is_for = false);
   // One sublist wrapped as a body (`function f cmd`, `for x (a b) cmd`).
   bool par_sublist_body();
   // One command wrapped as a body (`f() cmd`).
@@ -196,9 +196,20 @@ protected:
   bool par_trailing_redirs(s::size_t start, const LeadRedirs* lead = nullptr,
                            bool arg_pos = false, bool args = false);
   // Marks the compound just parsed as ending out of command position.
-  bool ends_arg_pos() noexcept {
+  // (In the body of `() …`, for a `( )` or `{ }`: elsewhere the next token,
+  // read here, is where a command may start, `cmdpos`.)
+  bool ends_arg_pos(bool cmdpos = false) {
     mEndsArgPos = true;
+    ends_cmd_pos(cmdpos);
     return true;
+  }
+  // The word that closes a compound command was read: whether zsh's lexer has
+  // the next token in command position (its incmdpos), so that an alias there
+  // is expanded (`{ … } A` with `alias A=always`).  It stays so after each
+  // redirection that follows.
+  void ends_cmd_pos(bool cmdpos) {
+    mEndsCmdPos = cmdpos;
+    while (cmdpos and expand_alias()) {}
   }
   void apply_redir_moves();
   void emit_words(vec<str> words);
@@ -291,6 +302,8 @@ private:
   // `end`, an `if`'s `fi` or else branch, and the `)` or `}` of the body of
   // `() …`.  (Read and cleared as soon as the compound is parsed.)
   bool             mEndsArgPos = false;
+  bool             mEndsCmdPos = false;   // see ends_cmd_pos
+  bool             mArgsFollow = false;   // the command is the body of `() …`
 };
 
 // In `text`, a `$(…)`'s commands with what follows them: the index of the

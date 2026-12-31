@@ -362,7 +362,7 @@ TEST(GlobalAliasesM20nn, AFunctionsRedirectionsWork) {
       {"log() { print \"$@\" } >>x.log > >(sed s/^/P:/)\n"
        "log b | cat; log a >o2; cat x.log o2\n"
        "g() { print m1 } >o1 > >(cat); g >o3; cat o1 o3",
-       "b\nP:b\na\nP:a\nm1\nm1\n", 0, All,
+       "P:b\nb\na\nP:a\nm1\nm1\n", 0, All,
        "",
        ""},
       {"main() { exec 3>&1 4>&2; print work; print -u4 warn } >>log 2>&1\n"

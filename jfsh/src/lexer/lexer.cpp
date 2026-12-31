@@ -1573,7 +1573,8 @@ LexToken Lexer::next_token() {
   // `()` is one token to zsh, so its errors name it whole.
   if (not t.is_eof())
     mLastText = t.is_newline() ? "\\n"
-              : t.type == TokType::TK_RPAREN and mLastInout ? "()" : t.text;
+              : t.type == TokType::TK_RPAREN and mLastInout ? "()"
+              : t.type == TokType::TK_REDIR ? str(redir_op(t.text)) : t.text;
   mLastInout = t.type == TokType::TK_LPAREN and t.inout;
   return t;
 }
@@ -1963,10 +1964,11 @@ bool Lexer::in_array(const LexToken& tok) const noexcept {
 }
 
 // The elements of an array, `text` its `name=(`, and their `)`, read token by
-// token where there are global aliases, as zsh's par_nl_wordlist does: an
-// alias's text may open a quote or a comment, or have the `)`.  The text is
-// as written but for the aliases.  False where the input ends in it, or at a
-// token no array has, which array_error() finds.
+// token where there are global aliases (or in one that ends in a blank, `alias
+// s='a=( '`), as zsh's par_nl_wordlist does: an alias's text may open a quote
+// or a comment, or have the `)`.  The text is as written but for the aliases.
+// False where the input ends in it, or at a token no array has, which
+// array_error() finds.
 [[gnu::noinline]] bool Lexer::read_array(str& text) {
   struct Outer {   // the state of the token this is a part of
     explicit Outer(Lexer& lexer)
@@ -2122,8 +2124,8 @@ LexToken Lexer::read_token_raw() {
         mSrc.unget(n);
         // (`}(x)` is one word, as in zsh: a `(` there starts a group; so
         // is `}<(x)`, a process substitution going on the word.  `{(x)` is
-        // one out of command position.)
-        bool arg = (mFlags & (LEX_ARGPAREN | LEX_CASEPAT))
+        // one out of command position, or under IGNORE_BRACES.)
+        bool arg = ((mFlags & (LEX_ARGPAREN | LEX_CASEPAT)) or option(OPT_IGNOREBRACES))
                and (not option(OPT_SHGLOB) or option(OPT_KSH_GLOB));
         bool group = c == '}'
                  ? group_follows(mSrc) or ((n == '<' or n == '>') and procsubst_follows(mSrc))
@@ -2188,10 +2190,8 @@ LexToken Lexer::read_token_raw() {
           }
         }
         LexToken tok = read_redir(c);
-        // A lone `<` or `>` inside [[ ]] compares strings, but not after a
-        // digit (`2>`).
-        bool fd = s::exchange(mCondFd, false);
-        if ((mFlags & LEX_COND) and tok.text.size() == 1 and not fd) tok.type = TokType::TK_WORD;
+        // A lone `<` or `>` inside [[ ]] compares strings.
+        if ((mFlags & LEX_COND) and tok.text.size() == 1) tok.type = TokType::TK_WORD;
         // A process substitution with more of the word after it
         // (`<(cmd)x`, a glob qualifier `<(cmd)(:t)`) is a word.
         if (tok.text.size() > 2 and tok.text[1] == '(') {
@@ -2292,6 +2292,16 @@ opt<str> Lexer::read_cond_word(str prefix) {
     }
   }
   if (c == -1) return s::nullopt;
+  // (`2>` is a token of its own: see read_word.)
+  if (prefix.empty() and s::isdigit(static_cast<unsigned char>(c))) {
+    int  n  = mSrc.next_char();
+    bool op = (n == '<' or n == '>') and not next_is(mSrc, '(');
+    mSrc.unget(n);
+    if (op and not (n == '<' and numeric_range_follows(mSrc))) {
+      mSrc.unget(c);
+      return s::nullopt;
+    }
+  }
   // Its span: a word of its own, or with a `(` taken as a token before it.
   bool joined = not prefix.empty();
   s::size_t begin = mSrc.pos() - 1;
@@ -2407,6 +2417,10 @@ LexToken Lexer::read_word(int first_char, str prefix, int parens) {
     if (mFlags & LEX_ACTIVE) return LexToken{TokType::TK_WORD, text, ln};
     return LexToken{TokType::TK_LEXERR, str(1, q), ln};
   };
+  // A `{name}` in front of a redirection; a word under IGNORE_BRACES.
+  auto varid = [&](strv w) {
+    return is_varid(w, wide_idents()) and not option(OPT_IGNOREBRACES);
+  };
   // The word's first `=` out of quotes, in `text`.
   s::size_t eq_at = str::npos;
   const bool assigning = assign_pos();
@@ -2426,24 +2440,33 @@ LexToken Lexer::read_word(int first_char, str prefix, int parens) {
       // zsh, `12>f` is the word `12` and a redirection.  So is
       // `{name}>file`: the fd goes into $name.  A process substitution
       // after them is part of the word (`2<(cmd)`, `{a}<(cmd)`): zsh's
-      // lexer reads `<(` on in a word.
+      // lexer reads `<(` on in a word.  `2<1-3>` is one word, a pattern
+      // (its isnumglob).
+      auto number_glob = [&] {
+        mSrc.unget(c);
+        bool found = numeric_range_follows(mSrc);
+        mSrc.next_char();
+        return found;
+      };
       if ((c == '<' or c == '>')
-          and ((all_digits_so_far and text.size() == 1)
-               or (not (mFlags & LEX_COND) and is_varid(text, wide_idents())))
+          and ((all_digits_so_far and text.size() == 1
+                and not (c == '<' and number_glob()))
+               or (not (mFlags & LEX_COND) and varid(text)))
           and not next_is(mSrc, '(')) {
-        if (mFlags & LEX_COND) {   // an error there, which names the operator alone
-          mCondFd = true;
-          mSrc.unget(c);
-          return {TokType::TK_WORD, s::move(text), mSrc.line()};
-        }
         LexToken redir = read_redir(c);
+        // (No redirections in [[ ]]: `2>` is its `>`, as zsh's par_cond_2
+        // doesn't look at the fd.)
+        if (mFlags & LEX_COND) {
+          if (redir.text.size() == 1) redir.type = TokType::TK_WORD;
+          return redir;
+        }
         redir.text = text + redir.text;
         return redir;
       }
       // Blanks may come between (zsh's par_simple takes a `{name}` word
       // before a redirection with no fd); `{name} <(cmd)` is a word and a
       // process substitution.
-      if ((c == ' ' or c == '\t') and not (mFlags & LEX_COND) and is_varid(text, wide_idents())) {
+      if ((c == ' ' or c == '\t') and not (mFlags & LEX_COND) and varid(text)) {
         str ahead(1, static_cast<char>(c));
         int n = mSrc.next_char();
         while (n == ' ' or n == '\t') {
@@ -2463,7 +2486,7 @@ LexToken Lexer::read_word(int first_char, str prefix, int parens) {
         break;
       }
       // (`{name}&>file` too.)
-      if (c == '&' and not (mFlags & LEX_COND) and is_varid(text, wide_idents())) {
+      if (c == '&' and not (mFlags & LEX_COND) and varid(text)) {
         int n = mSrc.next_char();
         mSrc.unget(n);
         if (n == '>') {
@@ -2535,7 +2558,8 @@ LexToken Lexer::read_word(int first_char, str prefix, int parens) {
             mSrc.unget(c);
           }
           ReadCmd cs{CS_ARRAY};
-          bool aliased = mExpands and mAliasExpand and mAliases->globals;
+          bool aliased = mExpands and mAliasExpand
+                     and (mAliases->globals or mSrc.blank_end_ahead());
           if (stack_low() or not (aliased ? read_array(text)
                                           : slurp_nested_at(mSrc, text, '(', ')', not mNoComments,
                                                             false, rc, 1, true)))
