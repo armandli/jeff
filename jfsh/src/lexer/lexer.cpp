@@ -129,10 +129,10 @@ void LexInput::push(str text, sptr<const vec<str>> names, bool alias, bool blank
   mPushed.push_back({s::move(text), 0, s::move(names), alias, blank_end});
 }
 
-void LexInput::push_back_text(str text) {
+void LexInput::push_back_text(str text, sptr<const vec<str>> names) {
   if (text.empty()) return;
   if (mTakes) mTaken.resize(mTaken.size() - s::min(text.size(), mTaken.size()));
-  sptr<const vec<str>> names = current_aliases();
+  if (not names) names = current_aliases();
   if (not names) mUnreadLines += static_cast<int>(s::count(text.begin(), text.end(), '\n'));
   mPushed.push_back({s::move(text), 0, s::move(names), false});
 }
@@ -1102,6 +1102,40 @@ static bool read_assign_subscript(LexInput& src, str& text, int& open, bool sh_g
   return false;
 }
 
+s::size_t assignment_name_len(strv w, bool& append, bool wide) {
+  append = w.starts_with("+=");
+  if (append) return 0;
+  if (w.empty()) return strv::npos;
+  s::size_t i = 1;
+  if (s::isdigit(static_cast<unsigned char>(w[0]))) {
+    // `2=value`: a positional parameter.
+    while (i < w.size() and s::isdigit(static_cast<unsigned char>(w[i]))) ++i;
+    append = i + 1 < w.size() and w[i] == '+' and w[i + 1] == '=';
+    if (append) return i;
+    return i < w.size() and w[i] == '=' ? i : strv::npos;
+  }
+  i = ident_end(w, 0, wide);
+  if (i == 0 and w[0] != '[') return strv::npos;
+  // `NAME[subscript]=value`: one element of an array or association.
+  if (i < w.size() and w[i] == '[') {
+    int depth = 0;
+    s::size_t k = i;
+    for (; k < w.size(); ++k) {
+      if (w[k] == '\\' and k + 1 < w.size()) { ++k; continue; }
+      if (w[k] == '[') ++depth;
+      else if (w[k] == ']' and --depth == 0) break;
+    }
+    if (k >= w.size()) return strv::npos;
+    i = k + 1;
+  }
+  append = false;
+  if (i + 1 < w.size() and w[i] == '+' and w[i + 1] == '=') {
+    append = true;
+    return i;
+  }
+  return (i < w.size() and w[i] == '=') ? i : strv::npos;
+}
+
 // `{name}` in front of a redirection operator: identifier characters
 // (zsh's IIDENT), a leading digit too (`{9}` sets $9; `{1a}` is "not an
 // identifier" when it runs).
@@ -1533,13 +1567,9 @@ bool Lexer::is_keyword(strv s) const noexcept {
 }
 
 LexToken Lexer::next_token() {
-  LexToken t;
-  if (mPeeked) {
-    t = s::move(*mPeeked);
-    mPeeked.reset();
-  } else {
-    t = read_token();
-  }
+  (void)peek();
+  LexToken t = s::move(*mPeeked);
+  mPeeked.reset();
   // `()` is one token to zsh, so its errors name it whole.
   if (not t.is_eof())
     mLastText = t.is_newline() ? "\\n"
@@ -1549,8 +1579,95 @@ LexToken Lexer::next_token() {
 }
 
 const LexToken& Lexer::peek() {
-  if (not mPeeked) mPeeked = read_token();
+  while (not mPeeked) {
+    mPeeked = read_token();
+    if (mExpands and (mAliases->globals or mPeeked->after_alias_blank)) (void)expand_alias(false);
+  }
   return *mPeeked;
+}
+
+// zsh's exalias and checkalias.
+bool Lexer::expand_alias(bool cmdpos) {
+  if (not mExpands or not mAliasExpand) return false;
+  const LexToken& tok = mPeeked ? *mPeeked : peek();
+  bool after_blank = tok.after_alias_blank;
+  // A word (a reserved one or `!` too) is looked up in command position;
+  // a separator or pipe, by its text, only as a global alias or after an
+  // alias ending in a space.
+  bool word = tok.type == TokType::TK_WORD or is_reserved_word(tok.type)
+           or tok.type == TokType::TK_LBRACE or tok.type == TokType::TK_RBRACE;
+  bool op = (tok.type >= TokType::TK_SEMI and tok.type <= TokType::TK_PIPEAMP)
+         or tok.type == TokType::TK_LPAREN or tok.type == TokType::TK_RPAREN;
+  if (not word and not cmdpos and after_blank and not is_procsubst(tok.text))
+    mSrc.set_blank_flag();   // (inalmore stays up to a word)
+  if (not word and not op) return false;
+  if (op) cmdpos = false;
+  // A `()` (zsh's INOUTPAR, a `(` with its `)` straight after) is one
+  // token, looked up as `()`.
+  bool inout = tok.type == TokType::TK_LPAREN and tok.inout;
+  strv name = inout ? strv("()") : strv(tok.text);
+  if (name.empty()) return false;
+  // In command position zsh's lexer reads a `{` starting a word as a word
+  // of its own (gettokstr), so an alias for `{` applies to `{cmd`.
+  str brace_rest;
+  if (cmdpos and tok.type == TokType::TK_WORD and name.size() > 1 and name[0] == '{'
+      and not option(OPT_IGNOREBRACES) and mAliases->regular.contains("{")) {
+    brace_rest = name.substr(1);
+    name = "{";
+  }
+  // Under POSIX_ALIASES only a plain, unquoted word that isn't a reserved
+  // word is looked up (zsh's checkalias and its reswdtab).
+  if (option(OPT_POSIXALIASES)) {
+    static constexpr strv RESERVED[] = {
+      "!", "[[", "{", "}", "case", "coproc", "declare", "do", "done", "elif", "else", "end",
+      "esac", "export", "fi", "float", "for", "foreach", "function", "if", "integer", "local",
+      "nocorrect", "readonly", "repeat", "select", "then", "time", "typeset", "until", "while",
+    };
+    // (Nor one with a character its lexer keeps as a token.)
+    if (not word or name[0] == '-' or name.find_first_of("'\"\\$`#^*~={[]?") != strv::npos
+        or s::find(s::begin(RESERVED), s::end(RESERVED), name) != s::end(RESERVED))
+      return false;
+  }
+  auto in_use = [&](strv n) {
+    return tok.aliases and s::find(tok.aliases->begin(), tok.aliases->end(), n)
+                           != tok.aliases->end();
+  };
+  str key;
+  str text;
+  bool blank_end = false;   // the alias's own text ends in a space
+  if (auto it = mAliases->regular.find(str(name));
+      it != mAliases->regular.end() and (cmdpos or after_blank or it->second.global)
+      and not in_use(name)) {
+    key       = name;
+    text      = it->second.text;
+    blank_end = text.ends_with(' ');
+  } else if (bool append = false; cmdpos and not mAliases->suffix.empty()
+             and assignment_name_len(name, append, wide_idents()) == strv::npos) {
+    // `file.ext` runs as `text file.ext`.
+    s::size_t slash = name.rfind('/');
+    s::size_t dot   = name.rfind('.');
+    if (dot == strv::npos or dot == 0 or (slash != strv::npos and dot < slash + 2)
+        or dot + 1 == name.size())
+      return false;
+    auto sfx = mAliases->suffix.find(str(name.substr(dot + 1)));
+    if (sfx == mAliases->suffix.end()) return false;
+    key = SUFFIX_KEY_MARK + sfx->first;
+    if (in_use(key)) return false;
+    text      = sfx->second + " " + str(name);
+    blank_end = sfx->second.ends_with(' ');
+  } else {
+    return false;
+  }
+  ++AliasesExpanded;
+  auto names = s::make_shared<vec<str>>(tok.aliases ? *tok.aliases : vec<str>{});
+  names->push_back(s::move(key));
+  consume();
+  if (inout) mConsumed = read_token().type;   // the `)`
+  mSrc.push_back_text(s::move(brace_rest));
+  // (A word expanded after an alias ending in a space passes that on to
+  // its text's first word.)
+  push_alias(s::move(text), s::move(names), blank_end, after_blank);
+  return true;
 }
 
 void Lexer::consume() { mConsumed = next_token().type; }
@@ -1815,7 +1932,6 @@ opt<LexToken> Lexer::array_error(strv value) const {
       and not stray_brace(value)
       and not (option(OPT_SHGLOB) and value.find('(') != strv::npos))
     return s::nullopt;
-  bool brace_word = option(OPT_IGNOREBRACES) or option(OPT_IGNORECLOSEBRACES);
   StringInputSource in{str(value)};
   Lexer lex{in};
   lex.set_options(options());
@@ -1824,14 +1940,79 @@ opt<LexToken> Lexer::array_error(strv value) const {
                              : static_cast<LexFlags>(LEX_SKIPCOMMENTS | LEX_ARGPAREN));
   lex.mNoComments = mNoComments;
   for (LexToken tok; not (tok = lex.next_token()).is_eof();) {
-    if (tok.is_newline() or tok.type == TokType::TK_SEMI or tok.type == TokType::TK_WORD
-        or tok.type == TokType::TK_BANG or tok.type == TokType::TK_LBRACE
-        or tok.type >= TokType::TK_IF or (brace_word and tok.type == TokType::TK_RBRACE))
-      continue;
-    if (tok.type == TokType::TK_REDIR and is_procsubst(tok.text)) continue;
-    return tok;
+    if (not in_array(tok)) return tok;
   }
   return s::nullopt;
+}
+
+bool Lexer::in_array(const LexToken& tok) const noexcept {
+  switch (tok.type) {
+    case TokType::TK_NEWLINE: case TokType::TK_SEMI:
+    case TokType::TK_WORD:    case TokType::TK_LBRACE:
+      return true;
+
+    case TokType::TK_RBRACE:
+      return option(OPT_IGNOREBRACES) or option(OPT_IGNORECLOSEBRACES);
+
+    case TokType::TK_REDIR:
+      return is_procsubst(tok.text);
+
+    default:
+      return is_reserved_word(tok.type);
+  }
+}
+
+// The elements of an array, `text` its `name=(`, and their `)`, read token by
+// token where there are global aliases, as zsh's par_nl_wordlist does: an
+// alias's text may open a quote or a comment, or have the `)`.  The text is
+// as written but for the aliases.  False where the input ends in it, or at a
+// token no array has, which array_error() finds.
+[[gnu::noinline]] bool Lexer::read_array(str& text) {
+  struct Outer {   // the state of the token this is a part of
+    explicit Outer(Lexer& lexer)
+      : lex{lexer}, begin{lexer.mTokBegin}, aliases{s::move(lexer.mTokAliases)},
+        after_blank{lexer.mTokAfterBlank}, in_alias{lexer.mTokInAlias} {}
+    ~Outer() {
+      lex.mTokBegin      = begin;
+      lex.mTokAliases    = s::move(aliases);
+      lex.mTokAfterBlank = after_blank;
+      lex.mTokInAlias    = in_alias;
+    }
+    Outer(const Outer&) = delete;
+    Outer& operator=(const Outer&) = delete;
+
+    Lexer&               lex;
+    s::size_t            begin;
+    sptr<const vec<str>> aliases;
+    bool                 after_blank, in_alias;
+  } outer{*this};
+  if (mSpans and not outer.in_alias) mSpans->emplace_back(mTokBegin, mSrc.pos());
+  push_state(mNoComments ? LEX_ARGPAREN
+                         : static_cast<LexFlags>(LEX_SKIPCOMMENTS | LEX_ARGPAREN));
+  LexInput::Take take{mSrc};
+  bool closed = false;
+  while (not closed) {
+    s::size_t from = take.text().size();
+    mPeeked = read_token();
+    if (expand_alias(false)) {
+      text += ' ';
+      continue;
+    }
+    LexToken tok = next_token();
+    if (tok.is_eof()) break;
+    if (strv raw = take.text().substr(from); tok.is_newline())     text += '\n';
+    else if (raw.ends_with(tok.text))                               text += raw;
+    else                                                            text += ' ' + tok.text;
+    closed = tok.type == TokType::TK_RPAREN;
+    if (not closed and not in_array(tok)) {
+      if (tok.type == TokType::TK_LPAREN and tok.inout) text += ')';   // (one token)
+      mSrc.stop();
+      break;
+    }
+  }
+  pop_state();
+  mArraySpans = true;   // (each token above has added its own)
+  return closed;
 }
 
 LexToken Lexer::newline_token() {
@@ -1856,8 +2037,9 @@ LexToken Lexer::read_token() {
   // drops a word that put nothing in chline).
   if (not tok.is_eof() and not mTokInAlias) {
     ++mTokCount;
-    if (mSpans) mSpans->emplace_back(mTokBegin, mSrc.pos());
+    if (mSpans and not mArraySpans) mSpans->emplace_back(mTokBegin, mSrc.pos());
   }
+  mArraySpans = false;
   tok.aliases           = s::move(mTokAliases);
   tok.after_alias_blank = mTokAfterBlank;
   return tok;
@@ -2079,6 +2261,19 @@ opt<str> Lexer::read_arith(bool for_parts) {
 }
 
 opt<str> Lexer::read_cond_pattern(str prefix) {
+  if (not prefix.empty()) return read_cond_word(s::move(prefix));
+  for (;;) {
+    auto text = read_cond_word({});
+    if (not text or not mExpands or not (mAliases->globals or mTokAfterBlank)) return text;
+    mPeeked = LexToken{TokType::TK_WORD, *text, mSrc.line(), mTokAliases, mTokAfterBlank};
+    if (not expand_alias(false)) {
+      mPeeked.reset();
+      return text;
+    }
+  }
+}
+
+opt<str> Lexer::read_cond_word(str prefix) {
   ActiveLexer active{this};
   bool rc = option(OPT_RCQUOTES);
   int c = mSrc.next_char();
@@ -2101,6 +2296,8 @@ opt<str> Lexer::read_cond_pattern(str prefix) {
   bool joined = not prefix.empty();
   s::size_t begin = mSrc.pos() - 1;
   bool from_alias = mSrc.in_alias();
+  mTokAliases    = mSrc.current_aliases();
+  mTokAfterBlank = mSrc.take_blank_flag();
   str text = s::move(prefix);
   int depth = text.empty() ? 0 : 1;
   int braces = 0;               // unquoted `{` not closed yet
@@ -2338,8 +2535,10 @@ LexToken Lexer::read_word(int first_char, str prefix, int parens) {
             mSrc.unget(c);
           }
           ReadCmd cs{CS_ARRAY};
-          if (stack_low() or not slurp_nested_at(mSrc, text, '(', ')', not mNoComments, false, rc,
-                                              1, true))
+          bool aliased = mExpands and mAliasExpand and mAliases->globals;
+          if (stack_low() or not (aliased ? read_array(text)
+                                          : slurp_nested_at(mSrc, text, '(', ')', not mNoComments,
+                                                            false, rc, 1, true)))
             note_unclosed('=');
           // Its `)` ends the word whatever follows (`a=(x)b=y`): zsh's
           // ENVARRAY and OUTPAR.

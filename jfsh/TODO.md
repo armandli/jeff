@@ -14346,7 +14346,7 @@ went: Ctrl-D on an empty line at PS2 ends no command (LinesAskedForAtPS2).
   | . /nosuch`), as it leaves before zsh's rule for errors.
 - Global aliases are expanded in an array's elements (`alias -g two="2 3";
   a=(x two)`): the array's text is made again from its words, only where there is
-  a global alias (Parser::expand_array_aliases).
+  a global alias (read with the aliases as the lexer goes since 20nn).
 - `autoload +X`, also with -m, of a function that is defined has status 1.
   `${@:5:-1}` names the offset as it was given (`-1 < 4`).  `[[ a⏎if` names `if`.
 - At a prompt:
@@ -14389,7 +14389,69 @@ went: Ctrl-D on an empty line at PS2 ends no command (LinesAskedForAtPS2).
   54,000 lines of functions within about 1% (minimum of 7 to 60 runs).  40,000 arrays in
   a shell with a global alias cost 15% more (0.178 s, main 0.155).
 
-**Left after 20mm**
+**Phase 20nn — done** (branch `jfsh-m20nn-global-aliases`): global aliases
+wherever zsh's lexer expands them, and what was left of failing redirections.
+`make test-jfsh` runs 2,783 tests, 17 of them these.  One fails, as on main:
+Modules.StrftimeTextMustFitZshsBuffer.  Tests `GlobalAliasesM20nn.*` in
+`tests/global_aliases_m20nn_test.cpp`, each script as a file and standard input
+(and a -c string), two at a pty, expected values from zsh, or main where a
+comment says so.
+- The lexer expands them as it hands out a token (Lexer::expand_alias, called by
+  peek(), as zsh's zshlex calls exalias), so every place has them: the words of
+  `for` and `select` and their `in`, `do`, `done`; `case`'s word, patterns and
+  `;;`; `repeat`'s count; `[[ ]]`; redirections' files and here-strings; functions'
+  names and bodies; an anonymous function's arguments; words of assignments.
+  Regular aliases stay where the parser asks for a command, or after one that ends
+  in a blank.
+  - The parser turns them off where zsh does (Parser::NoAliases): from a loop's
+    second name to its `in`, and around the `in` of `case`.
+  - An array's elements are read token by token with the aliases where there is a
+    global one, so an alias may hold a quote, a comment or the `)`.
+  - The alias table counts its global ones: without any, only commands' words are
+    looked up.
+  - `alias x='{x'` ran out of stack, on main too; a `{` that is split off keeps the
+    alias it came from.
+- When a redirection that `f() { … } >x` was defined with can't be made, it is the
+  call that has failed, as in zsh, which makes them before it enters the function
+  (Executor::Caller): under `set -e` the EXIT trap and zshexit run, `always` blocks
+  too, and ZERR runs in the caller; the message names the caller and its line and
+  goes to the stderr from before the call's own redirections (`f 2>&1`).  Those that
+  work are made as they were, inside the function (see Found in 20nn).
+- `noglob` isn't for redirections (`noglob print hi >*.x`), and a suffix alias not
+  for an assignment (`alias -s txt=print; f=notes.txt` ran `print`): both on main too.
+- Under POSIX_BUILTINS `command -p` runs a builtin as `command` does.  What it
+  finds in the default path that can't be run isn't found: status 127.
+- Two tests 20mm lacked: a function typed at a prompt with a `#` in its `$(…)`,
+  compiled with `zcompile -c` and autoloaded; 400 values with an alias's `case`.
+- Compared with zsh.  "Worse" is a script that main matches and this doesn't, by
+  output or status; main's matches in brackets.
+  - an alias in each position (147 scripts, three ways, 441 runs): 436 (273), none;
+    random scripts with global, regular and suffix aliases (8,000): 7,969 (7,354), none.
+    Two of 5,000 from another seed were (Found in 20nn).
+  - functions defined with redirections and `command -p`, with traps, hooks, `exit`
+    and `always` (6,000 random): 5,071 (4,485), 1 worse, a file opened twice; most of
+    the rest are MULTIOS's two files, and an EXIT trap that zsh sends to the `exit`'s
+    or the function's file (Found in 20nn).  The probes of those two items (948 runs):
+    861 (440), none.
+  - the same 6,000 and 12,000 more of two layers of redirections, against main:
+    16,464 as main; the others have a function's redirection that fails, `command
+    -p` or `noglob`, or are races.
+  - 128 sessions at a prompt, half without the line editor: 121 (69), none; 410 of
+    the older ones, none.
+  - the reviews' scripts (1,242 runs): 795 (612), 2 worse, `[[ -f NE ]]` (Found in
+    20nn).
+  - 20mm's generators (8,000): 7,917 (7,849), none; its probe files, none; 3,000 of
+    20ll's and 20kk's: 2,879 (2,879), 1 worse, not looked into; `zsh -n` and `-nv` of 501 system scripts (1,002): 995
+    (994), the one Tcl's `sdx`, whose errors come in any order (Found in 20nn).
+  - An ASan and UBSan build ran 8,052 scripts: no report.
+- Time, against main, in user CPU time (15 runs each, in turns; the minimum) and in
+  instructions: startup, loops, calls (also with redirections of either kind), 54,000
+  lines of functions, `case` and `for`, arrays and `$(…)` within 1.5% and 1.2%.  In a
+  shell with a global alias each word is looked up: the 54,000 lines cost 4.2% and
+  3.4% more, denser text up to about 9% (40,000 functions of one line: 3.3% here, 9%
+  in the review); arrays no more.
+
+**Left after 20nn**
 - The skip list has no `M20:` entry left.  V01zmodload (`harness:`), the
   platform and self-skipping entries stay, and D03's `zsh-fails:` one.
 - 20m's Left list, above, but for the error line of a short `name()` body
@@ -14885,35 +14947,65 @@ went: Ctrl-D on an empty line at PS2 ends no command (LinesAskedForAtPS2).
   - `"${(~j:?:)a}"` and `"${(~l:4::?:)x}"` glob in zsh, though in double quotes.
     Kept: a file's name never comes out of a quoted word here.
   - ``typeset r=(`echo }`)`` in a -c string ends it with 0, in zsh with 1.
-- Found in 20mm, as on main but where said:
-  - Under POSIX_BUILTINS `command -p` of a special builtin says `command not
-    found`; zsh runs it.  Without it `command -p . /nosuch` has status 126, 127 in
-    zsh.
+- Found in 20nn, as on main but where said:
+  - TRAPxxx functions, hooks (`precmd() { … } >x`) and widgets run with the
+    redirections they were defined with; zsh makes those of a command only.  Kept.
+  - An `exit` with redirections (`exit 4 >out`, `{ …; exit } >log`, `f() { exit }
+    >log`): the EXIT trap and zshexit write to `out` in zsh, to the shell's own
+    output here.  Left so on purpose: with zsh's rule `trap 'cat log' EXIT; { …;
+    exit 3 } >log` reads what it writes for ever and fills the disk.  The same for
+    an EXIT trap (or TRAPEXIT) that a function sets itself: what the function was
+    defined with (`f() { trap 'cat log' EXIT; … } >log`) ends before it.
+  - A function's own redirections take the place of the call's, inside the function:
+    `f() { … } >x; f >y` writes only x (zsh both, as MULTIOS), `f | cat` gives cat
+    nothing, `$1` in the file's name is the function's (zsh: the caller's).  Left so
+    on purpose: with zsh's tees a function that keeps its output (`exec 3>&1`) and
+    runs in a pipeline waits for ever for the tee, `f() { … } >>log; f | true` loses
+    the log, and a trap that prints the log feeds itself.
+  - One of them that fails: in a pipeline's stage or another forked child the message
+    goes to the stderr of `f 2>&1 | cat`, zsh's to the shell's; one that fails to
+    expand (`>nz*`, `>${1?no}`) names the function, not its caller; under XTRACE the
+    call is traced all the same; the DEBUG trap runs once more.  With the shell's
+    stderr closed (`exec 2>&-; f 2>o`) the message goes to `o`, in zsh nowhere.
+  - `functions -c g h` of a g that `autoload +X -k` loaded: `h: function not defined
+    by file`.
+  - `disable -a`, `-s` and `enable -a`, `-s` aren't known (`only builtins and
+    functions can be disabled`).
+  - Regular aliases aren't expanded after `}`, `)`, `esac`, `]]` and `))`, which zsh
+    takes as a command's place (`alias A=always; { … } A { … }`).
+  - `{fd}>f` is taken under IGNORE_BRACES, so under sh and ksh; there zsh has the
+    word `{fd}`.
+  - Two contrived ones that are worse than main: `alias -g n='(a|b)*'; repeat n`
+    has no error, zsh's is near `(`; `[[ n != (n|m) ]]` with n an alias of `-f
+    /etc/passwd` names another word.
+  - `command -pv if` finds the reserved word, nothing in zsh; `exec command -p` of a
+    builtin or of no command, and `command -p exec nosuch`, go on here, zsh leaves.
+  - HIST_REDUCE_BLANKS drops a comment in an array over several lines in zsh.
+  - `zsh -n` of a script with many errors: their order isn't always the same (Tcl's
+    `sdx`, 1 run of 4 as zsh's), on main too.
+  - An alias of several lines: an error after it names a line more or less, and in
+    `for` (`for d in L`) $LINENO is another and an error's line 4 where zsh has 8.
+  - `[[ -n 2>/dev/null ]]` is a parse error; zsh takes the redirection for the
+    condition's own.  So is `[[ -f NE ]]`, NE a global alias of it, which main has
+    as a word.
+  - Parse errors name a redirection with its fd (`2>`, `2>&`), zsh without (`>`,
+    `>&`): in `for`, `case` and `repeat`, and for a second one after a `}`.
+  - `[[ x == NE ]]`, NE an alias of a redirection: `parse error near`, in zsh
+    `condition expected: x`.
+  - `alias s='a=( ' zz='1 2'; s zz )`: the word after the blank isn't expanded.
+  - `() { … } args {fd}>o3` runs; zsh doesn't run the body.
+  - `command -pv ls` finds the one in $path, zsh /bin/ls.
+  - `zsh -n` of `h=(n 2 [n]=3)` tells of a bad subscript, jfsh doesn't.
+- Found in 20mm, as on main but where said (`command -p` of a special builtin,
+  a function's own redirections that fail, and global aliases outside command lines
+  and arrays: done in 20nn; `exit 4 >out` with an EXIT trap: left, see there):
   - `exec` with redirections alone has the status of the last `$(…)` in zsh
     (`x=$(false); :; exec 2>&1` gives 1), 0 here.  Kept.
-  - `exit 4 >out` with an EXIT trap: the trap writes to `out` in zsh, to the
-    shell's own output here.
-  - `f() { … } >>/no/such; f 2>&1`: the function's own redirection fails before the
-    call's are made in zsh, so its message goes to the shell's stderr; here to the
-    call's.
-  - A DEBUG trap runs once more here around a function whose lone redirection fails
-    under SH_NULLCMD.
-  - A global alias in an array whose text is `)` ends it in zsh; one with a comment
-    takes the `)` in zsh, and here only the elements after it (worse than main,
-    which expanded none).  `autoload +Xm nosuch` on standard input names line 1 in
-    zsh.
+  - `autoload +Xm nosuch` on standard input names line 1 in zsh.
   - After `() )` $LINENO is one or two less in zsh, whose par_simple doesn't put
     its lineno back for a short body.  Not copied.
   - After Ctrl-C at PS2 zsh keeps the lines read in the history, jfsh doesn't.
     Without the line editor zsh loses the line typed after a Ctrl-C at PS1 too.
-  - Global aliases aren't expanded in the words of a `for`: `alias -g ...=../..; for d
-    in ...; do print $d; done` prints `...`, `../..` in zsh.  The natural next step
-    after arrays.
-  - A global alias that opens a quote in an array (`alias -g q="'"; a=(x q)`) gives
-    two elements; zsh says `unmatched '`.
-  - A function whose own redirection fails under `set -e` ends the shell without its
-    EXIT trap (`trap 'print bye $?' EXIT; set -e; f() { x=1; } 2>/no/such; f`: zsh
-    prints `bye 1`).
   - Ctrl-D on an empty line at PS2 inside an open quote or after a `\` lists all
     commands (or asks whether to, taking the next key), where zsh has nothing to
     list: completion doesn't see the lines read before.
@@ -14934,14 +15026,13 @@ went: Ctrl-D on an empty line at PS2 ends no command (LinesAskedForAtPS2).
 - Found in 20ll, as on main but where said (`$(…)` with an alias's `case` in
   `${(e)v}` and prompts, VERBOSE, Ctrl-C at PS2, `fi` and `#` at a prompt, `[[ a⏎if`,
   `() )`, `. /nosuch` in a pipeline and `<nosuch` alone under `emulate sh`: done in
-  20mm or under it):
+  20mm or under it; `print $(case x in (x) print a;; E1`, E1 a global alias of
+  `esac)`, on standard input: in 20nn):
   - `$(…)` whose `case` comes from an alias: a function loaded from a `.zwc` in
     another shell has no record of its ends.  The same text read again in double
     quotes without the alias (`unalias c1; print "$(c1 x) print hit;; esac)"`)
     keeps the end it had.  The records of what the shell reads (not of values: 20mm)
     are kept as long as the shell.
-  - `print $(case x in (x) print a;; E1`, E1 a global alias of `esac)`, is an error
-    in both, but ends a script on standard input in zsh only.
   - `a[$(c1 x) print 3;; esac)]=v` says `not an identifier`, zsh `assignment to
     invalid subscript range`.
   - A backslash at the very end of a script (`fi \` with no newline) is a word

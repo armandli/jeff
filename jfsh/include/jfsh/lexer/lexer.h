@@ -169,6 +169,16 @@ inline bool is_procsubst(strv text) noexcept {
           or text.starts_with("=("));
 }
 
+// Reserved words are only reserved in command position; anywhere else
+// (`echo done`, `git log --until …`) they are ordinary words.
+inline bool is_reserved_word(TokType t) noexcept {
+  return (t >= TokType::TK_IF and t <= TokType::TK_ALWAYS) or t == TokType::TK_BANG;
+}
+
+// A suffix alias among a token's aliases: its suffix after a NUL, which no
+// regular alias's name holds (zsh's names are C strings).
+inline constexpr char SUFFIX_KEY_MARK = '\0';
+
 enum LexFlags : s::uint32_t {
   LEX_NORMAL       = 0,
   LEX_SKIPCOMMENTS = 1 << 0,
@@ -262,8 +272,9 @@ struct LexInput : InputSource {
   // `blank_end`: once read past, the next word is an alias candidate.
   void push(str text, sptr<const vec<str>> names, bool alias = true, bool blank_end = false);
   // Puts back text the lexer read ahead; unlike an alias's text, a blank
-  // at its end doesn't make the next word an alias candidate.
-  void push_back_text(str text);
+  // at its end doesn't make the next word an alias candidate.  `names`: the
+  // aliases it came from, where not all of it is still being read.
+  void push_back_text(str text, sptr<const vec<str>> names = {});
   // The aliases of the text being read now; null when reading the source.
   const sptr<const vec<str>>& current_aliases() const noexcept;
   // The source text read ahead and given back but not read again, taken
@@ -319,6 +330,10 @@ private:
   bool          mInAlias   = false;
 };
 
+// The length of NAME in a word `NAME=value` or `NAME+=value`, npos when it
+// is no assignment.
+s::size_t assignment_name_len(strv w, bool& append, bool wide);
+
 struct Lexer {
   explicit Lexer(InputSource& src) : mSrc{src} {}
   ~Lexer();
@@ -372,7 +387,9 @@ struct Lexer {
   void record_spans(vec<s::pair<s::size_t, s::size_t>>* spans) { mSpans = spans; }
   vec<s::pair<s::size_t, s::size_t>>* spans() const noexcept { return mSpans; }
   // Puts `text` back in front of the input, to be read as tokens again.
-  void push_back_text(str text) { mSrc.push_back_text(s::move(text)); }
+  void push_back_text(str text, sptr<const vec<str>> names = {}) {
+    mSrc.push_back_text(s::move(text), s::move(names));
+  }
   // The input is a file or standard input, read line by line: a word an
   // error ends ends with its line, not with all of the input.
   void set_by_line() noexcept { mByLine = true; }
@@ -400,6 +417,14 @@ struct Lexer {
   // The aliases the parser expands, for the commands of a `$(…)`.
   void set_aliases(const AliasTable* aliases) noexcept { mAliases = aliases; }
   const AliasTable* aliases() const noexcept { return mAliases; }
+  // It reads for a parser: peek() expands the aliases that apply to a token
+  // wherever it is (zsh's exalias), global ones and any after an alias whose
+  // text ends in a space.
+  void set_expands(bool on) noexcept { mExpands = on; }
+  // When the next token is an alias that applies (`cmdpos`: in command
+  // position, so any may, and a suffix alias for a word ending in .ext), puts
+  // the alias's text in its place and returns true.
+  bool expand_alias(bool cmdpos);
 
   // How the commands of a `$(…)` parsed.
   enum class Cmdsubst : s::uint8_t { PARSED, BAD, ENDED };
@@ -492,6 +517,8 @@ struct Lexer {
   // Of the elements of an array, `value`, the first token that can't be
   // one, on its line of the value: a parse error.
   opt<LexToken> array_error(strv value) const;
+  // Whether `tok`, read as an argument, can stand in an array.
+  bool in_array(const LexToken& tok) const noexcept;
   // The text of the last token consumed ("\n" for a newline), which zsh
   // names in a parse error at the end of the input; empty before any.
   const str& last_text() const noexcept { return mLastText; }
@@ -505,6 +532,8 @@ protected:
   // more of the word follows); `parens` the groups open in it.
   LexToken read_word(int first_char, str prefix = {}, int parens = 0);
   LexToken read_redir(int first_char);
+  opt<str> read_cond_word(str prefix);
+  bool     read_array(str& text);
   LexToken read_heredoc_delimiter();
   LexToken newline_token();
   void     read_heredoc_bodies();
@@ -549,6 +578,8 @@ private:
   bool                 mHeredocBad    = false;   // (its error is mWordError)
   bool                 mTokInAlias    = false;   // it began in alias text
   bool                 mAliasExpand   = true;
+  bool                 mExpands       = false;   // see set_expands
+  bool                 mArraySpans    = false;   // read_array added the word's spans
   bool                 mNoComments    = false;
   bool                 mValue         = false;   // see note_value
   bool                 mIncomplete    = false;

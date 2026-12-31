@@ -57,6 +57,9 @@ enum ExecFlags : s::uint32_t {
   // set, and a `{ }`, if, case, for or `always` passes it on to the list
   // that runs last.
   EF_EXITING  = 1 << 10,
+  // The redirections made are those a function was defined with (see
+  // Executor::Caller).
+  EF_FUNCREDIRS = 1 << 12,
 };
 
 struct Executor;
@@ -1256,7 +1259,6 @@ protected:
   // `info`: of a command that runs, how it does and what was found; without
   // it (NO_EXEC, a compound command's redirections) nothing is forked.
   struct CommandInfo {
-    ForkKind  kind = ForkKind::Shell;
     // The words from here on are read without options after a precommand
     // modifier (see parse_precommands).
     s::size_t options_to = str::npos;
@@ -1264,6 +1266,9 @@ protected:
     // only waits for it.  In the child itself -1, and `flags` has EF_NOFORK.
     pid_t     child = -1;
     ExecFlags flags = EF_NONE;
+    ForkKind  kind = ForkKind::Shell;
+    // GLOB as it was before a `noglob`, which redirections don't heed.
+    bool      globbing = true;
     // `command zz*`, whose glob failed: no command at all (zsh's lastval 0).
     bool      no_name = false;
   };
@@ -1391,11 +1396,13 @@ public:
   // `returned`, when given, says whether it ended with `return`.
   // `argzero`, when given, is its $0 under FUNCTION_ARGZERO in place of
   // the name (command_not_found_handler's is the command's).
+  // `redirected`: the call's own redirections, when it has any.
   int  call_function(
     const ProgRef& body,
     vec<str>& args,
     bool* returned = nullptr,
-    const str* argzero = nullptr);
+    const str* argzero = nullptr,
+    const SavedFds* redirected = nullptr);
   // The builtins' names, sorted (whence -m, `builtin` listings).
   vec<str> builtin_names() const;
 
@@ -1463,6 +1470,16 @@ private:
   const CompiledProgram* mPipeProg = nullptr;
   s::size_t              mPipePc   = 0;
   PipeLast*              mPipeLast = nullptr;
+  // Who called the function running, for a redirection the function was
+  // defined with that fails (`f() { … } >/no/such`): the message is the
+  // caller's, with the stderr from before the call's own redirections, and
+  // so is the failure, for ERR_EXIT and ZERR.
+  struct Caller {
+    const str*      name;         // for messages (%N)
+    const SavedFds* redirected;   // the call's redirections, or null
+    bool            failed = false;
+  };
+  Caller*                mCaller = nullptr;
   // Where the process substitutions of the command being expanded go, and
   // those made outside any command.
   ProcSubstResources*    mPsubst = nullptr;
