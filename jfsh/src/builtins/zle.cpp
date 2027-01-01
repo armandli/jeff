@@ -690,7 +690,7 @@ int builtin_bindkey(vec<str>& args, ExecContext& ctx) {
       int ret = 0;
       vec<str> names;
       if (argv.empty()) {
-        for (const auto& [kn, k] : zle.keymaps) names.push_back(kn);
+        for (const auto& [kn, k] : zle.keymaps()) names.push_back(kn);
         s::sort(names.begin(), names.end());
       } else {
         names = argv;

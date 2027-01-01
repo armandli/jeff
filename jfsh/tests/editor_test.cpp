@@ -299,7 +299,7 @@ TEST(Bindkey, BindUnbindAndMacros) {
 
 TEST(Bindkey, EveryDefaultBindingNamesAWidget) {
   Zle zle;
-  for (const auto& [name, km] : zle.keymaps)
+  for (const auto& [name, km] : zle.keymaps())
     for (const auto& [seq, b] : km->bindings)
       if (not b.is_macro) {
         EXPECT_TRUE(zle.is_widget(b.widget)) << name << " " << format_key(seq) << " " << b.widget;

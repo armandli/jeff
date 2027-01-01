@@ -18,16 +18,20 @@ else()
   message(STATUS "jfsh: ncurses not found — using raw termios (install libncurses-dev for full ZLE)")
 endif()
 
-# ---- libcurl (HTTP for LLM provider APIs) ------------------------------------
+# ---- libcurl (HTTP for the router and the agent) ------------------------------
+# Only its header is used here: the shell loads the library itself, when the
+# router or the agent first makes a request (agent/libcurl.h).  TLS is
+# libcurl's business.  By the name that has been libcurl's since 2006, where
+# the loader looks for it, or on macOS the system's own.  A package of jfsh
+# must name the dependency itself: no tool finds it in the program.
 find_package(CURL REQUIRED)
 add_library(jfsh_dep_curl INTERFACE IMPORTED)
 target_include_directories(jfsh_dep_curl INTERFACE ${CURL_INCLUDE_DIRS})
-target_link_libraries(jfsh_dep_curl INTERFACE ${CURL_LIBRARIES})
-
-# ---- OpenSSL (TLS for HTTPS API calls) ---------------------------------------
-find_package(OpenSSL REQUIRED)
-add_library(jfsh_dep_ssl INTERFACE IMPORTED)
-target_link_libraries(jfsh_dep_ssl INTERFACE OpenSSL::SSL OpenSSL::Crypto)
+if(APPLE)
+  set(JFSH_LIBCURL /usr/lib/libcurl.4.dylib CACHE STRING "libcurl, as dlopen() takes it")
+else()
+  set(JFSH_LIBCURL libcurl.so.4 CACHE STRING "libcurl, as dlopen() takes it")
+endif()
 
 # ---- jeff_json (simdjson + utilities, shared with the top-level jeff build) ---
 # Lives in the parent repo at src/json; it fetches and pins simdjson itself.

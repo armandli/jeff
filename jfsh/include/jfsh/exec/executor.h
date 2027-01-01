@@ -1597,7 +1597,7 @@ private:
   bool           mReturnAfterCommand = false;   // see exec_simple
   bool           mSelfSignal  = false;   // handle_signals after `kill` to the shell
   bool           mHoldReleased = false;   // see end_foreground_wait
-  bool           mChildIntoTrap = false;  // see while_waiting
+  bool           mChildIntoTrap = false;  // the next trap takes SIGCHLD in: while_waiting
   bool           mParseFailed = false;   // exec_string hit a parse error (source)
   bool           mSimpleSublist = false;   // the sublist being run is WC_SUBLIST_SIMPLE
   bool           mTopReturn   = false;   // see take_top_return

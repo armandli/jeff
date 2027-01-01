@@ -272,6 +272,7 @@ str invocation_usage(strv prog) {
       "  -o NAME, +o NAME    set or unset an option; also --NAME, --no-NAME\n"
       "  -LETTER, +LETTER    set or unset the option with that letter (-x, -e, …)\n"
       "  --no-zsh-compat-rc  read jfsh's startup files only, not zsh's (~/.zshrc, …)\n"
+      "  --help              print these options and exit\n"
       "  --version           print the version and exit\n"
       "System 1 router and LLM agent:\n"
       "  --norouter          disable AI routing (all commands run as shell)\n"

@@ -43,7 +43,7 @@ void register_zleparameter_module(ModuleManager& mm) {
     pk.handlers->get_array = [ctxp]() {
       vec<str> v;
       if (not ctxp->zle) return v;
-      for (const auto& [name, _] : ctxp->zle->keymaps) v.push_back(name);
+      for (const auto& [name, _] : ctxp->zle->keymaps()) v.push_back(name);
       s::sort(v.begin(), v.end());
       return v;
     };

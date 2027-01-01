@@ -527,11 +527,12 @@ void install_special_params(ExecContext& ctx) {
     },
   }, /*import=*/false);
   // $LOGNAME, when the environment has none, as zsh sets it: the login
-  // name, else the user's name.
+  // name, else the user's name (a slow getpwuid, which the first saves).
   if (auto l = params.lookup("LOGNAME"); not l or not l->get().is_set()) {
     const char* login = ::getlogin();
-    struct passwd* pw = ::getpwuid(::getuid());
-    str name = login and *login ? str(login) : pw and pw->pw_name ? str(pw->pw_name) : str{};
+    str name = login ? str(login) : str{};
+    if (name.empty())
+      if (struct passwd* pw = ::getpwuid(::getuid()); pw and pw->pw_name) name = pw->pw_name;
     params.assign("LOGNAME", s::move(name), PM_SCALAR | PM_EXPORTED);
   }
   // The version of zsh whose behaviour jfsh follows, for the functions

@@ -99,7 +99,7 @@ void register_core_modules(ModuleManager& mm) {
       auto km = s::make_shared<Keymap>();
       km->primary = name;
       for (auto [seq, widget] : keys) km->bind(seq, widget);
-      zle->keymaps[name] = s::move(km);
+      zle->keymaps()[name] = s::move(km);
     };
     make("menuselect", {{"\t", "complete-word"}, {"\n", "accept-line"},
                         {"\r", "accept-line"}, {"\33[A", "up-line-or-history"},
@@ -112,8 +112,8 @@ void register_core_modules(ModuleManager& mm) {
                         {"\33[B", "down-line-or-history"}, {"\33OB", "down-line-or-history"}});
     zle->complist = true;
     out.on_unload = [zle] {
-      zle->keymaps.erase("menuselect");
-      zle->keymaps.erase("listscroll");
+      zle->keymaps().erase("menuselect");
+      zle->keymaps().erase("listscroll");
       zle->complist = false;
     };
   });

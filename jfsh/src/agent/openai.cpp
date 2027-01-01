@@ -4,9 +4,9 @@
 
 #include <sstream>
 
-#include <curl/curl.h>
 #include <json.h>
 
+#include <jfsh/agent/libcurl.h>
 #include <jfsh/core/aliases.h>
 
 namespace jfsh {
@@ -78,17 +78,20 @@ str OpenAIBackend::build_body(const ChatRequest& req) const {
 Result<str> OpenAIBackend::http_post(strv url,
                                       strv body,
                                       strv extra_headers) const {
-  CURL* curl = curl_easy_init();
+  auto loaded = Libcurl::load(ErrorKind::AgentError);
+  if (not loaded) return s::unexpected(loaded.error());
+  const Libcurl& lib = **loaded;
+  CURL* curl = lib.easy_init();
   if (not curl)
     return s::unexpected(ShellError{
         ErrorKind::AgentError, "curl_easy_init failed"});
 
   str response;
   struct curl_slist* headers = nullptr;
-  headers = curl_slist_append(headers, "Content-Type: application/json");
+  headers = lib.slist_append(headers, "Content-Type: application/json");
   if (not mCfg.api_key.empty()) {
     str auth = "Authorization: Bearer " + mCfg.api_key;
-    headers = curl_slist_append(headers, auth.c_str());
+    headers = lib.slist_append(headers, auth.c_str());
   }
   if (not extra_headers.empty()) {
     // extra_headers is newline-separated
@@ -96,25 +99,25 @@ Result<str> OpenAIBackend::http_post(strv url,
     s::istringstream ss{eh_str};
     str h;
     while (s::getline(ss, h))
-      if (not h.empty()) headers = curl_slist_append(headers, h.c_str());
+      if (not h.empty()) headers = lib.slist_append(headers, h.c_str());
   }
 
-  curl_easy_setopt(curl, CURLOPT_URL,           str(url).c_str());
+  lib.easy_setopt(curl, CURLOPT_URL,           str(url).c_str());
   // POSTFIELDS is not copied by curl; body outlives curl_easy_perform below.
-  curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, static_cast<long>(body.size()));
-  curl_easy_setopt(curl, CURLOPT_POSTFIELDS,    body.data());
-  curl_easy_setopt(curl, CURLOPT_HTTPHEADER,    headers);
-  curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write);
-  curl_easy_setopt(curl, CURLOPT_WRITEDATA,     &response);
-  curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS,    static_cast<long>(mCfg.timeout_ms));
+  lib.easy_setopt(curl, CURLOPT_POSTFIELDSIZE, static_cast<long>(body.size()));
+  lib.easy_setopt(curl, CURLOPT_POSTFIELDS,    body.data());
+  lib.easy_setopt(curl, CURLOPT_HTTPHEADER,    headers);
+  lib.easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write);
+  lib.easy_setopt(curl, CURLOPT_WRITEDATA,     &response);
+  lib.easy_setopt(curl, CURLOPT_TIMEOUT_MS,    static_cast<long>(mCfg.timeout_ms));
 
-  CURLcode rc = curl_easy_perform(curl);
-  curl_slist_free_all(headers);
-  curl_easy_cleanup(curl);
+  CURLcode rc = lib.easy_perform(curl);
+  lib.slist_free_all(headers);
+  lib.easy_cleanup(curl);
 
   if (rc != CURLE_OK)
     return s::unexpected(ShellError{ErrorKind::AgentError,
-        str("curl: ") + curl_easy_strerror(rc)});
+        str("curl: ") + lib.easy_strerror(rc)});
   return response;
 }
 
@@ -158,7 +161,10 @@ Result<ChatResponse> OpenAIBackend::chat(const ChatRequest& req) {
 
 Result<ChatResponse> OpenAIBackend::chat_stream(const ChatRequest& req,
                                                  StreamCallback cb) {
-  CURL* curl = curl_easy_init();
+  auto loaded = Libcurl::load(ErrorKind::AgentError);
+  if (not loaded) return s::unexpected(loaded.error());
+  const Libcurl& lib = **loaded;
+  CURL* curl = lib.easy_init();
   if (not curl)
     return s::unexpected(ShellError{
         ErrorKind::AgentError, "curl_easy_init failed"});
@@ -173,27 +179,27 @@ Result<ChatResponse> OpenAIBackend::chat_stream(const ChatRequest& req,
 
   StreamState state{cb, {}, {}, {}};
   struct curl_slist* headers = nullptr;
-  headers = curl_slist_append(headers, "Content-Type: application/json");
-  headers = curl_slist_append(headers, "Accept: text/event-stream");
+  headers = lib.slist_append(headers, "Content-Type: application/json");
+  headers = lib.slist_append(headers, "Accept: text/event-stream");
   if (not mCfg.api_key.empty()) {
     str auth = "Authorization: Bearer " + mCfg.api_key;
-    headers = curl_slist_append(headers, auth.c_str());
+    headers = lib.slist_append(headers, auth.c_str());
   }
 
-  curl_easy_setopt(curl, CURLOPT_URL,           url.c_str());
-  curl_easy_setopt(curl, CURLOPT_POSTFIELDS,    body.c_str());
-  curl_easy_setopt(curl, CURLOPT_HTTPHEADER,    headers);
-  curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_stream_write);
-  curl_easy_setopt(curl, CURLOPT_WRITEDATA,     &state);
-  curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS,    static_cast<long>(mCfg.timeout_ms));
+  lib.easy_setopt(curl, CURLOPT_URL,           url.c_str());
+  lib.easy_setopt(curl, CURLOPT_POSTFIELDS,    body.c_str());
+  lib.easy_setopt(curl, CURLOPT_HTTPHEADER,    headers);
+  lib.easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_stream_write);
+  lib.easy_setopt(curl, CURLOPT_WRITEDATA,     &state);
+  lib.easy_setopt(curl, CURLOPT_TIMEOUT_MS,    static_cast<long>(mCfg.timeout_ms));
 
-  CURLcode rc = curl_easy_perform(curl);
-  curl_slist_free_all(headers);
-  curl_easy_cleanup(curl);
+  CURLcode rc = lib.easy_perform(curl);
+  lib.slist_free_all(headers);
+  lib.easy_cleanup(curl);
 
   if (rc != CURLE_OK)
     return s::unexpected(ShellError{ErrorKind::AgentError,
-        str("curl: ") + curl_easy_strerror(rc)});
+        str("curl: ") + lib.easy_strerror(rc)});
 
   state.lines.finish([&state](strv line) { state.on_line(line); });
   if (state.content.empty() and not state.non_sse.empty()) {

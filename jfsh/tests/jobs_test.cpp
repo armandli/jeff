@@ -1637,12 +1637,35 @@ TEST(TrapsM14Review, ChldTrapForStagesOfAPipelineRunInTheShell) {
   EXPECT_EQ(out(sh, "trap 'echo c' CHLD; sleep .2 | true; sleep .1 | cat; echo x"), "x\n");
 }
 
-// A bug: jfsh runs the trap at times, more often on a busy machine, and zsh
-// never does.  See TODO.md, "Left after 20qq".
-TEST(TrapsM14Review, DISABLED_NoChldTrapForAStageThatEndsAtOnce) {
+// Nor the end of a stage while the last, a builtin, runs: the wait for the
+// pipeline sees to it.
+TEST(TrapsM14Review, NoChldTrapForAStageThatEndsAtOnce) {
   Shell sh;
   for (int i = 0; i < 100; ++i)
     EXPECT_EQ(out(sh, "trap 'echo c' CHLD; true | true; echo x"), "x\n") << i;
+  for (int i = 0; i < 100; ++i)
+    EXPECT_EQ(out(sh, "trap 'echo c' CHLD; (exit 3) | true | false; echo x"), "x\n") << i;
+  // (`: {1..400000}` takes longer than the stage before it, on a busy machine too.)
+  const str slow = ": {1..400000}";
+  EXPECT_EQ(out(sh, "trap 'echo c' CHLD; true | " + slow + "; echo x"), "x\n");
+  EXPECT_EQ(out(sh, "trap 'echo c' CHLD; true | builtin " + slow + "; echo x"), "x\n");
+  EXPECT_EQ(out(sh, "trap 'echo c' CHLD; true | { " + slow + "; echo in; }; echo x"),
+            "c\nin\nx\n");
+  // (Another job's end still does, once.)
+  EXPECT_EQ(out(sh, "trap 'echo c' CHLD; true & : | " + slow + "; echo x; wait"), "c\nx\n");
+}
+
+// But another signal's trap run there lets it in, after its first command
+// (zsh's execpline ends with child_unblock()).
+TEST(TrapsM14Review, AnotherTrapInALastStageLetsTheChldTrapIn) {
+  for (str sig : {"USR1", "INT"}) {
+    str traps = "trap 'echo u; echo v' " + sig + "; trap 'echo c' CHLD; ";
+    str kill  = "kill -" + sig + " $$";
+    str src   = traps + "(" + kill + ") | : {1..400000}; echo x";
+    int status = 0;
+    EXPECT_EQ(run_binary(src.c_str(), {}, status), "u\nc\nv\nx\n") << sig;
+    EXPECT_EQ(status, 0) << sig;
+  }
 }
 
 // `wait %N` stays with the job it named when a CHLD trap starts another
