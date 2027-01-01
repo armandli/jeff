@@ -29,6 +29,18 @@ target_compile_options(jfsh_compiler_options INTERFACE
   $<$<CONFIG:RelWithDebInfo>: -O2 -g>
 )
 
+# $LDFLAGS, which CMake takes its linker flags from, may have another
+# compiler's library directory in it: Homebrew says to put its llvm's there,
+# with a libc++ of its own.  Apple's compiler goes with the system's, and a
+# program linked to the other one starts 4 ms slower and no longer once
+# Homebrew removes that llvm.  So with Apple's compiler the system's
+# libraries are found first (the linker looks for this directory in the SDK);
+# the flags given are still there for what the system lacks, and another
+# clang is left to its own libc++.
+if(APPLE AND CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang")
+  string(PREPEND CMAKE_CXX_LINK_FLAGS "-L/usr/lib ")
+endif()
+
 # The third-party code too (GoogleTest, simdjson): AddressSanitizer takes a
 # container that instrumented and plain code share for an overflow.  An
 # undefined behaviour ends the program, so that a test fails by it.

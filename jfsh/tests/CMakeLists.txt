@@ -82,6 +82,8 @@ add_executable(jfsh_tests
   sh_scripts_m20pp_test.cpp
   install_m20qq_test.cpp
   linux_m20qq_test.cpp
+  man_m20rr_test.cpp
+  requests_m20rr_test.cpp
   exit_paths_m20z_test.cpp
   signals_test.cpp
   startup_test.cpp
@@ -106,7 +108,8 @@ target_compile_definitions(jfsh_tests PRIVATE JFSH_BINARY="$<TARGET_FILE:jfsh>"
   JFSH_COMPAT_CHECK="${PROJECT_SOURCE_DIR}/share/jfsh/zsh-compat-check"
   # For the test that installs jfsh under a scratch prefix.
   JFSH_CMAKE="${CMAKE_COMMAND}" JFSH_BUILD_TREE="${PROJECT_BINARY_DIR}"
-  JFSH_SOURCE_TREE="${PROJECT_SOURCE_DIR}" JFSH_PREFIX="${CMAKE_INSTALL_PREFIX}")
+  JFSH_SOURCE_TREE="${PROJECT_SOURCE_DIR}" JFSH_PREFIX="${CMAKE_INSTALL_PREFIX}"
+  JFSH_TEST_VERSION="${PROJECT_VERSION}")
 # Lets the tests include the shared fixture as <shell_fixture.h>.
 target_include_directories(jfsh_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")

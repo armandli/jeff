@@ -1,0 +1,821 @@
+.\" jfsh(1).  Written by hand, but for what is between "generated" and "end":
+.\" that is the program's --help, put here by `make man-regen' and compared
+.\" by the tests (ManM20rr.*), as are the lists of builtins.
+.TH JFSH 1 2026-12-31 "jfsh 0.1.0" "User Commands"
+.SH NAME
+jfsh \- a zsh-compatible shell with a command router and an LLM agent
+.SH SYNOPSIS
+.\" generated: synopsis
+.B jfsh
+[\(+-options] [\-c command [arg0 [args...]] | \-s [args...] | script [args...]]
+.\" end
+.SH DESCRIPTION
+.B jfsh
+is a command interpreter that runs scripts and interactive sessions as zsh 5.9
+does: the language, the options, the line editor, the completion system and the
+modules are zsh's.
+This page covers what is jfsh's own and what differs.
+For everything else read zsh's manual, which starts at
+.BR zsh (1)
+and
+.BR zshall (1).
+.PP
+In an interactive shell a line that isn't a command may be passed to a language
+model, whose answer is printed.
+See
+.B ROUTER AND AGENT
+below.
+.PP
+Started by a name that begins with
+.B s
+or
+.B b
+(as
+.BR sh ),
+.B k
+or
+.BR c ,
+or with
+.B \-\-emulate
+.I NAME
+as its first option, the shell emulates sh, ksh or csh as zsh does.
+.SH OPTIONS
+.\" generated: options
+.SS Shell options (as zsh)
+.TP
+\fB\-c\fP
+take the first argument as the command to run
+.TP
+\fB\-s\fP
+read commands from standard input
+.TP
+\fB\-i\fP
+force an interactive shell
+.TP
+\fB\-l, \-\-login\fP
+act as a login shell
+.TP
+\fB\-f\fP
+read no startup files but zshenv and jfshenv (NO_RCS)
+.TP
+\fB\-o \fP\fINAME\fP\fB, +o \fP\fINAME\fP
+set or unset an option; also \-\-NAME, \-\-no\-NAME
+.TP
+\fB\-\fP\fILETTER\fP\fB, +\fP\fILETTER\fP
+set or unset the option with that letter (\-x, \-e, ...)
+.TP
+\fB\-\-no\-zsh\-compat\-rc\fP
+read jfsh's startup files only, not zsh's (\(ti/.zshrc, ...)
+.TP
+\fB\-\-help\fP
+print these options and exit
+.TP
+\fB\-\-version\fP
+print the version and exit
+.SS System 1 router and LLM agent
+.TP
+\fB\-\-norouter\fP
+disable AI routing (all commands run as shell)
+.TP
+\fB\-\-router \fP\fIR\fP
+System 1 router: jeff|jev|heuristic
+.TP
+\fB\-\-jeff\-url \fP\fIURL\fP
+jeff\-server base URL (default: http://127.0.0.1:8765)
+.TP
+\fB\-\-typesafe\-key \fP\fIK\fP
+TypeSafe API key for JEV router
+.TP
+\fB\-\-jev\-model \fP\fIM\fP
+JEV model name (default: jev\-latest)
+.TP
+\fB\-\-provider \fP\fIP\fP
+LLM provider: openai|anthropic|ollama|openrouter
+.TP
+\fB\-\-api\-key \fP\fIK\fP
+LLM API key
+.TP
+\fB\-\-llm\-model \fP\fIM\fP
+LLM model name
+.\" end
+.PP
+The names and letters of the options are zsh's; see
+.BR zshoptions (1).
+A lone
+.BR \- ,
+.B \-\-
+or
+.B \-b
+ends the options.
+.SH STARTUP FILES
+jfsh reads zsh's startup files, so that a configuration written for zsh works,
+and
+after each one a file of its own, for what should only happen in jfsh.
+Files that don't exist are skipped.
+In this order:
+.TP
+Always
+.IR /etc/zshenv ,
+.IR /etc/jfshenv ,
+.IR \(ti/.zshenv ,
+.I \(ti/.jfshenv
+.TP
+A login shell
+.IR /etc/zprofile ,
+.IR /etc/jfsh_profile ,
+.IR \(ti/.zprofile ,
+.I \(ti/.jfsh_profile
+.TP
+An interactive shell
+.IR /etc/zshrc ,
+.IR /etc/jfshrc ,
+.IR \(ti/.zshrc ,
+.I \(ti/.jfshrc
+.TP
+A login shell
+.IR /etc/zlogin ,
+.IR /etc/jfsh_login ,
+.IR \(ti/.zlogin ,
+.I \(ti/.jfsh_login
+.TP
+When an interactive login shell exits
+.IR \(ti/.zlogout ,
+.IR \(ti/.jfsh_logout ,
+.IR /etc/zlogout ,
+.I /etc/jfsh_logout
+.PP
+The files shown in the home directory are looked for in
+.B $ZDOTDIR
+when that is set.
+Where there is a directory
+.IR /etc/zsh ,
+as on Debian, zsh's system files are read from there.
+With
+.B \-f
+(NO_RCS) only the two files read first are;
+with NO_GLOBAL_RCS none of those in
+.I /etc
+after them; with
+.B \-\-no\-zsh\-compat\-rc
+none of zsh's.
+As
+.B sh
+or
+.B ksh
+the shell reads none of these, but, as zsh does,
+.I /etc/profile
+and
+.I \(ti/.profile
+when it is a login shell, and the file that
+.B $ENV
+names when it is interactive.
+.PP
+An interactive shell whose user has none of these files offers to write a
+.IR \(ti/.jfshrc .
+.PP
+The command
+.B zsh\-compat\-check
+looks through zsh startup files for what jfsh doesn't support.
+.SH FUNCTIONS AND MODULES
+The functions that come with zsh, the completion system among them, are
+installed
+with the shell.
+It looks for them beside itself: when the program is
+.IR PREFIX /bin/jfsh,
+the default
+.B $fpath
+is
+.IR PREFIX /share/jfsh/site\-functions
+and
+.IR PREFIX /share/jfsh/functions,
+so that an installation can be moved.
+Where those aren't there, or when the shell runs set-user-ID or set-group-ID, it
+is
+the prefix the program was built for.
+.B $FPATH
+in the environment takes their place.
+To turn completion on, as in zsh:
+.PP
+.RS
+.nf
+autoload \-Uz compinit
+compinit
+.fi
+.RE
+.PP
+The modules named
+.BI zsh/ ...
+are part of the program;
+.B zmodload
+makes their features available, and
+.B $module_path
+.RI ( PREFIX /lib/jfsh)
+is searched only for others.
+Two modules are jfsh's own, and off until they are loaded:
+.TP
+.B jfsh/highlight
+colours the command line as it is typed, as the plugin zsh-syntax-highlighting
+does,
+in the styles of
+.BR $ZSH_HIGHLIGHT_STYLES .
+.TP
+.B jfsh/autosuggest
+suggests the rest of the line from the history, as the plugin
+zsh-autosuggestions
+does, with its parameters
+.RB ( $ZSH_AUTOSUGGEST_STRATEGY
+and others) and widgets.
+.SH ROUTER AND AGENT
+Each line entered in an interactive shell is either run or passed to the agent.
+Scripts, and what
+.B \-c
+or a pipe gives the shell, always run.
+.PP
+The router decides, as
+.B \-\-router
+says:
+.TP
+.B heuristic
+The default.
+A line that the shell can parse runs.
+One that it can't, and that
+.B zsh \-n
+doesn't accept either, goes to the agent.
+.TP
+.B jeff
+asks a jeff-server, by default the one on this machine (see
+.BR \-\-jeff\-url ).
+.TP
+.B jev
+asks the TypeSafe JEV service, with the key
+.B \-\-typesafe\-key
+or
+.B $TYPESAFE_API_KEY
+gives.
+.PP
+Without
+.BR \-\-router ,
+.B \-\-typesafe\-key
+chooses
+.B jev
+and
+.B \-\-jeff\-url
+chooses
+.BR jeff .
+Both are sent the text of every line entered, whether it then runs or not.
+When the service can't be reached a message says so, and the heuristic decides.
+.B \-\-norouter
+turns the router off: every line runs, and one that can't be parsed is an error,
+as in
+zsh.
+.PP
+The agent sends the line to the provider's chat interface with the last 20
+exchanges of
+the session, and prints the answer.
+It doesn't run commands.
+The provider is Ollama on this machine
+.RI ( http://localhost:11434 )
+unless
+.B \-\-provider
+or
+.B $JFSH_PROVIDER
+names another.
+.B $?
+is 0 when an answer came and 1 when none did.
+.PP
+libcurl is loaded when the first such request is made; without it the rest of
+the
+shell works.
+.PP
+.B Keys on the command line:
+the arguments of a running program can be read by the other users of the
+machine, with
+.BR ps (1)
+for one.
+.B \-\-api\-key
+and
+.B \-\-typesafe\-key
+therefore show the key to them for as long as the shell runs.
+Put it in the environment instead
+.RB ( JFSH_API_KEY ,
+.BR TYPESAFE_API_KEY ),
+which the commands run from the shell inherit.
+.SH ENVIRONMENT
+These are read once, from the environment the shell is started with: setting
+them in a
+startup file is too late.
+The options on the command line go before them.
+.TP
+.B JFSH_PROVIDER
+The agent's provider:
+.BR ollama ,
+.BR openai ,
+.B anthropic
+or
+.BR openrouter .
+.TP
+.B JFSH_API_KEY
+The provider's key.
+.TP
+.B JFSH_MODEL
+The model.
+It should be given with
+.BR \-\-provider ,
+since the default one goes by
+.B $JFSH_PROVIDER
+alone.
+.TP
+.B JFSH_BASE_URL
+Where the provider's interface is, for a server of one's own that speaks it.
+Not used for
+.BR openrouter .
+.TP
+.B TYPESAFE_API_KEY
+The key for the
+.B jev
+router.
+.PP
+The parameters are zsh's; see
+.BR zshparam (1).
+Of these some have values of jfsh's:
+.TP
+.B ZSH_NAME
+The name the shell was started by,
+.B jfsh
+as a rule.
+A startup file that both shells read can tell them apart by it.
+.TP
+.B ZSH_VERSION
+5.9, the version of zsh that jfsh follows.
+.SH BUILTINS
+Those of zsh;
+.BR zshbuiltins (1)
+describes them.
+.PP
+.PD 0
+.TP 16
+.B \-
+run a command with a \- before its name
+.TP
+.B .
+read commands from a file, in this shell
+.TP
+.B :
+do nothing, successfully
+.TP
+.B [
+test a condition, up to ]
+.TP
+.B _command_names
+complete command names, before compinit has run
+.TP
+.B _directories
+complete directories, before compinit has run
+.TP
+.B _files
+complete files, before compinit has run
+.TP
+.B alias
+define or list aliases
+.TP
+.B autoload
+mark functions to be loaded when first called
+.TP
+.B bg
+continue jobs in the background
+.TP
+.B bindkey
+bind keys in the line editor, or list them
+.TP
+.B break
+leave a loop
+.TP
+.B builtin
+run a builtin, not a function of its name
+.TP
+.B bye
+leave the shell; the same as exit
+.TP
+.B cd
+change the working directory
+.TP
+.B chdir
+the same as cd
+.TP
+.B command
+run an external command, or say what a name is
+.TP
+.B compadd
+add matches, in a completion widget
+.TP
+.B comparguments
+parse a command's arguments for _arguments
+.TP
+.B compcall
+call the compctl completions from a completion widget
+.TP
+.B compctl
+define completions in zsh's old system
+.TP
+.B compdef
+name the function that completes a command, before compinit has run
+.TP
+.B compdescribe
+set out descriptions for _describe
+.TP
+.B compfiles
+match file names for _path_files
+.TP
+.B compgroups
+make the groups of matches for _tags
+.TP
+.B compquote
+quote words for completion functions
+.TP
+.B compset
+change the word being completed, in a completion widget
+.TP
+.B comptags
+keep the tags for _tags
+.TP
+.B comptry
+say which tags to try, for _tags
+.TP
+.B compvalues
+parse a list of values for _values
+.TP
+.B continue
+go on with the next turn of a loop
+.TP
+.B declare
+the same as typeset
+.TP
+.B dirs
+show the directory stack, or set it
+.TP
+.B disable
+turn builtins, aliases, functions and reserved words off
+.TP
+.B disown
+take jobs out of the job table
+.TP
+.B echo
+print the arguments
+.TP
+.B echotc
+print a terminal capability by its termcap name
+.TP
+.B echoti
+print a terminal capability by its terminfo name
+.TP
+.B emulate
+behave as another shell
+.TP
+.B enable
+turn on again what disable turned off
+.TP
+.B eval
+run the arguments as commands
+.TP
+.B exec
+run a command in place of the shell
+.TP
+.B exit
+leave the shell
+.TP
+.B export
+give parameters to the commands that are run
+.TP
+.B false
+do nothing, with status 1
+.TP
+.B fc
+list, edit and run lines of the history
+.TP
+.B fg
+bring a job to the foreground
+.TP
+.B float
+declare floating point parameters
+.TP
+.B functions
+list functions, or set their attributes
+.TP
+.B getln
+read a line from the buffer stack
+.TP
+.B getopts
+parse options in a script
+.TP
+.B hash
+list the commands and named directories known, or add to them
+.TP
+.B history
+list the history
+.TP
+.B integer
+declare integer parameters
+.TP
+.B jobs
+list jobs
+.TP
+.B kill
+send a signal to jobs or processes
+.TP
+.B let
+evaluate arithmetic
+.TP
+.B limit
+show or set resource limits
+.TP
+.B local
+declare parameters of a function
+.TP
+.B log
+list the users logged in that $watch names
+.TP
+.B logout
+leave a login shell
+.TP
+.B noglob
+run a command without expanding its patterns
+.TP
+.B popd
+go back to a directory on the stack
+.TP
+.B print
+print the arguments, with zsh's options
+.TP
+.B printf
+print by a format
+.TP
+.B private
+declare parameters that functions called don't see
+.TP
+.B pushd
+change the directory and keep the old one on the stack
+.TP
+.B pushln
+put lines on the buffer stack
+.TP
+.B pwd
+print the working directory
+.TP
+.B r
+run a line of the history again
+.TP
+.B read
+read a line into parameters
+.TP
+.B readonly
+make parameters read-only
+.TP
+.B rehash
+forget where commands are
+.TP
+.B return
+leave a function or a file
+.TP
+.B sched
+run a command at a given time
+.TP
+.B set
+set options and positional parameters, or list parameters
+.TP
+.B setopt
+turn options on
+.TP
+.B shift
+drop the first positional parameters, or elements of arrays
+.TP
+.B source
+read commands from a file, in this shell
+.TP
+.B suspend
+stop the shell, as \(haZ would
+.TP
+.B test
+test a condition
+.TP
+.B times
+print the time the shell and its commands used
+.TP
+.B trap
+run commands when a signal comes
+.TP
+.B true
+do nothing, successfully
+.TP
+.B ttyctl
+freeze the terminal's settings against commands that change them
+.TP
+.B type
+say what a name is
+.TP
+.B typeset
+declare parameters and their attributes, or list them
+.TP
+.B ulimit
+show or set resource limits
+.TP
+.B umask
+show or set the file creation mask
+.TP
+.B unalias
+remove aliases
+.TP
+.B unfunction
+remove functions
+.TP
+.B unhash
+remove what hash added
+.TP
+.B unlimit
+remove resource limits
+.TP
+.B unset
+remove parameters
+.TP
+.B unsetopt
+turn options off
+.TP
+.B vared
+edit a parameter's value in the line editor
+.TP
+.B wait
+wait for jobs to end
+.TP
+.B whence
+say how a name would be taken
+.TP
+.B where
+say every way a name could be taken
+.TP
+.B which
+say how a name would be taken, in csh's form
+.TP
+.B zcompile
+compile scripts and functions to .zwc files
+.TP
+.B zformat
+format strings and columns
+.TP
+.B zle
+define and call widgets of the line editor
+.TP
+.B zmodload
+load modules, or list them
+.TP
+.B zparseopts
+parse options in a function
+.TP
+.B zregexparse
+parse a string by regular expressions, for completion
+.TP
+.B zstyle
+define and look up styles
+.PD
+.SS After zmodload
+.BR zshmodules (1)
+describes these.
+.PP
+.PD 0
+.TP 18
+.B zsh/attr
+zgetattr zsetattr zdelattr zlistattr
+.TP
+.B zsh/cap
+cap getcap setcap
+.TP
+.B zsh/clone
+clone
+.TP
+.B zsh/curses
+zcurses
+.TP
+.B zsh/datetime
+strftime
+.TP
+.B zsh/db/gdbm
+ztie zuntie zgdbmpath
+.TP
+.B zsh/example
+example
+.TP
+.B zsh/files
+chgrp chmod chown ln mkdir mv rm rmdir sync, and each with zf_ before its name
+.TP
+.B zsh/net/socket
+zsocket
+.TP
+.B zsh/net/tcp
+ztcp
+.TP
+.B zsh/newuser
+zsh\-newuser\-install
+.TP
+.B zsh/pcre
+pcre_compile pcre_match pcre_study
+.TP
+.B zsh/stat
+stat zstat
+.TP
+.B zsh/system
+syserror sysread syswrite sysopen sysseek zsystem
+.TP
+.B zsh/zftp
+zftp
+.TP
+.B zsh/zprof
+zprof
+.TP
+.B zsh/zpty
+zpty
+.TP
+.B zsh/zselect
+zselect
+.PD
+.SH EXIT STATUS
+That of the last command run, or the one given to
+.BR exit .
+As in zsh, 127 when a command isn't found, or the script to run isn't;
+128 and the signal's number when a command, or the shell, was ended by a signal;
+1 for an option the shell doesn't know and for a
+.B \-c
+string that can't be parsed.
+.B \-\-help
+and
+.B \-\-version
+give 0.
+.SH DIFFERENCES FROM ZSH
+On purpose, and met in ordinary use:
+.IP \(bu 2
+A line that can't be parsed goes to the agent in an interactive shell, unless
+.B \-\-norouter
+is given (see above).
+.IP \(bu 2
+Messages begin with
+.B jfsh:
+where zsh's begin with
+.BR zsh: .
+.IP \(bu 2
+Home, End, Delete and \(haX\(haE (edit the line in an editor) are bound from the
+start.
+.IP \(bu 2
+.B zsh/
+modules are found whatever
+.B $module_path
+holds.
+.IP \(bu 2
+.B test
+and
+.B [
+take
+.B <
+and
+.BR > ,
+which compare strings.
+.IP \(bu 2
+.B "ulimit \-H"
+acts at once; zsh keeps a hard limit for the commands it runs, and can raise it
+again.
+.IP \(bu 2
+A trap that keeps sending the shell its own signal doesn't hold it up for ever:
+other
+commands run in between.
+.IP \(bu 2
+An assignment to an element of an array far beyond its end, more than 268435456
+elements,
+is an error.
+.PP
+The rest is in
+.I jfsh/TODO.md
+of the source.
+.SH FILES
+.TP
+.IR PREFIX /bin/jfsh
+the shell
+.TP
+.IR PREFIX /share/jfsh/functions/
+zsh's functions
+.TP
+.IR PREFIX /share/jfsh/site\-functions/
+functions of the site, found before those
+.TP
+.IR PREFIX /share/doc/jfsh/
+the licences, and what is known of the completion system's compatibility
+.TP
+.IR PREFIX /share/jfsh/install_manifest.txt
+what was installed, for
+.B make uninstall
+.PP
+and those under
+.BR "STARTUP FILES" .
+.SH SEE ALSO
+.BR zsh (1),
+.BR zshall (1),
+.BR zshbuiltins (1),
+.BR zshmodules (1),
+.BR zshoptions (1),
+.BR zshparam (1),
+.BR sh (1)

@@ -293,6 +293,16 @@ target_include_directories(jfsh_modules INTERFACE include)
 target_link_libraries(jfsh_modules INTERFACE jfsh_core ${CMAKE_DL_LIBS})
 
 # ---------------------------------------------------------------------------
+# jfsh_curl — libcurl for the router and the agent, loaded when one of them
+#             first needs it (the shell itself starts without it).
+# ---------------------------------------------------------------------------
+add_library(jfsh_curl STATIC src/agent/libcurl.cpp)
+target_include_directories(jfsh_curl PUBLIC include)
+target_compile_definitions(jfsh_curl PRIVATE JFSH_LIBCURL="${JFSH_LIBCURL}")
+target_link_libraries(jfsh_curl PUBLIC jfsh_core jfsh_dep_curl jfsh_compiler_options
+                      ${CMAKE_DL_LIBS})
+
+# ---------------------------------------------------------------------------
 # jfsh_router — System 1 RUN/AGENT classifier.
 #               Two backends: subprocess (calls infer.py) and TorchScript
 #               (in-process, enabled with -DJFSH_USE_TORCH=ON).
@@ -304,8 +314,7 @@ add_library(jfsh_router STATIC
 )
 target_include_directories(jfsh_router PUBLIC include)
 target_link_libraries(jfsh_router PUBLIC
-  jfsh_core jfsh_dep_curl jeff_json jfsh_compiler_options)
-
+  jfsh_core jfsh_curl jeff_json jfsh_compiler_options)
 
 # ---------------------------------------------------------------------------
 # jfsh_agent — LLM provider abstraction + per-provider HTTP clients.
@@ -321,8 +330,7 @@ add_library(jfsh_agent STATIC
 )
 target_include_directories(jfsh_agent PUBLIC include)
 target_link_libraries(jfsh_agent PUBLIC
-  jfsh_core jfsh_dep_curl jfsh_dep_ssl jeff_json
-  jfsh_compiler_options)
+  jfsh_core jfsh_curl jeff_json jfsh_compiler_options)
 
 # ---------------------------------------------------------------------------
 # jfsh — the shell binary
@@ -336,6 +344,18 @@ target_link_libraries(jfsh PRIVATE
   jfsh_agent
   jfsh_compiler_options
 )
+# On Linux a shared libstdc++ is a quarter of the shell's start (0.3 of
+# 1.2 ms: its relocations), so the program has its own.  Not with
+# sanitizers, nor where there is no static one to link (Fedora has it in a
+# package of its own).
+option(JFSH_STATIC_LIBSTDCXX "Link the C++ runtime into the shell on Linux" ON)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND JFSH_STATIC_LIBSTDCXX AND NOT JFSH_SANITIZE)
+  include(CheckLinkerFlag)
+  check_linker_flag(CXX "-static-libstdc++;-static-libgcc" JFSH_HAVE_STATIC_LIBSTDCXX)
+  if(JFSH_HAVE_STATIC_LIBSTDCXX)
+    target_link_options(jfsh PRIVATE -static-libstdc++ -static-libgcc)
+  endif()
+endif()
 
 # First: the prefix, made absolute or refused before anything is copied.
 install(SCRIPT cmake/CheckPrefix.cmake)
@@ -343,6 +363,7 @@ install(TARGETS jfsh DESTINATION bin)
 install(DIRECTORY share/jfsh/functions/ DESTINATION "${JFSH_FUNCTIONS_DIR}")
 # zsh-compat-check: scans a .zshrc for what jfsh doesn't support yet (M18).
 install(PROGRAMS share/jfsh/zsh-compat-check DESTINATION bin)
+install(FILES share/man/man1/jfsh.1 DESTINATION share/man/man1)
 install(FILES ../LICENSE docs/completion-compat.md DESTINATION share/doc/jfsh)
 # zsh's licence: its functions, and code derived from it.
 install(FILES share/jfsh/functions/LICENCE DESTINATION share/doc/jfsh RENAME LICENCE.zsh)

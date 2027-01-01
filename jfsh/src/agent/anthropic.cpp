@@ -1,8 +1,8 @@
 #include <jfsh/agent/anthropic.h>
 
-#include <curl/curl.h>
 #include <json.h>
 
+#include <jfsh/agent/libcurl.h>
 #include <jfsh/core/aliases.h>
 
 namespace jfsh {
@@ -38,34 +38,37 @@ str AnthropicBackend::build_body(const ChatRequest& req) const {
 
 Result<str> AnthropicBackend::http_post(strv url,
                                          strv body) const {
-  CURL* curl = curl_easy_init();
+  auto loaded = Libcurl::load(ErrorKind::AgentError);
+  if (not loaded) return s::unexpected(loaded.error());
+  const Libcurl& lib = **loaded;
+  CURL* curl = lib.easy_init();
   if (not curl)
     return s::unexpected(ShellError{ErrorKind::AgentError, "curl init failed"});
 
   str resp;
   struct curl_slist* hdrs = nullptr;
-  hdrs = curl_slist_append(hdrs, "Content-Type: application/json");
+  hdrs = lib.slist_append(hdrs, "Content-Type: application/json");
   str ak = "x-api-key: " + mCfg.api_key;
-  hdrs = curl_slist_append(hdrs, ak.c_str());
+  hdrs = lib.slist_append(hdrs, ak.c_str());
   str av = str("anthropic-version: ") + str(kApiVersion);
-  hdrs = curl_slist_append(hdrs, av.c_str());
+  hdrs = lib.slist_append(hdrs, av.c_str());
 
-  curl_easy_setopt(curl, CURLOPT_URL,           str(url).c_str());
+  lib.easy_setopt(curl, CURLOPT_URL,           str(url).c_str());
   // POSTFIELDS is not copied by curl; body outlives curl_easy_perform below.
-  curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, static_cast<long>(body.size()));
-  curl_easy_setopt(curl, CURLOPT_POSTFIELDS,    body.data());
-  curl_easy_setopt(curl, CURLOPT_HTTPHEADER,    hdrs);
-  curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write_anthropic);
-  curl_easy_setopt(curl, CURLOPT_WRITEDATA,     &resp);
-  curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS,    static_cast<long>(mCfg.timeout_ms));
+  lib.easy_setopt(curl, CURLOPT_POSTFIELDSIZE, static_cast<long>(body.size()));
+  lib.easy_setopt(curl, CURLOPT_POSTFIELDS,    body.data());
+  lib.easy_setopt(curl, CURLOPT_HTTPHEADER,    hdrs);
+  lib.easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write_anthropic);
+  lib.easy_setopt(curl, CURLOPT_WRITEDATA,     &resp);
+  lib.easy_setopt(curl, CURLOPT_TIMEOUT_MS,    static_cast<long>(mCfg.timeout_ms));
 
-  CURLcode rc = curl_easy_perform(curl);
-  curl_slist_free_all(hdrs);
-  curl_easy_cleanup(curl);
+  CURLcode rc = lib.easy_perform(curl);
+  lib.slist_free_all(hdrs);
+  lib.easy_cleanup(curl);
 
   if (rc != CURLE_OK)
     return s::unexpected(ShellError{ErrorKind::AgentError,
-        str("curl: ") + curl_easy_strerror(rc)});
+        str("curl: ") + lib.easy_strerror(rc)});
   return resp;
 }
 

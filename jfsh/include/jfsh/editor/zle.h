@@ -137,10 +137,10 @@ struct FdWatch {
 };
 
 struct Zle {
-  Zle();
-
-  // Keymaps by name; aliases share the object.
-  umap<str, sptr<Keymap>> keymaps;
+  // Keymaps by name; aliases share the object.  The default ones are made
+  // when first asked for: a shell that edits no line starts without them.
+  umap<str, sptr<Keymap>>& keymaps();
+  const umap<str, sptr<Keymap>>& keymaps() const { return const_cast<Zle*>(this)->keymaps(); }
   // zsh/complist is loaded: listings take $ZLS_COLORS's colours.
   bool complist = false;
   // User widgets (zle -N, zle -C): widget name → shell function.
@@ -233,7 +233,7 @@ struct Zle {
   // Restores the default keymaps (bindkey -d).
   void reset();
   // Selects emacs or viins as `main`, as $VISUAL/$EDITOR or `vi` ask.
-  void select_main(bool vi) { link(vi ? "viins" : "emacs", "main"); }
+  void select_main(bool vi);
 
   // Resolves zle -A aliases; empty when `name` names no widget.
   str resolve_widget(strv name) const;
@@ -252,6 +252,11 @@ struct Zle {
     auto p = params->lookup(name);
     return (p and p->get().is_set()) ? p->get().scalar() : str{};
   }
+
+private:
+  umap<str, sptr<Keymap>> mKeymaps;
+  bool                    mKeymapsMade = false;
+  bool                    mMainIsVi    = false;   // until they are made
 };
 
 }  // namespace jfsh

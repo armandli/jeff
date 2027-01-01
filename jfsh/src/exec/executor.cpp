@@ -1497,10 +1497,20 @@ int Executor::exec_simple_command(vec<str>&         args,
       // A signal the builtin brought on (`kill -USR1 $$`) is handled before
       // its status replaces $?, as in zsh.  (One the builtin handled itself,
       // as `read` does, has its trap's effects applied here too.)
-      if (mCtx.signals.has_pending()) {
+      // (As a pipeline's last stage it leaves the end of another stage to the
+      // wait for the pipeline, where that runs no CHLD trap: zsh has SIGCHLD
+      // blocked till then, or till the first command of another signal's
+      // trap is done: mChildIntoTrap.)
+      bool last = (flags & EF_PIPELAST) != 0;
+      if (last ? mCtx.signals.pending_besides(SIGCHLD) : mCtx.signals.has_pending()) {
+        bool chld = last and mCtx.signals.pending(SIGCHLD);
+        if (chld) mCtx.signals.clear_pending(SIGCHLD);
+        bool was_chld = s::exchange(mChildIntoTrap, chld);
         bool was_self = s::exchange(mSelfSignal, own);
         handle_signals();
         mSelfSignal = was_self;
+        // (No trap ran.)
+        if (s::exchange(mChildIntoTrap, was_chld) and chld) mCtx.signals.note(SIGCHLD);
       }
       // zsh waits for a builtin's process substitutions, which is where its
       // signal queue runs (drop_trap_signals).

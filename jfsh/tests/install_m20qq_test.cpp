@@ -118,7 +118,8 @@ TEST(InstallM20qq, FindsItsFilesWhereverItIs) {
             "1 " + prefix + "/share/jfsh/functions/compinit\n"
             + prefix + "/share/jfsh/functions/_git\n");
   for (const char* file : {"/bin/zsh-compat-check", "/share/doc/jfsh/LICENSE",
-                           "/share/doc/jfsh/LICENCE.zsh", "/share/doc/jfsh/completion-compat.md"})
+                           "/share/doc/jfsh/LICENCE.zsh", "/share/doc/jfsh/completion-compat.md",
+                           "/share/man/man1/jfsh.1"})
     EXPECT_TRUE(sf::exists(prefix + file)) << file;
 }
 

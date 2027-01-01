@@ -12,6 +12,8 @@
 #   make compat-regen    record zsh's output for jfsh/tests/compat/*.zsh (COMPAT_SHELL=/bin/zsh)
 #   make realworld-fetch fetch the real-world .zshrc corpus (oh-my-zsh, prezto, p10k, starship)
 #   make test-jfsh-realworld  start those frameworks under zsh and jfsh on a pty and compare
+#   make bench-jfsh      time jfsh against zsh (BENCH_ZSH); fails when it is too slow
+#   make man-regen       put jfsh's --help into its manual page, share/man/man1/jfsh.1
 #   make jfsh            build the standalone jfsh shell (jfsh/) into build/jfsh-<build_type>
 #   make install         install jfsh, its functions and documents under PREFIX (/usr/local)
 #   make uninstall       remove the files `make install' put under PREFIX
@@ -82,6 +84,7 @@ JFSH_CMAKE_SOURCES := jfsh/CMakeLists.txt $(wildcard jfsh/cmake/*.cmake) \
 .DEFAULT_GOAL := all
 .PHONY: all build release debug configure reconfigure routers test test-jeff test-jfsh \
         test-jfsh-compat ztst ztst-calibrate compat-regen realworld-fetch test-jfsh-realworld \
+        bench-jfsh man-regen \
         jfsh install uninstall $(BINARIES) \
         compile-commands clean distclean rebuild info help
 
@@ -199,6 +202,19 @@ COMPAT_SHELL ?= /bin/zsh
 compat-regen: jfsh
 	JFSH_COMPAT_REGEN=$(COMPAT_SHELL) $(JFSH_BUILD_DIR)/tests/jfsh_compat_tests </dev/null
 
+# Start, prompt, history and pipeline against zsh's (M20 phase 20rr, jfsh/tests/bench/bench.py;
+# BENCH_ARGS adds its options: --limit, --report (only warn of what is over its limit, as CI
+# does), --retries, --runs, a benchmark's name).  For a quiet machine; no part of test-jfsh.
+BENCH_ZSH ?= /bin/zsh
+BENCH_ARGS ?=
+bench-jfsh: jfsh
+	python3 jfsh/tests/bench/bench.py --jfsh $(JFSH_BUILD_DIR)/jfsh --zsh $(BENCH_ZSH) $(BENCH_ARGS)
+
+# The synopsis and options of jfsh/share/man/man1/jfsh.1, from the program's --help.
+man-regen: jfsh
+	JFSH_MAN_REGEN=1 $(JFSH_BUILD_DIR)/tests/jfsh_tests \
+	  --gtest_filter=ManM20rr.OptionsAreTheUsageTexts </dev/null
+
 # `make <binary>` builds that one target; with ARGS set it also runs it.
 $(BINARIES): $(CACHE)
 	$(CMAKE) --build $(BUILD_DIR) -j $(JOBS) --target $@
@@ -249,6 +265,9 @@ help:
 	@echo "                    their pinned commits into REALWORLD_DIR (build/realworld)"
 	@echo "  test-jfsh-realworld  start each framework's .zshrc under zsh and jfsh on a pty and"
 	@echo "                    compare screens, completions and start times (REALWORLD_ARGS=...)"
+	@echo "  bench-jfsh        time jfsh's start, prompt, history and a pipeline against BENCH_ZSH's"
+	@echo "                    (/bin/zsh), and fail when it is too slow (BENCH_ARGS=...)"
+	@echo "  man-regen         put jfsh's --help into its manual page"
 	@echo "  jfsh              build the standalone jfsh shell into JFSH_BUILD_DIR"
 	@echo "  install           install jfsh under PREFIX (/usr/local), below DESTDIR if given"
 	@echo "  uninstall         remove what install put under PREFIX, and nothing else"
@@ -263,4 +282,4 @@ help:
 	@echo ""
 	@echo "Variables: BUILD_TYPE BUILD_DIR TORCH_DIR CUDACXX GENERATOR JOBS CMAKE_ARGS"
 	@echo "           JFSH_BUILD_DIR JFSH_CXX JFSH_CMAKE_ARGS PREFIX DESTDIR"
-	@echo "           REALWORLD_DIR REALWORLD_ZSH REALWORLD_ARGS"
+	@echo "           REALWORLD_DIR REALWORLD_ZSH REALWORLD_ARGS BENCH_ZSH BENCH_ARGS"

@@ -70,7 +70,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             g++-15 clang-21 libclang-rt-21-dev llvm-21 cmake ninja-build pkg-config \
-            libcurl4-openssl-dev libssl-dev libncurses-dev libpcre2-dev libgdbm-dev libcap-dev \
+            libcurl4-openssl-dev libncurses-dev libpcre2-dev libgdbm-dev libcap-dev \
             zsh locales ncurses-term
           for l in en_US de_DE fr_FR ja_JP; do sudo localedef -i $l -f UTF-8 $l.UTF-8; done
           sudo localedef -i en_US -f ISO-8859-1 en_US.ISO-8859-1
@@ -100,6 +100,13 @@ jobs:
       - name: Calibrate the zsh test runner
         if: matrix.cxx == 'g++-15' && matrix.type == 'Release'
         run: make ztst-calibrate ZTST_ZSH=/usr/bin/zsh
+      # Start, prompt, history and pipeline against the zsh of the same machine.
+      # --report: what is over its limit is a warning, not a failure (an error
+      # is one), until runs here have shown what the limits in
+      # jfsh/tests/bench/bench.py should be on these machines.  Then drop it.
+      - name: Compare with zsh's speed
+        if: matrix.cxx == 'g++-15' && matrix.type == 'Release'
+        run: make bench-jfsh BENCH_ZSH=/usr/bin/zsh BENCH_ARGS=--report
 
   macos:
     name: Apple clang Release
@@ -107,7 +114,6 @@ jobs:
     timeout-minutes: 45
     env:
       JFSH_CXX: /usr/bin/c++
-      OPENSSL_ROOT_DIR: /opt/homebrew/opt/openssl@3   # (macOS has no headers of its own)
       JFSH_CMAKE_ARGS: -DJFSH_WERROR=ON
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -117,3 +123,6 @@ jobs:
         run: make jfsh JOBS="$(sysctl -n hw.ncpu)"
       - name: Test
         run: make test-jfsh JOBS="$(sysctl -n hw.ncpu)"
+      # (--report: as in the Linux job.)
+      - name: Compare with zsh's speed
+        run: make bench-jfsh BENCH_ARGS=--report

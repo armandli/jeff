@@ -443,30 +443,37 @@ sptr<Keymap> make_command() {
 
 }  // namespace
 
-Zle::Zle() { reset(); }
+umap<str, sptr<Keymap>>& Zle::keymaps() {
+  if (s::exchange(mKeymapsMade, true)) return mKeymaps;
+  mKeymaps["emacs"]   = make_emacs();
+  mKeymaps["viins"]   = make_viins();
+  mKeymaps["vicmd"]   = make_vicmd();
+  mKeymaps["visual"]  = make_visual();
+  mKeymaps["viopp"]   = make_viopp();
+  mKeymaps["isearch"] = s::make_shared<Keymap>();
+  mKeymaps["command"] = make_command();
+  mKeymaps[".safe"]   = make_safe();
+  for (auto& [name, km] : mKeymaps) km->primary = name;
+  select_main(mMainIsVi);
+  return mKeymaps;
+}
 
 void Zle::reset() {
-  bool vi = false;
-  if (auto m = keymaps.find("main"); m != keymaps.end()) {
-    auto v = keymaps.find("viins");
-    vi = v != keymaps.end() and m->second == v->second;
-  }
-  keymaps.clear();
-  keymaps["emacs"]   = make_emacs();
-  keymaps["viins"]   = make_viins();
-  keymaps["vicmd"]   = make_vicmd();
-  keymaps["visual"]  = make_visual();
-  keymaps["viopp"]   = make_viopp();
-  keymaps["isearch"] = s::make_shared<Keymap>();
-  keymaps["command"] = make_command();
-  keymaps[".safe"]   = make_safe();
-  for (auto& [name, km] : keymaps) km->primary = name;
-  select_main(vi);
+  if (not mKeymapsMade) return;
+  auto main    = keymap("main");
+  mMainIsVi    = main and main == keymap("viins");
+  mKeymapsMade = false;
+  mKeymaps.clear();
+}
+
+void Zle::select_main(bool vi) {
+  if (mKeymapsMade) link(vi ? "viins" : "emacs", "main");
+  else              mMainIsVi = vi;
 }
 
 sptr<Keymap> Zle::keymap(strv name) const {
-  auto it = keymaps.find(str(name));
-  return it == keymaps.end() ? nullptr : it->second;
+  auto it = keymaps().find(str(name));
+  return it == keymaps().end() ? nullptr : it->second;
 }
 
 str Zle::keymap_name(const sptr<Keymap>& km) const {
@@ -474,7 +481,7 @@ str Zle::keymap_name(const sptr<Keymap>& km) const {
 }
 
 void Zle::link_keymap(const sptr<Keymap>& km, strv name) {
-  auto& slot = keymaps[str(name)];
+  auto& slot = keymaps()[str(name)];
   if (slot == km) return;
   sptr<Keymap> old = s::move(slot);
   slot = km;
@@ -485,7 +492,7 @@ void Zle::link_keymap(const sptr<Keymap>& km, strv name) {
 void Zle::pick_primary(const sptr<Keymap>& km) {
   km->primary.clear();
   vec<str> names;
-  for (const auto& [n, m] : keymaps)
+  for (const auto& [n, m] : keymaps())
     if (m == km and n != "main") names.push_back(n);
   s::sort(names.begin(), names.end());
   if (not names.empty()) km->primary = names.front();
@@ -514,10 +521,10 @@ bool Zle::create(strv name, strv from) {
 }
 
 bool Zle::unlink(strv name) {
-  auto it = keymaps.find(str(name));
-  if (it == keymaps.end()) return false;
+  auto it = keymaps().find(str(name));
+  if (it == keymaps().end()) return false;
   sptr<Keymap> km = it->second;
-  keymaps.erase(it);
+  keymaps().erase(it);
   if (km->primary == name) pick_primary(km);
   return true;
 }

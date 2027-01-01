@@ -161,7 +161,7 @@ TEST(CoprocM19a, InTheBackground) {
   EXPECT_EQ(out("true && sleep 0.1 &| jobs"), "");
   // (The job ends once it has started the coprocess, and `jobs` may come too
   // late to see it: in zsh on Linux too, but on macOS only in jfsh.  See
-  // TODO.md, "Left after 20qq".)
+  // TODO.md, "Left after 20rr".)
   if (str job = out("time coproc sleep 0.3 & jobs; kill %1"); not job.empty()) {
     EXPECT_EQ(job, "[1]  + running    time coproc sleep 0.3\n");
   }
