@@ -1,0 +1,119 @@
+# jfsh: builds without a warning, passes its test suite and installs, with the
+# compilers it supports.
+#
+# Where the tools come from (runner image readmes, December 2026): ubuntu-26.04
+# has g++ 15.2, clang 21.1, CMake and Ninja installed, all of them Ubuntu's own
+# packages, as are the libraries installed below; no other repository is used.
+# (ubuntu-24.04 has neither compiler.)  macos-26 has Apple clang 21 with its
+# default Xcode, CMake and Ninja; the libraries are macOS's and the image's
+# Homebrew ones.  simdjson and GoogleTest are fetched by CMake at pinned tags.
+#
+# Don't make these jobs required checks as they stand: a pull request that
+# touches none of the paths below doesn't start them, and a required check
+# that never starts stays "Pending" and blocks the merge.
+name: jfsh
+
+on:
+  pull_request:
+    paths:   # (the same as below)
+      - jfsh/**
+      - src/json/**
+      - cmake/**
+      - Makefile
+      - LICENSE
+      - .github/workflows/jfsh.yml
+  push:
+    branches: [main]
+    paths:
+      - jfsh/**
+      - src/json/**
+      - cmake/**
+      - Makefile
+      - LICENSE
+      - .github/workflows/jfsh.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A new push to a pull request stops the run of the last; main's all finish.
+concurrency:
+  group: jfsh-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: ${{ matrix.cxx }} ${{ matrix.type }}${{ matrix.sanitize && ' sanitizers' || '' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: ${{ matrix.sanitize && 90 || 45 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        cxx: [g++-15, clang++-21]
+        type: [Release, Debug]
+        include:
+          - {cxx: g++-15, cc: gcc-15}
+          - {cxx: clang++-21, cc: clang-21}
+          # AddressSanitizer brings LeakSanitizer on Linux.
+          - {cxx: clang++-21, cc: clang-21, type: RelWithDebInfo, sanitize: "address,undefined"}
+    env:
+      CC: ${{ matrix.cc }}   # simdjson's project asks for a C compiler too
+      JFSH_CXX: ${{ matrix.cxx }}
+      BUILD_TYPE: ${{ matrix.type }}
+      JFSH_CMAKE_ARGS: -DJFSH_WERROR=ON -DJFSH_SANITIZE=${{ matrix.sanitize }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the libraries, zsh and the locales of the tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            g++-15 clang-21 libclang-rt-21-dev llvm-21 cmake ninja-build pkg-config \
+            libcurl4-openssl-dev libssl-dev libncurses-dev libpcre2-dev libgdbm-dev libcap-dev \
+            zsh locales ncurses-term
+          for l in en_US de_DE fr_FR ja_JP; do sudo localedef -i $l -f UTF-8 $l.UTF-8; done
+          sudo localedef -i en_US -f ISO-8859-1 en_US.ISO-8859-1
+          sudo localedef -i en_US -f ISO-8859-15 en_US.ISO-8859-15
+          sudo localedef -i ja_JP -f EUC-JP ja_JP.EUC-JP
+      - name: Build
+        run: make jfsh
+      - name: Test
+        run: make test-jfsh
+      # Under a prefix, moved, and with the source tree's functions out of reach.
+      - name: Install and run away from the source tree
+        if: matrix.cxx == 'g++-15' && matrix.type == 'Release'
+        run: |
+          make install PREFIX="$RUNNER_TEMP/first"
+          mv "$RUNNER_TEMP/first" "$RUNNER_TEMP/moved"
+          mv jfsh/share/jfsh/functions "$RUNNER_TEMP/hidden"
+          mkdir "$RUNNER_TEMP/home"
+          HOME="$RUNNER_TEMP/home" "$RUNNER_TEMP/moved/bin/jfsh" -f -c '
+            autoload -Uz compinit && compinit -u -d ~/dump || exit
+            print -r - $fpath; print $#_comps completions
+            [[ $fpath[-1] = $1/share/jfsh/functions ]] && (( $#_comps > 1000 ))' \
+            jfsh "$RUNNER_TEMP/moved"
+          mv "$RUNNER_TEMP/hidden" jfsh/share/jfsh/functions
+          make uninstall PREFIX="$RUNNER_TEMP/moved"
+          test -z "$(find "$RUNNER_TEMP/moved" -type f)"
+      # The runner of zsh's test suite must find no fault with zsh 5.9 itself.
+      - name: Calibrate the zsh test runner
+        if: matrix.cxx == 'g++-15' && matrix.type == 'Release'
+        run: make ztst-calibrate ZTST_ZSH=/usr/bin/zsh
+
+  macos:
+    name: Apple clang Release
+    runs-on: macos-26
+    timeout-minutes: 45
+    env:
+      JFSH_CXX: /usr/bin/c++
+      OPENSSL_ROOT_DIR: /opt/homebrew/opt/openssl@3   # (macOS has no headers of its own)
+      JFSH_CMAKE_ARGS: -DJFSH_WERROR=ON
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build
+        run: make jfsh JOBS="$(sysctl -n hw.ncpu)"
+      - name: Test
+        run: make test-jfsh JOBS="$(sysctl -n hw.ncpu)"

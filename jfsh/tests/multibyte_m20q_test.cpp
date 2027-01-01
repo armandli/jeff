@@ -443,14 +443,11 @@ TEST(MultibyteM20q, UnicodeEscapeInOtherCharsets) {
   if (not has_locale("en_US.ISO8859-15") or not has_locale("ja_JP.eucJP"))
     GTEST_SKIP() << "no ISO8859-15 or eucJP locale";
   expect(
-      "(LC_ALL=en_US.ISO8859-15; print -r -- $'\\u20ac' $'\\u00e9' | od -An -tx1)\n"
+      "(LC_ALL=en_US.ISO8859-15; print -r -- $'\\u20ac' $'\\u00e9' "
+      "| od -An -tx1 | tr -d ' \\n'; print)\n"
       "(LC_ALL=en_US.ISO8859-15; print -r -- $'\\u3042'; print after) ; print st=$?\n"
-      "(LC_ALL=ja_JP.eucJP; print -r -- $'\\u3042' | od -An -tx1)\n",
-      "           a4  20  e9  0a                                                \n"
-      "\n"
-      "st=1\n"
-      "           a4  a2  0a                                                    \n"
-      "\n",
+      "(LC_ALL=ja_JP.eucJP; print -r -- $'\\u3042' | od -An -tx1 | tr -d ' \\n'; print)\n",
+      "a420e90a\nst=1\na4a20a\n",
       "jfsh:2: character not in range\n", 0);
 }
 

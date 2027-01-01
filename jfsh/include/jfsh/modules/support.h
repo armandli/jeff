@@ -9,7 +9,9 @@
 #include <cstring>
 #include <ctime>
 #include <fcntl.h>
+#include <grp.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include <string>
 #include <string_view>
@@ -170,10 +172,19 @@ inline bool fd_in_use_by_shell(int fd) {
   return it != module_fds().end() and it->second == s::pair{st.st_dev, st.st_ino};
 }
 
+// initgroups(3), whose group is an int on macOS and a gid_t on Linux.
+inline int init_groups(const char* user, gid_t group) noexcept {
+#ifdef __APPLE__
+  return ::initgroups(user, static_cast<int>(group));
+#else
+  return ::initgroups(user, group);
+#endif
+}
+
 // An environment variable set (or unset, with null) for the C library
 // while it lives, as zsh's local exported $TZ in bin_strftime.
 struct ScopedEnv {
-  ScopedEnv(const char* name, const char* value) : name(name) {
+  ScopedEnv(const char* var, const char* value) : name(var) {
     if (const char* old = s::getenv(name)) saved = old;
     if (value) ::setenv(name, value, 1);
     else       ::unsetenv(name);

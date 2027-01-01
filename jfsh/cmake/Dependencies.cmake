@@ -3,6 +3,10 @@ include(FetchContent)
 
 # ---- ncurses (terminal control for the line editor) -------------------------
 # Optional: the editor falls back to raw-termios mode when curses is absent.
+# (macOS's libncurses has the wide functions; elsewhere they are ncursesw's.)
+if(NOT APPLE)
+  set(CURSES_NEED_WIDE TRUE)
+endif()
 find_package(Curses QUIET)
 add_library(jfsh_dep_curses INTERFACE IMPORTED)
 if(CURSES_FOUND)
@@ -30,6 +34,7 @@ target_link_libraries(jfsh_dep_ssl INTERFACE OpenSSL::SSL OpenSSL::Crypto)
 if(NOT TARGET jeff_json)
   add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../src/json
                    ${CMAKE_CURRENT_BINARY_DIR}/jeff_json)
+  target_compile_options(jeff_json PRIVATE $<$<BOOL:${JFSH_WERROR}>:-Werror>)
 endif()
 
 # (LibTorch is not used by the shell — inference runs in jeff-server.)

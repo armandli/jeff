@@ -1293,7 +1293,7 @@ TEST(ShScriptsM20pp, WhenceAndHashedNames) {
        "foo is hashed to /bin/echo\n", 0, All,
        "",
        ""},
-      {"hash ls=/nosuch/ls; command -v ls; whence -p ls; whence -a ls",
+      {"PATH=/bin; hash ls=/nosuch/ls; command -v ls; whence -p ls; whence -a ls",
        "/nosuch/ls\n"
        "/bin/ls\n"
        "/nosuch/ls\n"
@@ -1388,7 +1388,10 @@ TEST(ShScriptsM20pp, ExecNoglobAndRepeat) {
        "", 127, All,
        "S:1: command not found: noglob\n",
        "jfsh: command not found: noglob\n"},
-      {"setopt posixbuiltins; (exec noglob echo a*); echo $?; (exec command echo b); "
+      // (Linux has no /usr/bin/command.)
+      {"print '#!/bin/sh\\ncommand \"$@\"' >command; chmod +x command; PATH+=:.; "
+       "setopt posixbuiltins; "
+       "(exec noglob echo a*); echo $?; (exec command echo b); "
        "echo $?; (exec builtin echo c); echo $?; (exec nocorrect echo d); echo $?; "
        "(exec -a x noglob echo e); echo $?",
        "1\n"
@@ -1405,7 +1408,8 @@ TEST(ShScriptsM20pp, ExecNoglobAndRepeat) {
        "jfsh: command not found: builtin\n"
        "jfsh: command not found: nocorrect\n"
        "jfsh: command not found: noglob\n"},
-      {"emulate sh; (exec noglob echo a*); echo $?; (exec command echo b); "
+      {"emulate sh; print '#!/bin/sh\\ncommand \"$@\"' >command; chmod +x command; PATH+=:.; "
+       "(exec noglob echo a*); echo $?; (exec command echo b); "
        "(exec exec echo c); echo $?",
        "127\n"
        "b\n"

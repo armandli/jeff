@@ -1035,7 +1035,7 @@ bool Parser::par_simple() {
     bool argpos = not words.empty();
     if (argpos)
       mLex.push_state(static_cast<LexFlags>(mLex.state() | LEX_ARGPAREN
-                                            | (typeset ? LEX_ASSIGNARG : 0)));
+                                            | (typeset ? LEX_ASSIGNARG : LEX_NORMAL)));
     const auto& tok = mLex.peek();
     if (argpos) mLex.pop_state();
     if (hasalias.empty()) hasalias = innermost(tok);
@@ -1560,7 +1560,7 @@ static opt<vec<str>> unparen_case_pattern(strv w, const Lexer& lex) {
     }
     if (c == '\'' or c == '"' or c == '`') {
       s::size_t e = i + 1;
-      while (e + 1 < w.size() and w[e] != c) e += (c != '\'' and w[e] == '\\') ? 2 : 1;
+      while (e + 1 < w.size() and w[e] != c) e += (c != '\'' and w[e] == '\\') ? 2u : 1u;
       cur += w.substr(i, e - i + 1);
       i = e;
       continue;
@@ -2439,7 +2439,7 @@ str heredoc_delimiter(strv raw, bool& quoted) {
     } else if (c == '$' and i + 1 < raw.size() and raw[i + 1] == '\'') {
       quoted = true;
       s::size_t e = i + 2;
-      while (e < raw.size() and raw[e] != '\'') e += raw[e] == '\\' ? 2 : 1;
+      while (e < raw.size() and raw[e] != '\'') e += raw[e] == '\\' ? 2u : 1u;
       out += c_escapes(raw.substr(i + 2, s::min(e, raw.size()) - i - 2));
       i = e;
     } else if (c == '\'' or c == '"') {

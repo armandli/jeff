@@ -14,6 +14,7 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <string>
 #include <string_view>
 
@@ -31,6 +32,17 @@
 #include <jfsh/prompt/prompt.h>
 
 namespace jfsh::test {
+
+// What a build without optimisation, or with sanitizers (JFSH_SANITIZE),
+// takes more than a Release build: STACK for the stack given to a test,
+// TIME for the seconds a test may take.
+#if defined(JFSH_SANITIZED)
+inline constexpr int STACK = 4, TIME = 10;
+#elif not defined(__OPTIMIZE__)
+inline constexpr int STACK = 2, TIME = 5;
+#else
+inline constexpr int STACK = 1, TIME = 1;
+#endif
 
 // A UTF-8 LC_CTYPE for one test, for towlower(), MB_CUR_MAX and friends.
 struct Utf8Ctype {
@@ -60,6 +72,11 @@ inline str slurp(s::FILE* f) {
   while ((n = s::fread(buf, 1, sizeof buf, f)) > 0) s.append(buf, n);
   s::fclose(f);
   return s;
+}
+
+// Writes `text` to fd, where what comes of it is for the test to see.
+inline void write_text(int fd, strv text) {
+  [[maybe_unused]] ssize_t n = ::write(fd, text.data(), text.size());
 }
 
 // A fresh shell state with $PATH exported from the test's environment.
@@ -144,7 +161,7 @@ struct Shell {
 };
 
 // Runs fn on a thread whose stack is `bytes`, so tests of the stack-depth
-// limits do not depend on `ulimit -s`.  An exception from fn is rethrown
+// limits do not depend on `ulimit -s`; STACK times as much.  An exception from fn is rethrown
 // here; a thread that cannot be made fails the test.
 template <typename Fn>
 void on_stack(s::size_t bytes, Fn fn) {
@@ -159,7 +176,7 @@ void on_stack(s::size_t bytes, Fn fn) {
   };
   pthread_attr_t attr;
   pthread_attr_init(&attr);
-  pthread_attr_setstacksize(&attr, bytes);
+  pthread_attr_setstacksize(&attr, bytes * STACK);
   pthread_t t;
   int rc = pthread_create(&t, &attr, run, &job);
   pthread_attr_destroy(&attr);
@@ -169,6 +186,18 @@ void on_stack(s::size_t bytes, Fn fn) {
   }
   pthread_join(t, nullptr);
   if (job.error) s::rethrow_exception(job.error);
+}
+
+// fn on a thread of its own, its result to be waited for.  The thread that
+// s::async makes has 512 KB of stack on macOS, which the editor and the shell
+// it runs use up when built with sanitizers: this one has 8 MB.
+template <typename Fn>
+auto async(Fn fn) {
+  return s::async(s::launch::async, [fn = s::move(fn)]() mutable {
+    opt<decltype(fn())> result;
+    on_stack(8 << 20, [&] { result.emplace(fn()); });
+    return s::move(result).value();
+  });
 }
 
 // A scratch directory removed when the test ends.

@@ -51,14 +51,11 @@ namespace {
 struct SigEntry { int num; const char* name; };
 
 // Primary names first, in signal-number order where it matters: kill -l
-// lists the first name of each number.  On Linux, zsh calls 6 IOT and 29
-// POLL; ABRT and IO are accepted as aliases.
+// lists the first name of each number.  On Linux, zsh calls 29 POLL (IO is
+// accepted), and 6 ABRT when built with a glibc of today, not IOT.
 constexpr SigEntry SIG_NAMES[] = {
   {SIGHUP,   "HUP"},   {SIGINT,  "INT"},    {SIGQUIT, "QUIT"},
   {SIGILL,   "ILL"},   {SIGTRAP, "TRAP"},
-#ifdef __linux__
-  {SIGABRT,  "IOT"},
-#endif
   {SIGABRT,  "ABRT"},
 #ifdef SIGEMT
   {SIGEMT,   "EMT"},
@@ -550,6 +547,10 @@ void SignalManager::install(int sig) noexcept {
     if (sig != SIGCHLD) open_self_pipe();
     sa.sa_handler = on_signal;
     sa.sa_flags   = restart ? SA_RESTART : 0;
+    // Of signals that wait together the kernel starts the next one's handler
+    // on top of the last's, so the highest number is noted first, as in zsh;
+    // but WINCH comes last there, held back while anything else runs.
+    sigaddset(&sa.sa_mask, SIGWINCH);
   }
   ::sigaction(sig, &sa, nullptr);
 }

@@ -1404,10 +1404,10 @@ int typeset_common(vec<str>& args, ExecContext& ctx, strv implied) {
   // none), -A takes away -a.
   if (types.size() > 1) {
     auto has = [&](char c) { return types.find(c) != str::npos; };
-    bool f = has('F'), e = has('E'), i = has('i');
-    bool fl = f and not i, el = e and not f and not i, il = i and not f and not e;
-    bool hash = has('A') and not f and not e and not i;
-    bool arr  = has('a') and not has('A') and not f and not e and not i;
+    bool f = has('F'), e = has('E'), in = has('i');
+    bool fl = f and not in, el = e and not f and not in, il = in and not f and not e;
+    bool hash = has('A') and not f and not e and not in;
+    bool arr  = has('a') and not has('A') and not f and not e and not in;
     attrs.type = fl or el ? 'F' : il ? 'i' : hash ? 'A' : arr ? 'a' : 0;
     attrs.on  &= ~PM_EFLOAT;
     attrs.off &= ~PM_EFLOAT;

@@ -500,11 +500,11 @@ int ModuleManager::load_module(str name, const vec<FeatureEnable>* features_in, 
       return 1;
     }
     m->flags |= Module::INIT_S | Module::INIT_B;
-    m->flags &= ~Module::SETUP;
+    m->clear(Module::SETUP);
     return bootret;
   }
   if (m->flags & Module::SETUP) return 0;
-  if (m->flags & Module::UNLOAD) m->flags &= ~Module::UNLOAD;
+  if (m->flags & Module::UNLOAD) m->clear(Module::UNLOAD);
   else if (m->loaded) return 0;
   if (m->flags & Module::BUSY) {
     warn("circular dependencies for module ;" + name);
@@ -514,19 +514,19 @@ int ModuleManager::load_module(str name, const vec<FeatureEnable>* features_in, 
   m->flags |= Module::BUSY;
   for (const str& dep : vec<str>(m->deps)) {
     if (load_module(dep, nullptr, silent) == 1) {
-      m->flags &= ~Module::BUSY;
+      m->clear(Module::BUSY);
       return 1;
     }
   }
   m = find_module(name, 0);
-  m->flags &= ~Module::BUSY;
+  m->clear(Module::BUSY);
   if (not m->loaded) {
     if (not open(*m)) return 1;
     m->loaded = true;
     m->flags |= Module::SETUP;
     if (not setup_module(*m, silent)) {
       finish_module(*m);
-      m->flags &= ~Module::SETUP;
+      m->clear(Module::SETUP);
       return 1;
     }
     m->flags |= Module::INIT_S;
@@ -535,11 +535,11 @@ int ModuleManager::load_module(str name, const vec<FeatureEnable>* features_in, 
   int bootret = do_boot_module(*m, features, silent);
   if (bootret == 1) {
     finish_module(*m);
-    m->flags &= ~Module::SETUP;
+    m->clear(Module::SETUP);
     return 1;
   }
   m->flags |= Module::INIT_B;
-  m->flags &= ~Module::SETUP;
+  m->clear(Module::SETUP);
   return bootret;
 }
 
@@ -586,7 +586,7 @@ int ModuleManager::unload_module(Module& m_in) {
       and not set_enables(m, vec<s::uint8_t>(m.enables.size(), 0)))
     return 1;
   bool del = m.flags & Module::UNLOAD;
-  m.flags &= ~(Module::INIT_B | Module::INIT_S | Module::UNLOAD);
+  m.clear(Module::INIT_B | Module::INIT_S | Module::UNLOAD);
   if (m.loaded) finish_module(m);
   if (del) {
     // Unloaded late: the modules it depended on that nothing else needs

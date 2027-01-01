@@ -1061,9 +1061,9 @@ TEST(HistoryM17c, AWaitingWriterFollowsARename) {
     fl.l_type = F_WRLCK;
     fl.l_whence = SEEK_SET;
     if (fd < 0 or ::fcntl(fd, F_SETLKW, &fl) != 0) _exit(1);
-    (void)::write(ready[1], "x", 1);
+    test::write_text(ready[1], "x");
     char c;
-    (void)::read(go[0], &c, 1);
+    [[maybe_unused]] ssize_t n = ::read(go[0], &c, 1);
     str tmp = file + ".new";
     int nf = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
     str data = "old\nother\n";
@@ -1082,7 +1082,7 @@ TEST(HistoryM17c, AWaitingWriterFollowsARename) {
   Result<void> r;
   s::thread writer([&] { r = h.save(file, HistSave::Incremental); });
   s::this_thread::sleep_for(s::chrono::milliseconds(200));   // waiting for the lock
-  (void)::write(go[1], "x", 1);
+  test::write_text(go[1], "x");
   writer.join();
   int st = 0;
   ::waitpid(pid, &st, 0);

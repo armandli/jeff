@@ -55,6 +55,8 @@ test::Run jfsh(const vec<str>& args, const sf::path& dir, rlim_t nofile = 0) {
     if (nofile) {
       struct rlimit rl{nofile, nofile};
       ::setrlimit(RLIMIT_NOFILE, &rl);
+      // LeakSanitizer (a build with sanitizers) wants fds of its own.
+      ::setenv("ASAN_OPTIONS", "detect_leaks=0", 1);
     }
     if (::chdir(dir.c_str()) != 0) _exit(126);
     vec<char*> argv{const_cast<char*>(JFSH_BINARY), const_cast<char*>("--norouter"),
@@ -149,7 +151,7 @@ TEST(FdallocM19a, CoprocessFdsAndLimits) {
             "jfsh:print:1: bad file number: 8\nrc=1\nrc=1 x=\nrc=2\nrc=2\nrc=2\n"
             "jfsh:1: failed to close file descriptor 8: bad file descriptor\nrc=0\n"
             "jfsh:zselect:1: error on select: bad file descriptor\nrc=1\nok\n");
-  for (rlim_t n : {13, 16})
+  for (rlim_t n : {13u, 16u})
     EXPECT_EQ(c("trap 'echo got' USR1; zmodload zsh/system; sysopen -w -o creat -u 9 h; "
                 "sysopen -w -o creat -u 8 f; kill -USR1 $$; sleep 0.1 & wait; echo ok; "
                 "[[ -s f || -s h ]] || echo empty", n).out,
@@ -163,7 +165,7 @@ TEST(FdallocM19a, CoprocessFdsAndLimits) {
             "q=2\ne=1\ne1=0\n");
   // With no fd left to move the signal pipe to, it goes for the time being
   // (a redirection's fd closed after a group is never it).
-  for (rlim_t n : {13, 14})
+  for (rlim_t n : {13u, 14u})
     EXPECT_EQ(c("exec 3>/dev/null 5>/dev/null 6>/dev/null 7>/dev/null; exec {a}>x {b}>y; "
                 "{ exec 4>&-; exec 9>h; echo in } 4>/dev/null; echo out; trap 'echo got' USR1; "
                 "kill -USR1 $$; sleep 0.1 & wait; echo end", n).out,
@@ -180,7 +182,7 @@ TEST(FdallocM19a, CoprocessFdsAndLimits) {
   EXPECT_EQ(c("exec {a}>/dev/null; exec {b}>/dev/null; echo b=$b", 12).out,
             "jfsh:1: cannot moved fd 3: too many open files\n");
   EXPECT_EQ(c("exec {a}>/dev/null; exec {b}>/dev/null; echo b=$b", 12).rc, 1);
-  for (rlim_t n : {12, 13, 16}) {
+  for (rlim_t n : {12u, 13u, 16u}) {
     EXPECT_EQ(c("exec {a}>/dev/null; echo a=$a; exec 8>/dev/null 9>/dev/null; sleep 0.1 & wait; "
                 "echo ok", n).out,
               "a=11\nok\n") << n;
@@ -201,7 +203,7 @@ TEST(FdallocM19a, FifoInput) {
   if (writer == 0) {
     int fd = ::open(fifo.c_str(), O_WRONLY);
     strv text = "echo script $0\n";
-    if (fd >= 0) (void)::write(fd, text.data(), text.size());
+    if (fd >= 0) test::write_text(fd, text);
     _exit(0);
   }
   EXPECT_EQ(jfsh({"./ff"}, dir.path).out, "script ./ff\n");

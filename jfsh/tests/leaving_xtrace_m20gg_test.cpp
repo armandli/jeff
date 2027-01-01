@@ -85,7 +85,7 @@ void expect_run(const Case& c, Form form) {
   int st = 0;
   ::waitpid(pid, &st, 0);
   EXPECT_EQ(slurp(out), c.out) << "form " << form << ":\n" << c.src;
-  if (c.err) EXPECT_EQ(slurp(err), c.err) << "form " << form << ":\n" << c.src;
+  if (c.err) { EXPECT_EQ(slurp(err), c.err) << "form " << form << ":\n" << c.src; }
   EXPECT_EQ(WIFEXITED(st) ? WEXITSTATUS(st) : -1, c.rc) << "form " << form << ":\n" << c.src;
 }
 
@@ -696,10 +696,10 @@ TEST(LeavingXtraceM20gg, TracesOfRedirectedStages) {
   const Case cases[] = {
       {"set -x\n"
        "n=$(print -l foo bar 2>&1 | grep -c .)\n"
-       "v=$(command -v ls 2>&1 | head -1)\n"
+       "v=$(command -v env 2>&1 | head -1)\n"
        "set +x\n"
        "print -r -- $n $v",
-       "2 /bin/ls\n", 0, All},
+       "2 /usr/bin/env\n", 0, All},
       {"f() { print in; print err >&2 }\n"
        "set -x\n"
        "print b 2>x1 | cat\n"

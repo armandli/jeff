@@ -72,7 +72,7 @@ void scalar(ParamTable& params, str name, str& field, bool readonly = false) {
   h->get_scalar = [&field] { return field; };
   if (not readonly) h->set_scalar = [&field](str v) { field = s::move(v); };
   if (not readonly) h->unset_fn   = [&field] { field.clear(); };
-  special(params, s::move(name), PM_SCALAR | (readonly ? PM_READONLY : 0), field, s::move(h));
+  special(params, s::move(name), PM_SCALAR | (readonly ? PM_READONLY : 0u), field, s::move(h));
 }
 
 // The values a function's return puts back while $compstate[restore] is

@@ -691,18 +691,18 @@ struct Editor::ScreenWriter {
       }
       l = b;
     }
-    auto cost = [](const ScreenRow& row, s::size_t from, s::size_t to) {
+    auto cost = [](const ScreenRow& cells, s::size_t from, s::size_t to) {
       s::size_t n = 0;
-      for (s::size_t i = from; i < to and i < row.size(); ++i) n += row[i].text.size() + 1;
+      for (s::size_t i = from; i < to and i < cells.size(); ++i) n += cells[i].text.size() + 1;
       return n;
     };
     s::size_t plain = cost(now, f, l);
 
     // Inserted (k cells at f, what was there moving right) or deleted (k
     // cells at f, what follows moving left).
-    auto plain_cells = [](const ScreenRow& row, s::size_t from) {
-      for (s::size_t i = from; i < row.size(); ++i)
-        if (row[i].opaque or row[i].gap) return false;
+    auto plain_cells = [](const ScreenRow& cells, s::size_t from) {
+      for (s::size_t i = from; i < cells.size(); ++i)
+        if (cells[i].opaque or cells[i].gap) return false;
       return true;
     };
     s::size_t best = plain, best_k = 0;

@@ -307,8 +307,8 @@ int cond_unary(strv op, const str& arg, ExecContext& ctx,
     case 'v': {
       // `name[sub]` asks for an element, as ${+name[sub]} does, and a
       // number for a positional parameter.
-      bool digits = not arg.empty() and s::all_of(arg.begin(), arg.end(), [](char c) {
-        return c >= '0' and c <= '9';
+      bool digits = not arg.empty() and s::all_of(arg.begin(), arg.end(), [](char d) {
+        return d >= '0' and d <= '9';
       });
       // zsh's issetvar: getvalue reads the name, then its subscript.
       if (auto open = arg.find('['); open != str::npos) {
@@ -319,8 +319,8 @@ int cond_unary(strv op, const str& arg, ExecContext& ctx,
         // positional); $@ and $* are the positional ones as an array.
         bool special = base.size() == 1 and strv("#?0$-!@*").find(base[0]) != strv::npos;
         bool positional = not special and not base.empty()
-                      and s::all_of(base.begin(), base.end(), [](char c) {
-                            return c >= '0' and c <= '9';
+                      and s::all_of(base.begin(), base.end(), [](char d) {
+                            return d >= '0' and d <= '9';
                           });
         bool all_args = base == "@" or base == "*";
         auto p = positional or special ? s::nullopt : ctx.params.lookup(base);

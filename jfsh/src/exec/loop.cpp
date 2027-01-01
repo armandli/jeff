@@ -42,6 +42,11 @@
 #include <pwd.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <libproc.h>
+#elif defined(__linux__)
+#include <sys/auxv.h>
+#endif
 
 #include <algorithm>
 
@@ -238,6 +243,49 @@ void check_mail_files(Executor& ex, const vec<str>& entries) {
   }
 }
 
+// The program this process runs, as the kernel has it: no symlink on the
+// way there, and nothing of argv[0], which is the caller's to choose and
+// may be `-jfsh`.  Empty when it can't tell (no /proc), and when the
+// process has rights its user hasn't (set-uid, set-gid, file capabilities):
+// that user could have linked the program under a prefix of their own.
+str program_path() {
+  // (issetugid() is false for a set-gid program of one of the user's groups.)
+  if (::geteuid() != ::getuid() or ::getegid() != ::getgid()) return {};
+  char buf[PATH_MAX];
+#if defined(__APPLE__)
+  if (::issetugid()) return {};
+  int len = ::proc_pidpath(::getpid(), buf, sizeof buf);
+#elif defined(__linux__)
+  if (::getauxval(AT_SECURE)) return {};
+  ssize_t len = ::readlink("/proc/self/exe", buf, sizeof buf);
+#else
+  int len = 0;
+#endif
+  return len > 0 ? str(buf, static_cast<s::size_t>(len)) : str{};
+}
+
+// An install directory of the build's: under the prefix unless absolute.
+str below(strv prefix, strv dir) {
+  return dir.starts_with('/') ? str(dir) : str(prefix) + "/" + str(dir);
+}
+
+// Where jfsh is installed: PREFIX of the PREFIX/bin/jfsh running when the
+// function library is there with it, else the one configured.  Sets
+// `build_tree` when it runs from its build tree instead (so do the tests).
+str install_prefix(bool& build_tree) {
+  constexpr strv BUILD = JFSH_BUILD_DIR, BIN = "/bin";
+  str path = program_path();
+  path.resize(path.empty() ? 0 : path.rfind('/'));
+  if (path.ends_with(BIN)) {
+    str prefix = path.substr(0, path.size() - BIN.size());
+    struct stat st{};
+    if (::stat(below(prefix, JFSH_FUNCTIONS_DIR).c_str(), &st) == 0) return prefix;
+  }
+  build_tree = path.starts_with(BUILD)
+           and (path.size() == BUILD.size() or path[BUILD.size()] == '/');
+  return JFSH_PREFIX;
+}
+
 }  // namespace
 
 void init_shell_params(ExecContext& ctx) {
@@ -319,15 +367,14 @@ void init_shell_params(ExecContext& ctx) {
     for (const auto& d : dirs) text += (text.empty() ? "" : ":") + d;
     (void)params.set_scalar(scalar, s::move(text));
   };
-  if (*JFSH_MODULE_DIR) set_list("module_path", "MODULE_PATH", {JFSH_MODULE_DIR});
+  bool build_tree = false;
+  str prefix = install_prefix(build_tree);
+  if (*JFSH_MODULE_DIR) set_list("module_path", "MODULE_PATH", {below(prefix, JFSH_MODULE_DIR)});
   if (param(ctx, "FPATH").empty()) {
     vec<str> fpath;
-    if (*JFSH_SITE_FUNCTIONS_DIR) fpath.emplace_back(JFSH_SITE_FUNCTIONS_DIR);
-    struct stat st{};
-    if (*JFSH_FUNCTIONS_DIR and ::stat(JFSH_FUNCTIONS_DIR, &st) == 0)
-      fpath.emplace_back(JFSH_FUNCTIONS_DIR);
-    else if (*JFSH_SOURCE_FUNCTIONS_DIR)
-      fpath.emplace_back(JFSH_SOURCE_FUNCTIONS_DIR);
+    if (*JFSH_SITE_FUNCTIONS_DIR) fpath.push_back(below(prefix, JFSH_SITE_FUNCTIONS_DIR));
+    if (build_tree)               fpath.emplace_back(JFSH_SOURCE_FUNCTIONS_DIR);
+    else if (*JFSH_FUNCTIONS_DIR) fpath.push_back(below(prefix, JFSH_FUNCTIONS_DIR));
     set_list("fpath", "FPATH", s::move(fpath));
   }
 }

@@ -380,8 +380,7 @@ TEST(CompsysM15Review, MenuFollowsTheListing) {
   CollateUtf8 loc;
   CRig t;
   t.complete("kill -");
-  t.send("\t");
-  t.settle();
+  t.type_until("\t", "> kill -l");
   EXPECT_EQ(t.screen.row(0), "> kill -l");
   EXPECT_EQ(t.screen.row(1), "-l  -- list signal names or numbers of specified signals");
 }

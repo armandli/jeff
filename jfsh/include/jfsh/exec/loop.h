@@ -21,18 +21,6 @@
 #ifndef JFSH_ZSH_SYSCONFDIR
 #define JFSH_ZSH_SYSCONFDIR ""
 #endif
-// The default $fpath: the site directory, then the shipped function
-// library.  A build that isn't installed falls back to the library in the
-// source tree.
-#ifndef JFSH_SITE_FUNCTIONS_DIR
-#define JFSH_SITE_FUNCTIONS_DIR ""
-#endif
-#ifndef JFSH_FUNCTIONS_DIR
-#define JFSH_FUNCTIONS_DIR ""
-#endif
-#ifndef JFSH_SOURCE_FUNCTIONS_DIR
-#define JFSH_SOURCE_FUNCTIONS_DIR ""
-#endif
 
 namespace jfsh {
 

@@ -52,6 +52,7 @@
 #endif
 
 #include <algorithm>
+#include <sstream>
 #include <tuple>
 #include <unordered_map>
 #include <utility>
@@ -397,9 +398,12 @@ struct TrapErrorScope {
   explicit TrapErrorScope(ExecContext& c) : ctx(c), was_aborting(c.aborting) {
     if (not was_aborting) ctx.interrupt = false;
   }
-  ~TrapErrorScope() {
+  ~TrapErrorScope() { end(); }
+  // Once: the destructor finds nothing left to do.
+  void end() {
     // (`${x?}`, zsh's ERRFLAG_HARD, ends the line around the trap too.)
-    if (not was_aborting and ctx.aborting and not ctx.interrupt and not ctx.hard_error) {
+    if (not s::exchange(was_aborting, true) and ctx.aborting
+        and not ctx.interrupt and not ctx.hard_error) {
       ctx.aborting = ctx.abort_line = false;
       ctx.end_trap_abort();
     }
@@ -719,7 +723,15 @@ static bool is_shell_fd(int fd) {
 
 // (What is there but isn't a command isn't found: zsh's search_defpath.)
 Result<str> Executor::find_default_command(const str& name) {
-  static const vec<str> dirs{"/usr/bin", "/bin", "/usr/sbin", "/sbin"};
+  // The system's own idea of it, as zsh's DEFAULT_PATH.
+  static const vec<str> dirs = [] {
+    str path(::confstr(_CS_PATH, nullptr, 0), '\0');   // (counts the final null)
+    ::confstr(_CS_PATH, path.data(), path.size());
+    vec<str> v;
+    s::istringstream in(path.substr(0, path.find('\0')));
+    for (str dir; s::getline(in, dir, ':');) v.push_back(dir);
+    return v.empty() ? vec<str>{"/bin", "/usr/bin"} : v;
+  }();
   auto path = search_path(name, dirs, nullptr);
   if (path) return path;
   return s::unexpected(ShellError{ErrorKind::FileNotFound, "command not found: " + name});
@@ -3851,9 +3863,9 @@ int Executor::exec_funcdef(ExecState& es, WordCode head, bool simple) {
     args->insert(args->begin(), "(anon)");
     // Traced as a command of that name with its arguments, as zsh's.
     if (mCtx.opts.xtrace()) {
-      str traced;
-      for (const auto& w : *args) traced += (traced.empty() ? "" : " ") + shell_quote(w);
-      trace_text(traced);
+      str line;
+      for (const auto& w : *args) line += (line.empty() ? "" : " ") + shell_quote(w);
+      trace_text(line);
     }
     xtrace_fd() = -1;   // its body traces to its fd 2, as a function's does
     free_command_slot();   // (zsh runs it through execshfunc too)
@@ -3889,7 +3901,8 @@ int Executor::exec_funcdef(ExecState& es, WordCode head, bool simple) {
   for (auto& name : *names) {
     if (running and running->name == name)
       if (auto old = mCtx.functions.find(name); old != mCtx.functions.end())
-        body->trace |= old->second->trace & (FN_TRACED | FN_TRACED_LOCAL);
+        body->trace = static_cast<s::uint8_t>(
+            body->trace | (old->second->trace & (FN_TRACED | FN_TRACED_LOCAL)));
     // TRAPINT() { … } is the trap for SIGINT, and so on.
     if (name.starts_with("TRAP"))
       if (auto sig = SignalTable::name_to_sig(strv(name).substr(4));
@@ -5384,9 +5397,9 @@ bool Executor::apply_redirects(const vec<Redirection>& redirs,
       // `{fd}< <(cmd)`: the pipe stays open after the command, and its
       // process isn't waited for.
       break; case REDIR_PROC_IN: case REDIR_PROC_OUT: {
-        auto p = take_spawned();
-        if (not p) return false;
-        fd = p->fd;
+        auto proc = take_spawned();
+        if (not proc) return false;
+        fd = proc->fd;
       }
       break; default:
         zwarnf("redirection type %d not supported", static_cast<int>(r.type));
@@ -5656,9 +5669,9 @@ static Result<vec<Redirection>> expand_redirection(Expander& ex, const OptionSta
         if (r.type == REDIR_MERGE) r.type = REDIR_MERGEOUT;
         if (r.type == REDIR_IN_DUP) targets->assign(1, {});
       }
-      for (auto& t : *targets) {
+      for (auto& target : *targets) {
         Redirection copy = r;
-        copy.target = s::move(t);
+        copy.target = s::move(target);
         out.push_back(s::move(copy));
       }
     }
@@ -6516,8 +6529,8 @@ Result<void> expand_subscript(Expander& ex, Assignment& a, bool index, bool word
     // (An index's backslash before a bracket stays, a key's quotes it.)
     bool math = false;
     if (not word and raw.find('\\') != strv::npos) {
-      auto p = ex.ctx().params.lookup(strv(a.name).substr(0, lb));
-      math = not (p and p->get().is_hash());
+      auto param = ex.ctx().params.lookup(strv(a.name).substr(0, lb));
+      math = not (param and param->get().is_hash());
     }
     // A range's bounds are expanded apart: a comma or a parenthesis from
     // the first one's expansion is part of it.
@@ -6525,9 +6538,9 @@ Result<void> expand_subscript(Expander& ex, Assignment& a, bool index, bool word
     // What is after another comma, or an (i) or (I) search, isn't read.  (An
     // association's key is all one.)
     if (comma != strv::npos) {
-      auto p = ex.ctx().params.lookup_noget(strv(a.name).substr(0, lb));
+      auto param = ex.ctx().params.lookup_noget(strv(a.name).substr(0, lb));
       WrittenFlags f = flags_len ? written_flags(raw) : WrittenFlags{};
-      if (p and p->get().is_hash()) comma = strv::npos;
+      if (param and param->get().is_hash()) comma = strv::npos;
       else if (f.kind == 'i' or f.kind == 'I') raw = raw.substr(0, comma + 1);
       else if (a.subscript_commas)             raw = raw.substr(0, written_comma(raw, comma + 1));
     }
@@ -7821,8 +7834,10 @@ int Executor::call_function(const ProgRef& body,
   // function, at the caller's line: doshfunc has set scriptname, but for
   // an autoload still to be loaded (PM_UNDEFINED), where only $0 is the
   // function's under FUNCTION_ARGZERO (which names it in a script,
-  // outside functions).
-  if (limit >= 0 and mCtx.func_depth >= limit) {
+  // outside functions).  A build whose frames fill the stack first (Debug,
+  // sanitizers), or a $FUNCNEST the stack can't hold, ends here too: zsh
+  // dies of it.
+  if ((limit >= 0 and mCtx.func_depth >= limit) or stack_low()) {
     opt<ScriptNameScope> named;
     opt<str> saved_arg0;
     if (not body->fresh_autoload and not body->run_after) named.emplace(mCtx, args[0]);
@@ -8831,7 +8846,7 @@ opt<FpathFunction> Executor::find_fpath_function(const str& name, bool aliases, 
     if (not prog) {
       // Named by the function, at the file's line, as inside the call
       // (zsh's getfpfunc parses with scriptname set to it).
-      ScriptNameScope named{mCtx, name};
+      ScriptNameScope script_name{mCtx, name};
       ++mCtx.func_depth;
       report_parse_error(prog.error());
       --mCtx.func_depth;
@@ -9067,7 +9082,7 @@ namespace {
 // condition runs them there in zsh, so ERR_EXIT, ERR_RETURN and the ZERR
 // trap stay off.
 struct ExemptScope {
-  explicit ExemptScope(ExecContext& ctx) noexcept: ctx(ctx), on(ctx.exit_exempt) {
+  explicit ExemptScope(ExecContext& c) noexcept: ctx(c), on(c.exit_exempt) {
     if (on) ++ctx.noerrexit, ++ctx.noerrreturn;
   }
   ~ExemptScope() {
@@ -9380,16 +9395,25 @@ void Executor::handle_signals() {
     order[at] = sig;
   }
   struct Restore {
-    ~Restore() { ref = was; }
-    DueSignals*& ref;
-    DueSignals*  was;
-  } restore{mDue, s::exchange(mDue, &due)};
+    ~Restore() { self.mDue = was; }
+    Executor&   self;
+    DueSignals* was;
+  } restore{*this, s::exchange(mDue, &due)};
+  run_due_signals(due, restore.was);
+}
+
+// Runs the traps of handle_signals' signals.  `around`: those of the one that
+// this one interrupted, if any.
+void Executor::run_due_signals(DueSignals& due, DueSignals*& around) {
+  auto& counts = due.counts;
+  auto& order  = due.order;
+  auto has = [&](int sig) { return counts[static_cast<s::size_t>(sig)] > 0; };
   // An earlier one's trap left the shell: the rest, and those a trap that ran
   // while it waited left here, have theirs run if the EXIT trap waits for a
   // command.
   auto leave = [&] {
-    if (not restore.was) restore.was = &(mDueOnExit = {});
-    DueSignals& to = *restore.was;
+    if (not around) around = &(mDueOnExit = {});
+    DueSignals& to = *around;
     for (int sig : s::span(order.data(), due.size)) {
       auto k = static_cast<s::size_t>(sig);
       if (sig == SIGCHLD or not has(sig)) continue;
@@ -9743,8 +9767,7 @@ void Executor::run_trap(int sig) {
   bool held_continue = held_breaks > 0 and s::exchange(mCtx.continuing, false);
   opt<int> abort_status;
   opt<int> errexit_status;
-  opt<TrapErrorScope> scope;
-  scope.emplace(mCtx);
+  TrapErrorScope scope{mCtx};
   if (trap.action == TrapAction::Function) {
     str name = str("TRAP") + SignalTable::sig_to_name(sig);
     if (ProgRef body = trap_function(name)) {
@@ -9778,7 +9801,7 @@ void Executor::run_trap(int sig) {
   // zsh: a trap that ended in an error or an interrupt leaves $? 1, and in a
   // try list, a function's called there too, ends it (its try_tryflag).
   bool trap_err = mCtx.aborting and not abort_status;
-  scope.reset();
+  scope.end();
   if (trap_err) mTrapErred = true;
   if (trap_err and mTryDepth > 0 and not mCtx.exiting) mCtx.aborting = mCtx.abort_line = true;
   // Under ERR_EXIT a trap's `return N` (N non-zero) is a failing command

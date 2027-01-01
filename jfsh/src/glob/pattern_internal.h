@@ -284,7 +284,7 @@ struct Subject {
     s::uint64_t v = 0;
     for (s::size_t e = p; e < lim and s::isdigit(static_cast<unsigned char>(s[e])); ++e) {
       auto d = static_cast<unsigned>(s[e] - '0');
-      v = v > (INT64_MAX - d) / 10 ? INT64_MAX : v * 10 + d;
+      v = v > (static_cast<s::uint64_t>(INT64_MAX) - d) / 10 ? INT64_MAX : v * 10 + d;
       auto x = static_cast<s::int64_t>(v);
       if ((not n.has_lo or x >= n.lo) and (not n.has_hi or x <= n.hi)) ends.push_back(e + 1);
     }

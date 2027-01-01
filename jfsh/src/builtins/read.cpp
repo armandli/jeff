@@ -151,6 +151,10 @@ Got read_byte(ExecContext& ctx, int fd, double timeout, Clock::time_point deadli
       if (Got g = handle(); g != Got::Char) return g;
       continue;
     }
+    // A ^C that ended the writer too (`read x < <(cmd)`) is the shell's own
+    // first, and not the end of the input.
+    if (n == 0 and ctx.signals.pending(SIGINT))
+      if (Got g = handle(); g != Got::Char) return g;
     return n == 1 ? Got::Char : Got::End;
   }
 }

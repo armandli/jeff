@@ -348,6 +348,7 @@ TEST(GlobPattern13c, ExclusionsFollowSetSemantics) {
 // match, does not quite.
 struct PatternGen {
   int pick(int n) { return s::uniform_int_distribution<int>(0, n - 1)(rng); }
+  s::size_t at(s::size_t n) { return static_cast<s::size_t>(pick(static_cast<int>(n))); }
   double unit() { return s::uniform_real_distribution<double>(0, 1)(rng); }
 
   str atom(int depth) {
@@ -431,20 +432,20 @@ void agree(const CompiledPattern& pat, strv x, const str& what) {
   if (gave.gave_up) return;
   bool m = pat.matches(x, &a);
   ASSERT_EQ(m, bt.matches(x, &b)) << what;
-  if (m) ASSERT_EQ(a.groups, b.groups) << what;
+  if (m) { ASSERT_EQ(a.groups, b.groups) << what; }
   for (bool longest : {true, false})
     for (s::size_t from : {s::size_t{0}, s::size_t{1}}) {
       if (from > x.size()) continue;
       PrefixSearch s1, s2;
       s::size_t e = pat.match_prefix(x, from, longest, &a, &s1);
       ASSERT_EQ(e, bt.match_prefix(x, from, longest, &b, &s2)) << what << " " << longest << from;
-      if (e != str::npos) ASSERT_EQ(a.groups, b.groups) << what << " " << longest << from;
+      if (e != str::npos) { ASSERT_EQ(a.groups, b.groups) << what << " " << longest << from; }
     }
   // A window, with (#e) still at the end of all of x.
   if (not x.empty()) {
     bool w = pat.matches(x, 0, x.size() - 1, &a);
     ASSERT_EQ(w, bt.matches(x, 0, x.size() - 1, &b)) << what << " window";
-    if (w) ASSERT_EQ(a.groups, b.groups) << what << " window";
+    if (w) { ASSERT_EQ(a.groups, b.groups) << what << " window"; }
   }
 }
 
@@ -550,7 +551,7 @@ TEST(GlobPattern13c2, LinearOnLongSubjects) {
               EXPECT_EQ(ext("(#b)(a|b)#").match_prefix(z, true, &pm), z.size());
               EXPECT_EQ(pm.groups, (vec<Span>{{z.size() - 1, z.size()}}));
             }),
-            5.0);
+            5.0 * test::TIME);
   // A large count: a counter, not a set of positions per repeat.
   EXPECT_LT(seconds([&] {
               ASSERT_TRUE(ext("(#b)(a|b)(#c1,300000)").matches(z, &pm));
@@ -558,11 +559,12 @@ TEST(GlobPattern13c2, LinearOnLongSubjects) {
               EXPECT_FALSE(ext("(a|b)(#c1,150000)").matches(z));
               EXPECT_EQ(ext("(a|b)(#c1,150000)").match_prefix(z, true), 150000u);
             }),
-            5.0);
+            5.0 * test::TIME);
   // Flags leaked past a count, on a chain of repeats too long for the
   // backtracker (zsh: 0).
   str leak(20000, 'a');
-  EXPECT_LT(seconds([&] { EXPECT_TRUE(ext("((#i)A)(#c1,200000)B").matches(leak + "b")); }), 5.0);
+  EXPECT_LT(seconds([&] { EXPECT_TRUE(ext("((#i)A)(#c1,200000)B").matches(leak + "b")); }),
+            5.0 * test::TIME);
 }
 
 TEST(GlobPattern13c2, PolynomialOnNestedCarets) {
@@ -574,7 +576,7 @@ TEST(GlobPattern13c2, PolynomialOnNestedCarets) {
               EXPECT_FALSE(pat.matches(w + "c" + w));
               EXPECT_TRUE(pat.matches(w + "b" + w + "c"));
             }),
-            10.0);
+            10.0 * test::TIME);
 }
 
 TEST(GlobPattern13c2, ShapesAfterStars) {
@@ -590,7 +592,7 @@ TEST(GlobPattern13c2, ShapesAfterStars) {
               ASSERT_TRUE(ext("(#b)(*)(*~*b)c").matches(e + "c", &pm));
               EXPECT_EQ(pm.groups, (vec<Span>{{0, e.size()}, {e.size(), e.size()}}));
             }),
-            5.0);
+            5.0 * test::TIME);
   // The usual shapes, as a DFA's steps.
   str path = "b";
   while (path.size() < 200000) path += "ab/c.d";
@@ -606,7 +608,7 @@ TEST(GlobPattern13c2, ShapesAfterStars) {
                 EXPECT_EQ(pm.groups, (vec<Span>{{0, z.size()}, {z.size(), z.size()}}));
               }
             }),
-            5.0);
+            5.0 * test::TIME);
 }
 
 TEST(GlobPattern13c2, StrayContinuationBytesStayLinear) {
@@ -619,7 +621,7 @@ TEST(GlobPattern13c2, StrayContinuationBytesStayLinear) {
               EXPECT_EQ(ext("*[[:upper:]]", true).match_prefix(x, false), x.size());
               EXPECT_EQ(ext("*", true).match_prefix(x, false), 0u);
             }),
-            5.0);
+            5.0 * test::TIME);
 }
 
 TEST(GlobPattern13c2, PrefixSearchesStayFast) {
@@ -641,7 +643,7 @@ TEST(GlobPattern13c2, PrefixSearchesStayFast) {
               for (s::size_t b = 0; b < x.size(); ++b)
                 EXPECT_EQ(pat.match_prefix(x, b, true), str::npos);
             }),
-            5.0);
+            5.0 * test::TIME);
 }
 
 // M13 Phase 13c.3: (#aN) as zsh 5.9 runs it, on the backtracker; the
@@ -694,9 +696,10 @@ TEST(GlobPattern13c3, PrefixesEndOnCharacters) {
       for (bool longest : {true, false})
         for (s::size_t b : starts) {
           s::size_t len = pat.match_prefix(x, b, longest);
-          if (len != str::npos)
+          if (len != str::npos) {
             EXPECT_TRUE(s::find(starts.begin(), starts.end(), b + len) != starts.end())
                 << p << " " << x << " " << b;
+          }
         }
     }
 }
@@ -724,7 +727,7 @@ TEST(GlobPattern13c3, LongSubjects) {
               EXPECT_EQ(ext("(#a2)abc").match_prefix(x, true), 4u);
               EXPECT_EQ(ext("(#a1)ab").match_prefix(x, false), 1u);
             }),
-            5.0);
+            5.0 * test::TIME);
   // A repeat per character may be too deep for the stack: then the
   // backtracker gives up, as no match (zsh's recursion crashes).
   EXPECT_LT(seconds([&] {
@@ -733,7 +736,7 @@ TEST(GlobPattern13c3, LongSubjects) {
               EXPECT_EQ(ext("(#a1)a#").matches(z), len == z.size());
               (void)ext("(#a2)(ab)#").matches(x);
             }),
-            5.0);
+            5.0 * test::TIME);
 }
 
 // M13 Phase 13c.4: the pattern matcher's performance and cleanup.
@@ -776,9 +779,9 @@ void starts_agree(PatternGen gen, int patterns, bool mb = false) {
       vec<s::size_t> st = char_starts(x, mb);
       for (int mode = 0; mode < 8; ++mode) {
         bool whole = mode & 1, last = mode & 2, notend = mode & 4;
-        for (s::size_t f = 0; f < st.size(); f += 1 + gen.pick(3)) {
+        for (s::size_t f = 0; f < st.size(); f += 1 + gen.at(3)) {
           s::size_t from = st[f];
-          s::size_t until = gen.pick(2) ? x.size() + 1 : st[f + gen.pick(st.size() - f)] + 1;
+          s::size_t until = gen.pick(2) ? x.size() + 1 : st[f + gen.at(st.size() - f)] + 1;
           PrefixSearch search;
           search.notend = notend;
           s::size_t want = str::npos;
@@ -852,14 +855,14 @@ TEST(GlobPattern13c4, Benchmarks) {
                 EXPECT_EQ(ext("(#b)(a|b)#").match_prefix(z, true, &pm), z.size());
               }
             }),
-            5.0);
+            5.0 * test::TIME);
   str ab;
   for (int i = 0; i < 4000; ++i) ab += "ab";
   EXPECT_LT(seconds([&] {
               EXPECT_TRUE(ext("*(^(ab)#c)z").matches(ab + "z"));
               EXPECT_TRUE(ext("*(^(ab)#c)z").matches(ab + "cz"));
             }),
-            5.0);
+            5.0 * test::TIME);
   // find_start() runs once for all the starts.
   str a(20000, 'a');
   EXPECT_LT(seconds([&] {
@@ -873,7 +876,7 @@ TEST(GlobPattern13c4, Benchmarks) {
               EXPECT_EQ(ext("a*[y]").find_start(a + "y", 0, a.size() + 1, false, true, search),
                         a.size() - 1);
             }),
-            5.0);
+            5.0 * test::TIME);
 }
 
 }  // namespace

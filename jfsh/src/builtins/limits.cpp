@@ -601,7 +601,7 @@ int builtin_umask(vec<str>& args, ExecContext& ctx) {
     for (;;) {
       mode_t who = 0;
       for (; i < spec.size() and strv("ugoa").find(spec[i]) != strv::npos; ++i)
-        who |= spec[i] == 'u' ? 0700 : spec[i] == 'g' ? 0070 : spec[i] == 'o' ? 0007 : 0777;
+        who |= spec[i] == 'u' ? 0700u : spec[i] == 'g' ? 0070u : spec[i] == 'o' ? 0007u : 0777u;
       if (not who) who = 0777;
       char op = i < spec.size() ? spec[i] : '\0';
       if (op != '+' and op != '-' and op != '=') {

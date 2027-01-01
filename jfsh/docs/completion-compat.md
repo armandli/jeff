@@ -15,9 +15,11 @@ and say so in their headers.
 The library is installed to `JFSH_FUNCTIONS_DIR`, a CMake cache variable
 that defaults to `share/jfsh/functions` under the install prefix. The
 default `$fpath` holds the site-functions directory and then the library.
-When the install directory does not exist, jfsh uses the source tree's
-copy, so a build that has not been installed still works. With no further
-setup this works as in zsh:
+jfsh looks for both under the prefix it runs from (`PREFIX` of the
+`PREFIX/bin/jfsh` that runs, symlinks resolved), so an install may be
+moved. If the library is not there, or the process is set-uid or set-gid,
+it uses the prefix it was configured with. Only a jfsh in its build tree
+uses the source tree's copy. With no further setup this works as in zsh:
 
     autoload -Uz compinit; compinit
 

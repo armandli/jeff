@@ -990,11 +990,12 @@ TEST(RedirectionsAliasesM20oo, DisabledAliases) {
        "1\n", 0, All,
        "",
        ""},
-      {"disable alias; alias a=x; print $?; enable alias; alias a=x; print $?",
-       "0\n"
+      // (macOS has a /usr/bin/alias.)
+      {"path=(); disable alias; alias a=x; print $?; enable alias; alias a=x; print $?",
+       "127\n"
        "0\n", 0, All,
-       "",
-       ""},
+       "S:1: command not found: alias\n",
+       "jfsh: command not found: alias\n"},
       {"alias a=x; disable -a a; hash -r; "
        "print ${(k)aliases[(I)a]}-${(k)dis_aliases[(I)a]}-${dis_aliases[(R)x]}",
        "", 1, All,
@@ -1076,6 +1077,11 @@ TEST(RedirectionsAliasesM20oo, DisabledAliases) {
   for (const auto& c : cases) expect_case(c);
 }
 
+// An external `command` in the script's directory: macOS has /usr/bin/command,
+// Linux none.
+#define COMMAND_FILE \
+  "print '#!/bin/sh\\ncommand \"$@\"' >command; chmod +x command; PATH+=:."
+
 // `command -p` after exec: the shell ends, and `command -pv` shows builtins and
 // the default path only.
 TEST(RedirectionsAliasesM20oo, CommandAfterExec) {
@@ -1091,17 +1097,17 @@ TEST(RedirectionsAliasesM20oo, CommandAfterExec) {
        "0\n", 0, All,
        "",
        ""},
-      {"emulate sh\n"
+      {"emulate sh; " COMMAND_FILE "\n"
        "exec command -p export x=1; echo here",
        "", 0, All,
        "",
        ""},
-      {"emulate sh\n"
+      {"emulate sh; " COMMAND_FILE "\n"
        "exec command -p; echo here",
        "", 0, All,
        "",
        ""},
-      {"emulate sh\n"
+      {"emulate sh; " COMMAND_FILE "\n"
        "exec command echo a b; echo here",
        "a b\n", 0, All,
        "",
@@ -1121,12 +1127,12 @@ TEST(RedirectionsAliasesM20oo, CommandAfterExec) {
        "", 127, All,
        "S:2: command not found: exec\n",
        "jfsh: command not found: exec\n"},
-      {"emulate sh\n"
+      {"emulate sh; " COMMAND_FILE "\n"
        "exec -a foo command echo a b; echo here",
        "a b\n", 0, All,
        "",
        ""},
-      {"emulate sh\n"
+      {"emulate sh; " COMMAND_FILE "\n"
        "exec command >o1; echo here; ls",
        "", 0, All,
        "",
@@ -1209,7 +1215,7 @@ TEST(RedirectionsAliasesM20oo, CommandAfterExec) {
        "here\n", 0, All,
        "",
        ""},
-      {"exec command -v ls; print here",
+      {"path=(/bin); exec command -v ls; print here",
        "/bin/ls\n", 0, All,
        "",
        ""},
@@ -1225,14 +1231,14 @@ TEST(RedirectionsAliasesM20oo, CommandAfterExec) {
        "127\n", 0, All,
        "S:1: command not found: exec\n",
        "jfsh: command not found: exec\n"},
-      {"setopt posixbuiltins; exec command nosuch; print here",
+      {COMMAND_FILE "; setopt posixbuiltins; exec command nosuch 2>o1; print here",
        "", 127, All,
-       "/usr/bin/command: line 4: nosuch: command not found\n",
-       "/usr/bin/command: line 4: nosuch: command not found\n"},
-      {"setopt posixbuiltins; f() { exec command -p ls f.txt }; f; print here",
+       "",
+       ""},
+      {COMMAND_FILE "; setopt posixbuiltins; f() { exec command -p test a = b }; f; print here",
        "", 1, All,
-       "ls: f.txt: No such file or directory\n",
-       "ls: f.txt: No such file or directory\n"},
+       "",
+       ""},
   };
   for (const auto& c : cases) expect_case(c);
 }

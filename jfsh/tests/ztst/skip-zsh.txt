@@ -1,0 +1,4 @@
+# What zsh 5.9 itself fails under jfsh_ztst besides the tests of skip.txt,
+# for `make ztst-calibrate': added to that list when --shell is a zsh.
+# skip.txt says what a line means.
+V06parameter.ztst | Eval tracing | harness: needs the zsh build tree that the test runs with, as Function tracing does (jfsh passes it)

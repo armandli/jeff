@@ -49,6 +49,7 @@
 
 #include <algorithm>
 #include <array>
+#include <limits>
 #include <unordered_set>
 
 #include <jfsh/builtins/math.h>
@@ -1087,9 +1088,9 @@ struct Field {
       if (lit[i] and QUOTED_PATTERN_CHARS.find(text[i]) != strv::npos)
         out += quotes ? "\\\\" : "\\";
       out += text[i];
-      bool quoted = quotes;
+      bool escaped = quotes;
       quotes = not quotes and not lit[i] and text[i] == '\\';
-      if (lit[i] or quoted) continue;
+      if (lit[i] or escaped) continue;
       if (set == strv::npos) {
         bool negated = unlit(i + 1) and (text[i + 1] == '!' or text[i + 1] == '^');
         if (text[i] == '[') set = i + 1 + negated;
@@ -1791,8 +1792,8 @@ s::size_t unbraced_ref_end(strv w, s::size_t n, bool ksh_arrays, bool posix_iden
     j = e;
     // Under KSH_ARRAYS a subscript needs the braces (zsh's getvalue).
     if (j < w.size() and w[j] == '[' and not ksh_arrays) {
-      s::size_t e = find_close(w, j);
-      if (e != strv::npos) j = e + 1;
+      s::size_t close = find_close(w, j);
+      if (close != strv::npos) j = close + 1;
     }
   } else if (j < w.size() and s::isdigit(static_cast<unsigned char>(w[j]))) {
     ++j;
@@ -1802,8 +1803,8 @@ s::size_t unbraced_ref_end(strv w, s::size_t n, bool ksh_arrays, bool posix_iden
     ++j;
     // $@[2], $*[1,2], $#[1] take a subscript too (not $1[2]).
     if (j < w.size() and w[j] == '[' and not ksh_arrays) {
-      s::size_t e = find_close(w, j);
-      if (e != strv::npos) j = e + 1;
+      s::size_t close = find_close(w, j);
+      if (close != strv::npos) j = close + 1;
     }
   } else {
     return strv::npos;
@@ -2354,7 +2355,7 @@ struct Scan {
   strv operand_text() {
     constexpr strv ALL = "{}()|";
     bool sh = ctx().prog_sh_glob, braces = ignore_braces();
-    return ALL.substr(braces ? 0 : 2, (braces ? 2 : 0) + (sh ? 3 : 0));
+    return ALL.substr(braces ? 0 : 2, (braces ? 2u : 0u) + (sh ? 3u : 0u));
   }
   // Whether a literal `c` of words GLOB_SUBST or ${~…} makes active stays
   // so, as Field::put leaves it in a value: braces and commas, and under
@@ -4039,7 +4040,7 @@ struct Scan {
 
   // zsh's prefork of an operand's words: braces, then `~` and `=cmd` at the
   // start of each.  Whether there were any to do.
-  [[gnu::noinline]] Result<bool> prefork_words(vec<Field>& fields, bool braces) {
+  [[gnu::noinline]] Result<bool> prefork_words(vec<Field>& words, bool braces) {
     // Only a field with an unquoted `{`, or `~` or `=` that can start a
     // word, needs it.
     auto unlit_at = [](const Field& f, char c) {
@@ -4051,10 +4052,10 @@ struct Scan {
       return unlit_at(f, '{') or (f.unlit(0) and (f.text[0] == '~' or f.text[0] == '='))
           or (in_assign and unlit_at(f, ':'));
     };
-    if (s::none_of(fields.begin(), fields.end(), may_expand)) return false;
+    if (s::none_of(words.begin(), words.end(), may_expand)) return false;
     vec<Field> expanded;
     braces = braces and not ignore_braces();
-    for (auto& f : fields) {
+    for (auto& f : words) {
       if (f.dropped or not braces) expanded.push_back(s::move(f));
       else brace_expand(s::move(f), opts().get(OPT_BRACECCL), opts().multibyte(), expanded);
     }
@@ -4066,7 +4067,7 @@ struct Scan {
       if (not r) return s::unexpected(r.error());
       f = s::move(*r);
     }
-    fields = s::move(expanded);
+    words = s::move(expanded);
     return true;
   }
 
@@ -7582,9 +7583,9 @@ struct Scan {
         while (k < ref.size()) {
           auto c = static_cast<unsigned char>(ref[k]);
           if (c < 0x80 or wide) {
-            s::size_t e = ident_end(ref, k, wide);
-            if (e > k) {
-              k = e;
+            s::size_t end = ident_end(ref, k, wide);
+            if (end > k) {
+              k = end;
               continue;
             }
             if (c < 0x80) break;
@@ -11095,9 +11096,10 @@ struct BoundAt {
 };
 
 struct BoundReader {
-  BoundReader(const vec<str>* arr, strv scalar, const OptionState& opts, bool extended, strv ifs)
-      : arr{arr}, cs{arr ? strv{} : scalar, opts.multibyte()}, opts{opts}, extended{extended},
-        ifs{ifs} {}
+  BoundReader(const vec<str>* words, strv scalar, const OptionState& options, bool extglob,
+              strv separators)
+      : arr{words}, cs{words ? strv{} : scalar, options.multibyte()}, opts{options},
+        extended{extglob}, ifs{separators} {}
 
   BoundAt read(const SubscriptBound& b, bool second) const {
     if (b.find) return b.words and not arr ? find_word(b, second) : find(b, second);

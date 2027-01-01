@@ -187,7 +187,8 @@ Result<void> replace_file(LockedFile& f, strv path, strv data, bool by_copy, boo
   int fd = ::open(tmp.c_str(), O_CREAT | O_WRONLY | O_EXCL | O_CLOEXEC, 0600);
   if (fd < 0) return fail("failed to write history file " + tmp + ": " + why());
   if (old_exists) {
-    (void)::fchown(fd, old.st_uid, old.st_gid);
+    // (Only root may give it away; else the new file stays the user's own.)
+    [[maybe_unused]] int refused = ::fchown(fd, old.st_uid, old.st_gid);
     (void)::fchmod(fd, old.st_mode);
   }
   LockedFile out(fd);
@@ -243,7 +244,7 @@ vec<str> HistoryManager::split_words(strv text) {
       auto end = text.find(c, i + 1);
       if (c == '"') {   // backslash-escaped quotes stay inside
         end = i + 1;
-        while (end < text.size() and text[end] != '"') end += text[end] == '\\' ? 2 : 1;
+        while (end < text.size() and text[end] != '"') end += text[end] == '\\' ? 2u : 1u;
         if (end >= text.size()) end = strv::npos;
       }
       if (end == strv::npos) end = text.size() - 1;
@@ -687,7 +688,7 @@ vec<s::pair<s::size_t, s::size_t>> HistoryManager::entry_words(const HistEntry& 
   for (;;) {
     while (i < t.size()
            and (is_blank(t[i]) or (t[i] == '\\' and i + 1 < t.size() and t[i + 1] == '\n')))
-      i += is_blank(t[i]) ? 1 : 2;
+      i += is_blank(t[i]) ? 1u : 2u;
     if (i >= t.size()) break;
     s::size_t b = i;
     while (i < t.size() and not is_blank(t[i])) ++i;
@@ -721,7 +722,7 @@ vec<s::pair<s::size_t, s::size_t>> HistoryManager::word_positions(strv text) {
       auto end = text.find(c, i + 1);
       if (c == '"') {
         end = i + 1;
-        while (end < text.size() and text[end] != '"') end += text[end] == '\\' ? 2 : 1;
+        while (end < text.size() and text[end] != '"') end += text[end] == '\\' ? 2u : 1u;
         if (end >= text.size()) end = strv::npos;
       }
       i = end == strv::npos ? text.size() - 1 : end;

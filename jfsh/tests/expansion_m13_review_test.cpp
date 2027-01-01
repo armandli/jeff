@@ -732,14 +732,15 @@ TEST(ExpansionM13Review, QualifierSizes) {
                   R"zsh(200103010000 s3k; touch -t 200104010000 big; touch -t )zsh"
                   R"zsh(200105010000 x; touch -t 200106010000 g; touch -t )zsh"
                   R"zsh(200201010000 d; touch -t 200202010000 e; touch -t )zsh"
-                  R"zsh(200203010000 st; print *(L0); print *(L+1000); print )zsh"
-                  R"zsh(*(L-1000); print *(.Lk1); print *(Lk+2); print *(.Lk-1); )zsh"
-                  R"zsh(print *(Lp2); print *(Lp+5); print *(Lm2); print *(Lm+1); )zsh"
-                  R"zsh(print *(.Lm-1); print *(LK-1); print *(LM2); print *(Lg1); )zsh"
+                  R"zsh(200203010000 st; print *(L0); print *(L+1000^/); print )zsh"
+                  // (Without the directories, whose size is the file system's.)
+                  R"zsh(*(L-1000^/); print *(.Lk1); print *(Lk+2^/); print *(.Lk-1); )zsh"
+                  R"zsh(print *(Lp2); print *(Lp+5^/); print *(Lm2); print *(Lm+1); )zsh"
+                  R"zsh(print *(.Lm-1); print *(LK-1); print *(LM2); print *(Lg1^/); )zsh"
                   R"zsh(print *(Lt-1))zsh"));
   EXPECT_EQ(r.out, "p s0\n"
                   "big h s1k s3k\n"
-                  "d dl e g l ld p s0 st x\n"
+                  "dl g l ld p s0 x\n"
                   "g h s1k x\n"
                   "big s3k\n"
                   "s0\n"
@@ -750,7 +751,7 @@ TEST(ExpansionM13Review, QualifierSizes) {
                   "s0\n"
                   "p s0\n"
                   "big\n"
-                  "big d dl e g h l ld s1k s3k st x\n"
+                  "big dl g h l ld s1k s3k x\n"
                   "p s0\n");
   EXPECT_EQ(r.err, "");
   EXPECT_EQ(r.rc, 0);
