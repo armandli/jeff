@@ -308,7 +308,7 @@ struct ExecContext {
   bool trap_exit_failed = false;
   // N while that abort is in effect (it may be negative): what dotrapargs
   // leaves in lastval, which the commands around then keep.
-  opt<int> trap_status;
+  opt<int> trap_status = s::nullopt;
   // The function depth the last `return` builtin ran at (zsh's
   // trap_return tells a trap's forced return from ERR_RETURN's and from a
   // nested function's or file's).  -1 when none has in the trap running;
@@ -334,7 +334,7 @@ struct ExecContext {
     int        err = 0;
     s::int64_t dev = -1;   // fd 1's file when it failed; -1: closed
     s::int64_t ino = -1;
-  } stdout_error;
+  } stdout_error{};
   void note_stdout_error(int err);
   // Whether fd 1 is still the one the noted error came from.
   bool stdout_still_failing() const;
@@ -634,12 +634,12 @@ bool refuses_array(ExecContext& ctx, strv name);
 struct Redirection {
   RedirType type    = REDIR_READ;
   int       fd      = -1;
-  str       target;
-  str       varid;             // `{name}>file`: the fd is new, put in $name
+  str       target{};
+  str       varid{};           // `{name}>file`: the fd is new, put in $name
   bool      literal = false;   // here-doc with a quoted delimiter
   // After a `{name}` redirection: expanded as it is applied, to see $name.
   bool      expand_late = false;
-  str       shown;             // what an error calls an empty target
+  str       shown{};           // what an error calls an empty target
 };
 
 // RAII guard that restores a set of fds when it goes out of scope.
@@ -1143,7 +1143,6 @@ protected:
     mCtx.continuing  = false;
   }
 
-  int  do_fork(ExecState& es, ExecFlags) { return 0; }
   // Forks.  With job control the child joins process group `pgid` (0: a
   // new one of its own) and, when `foreground`, takes the terminal; then
   // it resets signals and traps for `kind` and forgets the parent's jobs.
@@ -1542,6 +1541,7 @@ private:
     // comes while a `$(…)` is read has its trap run there one by one.
     s::array<bool, MAX_SIG + 1> waited{};
   };
+  void run_due_signals(DueSignals& due, DueSignals*& around);
   DueSignals*    mDue        = nullptr;
   // The signals' times when the last foreground wait began and ended.
   s::uint32_t    mWaitFrom   = 0;

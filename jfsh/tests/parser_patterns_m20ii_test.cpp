@@ -3055,9 +3055,9 @@ TEST(ParserPatternsM20ii, BadMatchPatterns) {
       {"which -m 'x)'; echo $?",
        "1\n", 0, All,
        "S:which:1: bad pattern : x)\n"},
-      {"type -m 'x)' cd; echo $?",
-       "cd is a shell builtin\n"
-       "cd is /usr/bin/cd\n"
+      {"PATH=/bin; type -m 'x)' echo; echo $?",
+       "echo is a shell builtin\n"
+       "echo is /bin/echo\n"
        "1\n", 0, All,
        "S:type:1: bad pattern : x)\n"},
       {"disable -m 'x)'; echo $?",

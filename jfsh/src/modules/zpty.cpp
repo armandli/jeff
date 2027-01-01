@@ -140,7 +140,7 @@ int start(ExecContext& ctx, const str& name, const vec<str>& cmd, bool echo, boo
     ssize_t w;
     do {
       w = ::write(STDOUT_FILENO, &syncch, 1);
-    } while (w != 1 and (errno == EWOULDBLOCK or errno == EAGAIN or errno == EINTR));
+    } while (w != 1 and (errno == EAGAIN or errno == EINTR));
     int rc = ctx.executor->exec_parsed(**prog);
     if (ctx.exiting) rc = ctx.exit_val;
     s::fflush(nullptr);
@@ -161,7 +161,7 @@ int start(ExecContext& ctx, const str& name, const vec<str>& cmd, bool echo, boo
   char syncch;
   ssize_t r;
   while ((r = ::read(master, &syncch, 1)) != 1
-         and (errno == EWOULDBLOCK or errno == EAGAIN or errno == EINTR)) {
+         and (errno == EAGAIN or errno == EINTR)) {
     struct pollfd pf{master, POLLIN, 0};
     (void)::poll(&pf, 1, 100);
   }
@@ -209,7 +209,7 @@ int ptywritestr(ExecContext& ctx, Pty& p, strv text) {
   s::size_t all = 0;
   while (not interrupted(ctx) and not text.empty()) {
     ssize_t written = ::write(p.fd, text.data(), text.size());
-    if (written < 0 and p.nonblock and (errno == EWOULDBLOCK or errno == EAGAIN))
+    if (written < 0 and p.nonblock and (errno == EAGAIN))
       return all ? 0 : 1;
     if (written < 0) {
       checkptycmd(p);
@@ -304,12 +304,12 @@ int ptyread(ExecContext& ctx, strv nam, Pty& p, const vec<str>& args, bool noblo
     err = ret < 0 ? errno : 0;
     if (not prog) {
       if (ret <= 0 or (not args.empty() and not buf.empty() and buf.back() == '\n')) break;
-    } else if (ret < 0 and err != EWOULDBLOCK and err != EAGAIN) {
+    } else if (ret < 0 and err != EAGAIN) {
       break;
     }
   } while (not interrupted(ctx) and buf.size() < READ_MAX
            and not (prog and ret and (matchok = prog->matches(buf))));
-  if (prog and ret < 0 and (err == EWOULDBLOCK or err == EAGAIN)) {
+  if (prog and ret < 0 and err == EAGAIN) {
     p.old = s::move(buf);
     return 1;
   }

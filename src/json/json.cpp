@@ -241,8 +241,7 @@ private:
                 // raw_json_token() does not advance the iterator. Consume the token as a
                 // (lossy) double; if that is refused, On-Demand skips the unread value when
                 // the enclosing container moves on, so the error is ignorable.
-                double ignored;
-                (void)src.get_double().get(ignored);
+                [[maybe_unused]] const auto refused = src.get_double().error();
                 return simdjson::SUCCESS;
             }
         }

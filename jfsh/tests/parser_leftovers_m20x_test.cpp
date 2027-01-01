@@ -27,7 +27,7 @@ void expect(strv script, strv out, strv err = {}, int rc = -1) {
   auto r = sh.run(script);
   EXPECT_EQ(r.out, out) << script;
   EXPECT_EQ(r.err, err) << script;
-  if (rc >= 0) EXPECT_EQ(r.rc, rc) << script;
+  if (rc >= 0) { EXPECT_EQ(r.rc, rc) << script; }
 }
 
 // zsh's cmdnames (prompt.c), as %_ shows the stack: outermost first.

@@ -203,29 +203,35 @@ set(JFSH_SYSCONFDIR "/etc" CACHE PATH "Directory of jfsh's system-wide startup f
 # zlogout) are read from, unless --no-zsh-compat-rc.  Empty: /etc/zsh when
 # that is a directory, else /etc, looked at when the shell starts.
 set(JFSH_ZSH_SYSCONFDIR "" CACHE PATH "Directory of zsh's system-wide startup files")
-# Where dynamically-loaded `zsh/…` modules are looked up (M10 polish).
-# main.cpp feeds this to `ctx.modules.add_search_path()` as the default
-# `$module_path`.  Empty = no default; only the compiled-in modules are
-# resolvable (which is fine for the jfsh/zsh feature set).
-set(JFSH_MODULE_DIR "${CMAKE_INSTALL_PREFIX}/lib/jfsh" CACHE PATH
+# Where the shell finds what is installed with it: the loadable `zsh/…`
+# modules (the default $module_path; empty: only the compiled-in ones), the
+# site's own functions and zsh's function library (compinit, the completion
+# functions, …), which are the default $fpath.  Relative ones are under the
+# prefix, and that is where the running jfsh was installed (exec/loop.cpp,
+# install_prefix), so an install can be moved, or made under another prefix
+# with `cmake --install --prefix`.  An absolute one stays where it says,
+# unless it is below CMAKE_INSTALL_PREFIX.
+set(JFSH_MODULE_DIR "lib/jfsh" CACHE STRING
     "Directory for loadable zsh/* .so modules (empty disables dlopen)")
-# Where zsh's shell function library (compinit, the completion functions,
-# …) is installed: the default $fpath.  Relative to the install prefix
-# unless absolute.  A jfsh run from its build tree, before it is installed,
-# falls back to share/jfsh/functions in the source tree.
-set(JFSH_FUNCTIONS_DIR "share/jfsh/functions" CACHE PATH
-    "Directory for the shipped shell functions (the default $fpath)")
-if(IS_ABSOLUTE "${JFSH_FUNCTIONS_DIR}")
-  set(JFSH_FUNCTIONS_PATH "${JFSH_FUNCTIONS_DIR}")
-else()
-  set(JFSH_FUNCTIONS_PATH "${CMAKE_INSTALL_PREFIX}/${JFSH_FUNCTIONS_DIR}")
-endif()
+set(JFSH_SITE_FUNCTIONS_DIR "share/jfsh/site-functions" CACHE STRING
+    "Directory for the site's own shell functions, first in the default $fpath")
+set(JFSH_FUNCTIONS_DIR "share/jfsh/functions" CACHE STRING
+    "Directory for the shipped shell functions, last in the default $fpath")
+foreach(dir JFSH_MODULE_DIR JFSH_SITE_FUNCTIONS_DIR JFSH_FUNCTIONS_DIR)
+  cmake_path(IS_PREFIX CMAKE_INSTALL_PREFIX "${${dir}}" NORMALIZE _below)
+  if(_below)
+    cmake_path(RELATIVE_PATH ${dir} BASE_DIRECTORY "${CMAKE_INSTALL_PREFIX}")
+  endif()
+endforeach()
+# A jfsh in its build tree uses the function library in the source tree.
+file(REAL_PATH "${CMAKE_CURRENT_BINARY_DIR}" _build_dir)
+set_source_files_properties(src/exec/loop.cpp PROPERTIES COMPILE_DEFINITIONS
+  "JFSH_PREFIX=\"${CMAKE_INSTALL_PREFIX}\";JFSH_MODULE_DIR=\"${JFSH_MODULE_DIR}\";\
+JFSH_SITE_FUNCTIONS_DIR=\"${JFSH_SITE_FUNCTIONS_DIR}\";JFSH_FUNCTIONS_DIR=\"${JFSH_FUNCTIONS_DIR}\";\
+JFSH_BUILD_DIR=\"${_build_dir}\"")
 target_compile_definitions(jfsh_exec PUBLIC
   JFSH_SYSCONFDIR="${JFSH_SYSCONFDIR}"
   JFSH_ZSH_SYSCONFDIR="${JFSH_ZSH_SYSCONFDIR}"
-  JFSH_MODULE_DIR="${JFSH_MODULE_DIR}"
-  JFSH_SITE_FUNCTIONS_DIR="${CMAKE_INSTALL_PREFIX}/share/jfsh/site-functions"
-  JFSH_FUNCTIONS_DIR="${JFSH_FUNCTIONS_PATH}"
   JFSH_SOURCE_FUNCTIONS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/share/jfsh/functions")
 target_link_libraries(jfsh_exec PUBLIC
   jfsh_parser jfsh_glob jfsh_builtins jfsh_history jfsh_prompt jfsh_editor
@@ -331,12 +337,17 @@ target_link_libraries(jfsh PRIVATE
   jfsh_compiler_options
 )
 
+# First: the prefix, made absolute or refused before anything is copied.
+install(SCRIPT cmake/CheckPrefix.cmake)
 install(TARGETS jfsh DESTINATION bin)
-# A relative JFSH_FUNCTIONS_DIR stays relative here, so `cmake --install
-# --prefix X` puts the library under X.
 install(DIRECTORY share/jfsh/functions/ DESTINATION "${JFSH_FUNCTIONS_DIR}")
 # zsh-compat-check: scans a .zshrc for what jfsh doesn't support yet (M18).
 install(PROGRAMS share/jfsh/zsh-compat-check DESTINATION bin)
+install(FILES ../LICENSE docs/completion-compat.md DESTINATION share/doc/jfsh)
+# zsh's licence: its functions, and code derived from it.
+install(FILES share/jfsh/functions/LICENCE DESTINATION share/doc/jfsh RENAME LICENCE.zsh)
+# Last: a list of what was installed, which `make uninstall' takes away.
+install(SCRIPT cmake/WriteManifest.cmake)
 
 # ---------------------------------------------------------------------------
 # Tests

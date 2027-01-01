@@ -89,7 +89,7 @@ bool drop_privileges() {
       zwarnnam(CMD, "can't drop privileges; failed to get user information for uid "
                         + s::to_string(uid) + ": " + err());
       failed = true;
-    } else if (::initgroups(pw->pw_name, static_cast<int>(gid)) != 0) {
+    } else if (init_groups(pw->pw_name, gid) != 0) {
       zwarnnam(CMD, "can't drop privileges; failed to set supplementary group list: " + err());
       return false;
     }

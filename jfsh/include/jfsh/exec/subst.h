@@ -323,7 +323,7 @@ struct IfsWhite {
 struct SubscriptSearch {
   s::int64_t      nth   = 1;       // (n:N:); a negative one searches the
                                    // other way (zsh's getarg)
-  opt<s::int64_t> begin;           // (b:N:): N-1 from the start, or from
+  opt<s::int64_t> begin{};         // (b:N:): N-1 from the start, or from
                                    // the end when negative; going forward
                                    // one past the end gives the count + 1,
                                    // any other out of range 0

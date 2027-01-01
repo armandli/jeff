@@ -229,7 +229,7 @@ TEST(ChainsReplacementsM20hh, SignalsRunInTheirOrder) {
       {"trap 'print T' TERM\n"
        "trap 'print I' INT\n"
        "trap 'print U' USR1\n"
-       "( kill -USR1 $$; sleep .05; kill -TERM $$; sleep .05; kill -INT $$ )\n"
+       "( kill -USR1 $$; sleep .2; kill -TERM $$; sleep .2; kill -INT $$ )\n"
        "print end",
        "U\n"
        "T\n"
@@ -237,13 +237,13 @@ TEST(ChainsReplacementsM20hh, SignalsRunInTheirOrder) {
        "end\n", 0, All},
       {"TRAPINT() { return 5 }\n"
        "TRAPTERM() { return 6 }\n"
-       "f() { ( kill -TERM $$; sleep .05; kill -INT $$ ); sleep .2; print no }\n"
+       "f() { ( kill -TERM $$; sleep .2; kill -INT $$ ); sleep .2; print no }\n"
        "f\n"
        "print $?",
        "", 6, All},
       {"trap 'print T' TERM\n"
        "trap 'print H' HUP\n"
-       "( kill -TERM $$; sleep .05; kill -HUP $$ )\n"
+       "( kill -TERM $$; sleep .2; kill -HUP $$ )\n"
        "print end",
        "T\n"
        "H\n"
@@ -274,7 +274,7 @@ TEST(ChainsReplacementsM20hh, DueTrapsRunWhileAnotherWaits) {
        "z\n", 0, All},
       {"trap 'print u' TERM\n"
        "trap 'print w' WINCH\n"
-       "( kill -WINCH $$; sleep .05; kill -TERM $$ )\n"
+       "( kill -WINCH $$; sleep .2; kill -TERM $$ )\n"
        "print z",
        "w\n"
        "u\n"
@@ -1290,13 +1290,14 @@ TEST(ChainsReplacementsM20hh, TrapStopsAtAnUnknownSignal) {
 // and their children get the text until something is assigned.
 TEST(ChainsReplacementsM20hh, IntegersOfTheEnvironment) {
   const Case cases[] = {
-      {"print $KEYTIMEOUT ${(t)KEYTIMEOUT} $FUNCNEST; /usr/bin/printenv KEYTIMEOUT "
-       "FUNCNEST\n"
+      {"print $KEYTIMEOUT ${(t)KEYTIMEOUT} $FUNCNEST; /usr/bin/printenv KEYTIMEOUT; "
+       "/usr/bin/printenv FUNCNEST\n"
        "f() { local KEYTIMEOUT=9; /usr/bin/printenv KEYTIMEOUT }\n"
        "f; /usr/bin/printenv KEYTIMEOUT\n"
        "(( KEYTIMEOUT++ )); /usr/bin/printenv KEYTIMEOUT",
        "8 integer-export 32\n"
        "010\n"
+       "32\n"
        "8\n"
        "9\n", 0, All, "KEYTIMEOUT=010 LISTMAX=0x1f FUNCNEST=0x20"},
       {"print $LISTMAX; /usr/bin/printenv LISTMAX; typeset +x LISTMAX; export LISTMAX; "

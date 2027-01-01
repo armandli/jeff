@@ -132,11 +132,12 @@ TEST(AsyncTrapM19b, NotifyReportsWhileReadWaits) {
 }
 
 // Another trapped signal waits for the foreground command unless
-// TRAPS_ASYNC (M12), with the waits now woken by any signal.
+// TRAPS_ASYNC (M12), with the waits now woken by any signal.  (Before the
+// `cat' is there, the trap would wait for a reader for ever.)
 TEST(AsyncTrapM19b, TrapsAsyncDuringAForegroundCommand) {
   Fifo f;
   EXPECT_EQ(run_jfsh("trap \"echo usr1 >" + f.path + "\" USR1; setopt trapsasync; "
-                     "kill -USR1 $$ & cat " + f.path + "; echo after"),
+                     "{ sleep 0.3; kill -USR1 $$ } & cat " + f.path + "; echo after"),
             "usr1\nafter\n");
   EXPECT_EQ(run_jfsh("trap \"echo usr1\" USR1; (kill -USR1 $$; exec >" + f.path
                      + "; echo x) & cat " + f.path + "; echo after"),
@@ -298,8 +299,11 @@ TEST(AsyncTrapM19b, ReadTimeoutGoesOnAfterTheChldTrap) {
                      "read -t 5 x < <(sleep 0.6; echo r); echo x=$x st=$?"),
             "u\nx= st=1\n");
   // That trap comes before the held CHLD one, which runs as the read ends.
+  // (The job that sends USR1 outlives the shell: its own CHLD came sooner or
+  // later, in zsh too.)
   EXPECT_EQ(run_jfsh("trap \"echo chld\" CHLD; trap \"echo usr1\" USR1; exec 3< <(sleep 3); "
-                     "sleep 0.1 & { sleep 0.4; kill -USR1 $$ } & read -t 2 x <&3; echo read=$?"),
+                     "sleep 0.1 & { sleep 0.4; kill -USR1 $$; sleep 3 } &>/dev/null & "
+                     "read -t 2 x <&3; echo read=$?"),
             "usr1\nchld\nread=1\n");
 }
 
@@ -391,7 +395,7 @@ TEST(AsyncTrapM19e, ChldTrapRunsInsideAnotherUnderTrapsAsync) {
   EXPECT_EQ(run_jfsh_script(
                 "setopt trapsasync\ntypeset -F1 SECONDS\n"
                 "trap 'echo chld ${(j:,:)zsh_eval_context}' CHLD\n"
-                "f() { trap 'echo usr1 ${(j:,:)zsh_eval_context}; while (( SECONDS < 0.5 )); "
+                "f() { trap 'echo usr1 ${(j:,:)zsh_eval_context}; while (( SECONDS < 0.9 )); "
                 "do :; done; echo u2; return 3' USR1; { kill -USR1 $$; /bin/sleep 0.1 } & "
                 "/bin/sleep 1; echo inner=$?; }; f; echo out=$?\n", rc),
             "usr1 toplevel,shfunc,trap\nchld toplevel,shfunc,trap,trap\nu2\nout=0\n");

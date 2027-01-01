@@ -475,8 +475,9 @@ TEST(ModulesM11Review, WatchFormatColours) {
   auto r = sh.run("zmodload zsh/watch; watch=(all)\n"
                   "WATCHFMT='%B%b%U%u%S%s|%F{red}x%f|%K{2}y%k|%F{nosuch}w'\n"
                   "log | head -1 | od -An -c | tr -d ' \\n'; print");
-  if (not r.out.empty() and r.out != "\n")
+  if (not r.out.empty() and r.out != "\n") {
     EXPECT_EQ(r.out, "|033[31mx033[39m|033[42my033[49m|w\\n\n");
+  }
 }
 
 TEST(ModulesM11Review, TypesetSubscriptAppendIsNotAnIdentifier) {
@@ -675,7 +676,7 @@ TEST(ModulesM11Review, SubscriptLookaheadAtTheEndAndInAliases) {
   EXPECT_NE(out.find("bad pattern: a[" + as + "\n"), str::npos) << out;
   // A subscript longer than the lexer keeps track of, from an alias, given
   // back whole: the no-match error, and the script goes on.
-  for (s::size_t n : {2040, 3000}) {
+  for (s::size_t n : {2040u, 3000u}) {
     str xs(n, 'x');
     str subst = run("print start\nalias A='print a[$(print " + xs + ")]'\nA | wc -c\nprint end\n");
     EXPECT_NE(subst.find("no matches found: a[" + xs + "]\n"), str::npos) << n;

@@ -192,8 +192,7 @@ struct Rig {
     screen = Screen(screen.rows, screen.cols);
     raw.clear();
     prompt.reload();
-    pending = s::async(s::launch::async,
-                       [this, continuation] { return ed->read_line(continuation); });
+    pending = test::async([this, continuation] { return ed->read_line(continuation); });
   }
   void send(strv keys) const {
     while (not keys.empty()) {

@@ -15,6 +15,13 @@
 #include <gtest/gtest.h>
 #include <shell_fixture.h>
 
+// What the C library says of EILSEQ.
+#ifdef __GLIBC__
+#define EILSEQ_TEXT "invalid or incomplete multibyte or wide character"
+#else
+#define EILSEQ_TEXT "illegal byte sequence"
+#endif
+
 namespace jfsh {
 namespace {
 
@@ -424,12 +431,12 @@ TEST(JoinsFlagsM20jj, EmptyElementsJoined) {
       {"a=(); print ${#a[(R)x]} \"${#a[(R)x]}\"",
        "1 1\n", 0, All,
        ""},
-      {"o=(''); print -r -- \"[${(g::)\"${o[@]}\"}]\" | od -c",
-       "0000000    [ 241   ]  \\n                                                \n"
+      {"o=(''); print -r -- \"[${(g::)\"${o[@]}\"}]\" | od -c | sed 's/  */ /g; s/ $//'",
+       "0000000 [ 241 ] \\n\n"
        "0000004\n", 0, All,
        ""},
-      {"o=(git '' ab); print -r -- \"${(q+)\"${o[@]}\"}\" | od -c",
-       "0000000    '   g   i   t     241       a   b   '  \\n                    \n"
+      {"o=(git '' ab); print -r -- \"${(q+)\"${o[@]}\"}\" | od -c | sed 's/  */ /g; s/ $//'",
+       "0000000 ' g i t 241 a b ' \\n\n"
        "0000013\n", 0, All,
        ""},
       {"o=('' '' ''); print -r -- \"[${(j::)${:-\"${o[@]}\"}:Q}]\"",
@@ -3712,7 +3719,7 @@ TEST(JoinsFlagsM20jj, RedirectionsOfNoWordsOrSeveral) {
        ""},
       {"print x >& nof*(N); ls",
        "", 0, All,
-       "S:1: illegal byte sequence: nof*(N)\n"},
+       "S:1: " EILSEQ_TEXT ": nof*(N)\n"},
       {"print x >& nof*; ls",
        "", 1, All,
        "S:1: no matches found: nof*\n"},
@@ -3725,7 +3732,7 @@ TEST(JoinsFlagsM20jj, RedirectionsOfNoWordsOrSeveral) {
        ""},
       {"o=(); print x >& a-b${^o}; ls",
        "", 0, All,
-       "S:1: illegal byte sequence: a-b\n"},
+       "S:1: " EILSEQ_TEXT ": a-b\n"},
       {"o=(); cat < a-b${^o}; print $?",
        "1\n", 0, All,
        "S:1: no such file or directory: a-b\n"},
@@ -3749,16 +3756,16 @@ TEST(JoinsFlagsM20jj, RedirectionsOfNoWordsOrSeveral) {
        "S:1: no such file or directory: ~/f\n"},
       {"o=(); print x > a-b${^o}; print $?",
        "1\n", 0, All,
-       "S:1: illegal byte sequence: a-b\n"},
+       "S:1: " EILSEQ_TEXT ": a-b\n"},
       {"o=(); print x >> a-b${^o}; print $?",
        "1\n", 0, All,
-       "S:1: illegal byte sequence: a-b\n"},
+       "S:1: " EILSEQ_TEXT ": a-b\n"},
       {"o=(); print x <> a-b${^o}; print $?",
        "1\n", 0, All,
-       "S:1: illegal byte sequence: a-b\n"},
+       "S:1: " EILSEQ_TEXT ": a-b\n"},
       {"o=(); print x &> a-b${^o}; print $?",
        "1\n", 0, All,
-       "S:1: illegal byte sequence: a-b\n"},
+       "S:1: " EILSEQ_TEXT ": a-b\n"},
       {"setopt rcexpandparam; o=(); print keep > f; print a > f${${o:-$o}:h}.txt; for i in *; do print \"= $i\"; cat $i; done",
        "= f\n"
        "a\n", 0, All,
@@ -3806,7 +3813,7 @@ TEST(JoinsFlagsM20jj, RedirectionsOfNoWordsOrSeveral) {
        "0\n"
        "f\n", 0, All,
        ""},
-      {"{ print x; print y >&2 } >& {p,q}; cat p q",
+      {"{ print x; sleep 0.2; print y >&2 } >& {p,q}; cat p q",
        "x\n"
        "y\n"
        "x\n"

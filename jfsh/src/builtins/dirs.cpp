@@ -174,7 +174,7 @@ int zchdir(const str& path) {
     err = errno;
   }
   if (here >= 0) {
-    ::fchdir(here);
+    [[maybe_unused]] int rc = ::fchdir(here);
     ::close(here);
   }
   errno = err;

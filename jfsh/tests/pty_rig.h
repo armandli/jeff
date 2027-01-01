@@ -109,6 +109,9 @@ struct Pty {
   // started reaches the line editor instead, which ignores it.
   bool key_until(std::string_view key, std::string_view needle, int tries = 20,
                  Ms wait = Ms{300}) {
+    // Time for the line before it to be read and run: a ^Z that the terminal
+    // takes earlier throws away what was typed.
+    pump(Ms{200});
     for (int i = 0; i < tries; ++i) {
       send(key);
       if (expect(needle, wait)) return true;

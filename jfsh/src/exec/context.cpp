@@ -402,10 +402,11 @@ void install_special_params(ExecContext& ctx) {
                 PM_INTEGER | PM_READONLY | PM_SPECIAL | PM_RO_BY_DESIGN);
 
   // $signals: the signal names by number from 0 (EXIT), then ZERR and
-  // DEBUG.
+  // DEBUG after the last that has one (Linux's real-time ones don't).
   {
     vec<str> names{"EXIT"};
-    for (int sig = 1; sig < NSIG; ++sig) names.emplace_back(SignalTable::sig_to_name(sig));
+    for (int sig = 1; sig < SignalTable::zsh_number(SIGZERR); ++sig)
+      names.emplace_back(SignalTable::sig_to_name(sig));
     names.emplace_back("ZERR");
     names.emplace_back("DEBUG");
     // A plain array in zsh (`signals=(…)` and `unset signals` work).
@@ -518,7 +519,7 @@ void install_special_params(ExecContext& ctx) {
       struct passwd* pw = v.empty() ? nullptr : ::getpwnam(v.c_str());
       if (not pw or pw->pw_uid == ::getuid()) return;
       // (What initgroups returns zsh doesn't look at.)
-      (void)::initgroups(v.c_str(), static_cast<int>(pw->pw_gid));
+      (void)init_groups(v.c_str(), pw->pw_gid);
       if (::setgid(pw->pw_gid) != 0)
         zwarnf("failed to change group ID: %s", errno_text(errno).c_str());
       else if (::setuid(pw->pw_uid) != 0)
@@ -578,8 +579,11 @@ void install_special_params(ExecContext& ctx) {
     if (not params.lookup("OSTYPE"))   params.assign("OSTYPE", ostype);
     if (not params.lookup("MACHTYPE")) params.assign("MACHTYPE", str(u.machine));
     if (not params.lookup("CPUTYPE"))  params.assign("CPUTYPE", str(u.machine));
+    // (As zsh's config.guess has it: `pc' is the x86 one's.)
+    strv cpu = u.machine;
     if (not params.lookup("VENDOR"))
-      params.assign("VENDOR", str(sys == "darwin" ? "apple" : sys == "linux" ? "pc" : "unknown"));
+      params.assign("VENDOR", str(sys == "darwin" ? "apple"
+                                  : cpu == "x86_64" or cpu == "i686" ? "pc" : "unknown"));
   }
 
   // The prompts as zsh's setupvals starts them (the environment's win):

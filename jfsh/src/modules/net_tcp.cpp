@@ -223,10 +223,15 @@ int bin_ztcp(vec<str>& args, ExecContext& ctx) {
   if (not zthost or zthost->h_addrtype != AF_INET)
     return mod_error(nam, "host resolution failure: " + desthost);
   vec<struct in_addr> addrs;
-  for (char** a = zthost->h_addr_list; *a; ++a) {
+  // (macOS leaves the list's pointers unaligned.)
+  auto list = reinterpret_cast<const char*>(zthost->h_addr_list);
+  for (s::size_t at = 0;; at += sizeof(char*)) {
+    const char* a = nullptr;
+    s::memcpy(&a, list + at, sizeof a);
+    if (not a) break;
     if (zthost->h_length != 4) mod_error(nam, "address length mismatch");
     struct in_addr in{};
-    s::memcpy(&in, *a, sizeof in);
+    s::memcpy(&in, a, sizeof in);
     addrs.push_back(in);
   }
   TcpSession t;

@@ -52,8 +52,7 @@ namespace jfsh {
 namespace {
 
 // zsh's sys_errnames: errno names by number from 1, as the system's
-// errno.h has them (the first name a number has; those a platform hasn't
-// are left out).
+// errno.h has them (one name a number: Linux's ENOTSUP is EOPNOTSUPP too).
 const vec<str>& errnames() {
   static const vec<str> names = [] {
     vec<str> v;
@@ -195,11 +194,11 @@ const vec<str>& errnames() {
 #ifdef ESOCKTNOSUPPORT
     put("ESOCKTNOSUPPORT", ESOCKTNOSUPPORT);
 #endif
-#ifdef EOPNOTSUPP
-    put("EOPNOTSUPP", EOPNOTSUPP);
-#endif
 #ifdef ENOTSUP
     put("ENOTSUP", ENOTSUP);
+#endif
+#ifdef EOPNOTSUPP
+    put("EOPNOTSUPP", EOPNOTSUPP);
 #endif
 #ifdef EPFNOSUPPORT
     put("EPFNOSUPPORT", EPFNOSUPPORT);
@@ -516,6 +515,9 @@ const vec<str>& errnames() {
 #ifdef EHWPOISON
     put("EHWPOISON", EHWPOISON);
 #endif
+    // A number the system leaves out is `E41', so that the rest keep theirs.
+    for (s::size_t i = 0; i < v.size(); ++i)
+      if (v[i].empty()) v[i] = "E" + s::to_string(i + 1);
     return v;
   }();
   return names;

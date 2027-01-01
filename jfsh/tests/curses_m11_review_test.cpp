@@ -195,7 +195,8 @@ TEST(CursesM11Review, InputReportsCharactersKeysAndMouse) {
     s::ofstream keys(dir / "keys", s::ios::binary);
     keys << "a\033OPb\033[M !!\033OAz";
   }
-  auto r = sh.run(str(kInit) + "{\n"
+  // (Not xterm, whose mouse reports a newer ncurses takes in another form.)
+  auto r = sh.run("TERM=screen; zmodload zsh/curses; zcurses init\n{\n"
       "  zcurses input stdscr c1 k1 m1; zcurses input stdscr c2 k2 m2\n"
       "  zcurses input stdscr c3 k3 m3; zcurses input stdscr c4 k4 m4\n"
       // A named key leaves the mouse array alone.

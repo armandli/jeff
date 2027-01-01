@@ -675,7 +675,7 @@ bool Glob::parse_complist(strv s, PatternFlags& flags, vec<Seg>& out) {
     if ((s.size() > 2 and s[2] == '/') or (s.size() > 3 and s[2] == '*' and s[3] == '/')
         or (shortglob = opts.get(OPT_GLOBSTARSHORT))) {
       bool fol = s.size() > 2 and s[2] == '*';
-      s::size_t skip = (shortglob ? 1 : 3) + (fol ? 1 : 0);
+      s::size_t skip = (shortglob ? 1u : 3u) + (fol ? 1u : 0u);
       Seg seg;
       seg.any     = true;
       seg.notdot  = noglobdots;
@@ -728,8 +728,8 @@ bool Glob::parse_complist(strv s, PatternFlags& flags, vec<Seg>& out) {
   bool plain_flags = not flags.nocase and not flags.lower and flags.approx == 0;
   str lit = glob_unescape(text);
   // (A `~` that starts it excludes: `*/~b`.)
-  bool excludes = extended and text.size() > 1 and text[0] == '~';
-  if (not excludes and not has_glob_chars(text, extended)
+  bool exclusion = extended and text.size() > 1 and text[0] == '~';
+  if (not exclusion and not has_glob_chars(text, extended)
       and (plain_flags or lit == "." or lit == "..")) {
     seg.pure = s::move(lit);
   } else {
@@ -1407,7 +1407,8 @@ Result<vec<str>> glob_expand(
     if (g.gf_sorts & GS_NAME)
       for (const auto& x : m) d.names.add(x);
     const SortData* outer = s::exchange(Sorting, &d);
-    ::qsort(order.data(), order.size(), sizeof(s::size_t), gmatchcmp);
+    // (An empty vector's data() may be null, which qsort must not be given.)
+    if (not order.empty()) ::qsort(order.data(), order.size(), sizeof(s::size_t), gmatchcmp);
     Sorting = outer;
   }
 

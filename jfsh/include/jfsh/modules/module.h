@@ -53,7 +53,7 @@ struct MathFuncDef {
   // Defined with `functions -M` (zsh's MFF_USERFUNC): `fn` or `str_fn`
   // calls a shell function, `shfn` when given, else `name`.
   bool        user = false;
-  str         shfn;
+  str         shfn{};
 };
 
 // The math functions by name: those modules added and the autoload marks
@@ -159,6 +159,9 @@ struct Module {
   // An autoload was ever marked: zsh's m->autoloads list exists (it may
   // be empty again).
   bool                has_autoloads = false;
+
+  // Takes the Flag bits off.
+  void clear(int bits) noexcept { flags = static_cast<s::uint16_t>(flags & ~bits); }
 };
 
 struct FeatureEnable;  // a `+feature` / `-feature` / pattern (module.cpp)

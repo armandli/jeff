@@ -2161,8 +2161,7 @@ LexToken Lexer::read_token_raw() {
             str read;
             int bad = read_math(mSrc, read, ')', nullptr, (mFlags & LEX_FORPARTS) != 0);
             if (bad == 0) {
-              int c = mSrc.next_char();
-              math = c == ')';
+              math = mSrc.next_char() == ')';
             } else {
               math = mArithEnds = bad < 0;
             }

@@ -747,7 +747,9 @@ TEST(CompatRc, RunHelp) {
       "print -z 'sudo -u root git log'; run-help sudo\n",
       sf::perms::owner_read | sf::perms::owner_write);
   str d = dir.path.string();
-  auto p = jfsh({"-f", script.string(), d}, {"PATH=" + d + "/bin"});
+  // (A sanitized build looks for its symbolizer in $PATH, and says when it
+  // isn't there.)
+  auto p = jfsh({"-f", script.string(), d}, {"PATH=" + d + "/bin", "ASAN_OPTIONS=symbolize=0"});
   EXPECT_EQ(p.out, "zstyle is a shell builtin\nman: zshmodules\n"
                    "if is a reserved word\nman: zshmisc\n"
                    "bindkey is a shell builtin\nman: zshzle\n"

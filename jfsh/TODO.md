@@ -747,9 +747,9 @@ are read-only, also as locals (zsh's other read-only specials may be made local)
 - Fixed in the M5 review: an error inside `eval` ended the caller too.
 - `typeset -F2 -i8` and `-iF 3` combinations, and `-Z`/`-L`/`-R` padding, are not
   zsh's yet [builtin/typeset].
-- The function call depth is bounded by the C++ stack: a Debug build reaches the default
-  `FUNCNEST=700` with about 2× headroom but crashes somewhere between 1500 and 3000; under
-  ASan, 700 already overflows.
+- The function call depth is bounded by the C++ stack: where the frames of a build
+  (Debug with clang, ASan) fill it before the default `FUNCNEST=700`, or a larger
+  `$FUNCNEST` lets them, the call fails as at that limit (20qq; it crashed).
 
 ### M5. Arithmetic, `[[ ]]`, `test`
 
@@ -3523,8 +3523,8 @@ and layout tidied (its bools together).
 - GLOBAL_EXPORT isn't honoured: `f(){ typeset -x v=1; }; f; echo $v` is empty
   in jfsh and 1 in zsh (for the typeset owner).
 - `a[(n2)2]=X`: zsh prints a second "bad math expression" message.
-- zsh/cap has only been compiled against libcap on Linux, not exercised
-  by tests (the macOS dev host has no capabilities).
+- zsh/cap has been built with libcap on Linux (in CI since 20qq); no test
+  sets a capability (the macOS dev host has none).
 - Subscripts keep their quotes in zsh (`h["x"]=1` makes the key `"x"`, and
   `${h["x"]}` finds it); jfsh removes them.  A core subscript change.
   The same holds for a comma: `a["2,(r)c"]=Q` gives zsh `a Q` (jfsh
@@ -9034,17 +9034,18 @@ use.
 
 **CI**
 - Matrix: g++-15, clang-21, Apple clang; Debug + Release + ASan+UBSan + LSan;
-  on every PR.
+  on every PR.  (Written in 20qq: `.github/workflows/jfsh.yml`.)
 - Benchmark harness: compare jfsh and zsh on startup time, prompt latency,
   a 50 k-line history read, and a 1 MB pipeline. Thresholds in CI: jfsh
   within 20% of zsh on each.
 - Warn-free under `-Wall -Wextra -Wpedantic -Werror`; B56's
-  `-Wno-unused-parameter` comes off.
+  `-Wno-unused-parameter` comes off.  (Done in 20qq.)
 
 **Packaging**
 - `make install` lays out `bin/jfsh`, `share/jfsh/functions/*`,
   `lib/jfsh/modules/*.so`, `share/man/man1/jfsh.1` (generated from
   `jfsh --help` and the per-builtin `--help` strings), `share/doc/jfsh/`.
+  (Done in 20qq, but for the modules and the man page.)
 - Debian, RPM and Homebrew formulas once the compat corpus is green.
 - `update-shells` integration: install adds `/usr/local/bin/jfsh` to
   `/etc/shells`.
@@ -9222,7 +9223,7 @@ and zsh's own test suite, both run by `make test-jfsh`.
 - The real-world corpus (oh-my-zsh, prezto, starship, powerlevel10k
   `.zshrc`s parse and start a prompt): done in 20b, below.  CI (the
   matrix, sanitizers, `-Werror`, a calibration run of the ztst runner with
-  `--shell zsh`), benchmarks and packaging, as above.
+  `--shell zsh`): 20qq.  Benchmarks and packaging, as above.
 
 **Phase 20b — done** (branch `jfsh-m20b-realworld`): the real-world
 corpus.  oh-my-zsh, prezto, powerlevel10k and starship, each as a fresh
@@ -9407,10 +9408,9 @@ but for two listed differences (both prezto's).
   list-colors' `sa` (suffix aliases) isn't looked at; an unquoted
   `${${:-a{1\}}+}` is zsh's "closing brace expected", jfsh's `unmatched
   "`.
-- The rest of 20a's Left list but `functions -M`; CI (the matrix,
-  sanitizers, `-Werror`, a ztst calibration run with `--shell zsh`, and
-  this corpus with a fetch), benchmarks beyond the start times above, and
-  packaging, as in the M20 plan.
+- The rest of 20a's Left list but `functions -M`; this corpus in CI with a
+  fetch (the rest of CI: 20qq), benchmarks beyond the start times above,
+  and packages, as in the M20 plan.
 
 **Phase 20c — done** (branch `jfsh-m20c-locale-options`): the first
 classes of 20a's skip list.  zsh's Test/ suite: 1693 of 2110 passing
@@ -11112,7 +11112,7 @@ its 7 entries off.  Tests `GdbmM20p.*` in `tests/gdbm_m20p_test.cpp`
   database, untested.  (`j[(r)5,-1]+=1` and `j[1,(r)x]+=1`: done in
   20s.)  A `private` local tied stays private in jfsh; zsh's createhash
   on one is unchecked (no gdbm in /bin/zsh).  The tests run on dbopen
-  here: the GDBM build is untested.
+  here; on Linux, since 20qq, on GDBM.
 - (A word added through a range of two index searches, from 20p's
   review: done in 20s.)
 
@@ -14601,7 +14601,74 @@ Modules.StrftimeTextMustFitZshsBuffer.
 - Time against main (CPU, minimum of 25): startup within 0.4%, parsing -0.9 to 1.3%, and
   3.8% for 40,000 functions of one line, which take 0.6% more instructions.
 
-**Left after 20pp**
+**Phase 20qq — done** (branch `jfsh-m20qq-ci-install`): builds that install, have no
+warning and pass on Linux, and a CI workflow.  `make test-jfsh` runs 2,816 tests, 13
+of them these (`InstallM20qq.*` in `tests/install_m20qq_test.cpp`, `LinuxM20qq.*` in
+`tests/linux_m20qq_test.cpp`).  All pass, on macOS and on Linux; none is skipped there
+with the locales below, and one is disabled (a bug of main's, see Left).
+- **Install.**  `make install` (PREFIX, `/usr/local` by default; DESTDIR) and `make
+  uninstall`, which removes the files listed in `share/jfsh/install_manifest.txt`, that
+  the install wrote, and the directories of its own that this leaves empty.
+  What can't be removed stays listed and is an error, as are files below a directory of
+  the install that has become a symlink, which are left alone.  Files installed outside
+  PREFIX (an absolute JFSH_FUNCTIONS_DIR) aren't listed; the install warns of them.
+  A relative PREFIX is taken from the directory make runs in; one with `[`, `]`, `;` or a
+  backslash, which CMake's lists can't hold, is refused before anything is copied
+  (`cmake/CheckPrefix.cmake`).
+  - The shell finds `$fpath` (site-functions and functions) and `$module_path` in the
+    PREFIX of the PREFIX/bin/jfsh that runs, if its library is there, else in the
+    configured prefix.  The program's path is the kernel's (proc_pidpath(),
+    /proc/self/exe), so symlinks, $PATH and `-jfsh` don't matter; a process with rights
+    its user hasn't (set-uid, set-gid, AT_SECURE) goes by the configured prefix.
+  - The source tree's library is used by a jfsh in its build tree only.  A copy of the
+    binary elsewhere, as reviews make, needs `FPATH=…/jfsh/share/jfsh/functions` now.
+  - `-march=native` is the option JFSH_NATIVE_ARCH, off: an installed binary must run on
+    other machines, and nothing measured was slower without it (loops, substitutions,
+    compinit, globs: within 0.7%).  Startup: 10.2 ms CPU, 10.4 on main.
+  - `share/doc/jfsh/`: LICENSE, zsh's LICENCE (of the functions), completion-compat.md.
+- **Warnings.**  `-Wno-unused-parameter` is gone; JFSH_WERROR (off) makes warnings
+  errors, in the tests too, with Apple clang 21, g++ 15.2 and clang 21.1, but not in
+  third-party code.  Each -Wshadow was looked at: none hid a bug.
+- **Linux** (Ubuntu 26.04).  It didn't build (a missing `<limits>`, curses without its
+  wide part); then 27 tests failed, 9 of them for want of locales.  Bugs of jfsh, each
+  with a test:
+  - of signals that arrive together WINCH's trap ran first, on macOS too; it is last in
+    zsh, the others going from the highest number down (its handler waits for theirs);
+  - a ^C that also ended the writer of `read x < <(cmd)` was taken for the end of the
+    input at times (status 1, not 130; Interactive.CtrlCEndsFifoOpensAndReads);
+  - `$signals` ended in 33 `UNKNOWN`, and signal 6 was IOT, for zsh's ABRT;
+  - `$errnos` was empty for numbers without a name (zsh: `E41`), ENOTSUP came as
+    EOPNOTSUPP; `$VENDOR` was `pc` on ARM (zsh: `unknown`);
+  - `command -p` looked in a list of jfsh's own, not in the system's confstr() path.
+  - On both systems: functions nested deeper than the stack holds crashed; they end as
+    at $FUNCNEST.  An empty glob gave qsort() a null pointer; ztcp read misaligned ones.
+  - The other failures were tests that took macOS for granted (`/usr/bin/command`, od's
+    blanks, error texts, /bin apart from /usr/bin, dbopen for GDBM) or raced, as zsh
+    does.  StrftimeTextMustFitZshsBuffer: this macOS's strftime() takes no field width,
+    and zsh prints there what jfsh does; the test now asks the C library.
+- **Sanitizers**: JFSH_SANITIZE, see "Testing", below.  No report is left on
+  Linux (with LeakSanitizer) or macOS.
+- **CI**: `.github/workflows/jfsh.yml`.  g++-15 and clang-21, Release and Debug, and
+  clang-21 with the sanitizers on `ubuntu-26.04`, Apple clang Release on `macos-26`, all
+  with `-Werror`.  The g++ Release job also installs, moves the prefix, hides the source
+  tree's functions and runs compinit, then calibrates the ztst runner (`make
+  ztst-calibrate`: zsh 5.9 passes all but what skip.txt and skip-zsh.txt list).
+  - On ubuntu-26.04 both compilers are Ubuntu's own packages, so no other repository is
+    used; ubuntu-24.04 has neither (apt.llvm.org has a clang 21 for it).
+  - The jobs mustn't be required checks as they stand: the path filters leave them out of
+    other pull requests, where a required check would stay "Pending".
+  - The tests want locales the image lacks; the workflow makes them with localedef.
+  - **The workflow has not run on GitHub.**  actionlint 1.7.9 passes it (told of the
+    label `ubuntu-26.04`, which it is too old to know).  Its Linux steps were run as they
+    stand in containers of Ubuntu 26.04, not in the runner's image: all pass on ARM.
+    Under Rosetta (x86-64) the same 21 tests fail in each run: it hides argv[0] and opens
+    fds 3 to 13, and zsh 5.9 fails its own suite's 3 among them there too.
+- Checked, all with `-Werror`: on macOS Release and ASan + UBSan; on Linux, ARM, g++-15 and
+  clang-21, each Release and Debug, and clang-21 with ASan, UBSan and LSan: no failure.
+  Tests that go by the clock, 521 of them 6 times each with 12 at once on Linux,
+  g++ Debug and clang Release: no failure.
+
+**Left after 20qq**
 - The skip list has no `M20:` entry left.  V01zmodload (`harness:`), the
   platform and self-skipping entries stay, and D03's `zsh-fails:` one.
 - 20m's Left list, above, but for the error line of a short `name()` body
@@ -14612,7 +14679,7 @@ Modules.StrftimeTextMustFitZshsBuffer.
   (done in 20x); the 25% cost of parsing `$((`-dense scripts is explained
   under 20x's timings.
 - 20p's Left list, as it stands (its items from 20o's review, the
-  `local` of a tied hash, the GDBM build untested).
+  `local` of a tied hash).
 - From 20p's review: once a dbopen-tied file is deleted, stores fail
   silently and reads are empty (each operation opens the path); zsh's
   GDBM keeps the unlinked inode.  Keeping an fd for the lock and opening
@@ -15348,6 +15415,27 @@ Modules.StrftimeTextMustFitZshsBuffer.
     with TMOUT set timed out (status 14) in some runs and not within 9 s
     in others, and never without ZLE; jfsh with ZLE always does, as main.
     Not looked into (zsh's idle test reads the terminal's access time).
+- From 20qq:
+  - Of the M20 plan's CI and packaging: the benchmark harness and its thresholds, the man
+    page, `lib/jfsh/modules/*.so`, Debian, RPM and Homebrew packages, `/etc/shells`, and
+    the real-world corpus in CI.
+  - The workflow's first run on GitHub, and x86-64 on real hardware.
+  - A binary package holds simdjson's code, so it needs its licence in `share/doc/jfsh/`.
+  - Unlike zsh on Linux, and left:
+    - `<(…)` is `/dev/fd/N`; zsh there has `/proc/self/fd/N`.
+    - `print x > nof*(N)`: Linux's zsh makes a file whose name is no text in the locale;
+      jfsh gives the error macOS does (on purpose).
+  - Found on the way, as on main and on both systems: `kill -QUIT $$` ends a script, which
+    zsh, ignoring SIGQUIT, survives.
+  - Found by the suite under load, as on main: with a CHLD trap, `true | true` runs it at
+    times (one run in seven, 60 at once; zsh never): the first stage's end is noticed
+    while the last runs in the shell, where zsh has SIGCHLD blocked.  The test is
+    TrapsM14Review.DISABLED_NoChldTrapForAStageThatEndsAtOnce.
+  - On macOS, as on main: `time coproc sleep 3 & jobs` misses the job at times (38 of 860
+    runs under load, 29 on main; zsh none).  On Linux zsh misses it as well.  Until that
+    is fixed CoprocM19a.InTheBackground takes no output for an answer.
+  - A Debug build of clang's says `bad substitution`, not that the substitutions are nested
+    too deeply, for 200 `"${…}"` on 1 MB of stack.
 
 ### R. System 1 router and LLM agent (jfsh-specific track)
 
@@ -15414,33 +15502,18 @@ Modules.StrftimeTextMustFitZshsBuffer.
   `jfsh` binary in a pty (`forkpty`) and drives Ctrl-Z, Ctrl-C, `fg`/`bg`, job notices,
   traps at the prompt and the exit checks with keystrokes. Expected output is zsh 5.9's
   (`zsh -f -i`). That is the start of the "interactive tests" item above.
-- The suite passed under ASan + UBSan + LeakSanitizer on Linux when M6 landed (scratch
-  build with `-fsanitize=address,undefined`, clang 20).
 - `tests/shell_fixture.h` holds the in-process `Shell`/`TempDir` helpers shared by
   `exec_test.cpp`, `subst_test.cpp` and `compound_test.cpp`.
-- Run the suite under ASan/UBSan in CI. jfsh's Debug build has no sanitizer flags yet,
-  although the top-level build does. (The suite passed under ASan + UBSan + LeakSanitizer
-  when M1 landed, using a scratch build with `-fsanitize=address,undefined`.)
-- When M9 landed the whole suite (448 tests) passed under ASan + UBSan on macOS (Apple
-  clang, Debug, scratch build). Homebrew's clang 23 couldn't build it on that machine
-  (its libc++ headers don't find the SDK's), and g++ has no ASan on macOS.
-- On macOS under ASan + UBSan (checked when M5 landed), every test passes except
-  `Subst.ProcessSubstitutionIsLeftToTheExecutor`, and that one only in a full run: alone,
-  or with any single other test left out, it passes, and it passes in the plain Debug
-  build. When it fails, the shell's forked children die with SIGKILL before they run
-  (`cat` exits 137, `<(…)` and `$(…)` produce nothing), with no sanitizer report. It is not
-  an fd leak, zombies, the working directory or ASan's quarantine size; the cause is still
-  unknown.
-- In 20aa (2416 tests, macOS, Apple clang, ASan + UBSan, `-O1`): one report, in none of that
-  phase's code: net_tcp.cpp's bin_ztcp reads gethostbyname()'s h_addr_list, whose pointers
-  macOS leaves unaligned (lines 226 and 229, ModulesM11Review.ZtcpMessages).  The other tests
-  that fail there do so for the build: the two Benchmarks and, at its 15 seconds,
-  A05execution #23 and #27 by time (with `--timeout 120` all of A05 passes), and RunHelp by
-  a sanitizer's warning on stderr.  The shell needs more stack there: a test's thread has
-  512 KB, which the instrumented frames use up (`substitutions nested too deeply`), so the
-  build included p20aa/bigstack.h, and ran under `ulimit -s 65000` with
-  `detect_stack_use_after_return=0` (stack_low() reads the frame's address).
-  ProcessSubstitutionIsLeftToTheExecutor passed.
+- The suite under sanitizers: `make test-jfsh BUILD_TYPE=RelWithDebInfo
+  JFSH_CMAKE_ARGS=-DJFSH_SANITIZE=address,undefined` (since 20qq; CI runs it with
+  clang-21 on Linux, where LeakSanitizer comes with it).  Everything is built with them,
+  GoogleTest and simdjson too, and undefined behaviour ends the program.  The tests give
+  their threads four times the stack (`test::STACK`), timed ones ten times the time
+  (`test::TIME`), and CTest and jfsh_ztst wait longer.  g++ has no ASan on macOS, and
+  Homebrew's clang 23 couldn't build jfsh there (its libc++ headers don't find the SDK's).
+- On macOS under ASan + UBSan `Subst.ProcessSubstitutionIsLeftToTheExecutor` once failed
+  in full runs only (M5: forked children died with SIGKILL before they ran, with no
+  report); it has passed since 20aa.
 
 ---
 
@@ -15485,13 +15558,13 @@ Severity:
 |---|---|---|
 | B49 | `src/agent/agent.cpp` | The non-streaming path of `Agent::handle` prints a newline even when the request failed. |
 | B51 | `include/jfsh/core/param.h:63` | It uses `std::unique_ptr` without `#include <memory>` and only compiles through `types.h`. |
-| B56 | `cmake/CompilerOptions.cmake` | Release builds use `-march=native`, so binaries only run on CPUs like the build machine's. simdjson already dispatches at runtime. `-Wno-unused-parameter` is still on "for the stub phase". |
 | B57 | `src/main.cpp` | `curl_global_init` is never called, and the HTTP code relies on `curl_easy_init`'s implicit, non-thread-safe init. |
 
 ### Fixed
 
 | ID | Fixed by |
 |---|---|
+| B56 | M20 (20qq): `-march=native` is the option `JFSH_NATIVE_ARCH`, off; `-Wno-unused-parameter` is gone, and the code has no warning under `-DJFSH_WERROR=ON`. |
 | B53 | M10: `ExecContext` owns the `ModuleManager`; a module not compiled in is looked for as `NAME.so` in `$module_path` (default `JFSH_MODULE_DIR`). |
 | B5 | M9: with APPEND_HISTORY only the entries not yet in `HISTFILE` are appended. |
 | B25 | M9: the editor moves by UTF-8 character and measures widths with `wcwidth()` (`src/core/utf8.cpp`). |

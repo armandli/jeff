@@ -145,7 +145,7 @@ struct FakeFtp {
     ::close(listen_fd);
   }
 
-  static void send(int fd, const str& text) { (void)::write(fd, text.data(), text.size()); }
+  static void send(int fd, const str& text) { test::write_text(fd, text); }
 
   void serve() {
     int c = ::accept(listen_fd, nullptr, nullptr);
@@ -632,7 +632,7 @@ TEST(ModulesM11, WatchLogListsCurrentLogins) {
   auto r = sh.run("watch=(all); WATCHFMT='%n|%(a.in.out)'; log");
   EXPECT_EQ(r.rc, 0);
   EXPECT_EQ(static_cast<int>(s::count(r.out.begin(), r.out.end(), '\n')), n);
-  if (n) EXPECT_NE(r.out.find("|in\n"), str::npos);
+  if (n) { EXPECT_NE(r.out.find("|in\n"), str::npos); }
   EXPECT_EQ(sh.run("watch=(nobody-here-xyz); log").out, "");
   EXPECT_EQ(sh.ctx.hooks.before_prompt.size(), 1u);
   sh.run("zmodload -u zsh/watch");

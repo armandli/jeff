@@ -82,7 +82,7 @@ TEST(InteractiveM20d, NoZleReadsTheTerminal) {
   Pty sh("/nonexistent/jfsh-test-zdotdir", "+Z");
   ASSERT_TRUE(sh.expect("% ")) << sh.out;
   sh.line("stty -echo; print one");
-  ASSERT_TRUE(sh.expect("one\r\n")) << sh.out;
+  ASSERT_TRUE(sh.expect("\none\r\n")) << sh.out;   // (not the echo)
   sh.line("print two");
   ASSERT_TRUE(sh.expect("two\r\n")) << sh.out;
   EXPECT_EQ(sh.out.find("print two"), str::npos) << sh.out;

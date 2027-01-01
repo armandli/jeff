@@ -774,9 +774,9 @@ struct Vm : Subject {
     }
   };
 
-  Vm(Subject subject, const CompiledPattern::Impl& impl, VmScratch& scratch, Mode how,
+  Vm(Subject subject, const CompiledPattern::Impl& pattern, VmScratch& scratch, Mode how,
      bool want_caps, Starts order = Starts::One)
-      : Subject{subject}, p{*impl.vm}, impl{impl}, sc{scratch}, mode{how}, want{want_caps},
+      : Subject{subject}, p{*pattern.vm}, impl{pattern}, sc{scratch}, mode{how}, want{want_caps},
         starts{order}, nstate{p.regs.size()},
         ncaps{static_cast<s::size_t>(p.caps) + (order == Starts::One ? 0 : 1)},
         stride{ncaps + p.regs.size()} {

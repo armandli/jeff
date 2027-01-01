@@ -102,7 +102,7 @@ s::size_t char_to_byte(strv text, long chars) {
 void bound(ParamTable& params, str name, s::uint32_t flags, func<str()> get,
            func<void(str)> set = {}) {
   Param& p = params.assign(name, flags & PM_INTEGER ? ParamValue{s::int64_t{0}} : ParamValue{str{}},
-                           flags | PM_SPECIAL | PM_LOCAL | (set ? 0 : PM_READONLY));
+                           flags | PM_SPECIAL | PM_LOCAL | (set ? 0u : PM_READONLY));
   p.handlers = s::make_unique<ParamHandlers>();
   p.handlers->function_level = true;
   p.handlers->get_scalar = s::move(get);

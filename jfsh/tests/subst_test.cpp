@@ -650,8 +650,9 @@ TEST(SubstReview, EqualsAndTildeTakeQuotedNames) {
   str ls = out(sh, "whence -p ls");
   EXPECT_EQ(out(sh, "x=ls; echo =$x; echo =\"ls\""), ls + ls);
   EXPECT_EQ(err(sh, "echo =ls/x"), "jfsh:1: ls/x not found\n");
-  if (auto* pw = ::getpwnam("root"))
+  if (auto* pw = ::getpwnam("root")) {
     EXPECT_EQ(out(sh, "echo ~\"root\" ~'ro'ot"), str(pw->pw_dir) + " " + pw->pw_dir + "\n");
+  }
   EXPECT_EQ(out(sh, "(unset HOME; echo \"[\" ~ \"]\")"), "[  ]\n");
 }
 
@@ -2024,7 +2025,7 @@ TEST(Pattern13c4, Benchmarks) {
                                 "${#${x##(#a2)*abc}}; [[ $x = (#a1)*abc ]]; print $?"),
                         "4000 0\n0\n");
             }),
-            10.0);
+            10.0 * test::TIME);
   // The 200000-character shapes of 13c.2 (zsh's recursion gives out on
   // some; these are its values on 2000).
   EXPECT_LT(seconds([&] {
@@ -2039,7 +2040,7 @@ TEST(Pattern13c4, Benchmarks) {
                                 "[[ $z = *^b ]]; print $?"),
                         "0 0 200000 0\n0\n200000 200000\n00\n");
             }),
-            10.0);
+            10.0 * test::TIME);
   // One run for all the starts of a search: quadratic before.
   EXPECT_LT(seconds([&] {
               EXPECT_EQ(out(sh, "z=${(l:20000::a:)}; print ${#${z//a*[b]/Z}} ${#${z%%a*[b]}} "
@@ -2051,7 +2052,7 @@ TEST(Pattern13c4, Benchmarks) {
                                 "${#${(S)z%%a*c}} ${#${(S)z//(a|b)(#c3)/Z}} ${#${(S)z//a/Z}}"),
                         "10000 20000 6668 20000\n");
             }),
-            10.0);
+            10.0 * test::TIME);
   // A context whose starts are every other place: one thread for those in
   // the same states (11.6 s before).
   EXPECT_LT(seconds([&] {
@@ -2059,7 +2060,7 @@ TEST(Pattern13c4, Benchmarks) {
                                 "[[ ${z}cz = *(^(ab)#c)z ]]; print $?"),
                         "00\n");
             }),
-            10.0);
+            10.0 * test::TIME);
 }
 
 

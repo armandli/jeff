@@ -198,17 +198,17 @@ TEST(Interactive, CtrlCEndsFifoOpensAndReads) {
   Pty sh;
   ASSERT_TRUE(sh.expect("% "));
   sh.line("exec 3<" + fifo);
-  std::this_thread::sleep_for(300ms);
+  std::this_thread::sleep_for(800ms);
   sh.send("\x03");
   sh.line("echo after1 $?");
   EXPECT_TRUE(sh.expect("after1 1\r\n")) << sh.out;
   sh.line("read x < " + fifo);
-  std::this_thread::sleep_for(300ms);
+  std::this_thread::sleep_for(800ms);
   sh.send("\x03");
   sh.line("echo after2 $?");
   EXPECT_TRUE(sh.expect("after2 1\r\n")) << sh.out;
   sh.line("read x < <(sleep 100)");
-  std::this_thread::sleep_for(300ms);
+  std::this_thread::sleep_for(800ms);
   sh.send("\x03");
   sh.line("echo after3 $?");
   EXPECT_TRUE(sh.expect("after3 130\r\n")) << sh.out;
@@ -402,7 +402,7 @@ TEST(Interactive, BangHistoryIsShownThenRun) {
 
 TEST(Interactive, RcBindingsAndWidgets) {
   RcDir rc("bindkey -s '^Xh' 'echo from-macro\\n'\n"
-           "up() { BUFFER=${(U)BUFFER} }\nzle -N up\nbindkey '^Xu' up\n");
+           "up() { BUFFER=\"echo ${(U)BUFFER#echo }\" }\nzle -N up\nbindkey '^Xu' up\n");
   Pty sh(rc.path);
   ASSERT_TRUE(sh.expect("% ")) << sh.out;
   sh.send("\x18h");
@@ -528,7 +528,9 @@ TEST(InteractiveM6Review, NoBlankLineAfterQuitOrATrapThatEndsTheLine) {
   sh.line("sleep 30; echo next");
   ASSERT_TRUE(sh.expect("echo next")) << sh.out;
   std::this_thread::sleep_for(300ms);
-  ASSERT_TRUE(sh.key_until("\x1c", "quit       sleep 30\r\n")) << sh.out;
+  // (`quit (core dumped)  sleep 30' where the system keeps one.)
+  ASSERT_TRUE(sh.key_until("\x1c", "  sleep 30\r\n")) << sh.out;
+  EXPECT_NE(sh.out.find(": quit "), std::string::npos) << sh.out;
   ASSERT_TRUE(sh.expect("% ")) << sh.out;
   EXPECT_EQ(sh.out.find("sleep 30\r\n\r\n"), std::string::npos) << sh.out;
   sh.line("TRAPINT() { echo t-$((1+1)); return 3 }");
@@ -880,9 +882,9 @@ TEST(InteractiveM8Review, EditorUsesTheTerminalWhenStdoutIsAFile) {
   };
   pump(5000ms, "P> ");
   EXPECT_NE(got.find("P> "), std::string::npos) << got;
-  ::write(fd, "echo hi\n", 8);
+  EXPECT_EQ(::write(fd, "echo hi\n", 8), 8);
   pump(3000ms, "hi\r\n");
-  ::write(fd, "exit\n", 5);
+  EXPECT_EQ(::write(fd, "exit\n", 5), 5);
   int st = 0;
   bool reaped = false;
   for (int i = 0; i < 100 and not reaped; ++i) {
@@ -1795,7 +1797,9 @@ TEST(InteractiveM19b, StatusAfterAStopInALoop) {
 TEST(InteractiveM19b, PipedSuperjobs) {
   Pty sh;
   ASSERT_TRUE(sh.expect("% "));
+  // (A ^Z before `true' has ended would stop it too: hence the pauses.)
   sh.line("true | while true; do sleep 1; done");
+  sh.pump(std::chrono::milliseconds{300});
   ASSERT_TRUE(sh.key_until("\x1a", "jfsh: suspended  sleep 1\r\n")) << sh.out;
   sh.line("fg");
   EXPECT_TRUE(sh.expect("[1]  + continued  sleep 1\r\n")) << sh.out;
@@ -1805,6 +1809,7 @@ TEST(InteractiveM19b, PipedSuperjobs) {
   EXPECT_TRUE(sh.expect("st=130\r\n")) << sh.out;
 
   sh.line("true | while true; do sleep 1; done");
+  sh.pump(std::chrono::milliseconds{300});
   ASSERT_TRUE(sh.key_until("\x1a", "jfsh: suspended  sleep 1\r\n")) << sh.out;
   sh.line("fg");
   EXPECT_TRUE(sh.expect("[1]  + continued  sleep 1\r\n")) << sh.out;
@@ -1816,6 +1821,7 @@ TEST(InteractiveM19b, PipedSuperjobs) {
   EXPECT_TRUE(sh.expect("terminated  while true; do; sleep 1; done\r\n")) << sh.out;
 
   sh.line("true | for i in 1 2; do sleep 1; echo k=$i; done");
+  sh.pump(std::chrono::milliseconds{300});
   ASSERT_TRUE(sh.key_until("\x1a", "jfsh: suspended  sleep 1\r\n")) << sh.out;
   sh.line("bg");
   EXPECT_TRUE(sh.expect("[1]  + continued  sleep 1\r\n")) << sh.out;
@@ -1843,6 +1849,7 @@ TEST(InteractiveM19b, PipedSuperjobs) {
   EXPECT_TRUE(sh.expect("[1]  + running    sleep 1\r\n"
                         "[1]  + exit 7     { sleep 1; exit 7; }\r\nst=7\r\n")) << sh.out;
   sh.line("true | { sleep 1; exit 7; }");
+  sh.pump(std::chrono::milliseconds{300});
   ASSERT_TRUE(sh.key_until("\x1a", "jfsh: suspended  sleep 1\r\n")) << sh.out;
   sh.line("bg");
   EXPECT_TRUE(sh.expect("[1]  + continued  sleep 1\r\n")) << sh.out;
@@ -1852,14 +1859,15 @@ TEST(InteractiveM19b, PipedSuperjobs) {
 
   // Its shell going on makes it the current job (zsh's handle_sub); while
   // its stage runs, $jobstates shows the stage and the shell (review
-  // round 3).
+  // round 3).  (The shell stops a stage that ^Z hasn't reached yet itself.)
   sh.line("sleep 20 &");
+  ASSERT_TRUE(sh.expect("% ")) << sh.out;
   sh.line("sleep 1 | for i in 1 2 3 4; do sleep 1; done");
   ASSERT_TRUE(sh.key_until("\x1a", "jfsh: suspended  sleep 1\r\n")) << sh.out;
   sh.line("echo $jobstates");
   EXPECT_TRUE(sh.expect("\nrunning::")) << sh.out;
   EXPECT_TRUE(std::regex_search(
-      sh.tail(), std::regex(R"(^\d+=running suspended:\+:\d+=suspended:\d+=suspended\r\n)")))
+      sh.tail(), std::regex(R"(^\d+=running suspended:\+:\d+=suspended( \(signal\))?:\d+=suspended\r\n)")))
       << sh.out;
   sh.line("bg");
   EXPECT_TRUE(sh.expect("[2]  - continued  sleep 1\r\n")) << sh.out;
@@ -1984,12 +1992,14 @@ TEST(InteractiveM19b, AutoContinueAndJobWords) {
   ASSERT_TRUE(sh.expect("% "));
   sh.line("sleep 30 & p=$!; kill -STOP $p");
   ASSERT_TRUE(sh.expect("% ")) << sh.out;
-  sh.line("setopt autocontinue; disown; jobs; ps -o stat= -p $p; kill $p");
+  sh.line("setopt autocontinue; disown; jobs; sleep 0.2; ps -o stat= -p $p; kill $p");
   EXPECT_TRUE(sh.expect("[1]  + continued  sleep 30\r\nS")) << sh.out;
+  ASSERT_TRUE(sh.expect("% ")) << sh.out;
   sh.line("unsetopt autocontinue; sleep 31 & p=$!; kill -STOP $p");
   ASSERT_TRUE(sh.expect("% ")) << sh.out;
-  sh.line("%1 &| ; jobs; ps -o stat= -p $p; kill $p");
+  sh.line("%1 &| ; jobs; sleep 0.2; ps -o stat= -p $p; kill $p");
   EXPECT_TRUE(sh.expect("[1]  + continued  sleep 31\r\nS")) << sh.out;
+  ASSERT_TRUE(sh.expect("% ")) << sh.out;
   sh.line("sleep 32");
   ASSERT_TRUE(sh.key_until("\x1a", "jfsh: suspended  sleep 32\r\n")) << sh.out;
   sh.line("%1 & echo st=$?");
@@ -2201,7 +2211,9 @@ TEST(InteractiveM19e, ChldTrapForASuperjobsOwnJob) {
   sh.line("setopt trapsasync; trap 'echo C' CHLD; trap 'echo U; /bin/sleep 0.9; echo U-end' "
           "USR1; { /bin/sleep 0.2; kill -USR1 $$ } & fg %1; echo after-fg $?");
   EXPECT_TRUE(sh.expect("U\r\n")) << sh.out;
-  EXPECT_TRUE(sh.expect("C\r\nC\r\nj1\r\nU-end\r\nj2\r\nafter-fg 0\r\n")) << sh.out;
+  // (The notice of the `{ … }' job comes before the first C or the second.)
+  EXPECT_TRUE(sh.expect("C\r\n")) << sh.out;
+  EXPECT_TRUE(sh.expect("C\r\nj1\r\nU-end\r\nj2\r\nafter-fg 0\r\n")) << sh.out;
 }
 
 // `${x?}`, an error that ends more than the command (zsh's ERRFLAG_HARD),

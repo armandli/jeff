@@ -675,9 +675,10 @@ TEST(FollowupsM12, ReviewRound6AsZshC) {
   auto r = sh.run("o=(=~)");
   EXPECT_EQ(r.err, "jfsh:1: ~ not found\n");
   EXPECT_EQ(r.rc, 1);
-  if (utf8.ok)
+  if (utf8.ok) {
     EXPECT_EQ(sh.run("unset x; y=(${(L)x:-\u2c6f:\"~\" \u0130:~}); echo $y").out,
               "\u0250:~ i:/h\n");
+  }
 }
 
 // Review round 7: SH_FILE_EXPANSION's `~` and `=cmd` are on the lexed

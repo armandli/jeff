@@ -1377,7 +1377,9 @@ TEST(WordsM20ff, BuiltinCommandForks) {
        "print \"<$x>\"",
        "echo\n"
        "<5>\n", 0, All},
-      {"builtin command command /bin/echo a*(e:'x=5':)\n"
+      // (Linux has no /usr/bin/command.)
+      {"print '#!/bin/sh\\ncommand \"$@\"' >command; chmod +x command; PATH+=:.\n"
+       "builtin command command /bin/echo a*(e:'x=5':)\n"
        "print \"<$x>\"",
        "ab ac\n"
        "<>\n", 0, All},

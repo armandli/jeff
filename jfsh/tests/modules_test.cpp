@@ -235,8 +235,18 @@ TEST(Modules, StrftimeTextMustFitZshsBuffer) {
                   "strftime -s v %${w}d 0; print -r -- $w $? ${#v}; done; strftime -s v 'abc%300c'"
                   " 0; print -r -- $? ${#v}; print -P '%D{%400d}x'; print -P '%D{%100d}' | wc -c | t"
                   "r -d ' '");
-  EXPECT_EQ(r.out, "rc=1\n39 0 39\n40 0 40\n41 0 41\n80 0 80\n0 303\nx\n101\n");
-  EXPECT_EQ(r.err, "jfsh:strftime:1: bad/unsupported format: '%400d'\n");
+  // A field's width is glibc's; the strftime of macOS and the BSDs takes the
+  // digits for text, and nothing there is too long.
+  struct tm tm{};
+  char buf[16];
+  str width = "%9d";   // (not a literal: g++ warns of it)
+  if (s::strftime(buf, sizeof buf, width.c_str(), &tm) == 9) {
+    EXPECT_EQ(r.out, "rc=1\n39 0 39\n40 0 40\n41 0 41\n80 0 80\n0 303\nx\n101\n");
+    EXPECT_EQ(r.err, "jfsh:strftime:1: bad/unsupported format: '%400d'\n");
+  } else {
+    EXPECT_EQ(r.out, "400d\nrc=0\n39 0 3\n40 0 3\n41 0 3\n80 0 3\n0 7\n400dx\n5\n");
+    EXPECT_EQ(r.err, "");
+  }
 }
 
 TEST(Modules, EpochSecondsIsIntegerWithPositiveValue) {

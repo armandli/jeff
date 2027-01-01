@@ -90,8 +90,9 @@ TEST(Cond, RegexSetsMatchParameters) {
                        "[[ a =~ [[:alpha:]] ]]"}),
             "TTTT");
   // Offsets count characters, not bytes, in a UTF-8 locale.
-  if (test::Utf8Ctype u; u.ok)
+  if (test::Utf8Ctype u; u.ok) {
     EXPECT_EQ(out(sh, "[[ héllo =~ l+ ]]; echo $MBEGIN $MEND $MATCH"), "3 4 ll\n");
+  }
   EXPECT_EQ(out(sh, "unsetopt multibyte; [[ héllo =~ l+ ]]; echo $MBEGIN $MEND $MATCH"),
             "4 5 ll\n");
   auto r = sh.run("[[ foo =~ \"(\" ]]");

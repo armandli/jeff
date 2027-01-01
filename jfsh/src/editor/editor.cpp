@@ -1209,7 +1209,7 @@ void Editor::kill_text(s::size_t from, s::size_t to, bool backward) {
   if (from > to) s::swap(from, to);
   to = s::min(to, mBuf.text.size());
   mBuf.cursor = from;
-  fore_kill(to - from, backward ? CUT_FRONT : 0);
+  fore_kill(to - from, backward ? CUT_FRONT : 0u);
 }
 
 const CutBuffer* Editor::put_buffer(int* index) {
@@ -1582,7 +1582,7 @@ bool Editor::w_kill_whole_line() {
     while (cs > 0 and t[cs - 1] != '\n') --cs;
     s::size_t i = cs;
     while (i != t.size() and t[i] != '\n') ++i;
-    fore_kill(i - cs + (i != t.size()), fg ? CUT_FRONT : 0);
+    fore_kill(i - cs + (i != t.size()), fg ? CUT_FRONT : 0u);
   }
   return true;
 }
@@ -1623,7 +1623,7 @@ bool Editor::w_copy_region_as_kill() {
   s::size_t mark = s::min(mMark.value_or(0), mBuf.text.size());
   s::size_t a = s::min(mark, mBuf.cursor), b = s::max(mark, mBuf.cursor);
   if (in_vicmd() and b < mBuf.text.size()) b = next_char(mBuf.text, b);
-  cut_text(strv(mBuf.text).substr(a, b - a), mark > mBuf.cursor ? 0 : CUT_FRONT);
+  cut_text(strv(mBuf.text).substr(a, b - a), mark > mBuf.cursor ? 0u : CUT_FRONT);
   mRegionActive = false;
   return true;
 }

@@ -301,7 +301,9 @@ TEST(Bindkey, EveryDefaultBindingNamesAWidget) {
   Zle zle;
   for (const auto& [name, km] : zle.keymaps)
     for (const auto& [seq, b] : km->bindings)
-      if (not b.is_macro) EXPECT_TRUE(zle.is_widget(b.widget)) << name << " " << format_key(seq) << " " << b.widget;
+      if (not b.is_macro) {
+        EXPECT_TRUE(zle.is_widget(b.widget)) << name << " " << format_key(seq) << " " << b.widget;
+      }
 }
 
 TEST(Bindkey, KeyNotation) {
@@ -688,7 +690,7 @@ TEST(EditorM9Review, UndoFollowsHistoryLines) {
   t.hist.add("echo one");
   EXPECT_EQ(t.line("\x10Z\x0e\x10\x1f\r"), "echo one");
   EXPECT_EQ(t.line("abc\x10\x1f\x1f\r"), "ab");
-  t.pending = s::async(s::launch::async, [&t] { return t.ed->edit("abc", "", ""); });
+  t.pending = test::async([&t] { return t.ed->edit("abc", "", ""); });
   t.send("\x1f\x1f\x1fZ\r");
   EXPECT_EQ(t.finish(), "Z");
 }
@@ -989,10 +991,10 @@ TEST(EditorM9Review, ExchangePointAndMarkAndUndefinedKey) {
 TEST(EditorM9Review, VicmdModeIsTheName) {
   Rig t;
   t.sh.ctx.zle->link("vicmd", "main");
-  t.pending = s::async(s::launch::async, [&t] { return t.ed->edit("ab\ncd", "", ""); });
+  t.pending = test::async([&t] { return t.ed->edit("ab\ncd", "", ""); });
   t.send("kD\r");
   EXPECT_EQ(t.finish(), "ab\ncd");
-  t.pending = s::async(s::launch::async, [&t] { return t.ed->edit("ab\ncd", "", ""); });
+  t.pending = test::async([&t] { return t.ed->edit("ab\ncd", "", ""); });
   t.send("kkx\r");
   EXPECT_EQ(t.finish(), "ab\ncd");
   t.sh.ctx.zle->link("emacs", "main");
@@ -1451,7 +1453,7 @@ TEST(EditorM16b, AbortedLineParameters) {
   EXPECT_EQ(t.sh.run("echo \"$ZLE_LINE_ABORTED\"").out, "def\n");
   t.line("\x18" "e");
   EXPECT_EQ(t.sh.run("echo \"$ZLE_LINE_ABORTED\"").out, "errline\n");
-  t.pending = s::async(s::launch::async, [&t] { return t.ed->edit("1", "", ""); });
+  t.pending = test::async([&t] { return t.ed->edit("1", "", ""); });
   t.send("zz\x07");
   EXPECT_EQ(t.finish(), "");
   EXPECT_EQ(t.sh.run("echo \"$ZLE_LINE_ABORTED|$ZLE_VARED_ABORTED\"").out, "errline|1zz\n");
@@ -1598,13 +1600,11 @@ TEST(EditorM16b, VaredInitAndFinishWidgets) {
            "myfin() { hooklog+=(\"fin $WIDGET $LASTWIDGET $BUFFER\"); BUFFER+=F }; zle -N myfin; "
            "zle-line-init() { hooklog+=(zli) }; zle -N zle-line-init; "
            "zle-line-finish() { hooklog+=(zlf) }; zle -N zle-line-finish");
-  t.pending = s::async(s::launch::async,
-                       [&t] { return t.ed->edit("v", "", "", "myinit", "myfin"); });
+  t.pending = test::async([&t] { return t.ed->edit("v", "", "", "myinit", "myfin"); });
   t.send("z\r");
   EXPECT_EQ(t.finish(), "vzIF");
   EXPECT_EQ(take_hook_log(t.sh), "init myinit v\nfin myfin accept-line vzI\n");
-  t.pending = s::async(s::launch::async,
-                       [&t] { return t.ed->edit("v", "", "", "nosuch", "myfin"); });
+  t.pending = test::async([&t] { return t.ed->edit("v", "", "", "nosuch", "myfin"); });
   t.send("\r");
   EXPECT_EQ(t.finish(), "vF");
   EXPECT_EQ(take_hook_log(t.sh), "fin myfin accept-line v\n");

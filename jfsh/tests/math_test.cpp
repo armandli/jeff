@@ -412,8 +412,9 @@ TEST(MathM5Review, Subscripts) {
   // Assignments outside arithmetic use the same rules.
   EXPECT_EQ(out(sh, "a=(1 2 3); a[-4,1]=5; echo $a; a[-9,2]=x; echo $a"), "5 2 3\nx 3\n");
   EXPECT_EQ(out(sh, "s=abc; s[-5]=x; echo $s"), "xabc\n");
-  if (test::Utf8Ctype loc; loc.ok)
+  if (test::Utf8Ctype loc; loc.ok) {
     EXPECT_EQ(out(sh, "s=héllo; s[2]=e; echo $s"), "hello\n");
+  }
   EXPECT_EQ(out(sh, "setopt kshzerosubscript; a=(1 2); a[0]=9; echo $a"), "9 2\n");
   EXPECT_EQ(out(sh, "setopt ksharrays; a=(1 2 3); a[1,2]=9; a[0]=7; echo ${a[@]}"), "7 9\n");
 }
